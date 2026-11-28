@@ -1,0 +1,1978 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>The History of Computer Graphics (1963–2026)</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #030408;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  #root {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    max-width: 100vw;
+    max-height: 100vh;
+    aspect-ratio: 16 / 9;
+    background: #030408;
+    overflow: hidden;
+  }
+  #stage {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  /* Subtle hover-only playback controls for interactive viewing; hidden during headless/hf-seek */
+  #controls {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(8, 12, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(10px);
+    color: #e6edf7;
+    font-family: "JetBrains Mono", "Space Mono", ui-monospace, monospace;
+    font-size: 12px;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+    z-index: 20;
+    user-select: none;
+  }
+  #root:hover #controls:not(.hf-hidden) {
+    opacity: 1;
+  }
+  #controls.hf-hidden {
+    display: none;
+  }
+  #controls button {
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+  }
+  #controls button:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+  #controls input[type="range"] {
+    width: 240px;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div
+  id="root"
+  data-composition-id="main"
+  data-start="0"
+  data-duration="36"
+  data-width="1920"
+  data-height="1080"
+>
+  <canvas id="stage" width="1920" height="1080"></canvas>
+  <div id="controls" aria-label="Playback controls">
+    <button id="btn-play" type="button">Pause</button>
+    <input id="scrubber" type="range" min="0" max="36" step="0.033" value="0" />
+    <span id="time-readout">00.0s / 36.0s</span>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const W = 1920;
+  const H = 1080;
+  const DURATION = 36.0;
+
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d", { alpha: false });
+
+  // Offscreen buffers for low-res pixel art, ray tracing, and path tracing
+  const pixelBuf = document.createElement("canvas");
+  pixelBuf.width = 240;
+  pixelBuf.height = 135;
+  const pixelCtx = pixelBuf.getContext("2d");
+
+  const rayBuf = document.createElement("canvas");
+  rayBuf.width = 480;
+  rayBuf.height = 270;
+  const rayCtx = rayBuf.getContext("2d");
+  const rayImg = rayCtx.createImageData(480, 270);
+
+  const ptBuf = document.createElement("canvas");
+  ptBuf.width = 360;
+  ptBuf.height = 202;
+  const ptCtx = ptBuf.getContext("2d");
+  const ptImg = ptCtx.createImageData(360, 202);
+
+  // =========================================================================
+  // 1. DETERMINISTIC MATH, SEEDED PRNG & EASING
+  // =========================================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function hash2(x, y, s) {
+    let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 1442695041);
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInOutCubic = (t) => {
+    const u = clamp(t, 0, 1);
+    return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+  };
+  const easeOutExpo = (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t, 0, 1)));
+
+  // Vector3 helpers
+  const v3 = (x, y, z) => ({ x, y, z });
+  const vAdd = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+  const vSub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
+  const vScale = (a, s) => ({ x: a.x * s, y: a.y * s, z: a.z * s });
+  const vDot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+  const vCross = (a, b) => ({
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  });
+  const vLen = (a) => Math.hypot(a.x, a.y, a.z);
+  const vNorm = (a) => {
+    const l = Math.hypot(a.x, a.y, a.z) || 1;
+    return { x: a.x / l, y: a.y / l, z: a.z / l };
+  };
+
+  function rotateXYZ(p, rx, ry, rz) {
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    let x = p.x * cy + p.z * sy;
+    let z = -p.x * sy + p.z * cy;
+    let y = p.y;
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const y2 = y * cx - z * sx;
+    const z2 = y * sx + z * cx;
+    y = y2; z = z2;
+    if (rz) {
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      const x3 = x * cz - y * sz;
+      const y3 = x * sz + y * cz;
+      x = x3; y = y3;
+    }
+    return { x, y, z };
+  }
+
+  function project(p, cx, cy, fov, camDist) {
+    const z = p.z + camDist;
+    const inv = fov / Math.max(0.2, z);
+    return { x: cx + p.x * inv, y: cy - p.y * inv, z, scale: inv };
+  }
+
+  // =========================================================================
+  // 2. PROCEDURAL 3D MESHES: UTAH TEAPOT & ICOSAHEDRON
+  // =========================================================================
+  function buildUtahTeapot(radialSegs = 22) {
+    const verts = [];
+    const faces = [];
+
+    // Body + Lid profile (radius, y) inspired by Martin Newell's 1975 Utah Teapot
+    const profile = [
+      [0.01, -0.82],
+      [0.74, -0.82],
+      [0.98, -0.62],
+      [1.16, -0.26],
+      [1.14,  0.14],
+      [0.96,  0.46],
+      [0.80,  0.64],
+      [0.84,  0.71],
+      [0.74,  0.72],
+      [0.52,  0.80],
+      [0.18,  0.85],
+      [0.10,  0.94],
+      [0.20,  1.04],
+      [0.14,  1.12],
+      [0.01,  1.15],
+    ];
+
+    const bodyStart = verts.length;
+    for (let i = 0; i < profile.length; i++) {
+      const [r, y] = profile[i];
+      for (let j = 0; j < radialSegs; j++) {
+        const a = (j / radialSegs) * Math.PI * 2;
+        verts.push({ x: Math.cos(a) * r, y, z: Math.sin(a) * r });
+      }
+    }
+    for (let i = 0; i < profile.length - 1; i++) {
+      for (let j = 0; j < radialSegs; j++) {
+        const jn = (j + 1) % radialSegs;
+        const a = bodyStart + i * radialSegs + j;
+        const b = bodyStart + i * radialSegs + jn;
+        const c = bodyStart + (i + 1) * radialSegs + jn;
+        const d = bodyStart + (i + 1) * radialSegs + j;
+        faces.push([a, d, c, b]);
+      }
+    }
+
+    // Helper: swept circular tube along 2D (x,y) spine in XY plane
+    function addTube(spine, ringSegs) {
+      const start = verts.length;
+      for (let i = 0; i < spine.length; i++) {
+        const [px, py, r] = spine[i];
+        const prev = spine[Math.max(0, i - 1)];
+        const next = spine[Math.min(spine.length - 1, i + 1)];
+        const tx = next[0] - prev[0];
+        const ty = next[1] - prev[1];
+        const tl = Math.hypot(tx, ty) || 1;
+        const nx = -ty / tl;
+        const ny = tx / tl;
+        for (let j = 0; j < ringSegs; j++) {
+          const a = (j / ringSegs) * Math.PI * 2;
+          const ca = Math.cos(a), sa = Math.sin(a);
+          verts.push({
+            x: px + nx * ca * r,
+            y: py + ny * ca * r,
+            z: sa * r,
+          });
+        }
+      }
+      for (let i = 0; i < spine.length - 1; i++) {
+        for (let j = 0; j < ringSegs; j++) {
+          const jn = (j + 1) % ringSegs;
+          const a = start + i * ringSegs + j;
+          const b = start + i * ringSegs + jn;
+          const c = start + (i + 1) * ringSegs + jn;
+          const d = start + (i + 1) * ringSegs + j;
+          faces.push([a, b, c, d]);
+        }
+      }
+    }
+
+    // Spout (+X side)
+    addTube([
+      [0.88, -0.34, 0.25],
+      [1.18, -0.26, 0.21],
+      [1.42, -0.02, 0.16],
+      [1.58,  0.30, 0.125],
+      [1.68,  0.54, 0.11],
+      [1.82,  0.64, 0.10],
+    ], 10);
+
+    // Handle (-X side)
+    addTube([
+      [-0.86,  0.48, 0.11],
+      [-1.34,  0.52, 0.105],
+      [-1.58,  0.26, 0.10],
+      [-1.54, -0.14, 0.10],
+      [-1.30, -0.44, 0.105],
+      [-0.96, -0.46, 0.115],
+    ], 10);
+
+    // Compute smooth vertex normals for Gouraud / Phong shading
+    const vNormals = verts.map(() => ({ x: 0, y: 0, z: 0 }));
+    for (const f of faces) {
+      const p0 = verts[f[0]], p1 = verts[f[1]], p2 = verts[f[2]];
+      const n = vCross(vSub(p1, p0), vSub(p2, p0));
+      for (const idx of f) {
+        vNormals[idx].x += n.x;
+        vNormals[idx].y += n.y;
+        vNormals[idx].z += n.z;
+      }
+    }
+    for (let i = 0; i < vNormals.length; i++) {
+      vNormals[i] = vNorm(vNormals[i]);
+    }
+
+    // Build unique edge list for crisp wireframe rendering
+    const edgeSet = new Set();
+    const edges = [];
+    for (const f of faces) {
+      for (let i = 0; i < f.length; i++) {
+        const a = f[i], b = f[(i + 1) % f.length];
+        const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+        if (!edgeSet.has(key)) {
+          edgeSet.add(key);
+          edges.push([a, b]);
+        }
+      }
+    }
+
+    return { verts, faces, vNormals, edges };
+  }
+
+  function buildIcosahedron(radius = 1.0) {
+    const t = (1 + Math.sqrt(5)) / 2;
+    const raw = [
+      [-1,  t,  0], [ 1,  t,  0], [-1, -t,  0], [ 1, -t,  0],
+      [ 0, -1,  t], [ 0,  1,  t], [ 0, -1, -t], [ 0,  1, -t],
+      [ t,  0, -1], [ t,  0,  1], [-t,  0, -1], [-t,  0,  1],
+    ];
+    const verts = raw.map(([x, y, z]) => vScale(vNorm({ x, y, z }), radius));
+    const faces = [
+      [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+      [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+      [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+      [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1],
+    ];
+    const edgeSet = new Set();
+    const edges = [];
+    for (const f of faces) {
+      for (let i = 0; i < 3; i++) {
+        const a = f[i], b = f[(i + 1) % 3];
+        const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+        if (!edgeSet.has(key)) {
+          edgeSet.add(key);
+          edges.push([a, b]);
+        }
+      }
+    }
+    return { verts, faces, edges };
+  }
+
+  const TEAPOT = buildUtahTeapot(24);
+  const TEAPOT_LOW = buildUtahTeapot(14);
+  const ICOSA = buildIcosahedron(0.75);
+
+  // Precompute deterministic 3D Gaussian Splat cloud sampled from the Teapot surface
+  const SPLATS = (() => {
+    const rng = mulberry32(20260401);
+    const arr = [];
+    for (let i = 0; i < 1650; i++) {
+      const f = TEAPOT.faces[Math.floor(rng() * TEAPOT.faces.length)];
+      const u = rng(), v = rng();
+      const p0 = TEAPOT.verts[f[0]], p1 = TEAPOT.verts[f[1]];
+      const p2 = TEAPOT.verts[f[2]], p3 = TEAPOT.verts[f[3]];
+      const x = lerp(lerp(p0.x, p1.x, u), lerp(p3.x, p2.x, u), v);
+      const y = lerp(lerp(p0.y, p1.y, u), lerp(p3.y, p2.y, u), v);
+      const z = lerp(lerp(p0.z, p1.z, u), lerp(p3.z, p2.z, u), v);
+      const scatterDir = vNorm({ x: rng() - 0.5, y: rng() - 0.5, z: rng() - 0.5 });
+      const scatterDist = 1.6 + rng() * 3.8;
+      arr.push({
+        base: { x, y, z },
+        scatter: vAdd({ x, y, z }, vScale(scatterDir, scatterDist)),
+        rx: 5 + rng() * 14,
+        ry: 2.5 + rng() * 6,
+        angle: rng() * Math.PI,
+        hue: (195 + (y + 1.1) * 65 + (x + 1.5) * 28) % 360,
+        alpha: 0.35 + rng() * 0.5,
+        phase: rng() * Math.PI * 2,
+      });
+    }
+    return arr;
+  })();
+
+  // =========================================================================
+  // 3. SHARED 3D MESH RENDERER (WIREFRAME / FLAT / GOURAUD / PHONG / PBR / TEXTURED)
+  // =========================================================================
+  function drawTeapot3D(targetCtx, opts) {
+    const {
+      mesh = TEAPOT,
+      cx = W * 0.62,
+      cy = H * 0.50,
+      fov = 740,
+      camDist = 4.6,
+      rx = 0.28,
+      ry = 0,
+      rz = 0,
+      mode = "phong", // wireframe | flat | gouraud | phong | pbr | textured
+      lightDir = vNorm({ x: 0.65, y: 0.72, z: -0.65 }),
+      baseColor = [225, 232, 245],
+      wireColor = "#39ff88",
+      specularPower = 38,
+      metallic = 0.0,
+      roughness = 0.25,
+      scale = 1.0,
+      drawProgress = 1.0,
+      showLightVec = false,
+      envRot = 0,
+    } = opts;
+
+    const vertsT = new Array(mesh.verts.length);
+    const proj = new Array(mesh.verts.length);
+    const vNormT = mesh.vNormals ? new Array(mesh.verts.length) : null;
+
+    for (let i = 0; i < mesh.verts.length; i++) {
+      const sv = scale === 1 ? mesh.verts[i] : vScale(mesh.verts[i], scale);
+      const r = rotateXYZ(sv, rx, ry, rz);
+      vertsT[i] = r;
+      proj[i] = project(r, cx, cy, fov, camDist);
+      if (vNormT) {
+        vNormT[i] = vNorm(rotateXYZ(mesh.vNormals[i], rx, ry, rz));
+      }
+    }
+
+    if (mode === "wireframe") {
+      targetCtx.save();
+      targetCtx.strokeStyle = wireColor;
+      targetCtx.lineWidth = 1.5;
+      targetCtx.shadowColor = wireColor;
+      targetCtx.shadowBlur = 10;
+      const edgeCount = Math.floor(mesh.edges.length * clamp(drawProgress, 0, 1));
+      targetCtx.beginPath();
+      for (let i = 0; i < edgeCount; i++) {
+        const [a, b] = mesh.edges[i];
+        const pa = proj[a], pb = proj[b];
+        targetCtx.moveTo(pa.x, pa.y);
+        targetCtx.lineTo(pb.x, pb.y);
+      }
+      targetCtx.stroke();
+
+      // Highlight key vertices as phosphor nodes
+      targetCtx.fillStyle = "#b8ffd4";
+      targetCtx.shadowBlur = 14;
+      for (let i = 0; i < proj.length; i += 6) {
+        if (i / proj.length > drawProgress) break;
+        const p = proj[i];
+        targetCtx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+      }
+      targetCtx.restore();
+      return;
+    }
+
+    // Painter's algorithm face sorting
+    const viewDir = { x: 0, y: 0, z: -1 };
+    const halfVec = vNorm(vAdd(lightDir, viewDir));
+    const drawList = [];
+
+    for (let fi = 0; fi < mesh.faces.length; fi++) {
+      const f = mesh.faces[fi];
+      const p0 = vertsT[f[0]], p1 = vertsT[f[1]], p2 = vertsT[f[2]], p3 = vertsT[f[3]];
+      const e1 = vSub(p1, p0);
+      const e2 = vSub(p2, p0);
+      const fn = vNorm(vCross(e1, e2));
+      const avgZ = (p0.z + p1.z + p2.z + p3.z) * 0.25;
+
+      // Backface culling (camera sits at -Z looking toward +Z)
+      const center = {
+        x: (p0.x + p1.x + p2.x + p3.x) * 0.25,
+        y: (p0.y + p1.y + p2.y + p3.y) * 0.25,
+        z: avgZ + camDist,
+      };
+      if (vDot(fn, center) > 0.15) continue;
+
+      drawList.push({ f, fn, avgZ, fi });
+    }
+
+    drawList.sort((a, b) => b.avgZ - a.avgZ);
+
+    targetCtx.save();
+    for (let k = 0; k < drawList.length; k++) {
+      const { f, fn, fi } = drawList[k];
+      const s0 = proj[f[0]], s1 = proj[f[1]], s2 = proj[f[2]], s3 = proj[f[3]];
+
+      targetCtx.beginPath();
+      targetCtx.moveTo(s0.x, s0.y);
+      targetCtx.lineTo(s1.x, s1.y);
+      targetCtx.lineTo(s2.x, s2.y);
+      targetCtx.lineTo(s3.x, s3.y);
+      targetCtx.closePath();
+
+      // Orient normal facing camera
+      const n = fn.z > 0 ? vScale(fn, -1) : fn;
+
+      if (mode === "flat") {
+        const diff = Math.max(0, vDot(n, lightDir));
+        const amb = 0.16;
+        const lum = clamp(amb + diff * 0.84, 0, 1);
+        const r = Math.round(baseColor[0] * lum);
+        const g = Math.round(baseColor[1] * lum);
+        const b = Math.round(baseColor[2] * lum);
+        targetCtx.fillStyle = `rgb(${r},${g},${b})`;
+        targetCtx.fill();
+        targetCtx.strokeStyle = `rgba(255,255,255,0.14)`;
+        targetCtx.lineWidth = 0.6;
+        targetCtx.stroke();
+      } else if (mode === "gouraud") {
+        // Approximate smooth Gouraud interpolation across quad via vertex normals
+        const n0 = vNormT[f[0]].z > 0 ? vScale(vNormT[f[0]], -1) : vNormT[f[0]];
+        const n2 = vNormT[f[2]].z > 0 ? vScale(vNormT[f[2]], -1) : vNormT[f[2]];
+        const l0 = clamp(0.16 + Math.max(0, vDot(n0, lightDir)) * 0.84, 0, 1);
+        const l2 = clamp(0.16 + Math.max(0, vDot(n2, lightDir)) * 0.84, 0, 1);
+        const grad = targetCtx.createLinearGradient(s0.x, s0.y, s2.x, s2.y);
+        grad.addColorStop(0, `rgb(${Math.round(baseColor[0]*l0)},${Math.round(baseColor[1]*l0)},${Math.round(baseColor[2]*l0)})`);
+        grad.addColorStop(1, `rgb(${Math.round(baseColor[0]*l2)},${Math.round(baseColor[1]*l2)},${Math.round(baseColor[2]*l2)})`);
+        targetCtx.fillStyle = grad;
+        targetCtx.fill();
+        targetCtx.strokeStyle = grad;
+        targetCtx.lineWidth = 0.8;
+        targetCtx.stroke();
+      } else if (mode === "phong") {
+        // Average smooth vertex normal for crisp per-face Phong specular + rim
+        let sn = vNorm(vAdd(vAdd(vNormT[f[0]], vNormT[f[1]]), vAdd(vNormT[f[2]], vNormT[f[3]])));
+        if (sn.z > 0) sn = vScale(sn, -1);
+        const diff = Math.max(0, vDot(sn, lightDir));
+        const spec = Math.pow(Math.max(0, vDot(sn, halfVec)), specularPower);
+        const rim = Math.pow(1 - Math.max(0, -sn.z), 3.0) * 0.25;
+        const r = clamp(Math.round(baseColor[0] * (0.14 + diff * 0.78) + spec * 255 + rim * 120), 0, 255);
+        const g = clamp(Math.round(baseColor[1] * (0.14 + diff * 0.78) + spec * 255 + rim * 175), 0, 255);
+        const b = clamp(Math.round(baseColor[2] * (0.14 + diff * 0.78) + spec * 255 + rim * 255), 0, 255);
+        const col = `rgb(${r},${g},${b})`;
+        targetCtx.fillStyle = col;
+        targetCtx.fill();
+        targetCtx.strokeStyle = col;
+        targetCtx.lineWidth = 0.9;
+        targetCtx.stroke();
+      } else if (mode === "pbr") {
+        // Physically Based Cook-Torrance inspired shading with synthetic studio IBL strips
+        let sn = vNorm(vAdd(vAdd(vNormT[f[0]], vNormT[f[1]]), vAdd(vNormT[f[2]], vNormT[f[3]])));
+        if (sn.z > 0) sn = vScale(sn, -1);
+        const ndotl = Math.max(0, vDot(sn, lightDir));
+        const ndotv = Math.max(0.02, -sn.z);
+        const ndoth = Math.max(0, vDot(sn, halfVec));
+        const fresnel = lerp(0.04, 1.0, metallic) + (1 - lerp(0.04, 1.0, metallic)) * Math.pow(1 - ndotv, 5);
+        const alpha = Math.max(0.05, roughness * roughness);
+        const specExp = clamp(2 / (alpha * alpha) - 2, 4, 160);
+        const spec = Math.pow(ndoth, specExp) * (0.35 + (1 - roughness) * 1.4);
+
+        // Synthetic rotating studio softbox environment reflection
+        const reflAngle = Math.atan2(sn.x, sn.z) + envRot;
+        const strip1 = Math.pow(Math.max(0, Math.cos(reflAngle * 2.0 + 0.4)), 6) * (1.0 - roughness * 0.7);
+        const strip2 = Math.pow(Math.max(0, Math.sin(reflAngle * 1.5 - 0.8)), 4) * (1.0 - roughness * 0.6);
+        const sky = smoothstep(-0.3, 0.8, sn.y);
+        const envR = 26 + sky * 32 + strip1 * 235 + strip2 * 95;
+        const envG = 32 + sky * 42 + strip1 * 205 + strip2 * 160;
+        const envB = 48 + sky * 65 + strip1 * 175 + strip2 * 240;
+
+        const kd = (1 - metallic) * (1 - fresnel * 0.5);
+        const diffR = baseColor[0] * kd * (0.12 + ndotl * 0.85);
+        const diffG = baseColor[1] * kd * (0.12 + ndotl * 0.85);
+        const diffB = baseColor[2] * kd * (0.12 + ndotl * 0.85);
+
+        const specTintR = lerp(255, baseColor[0], metallic);
+        const specTintG = lerp(255, baseColor[1], metallic);
+        const specTintB = lerp(255, baseColor[2], metallic);
+
+        const r = clamp(Math.round(diffR + envR * fresnel * (0.45 + metallic * 0.65) + spec * specTintR), 0, 255);
+        const g = clamp(Math.round(diffG + envG * fresnel * (0.45 + metallic * 0.65) + spec * specTintG), 0, 255);
+        const b = clamp(Math.round(diffB + envB * fresnel * (0.45 + metallic * 0.65) + spec * specTintB), 0, 255);
+        const col = `rgb(${r},${g},${b})`;
+        targetCtx.fillStyle = col;
+        targetCtx.fill();
+        targetCtx.strokeStyle = col;
+        targetCtx.lineWidth = 0.9;
+        targetCtx.stroke();
+      } else if (mode === "textured") {
+        // 1990s procedural UV checkerboard + circuit/tile shading
+        const checker = ((fi % 2) ^ (Math.floor(fi / 24) % 2)) === 0;
+        const diff = Math.max(0.15, vDot(n, lightDir));
+        const tc = checker ? [245, 165, 58] : [48, 120, 210];
+        const r = clamp(Math.round(tc[0] * diff), 0, 255);
+        const g = clamp(Math.round(tc[1] * diff), 0, 255);
+        const b = clamp(Math.round(tc[2] * diff), 0, 255);
+        targetCtx.fillStyle = `rgb(${r},${g},${b})`;
+        targetCtx.fill();
+        targetCtx.strokeStyle = "rgba(10,16,28,0.28)";
+        targetCtx.lineWidth = 0.7;
+        targetCtx.stroke();
+      }
+    }
+
+    if (showLightVec) {
+      const lx = cx + lightDir.x * 320;
+      const ly = cy - lightDir.y * 260;
+      targetCtx.strokeStyle = "rgba(255, 226, 130, 0.7)";
+      targetCtx.lineWidth = 2;
+      targetCtx.setLineDash([8, 6]);
+      targetCtx.beginPath();
+      targetCtx.moveTo(lx, ly);
+      targetCtx.lineTo(cx, cy - 30);
+      targetCtx.stroke();
+      targetCtx.setLineDash([]);
+      targetCtx.fillStyle = "#ffe58f";
+      targetCtx.shadowColor = "#ffcf40";
+      targetCtx.shadowBlur = 22;
+      targetCtx.beginPath();
+      targetCtx.arc(lx, ly, 10, 0, Math.PI * 2);
+      targetCtx.fill();
+    }
+    targetCtx.restore();
+  }
+
+  // =========================================================================
+  // 4. SCENE 0 (0.0–3.5s): COLD OPEN — ELECTRON BEAM & TITLE REVEAL
+  // =========================================================================
+  function renderColdOpen(localT) {
+    ctx.fillStyle = "#03050a";
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle phosphor grid fading in
+    const gridA = smoothstep(0.4, 1.4, localT) * 0.16;
+    if (gridA > 0.001) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(57, 255, 136, ${gridA})`;
+      ctx.lineWidth = 1;
+      for (let x = 0; x <= W; x += 64) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+      }
+      for (let y = 0; y <= H; y += 64) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Oscilloscope Lissajous electron beam trace (0.0s -> 1.8s, then dims behind title)
+    const traceProg = easeOutCubic(clamp(localT / 1.5, 0, 1));
+    const traceAlpha = 1.0 - smoothstep(1.6, 2.7, localT) * 0.72;
+    ctx.save();
+    ctx.strokeStyle = `rgba(57, 255, 136, ${0.85 * traceAlpha})`;
+    ctx.lineWidth = 2.6;
+    ctx.shadowColor = "#39ff88";
+    ctx.shadowBlur = 18;
+    ctx.beginPath();
+    const steps = Math.floor(320 * traceProg);
+    for (let i = 0; i <= steps; i++) {
+      const u = (i / 320) * Math.PI * 2;
+      const x = W * 0.5 + Math.sin(u * 3 + localT * 1.4) * 520;
+      const y = H * 0.5 + Math.sin(u * 2 + 0.6) * 240;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Glowing electron beam head
+    if (localT < 2.2) {
+      const u = traceProg * Math.PI * 2;
+      const hx = W * 0.5 + Math.sin(u * 3 + localT * 1.4) * 520;
+      const hy = H * 0.5 + Math.sin(u * 2 + 0.6) * 240;
+      ctx.fillStyle = "#eafff2";
+      ctx.shadowBlur = 32;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7 * (1 - smoothstep(1.5, 2.2, localT)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Title typography reveal (0.9s -> 3.5s)
+    const titleP = easeOutExpo(clamp((localT - 0.85) / 0.9, 0, 1));
+    const fadeOut = 1.0 - smoothstep(3.05, 3.5, localT);
+    if (titleP > 0.001) {
+      ctx.save();
+      ctx.globalAlpha = titleP * fadeOut;
+      const yOff = (1 - titleP) * 34;
+
+      // Top eyebrow
+      ctx.font = '600 20px "JetBrains Mono", "Space Mono", monospace';
+      ctx.fillStyle = "#39ff88";
+      ctx.textAlign = "center";
+      ctx.fillText("1963  —  2026   ·   VISUAL EVOLUTION", W * 0.5, H * 0.40 + yOff);
+
+      // Main headline
+      ctx.font = '800 84px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillStyle = "#f4f8ff";
+      ctx.shadowColor = "rgba(56, 189, 248, 0.35)";
+      ctx.shadowBlur = 28;
+      ctx.fillText("THE HISTORY OF", W * 0.5, H * 0.50 + yOff);
+      ctx.fillText("COMPUTER GRAPHICS", W * 0.5, H * 0.60 + yOff);
+
+      // Subtitle
+      ctx.shadowBlur = 0;
+      ctx.font = '400 26px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText("From Oscilloscope Vectors to Neural Radiance Fields", W * 0.5, H * 0.68 + yOff);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 5. SCENE 1 (3.5–7.5s): 1963 — VECTOR GRAPHICS & SKETCHPAD
+  // =========================================================================
+  function renderEraVector(localT) {
+    // Deep CRT phosphor green background
+    const bg = ctx.createRadialGradient(W * 0.62, H * 0.5, 40, W * 0.62, H * 0.5, 980);
+    bg.addColorStop(0, "#072012");
+    bg.addColorStop(1, "#020a05");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle oscilloscope reticle
+    ctx.save();
+    ctx.strokeStyle = "rgba(57, 255, 136, 0.11)";
+    ctx.lineWidth = 1;
+    for (let x = 160; x < W - 120; x += 80) {
+      ctx.beginPath(); ctx.moveTo(x, 100); ctx.lineTo(x, H - 140); ctx.stroke();
+    }
+    for (let y = 100; y < H - 120; y += 80) {
+      ctx.beginPath(); ctx.moveTo(160, y); ctx.lineTo(W - 120, y); ctx.stroke();
+    }
+    ctx.restore();
+
+    // Rotating Vector Utah Teapot drawing itself line-by-line
+    const drawProg = easeOutCubic(clamp(localT / 1.4, 0, 1));
+    drawTeapot3D(ctx, {
+      mesh: TEAPOT_LOW,
+      cx: W * 0.64,
+      cy: H * 0.49,
+      fov: 760,
+      camDist: 4.5,
+      rx: 0.25 + Math.sin(localT * 0.9) * 0.12,
+      ry: localT * 0.85,
+      mode: "wireframe",
+      wireColor: "#39ff88",
+      drawProgress: drawProg,
+    });
+
+    // Secondary floating vector icosahedron + Sketchpad constraint callouts
+    const icoRotY = -localT * 1.1;
+    const icoRotX = localT * 0.6;
+    const icoCx = W * 0.84;
+    const icoCy = H * 0.28;
+    ctx.save();
+    ctx.strokeStyle = "rgba(110, 255, 175, 0.78)";
+    ctx.lineWidth = 1.6;
+    ctx.shadowColor = "#39ff88";
+    ctx.shadowBlur = 10;
+    const icoProj = ICOSA.verts.map((v) => project(rotateXYZ(v, icoRotX, icoRotY, 0), icoCx, icoCy, 420, 4.2));
+    ctx.beginPath();
+    for (const [a, b] of ICOSA.edges) {
+      ctx.moveTo(icoProj[a].x, icoProj[a].y);
+      ctx.lineTo(icoProj[b].x, icoProj[b].y);
+    }
+    ctx.stroke();
+
+    // Animated Sketchpad Light-Pen crosshair
+    const penX = W * 0.64 + Math.cos(localT * 1.9) * 230;
+    const penY = H * 0.49 + Math.sin(localT * 1.3) * 145;
+    ctx.strokeStyle = "#b8ffd4";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(penX - 18, penY); ctx.lineTo(penX + 18, penY);
+    ctx.moveTo(penX, penY - 18); ctx.lineTo(penX, penY + 18);
+    ctx.arc(penX, penY, 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = '500 14px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#7bffb0";
+    ctx.fillText(`LIGHT PEN (${Math.round(penX)}, ${Math.round(penY)})`, penX + 18, penY - 10);
+    ctx.restore();
+
+    // Subtle CRT scanlines
+    ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+    for (let y = 0; y < H; y += 4) ctx.fillRect(0, y, W, 1.5);
+  }
+
+  // =========================================================================
+  // 6. SCENE 2 (7.5–11.5s): 1971–1975 — FLAT, GOURAUD & PHONG SHADING
+  // =========================================================================
+  function renderEraShading(localT) {
+    const bg = ctx.createRadialGradient(W * 0.63, H * 0.48, 80, W * 0.63, H * 0.48, 1050);
+    bg.addColorStop(0, "#162038");
+    bg.addColorStop(1, "#070a12");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Determine active shading stage: 0..1.35 Flat, 1.35..2.7 Gouraud, 2.7..4.0 Phong
+    let stage = 0;
+    let mode = "flat";
+    let stageLabel = "FLAT SHADING (1970)";
+    let stageDesc = "1 Constant Normal per Polygon";
+    if (localT >= 2.65) {
+      stage = 2;
+      mode = "phong";
+      stageLabel = "PHONG SHADING (1975)";
+      stageDesc = "Interpolated Normals + Specular Highlights";
+    } else if (localT >= 1.32) {
+      stage = 1;
+      mode = "gouraud";
+      stageLabel = "GOURAUD SHADING (1971)";
+      stageDesc = "Smooth Vertex Color Interpolation";
+    }
+
+    // Orbiting studio point light
+    const la = localT * 1.5 - 0.5;
+    const lightDir = vNorm({ x: Math.cos(la) * 0.9, y: 0.65 + Math.sin(la * 0.7) * 0.2, z: -0.75 });
+
+    // Contact shadow ellipse beneath teapot
+    ctx.save();
+    const shGrad = ctx.createRadialGradient(W * 0.64, H * 0.74, 15, W * 0.64, H * 0.74, 240);
+    shGrad.addColorStop(0, "rgba(0, 0, 0, 0.65)");
+    shGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = shGrad;
+    ctx.beginPath();
+    ctx.ellipse(W * 0.64, H * 0.74, 240, 44, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    drawTeapot3D(ctx, {
+      mesh: stage === 0 ? TEAPOT_LOW : TEAPOT,
+      cx: W * 0.64,
+      cy: H * 0.49,
+      fov: 790,
+      camDist: 4.45,
+      rx: 0.24,
+      ry: localT * 0.75 + 0.3,
+      mode,
+      lightDir,
+      baseColor: stage === 2 ? [110, 175, 255] : stage === 1 ? [130, 185, 240] : [145, 190, 235],
+      specularPower: 46,
+      showLightVec: true,
+    });
+
+    // Stage progress pills at top-right (inside title-safe)
+    const pills = ["01 FLAT", "02 GOURAUD", "03 PHONG"];
+    ctx.save();
+    for (let i = 0; i < 3; i++) {
+      const px = W - 540 + i * 135;
+      const py = 128;
+      const active = i === stage;
+      ctx.fillStyle = active ? "rgba(56, 189, 248, 0.24)" : "rgba(255, 255, 255, 0.05)";
+      ctx.strokeStyle = active ? "#38bdf8" : "rgba(255, 255, 255, 0.16)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(px, py, 122, 36, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = '600 13px "JetBrains Mono", monospace';
+      ctx.fillStyle = active ? "#e0f2fe" : "#64748b";
+      ctx.textAlign = "center";
+      ctx.fillText(pills[i], px + 61, py + 23);
+    }
+    ctx.textAlign = "right";
+    ctx.font = '700 22px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText(stageLabel, W - 150, 206);
+    ctx.font = '400 17px Inter, sans-serif';
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(stageDesc, W - 150, 234);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 7. SCENE 3 (11.5–15.5s): 1978–1985 — RASTER PIXELS & 8-BIT BITMAPS
+  // =========================================================================
+  const BAYER4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5],
+  ];
+  const PALETTE_16 = [
+    [12, 10, 28],   [32, 24, 68],   [68, 34, 118],  [136, 44, 146],
+    [214, 58, 126], [255, 112, 96], [255, 188, 72], [255, 244, 184],
+    [24, 72, 122],  [36, 136, 186], [56, 204, 224], [140, 244, 248],
+    [22, 110, 82],  [56, 186, 108], [148, 236, 118],[242, 248, 255],
+  ];
+
+  function nearestPalette(r, g, b) {
+    let best = PALETTE_16[0];
+    let bestD = 1e9;
+    for (let i = 0; i < PALETTE_16.length; i++) {
+      const p = PALETTE_16[i];
+      const d = (r - p[0]) ** 2 + (g - p[1]) ** 2 + (b - p[2]) ** 2;
+      if (d < bestD) { bestD = d; best = p; }
+    }
+    return best;
+  }
+
+  function renderEraRaster(localT) {
+    const pw = pixelBuf.width;
+    const ph = pixelBuf.height;
+
+    // 1. Draw retro synthwave horizon + Teapot into the low-res 240x135 framebuffer
+    const sky = pixelCtx.createLinearGradient(0, 0, 0, ph * 0.62);
+    sky.addColorStop(0, "#0e0a24");
+    sky.addColorStop(0.65, "#421e6e");
+    sky.addColorStop(1, "#e84a7f");
+    pixelCtx.fillStyle = sky;
+    pixelCtx.fillRect(0, 0, pw, ph);
+
+    // Retro sun with horizontal scanline cutouts
+    pixelCtx.fillStyle = "#ffbe48";
+    pixelCtx.beginPath();
+    pixelCtx.arc(pw * 0.66, ph * 0.48, 30, 0, Math.PI * 2);
+    pixelCtx.fill();
+    pixelCtx.fillStyle = "#421e6e";
+    for (let sy = ph * 0.48; sy < ph * 0.72; sy += 5) {
+      pixelCtx.fillRect(pw * 0.66 - 34, sy, 68, 2);
+    }
+
+    // Perspective pixel floor grid
+    const hy = Math.floor(ph * 0.64);
+    pixelCtx.fillStyle = "#160e33";
+    pixelCtx.fillRect(0, hy, pw, ph - hy);
+    pixelCtx.strokeStyle = "#38cce0";
+    pixelCtx.lineWidth = 1;
+    for (let i = -8; i <= 8; i++) {
+      pixelCtx.beginPath();
+      pixelCtx.moveTo(pw * 0.66 + i * 8, hy);
+      pixelCtx.lineTo(pw * 0.66 + i * 48, ph);
+      pixelCtx.stroke();
+    }
+    for (let row = 0; row < 8; row++) {
+      const frac = ((row / 8) + (localT * 0.35)) % 1;
+      const y = hy + frac * frac * (ph - hy);
+      pixelCtx.beginPath(); pixelCtx.moveTo(0, y); pixelCtx.lineTo(pw, y); pixelCtx.stroke();
+    }
+
+    // Draw Teapot into low-res framebuffer
+    drawTeapot3D(pixelCtx, {
+      mesh: TEAPOT_LOW,
+      cx: pw * 0.65,
+      cy: ph * 0.49,
+      fov: 105,
+      camDist: 4.4,
+      rx: 0.25,
+      ry: localT * 1.15,
+      mode: "phong",
+      baseColor: [56, 204, 224],
+      specularPower: 18,
+    });
+
+    // 2. Apply genuine 4x4 Bayer ordered dithering + 16-color quantization
+    const img = pixelCtx.getImageData(0, 0, pw, ph);
+    const d = img.data;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const idx = (y * pw + x) * 4;
+        const bayer = (BAYER4[y & 3][x & 3] / 16 - 0.5) * 44;
+        const p = nearestPalette(
+          clamp(d[idx] + bayer, 0, 255),
+          clamp(d[idx + 1] + bayer, 0, 255),
+          clamp(d[idx + 2] + bayer, 0, 255)
+        );
+        d[idx] = p[0]; d[idx + 1] = p[1]; d[idx + 2] = p[2]; d[idx + 3] = 255;
+      }
+    }
+    pixelCtx.putImageData(img, 0, 0);
+
+    // 3. Blit crisp nearest-neighbor to 1920x1080
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(pixelBuf, 0, 0, W, H);
+    ctx.restore();
+
+    // 4. Pixel Magnifier Loupe showing RGB phosphor subpixels
+    const lx = W * 0.79;
+    const ly = H * 0.30;
+    const lr = 112;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(lx, ly, lr, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.fillStyle = "#080810";
+    ctx.fillRect(lx - lr, ly - lr, lr * 2, lr * 2);
+    const cell = 28;
+    for (let gy = -4; gy <= 4; gy++) {
+      for (let gx = -4; gx <= 4; gx++) {
+        const sx = clamp(Math.floor(pw * 0.65 + gx), 0, pw - 1);
+        const sy = clamp(Math.floor(ph * 0.45 + gy), 0, ph - 1);
+        const pIdx = (sy * pw + sx) * 4;
+        const cr = d[pIdx], cg = d[pIdx + 1], cb = d[pIdx + 2];
+        const bx = lx + gx * cell - cell * 0.5;
+        const by = ly + gy * cell - cell * 0.5;
+        ctx.fillStyle = `rgb(${cr},0,0)`; ctx.fillRect(bx + 2, by + 2, 7, cell - 4);
+        ctx.fillStyle = `rgb(0,${cg},0)`; ctx.fillRect(bx + 10, by + 2, 7, cell - 4);
+        ctx.fillStyle = `rgb(0,0,${cb})`; ctx.fillRect(bx + 18, by + 2, 7, cell - 4);
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = "#f4f8ff";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(lx, ly, lr, 0, Math.PI * 2); ctx.stroke();
+    ctx.font = '600 14px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#ffbe48";
+    ctx.textAlign = "center";
+    ctx.fillText("8× RGB SUBPIXEL LOUPE · 4-BIT BAYER", lx, ly + lr + 26);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 8. SCENE 4 (15.5–19.5s): 1980 — WHITTED RAY TRACING (ANALYTIC RAYTRACER)
+  // =========================================================================
+  function renderEraRayTracing(localT) {
+    const rw = rayBuf.width;
+    const rh = rayBuf.height;
+    const data = rayImg.data;
+
+    // Animated Whitted-inspired spheres over an infinite checkerboard floor
+    const spheres = [
+      // Chrome mirror sphere (center-right)
+      { x: 0.55 + Math.sin(localT * 0.9) * 0.18, y: 0.35 + Math.cos(localT * 1.4) * 0.08, z: 3.1, r: 0.72, refl: 0.86, col: [0.85, 0.9, 0.96] },
+      // Glass / glossy cobalt sphere (front-left)
+      { x: -0.45 + Math.cos(localT * 0.7) * 0.14, y: -0.02 + Math.sin(localT * 1.2) * 0.06, z: 2.35, r: 0.44, refl: 0.62, col: [0.22, 0.75, 1.0] },
+      // Crimson accent sphere (back-right)
+      { x: 1.55, y: 0.10 + Math.sin(localT * 1.6 + 1) * 0.09, z: 3.85, r: 0.52, refl: 0.35, col: [0.95, 0.25, 0.28] },
+    ];
+
+    const lx = 2.6 * Math.cos(localT * 0.55) + 0.5;
+    const ly = 3.8;
+    const lz = 1.2;
+    const floorY = -0.78;
+    const camX = -0.35, camY = 0.45, camZ = 0.0;
+
+    function trace(ox, oy, oz, dx, dy, dz, depth) {
+      let minT = 1e9;
+      let hitType = 0; // 1 = sphere, 2 = floor
+      let hitSphere = null;
+
+      for (let i = 0; i < spheres.length; i++) {
+        const s = spheres[i];
+        const ex = ox - s.x, ey = oy - s.y, ez = oz - s.z;
+        const b = ex * dx + ey * dy + ez * dz;
+        const c = ex * ex + ey * ey + ez * ez - s.r * s.r;
+        const disc = b * b - c;
+        if (disc > 0) {
+          const t = -b - Math.sqrt(disc);
+          if (t > 0.002 && t < minT) {
+            minT = t; hitType = 1; hitSphere = s;
+          }
+        }
+      }
+
+      if (dy < -0.001) {
+        const ft = (floorY - oy) / dy;
+        if (ft > 0.002 && ft < minT && ft < 32) {
+          minT = ft; hitType = 2;
+        }
+      }
+
+      if (hitType === 0) {
+        // Deep crisp sky gradient
+        const up = clamp(dy * 1.6 + 0.25, 0, 1);
+        return [
+          lerp(0.06, 0.03, up),
+          lerp(0.10, 0.09, up),
+          lerp(0.22, 0.28, up),
+        ];
+      }
+
+      const hx = ox + dx * minT;
+      const hy = oy + dy * minT;
+      const hz = oz + dz * minT;
+
+      let nx, ny, nz, baseR, baseG, baseB, refl;
+      if (hitType === 1) {
+        nx = (hx - hitSphere.x) / hitSphere.r;
+        ny = (hy - hitSphere.y) / hitSphere.r;
+        nz = (hz - hitSphere.z) / hitSphere.r;
+        baseR = hitSphere.col[0]; baseG = hitSphere.col[1]; baseB = hitSphere.col[2];
+        refl = hitSphere.refl;
+      } else {
+        nx = 0; ny = 1; nz = 0;
+        const check = ((Math.floor(hx * 1.45) + Math.floor(hz * 1.45)) & 1) === 0;
+        if (check) { baseR = 0.88; baseG = 0.20; baseB = 0.16; }
+        else       { baseR = 0.96; baseG = 0.82; baseB = 0.28; }
+        refl = 0.24;
+      }
+
+      // Shadow ray toward point light
+      let toLx = lx - hx, toLy = ly - hy, toLz = lz - hz;
+      const lDist = Math.hypot(toLx, toLy, toLz) || 1;
+      toLx /= lDist; toLy /= lDist; toLz /= lDist;
+
+      let inShadow = false;
+      for (let i = 0; i < spheres.length; i++) {
+        const s = spheres[i];
+        const ex = hx + nx * 0.004 - s.x;
+        const ey = hy + ny * 0.004 - s.y;
+        const ez = hz + nz * 0.004 - s.z;
+        const b = ex * toLx + ey * toLy + ez * toLz;
+        const c = ex * ex + ey * ey + ez * ez - s.r * s.r;
+        const disc = b * b - c;
+        if (disc > 0) {
+          const st = -b - Math.sqrt(disc);
+          if (st > 0.002 && st < lDist) { inShadow = true; break; }
+        }
+      }
+
+      const diff = inShadow ? 0.0 : Math.max(0, nx * toLx + ny * toLy + nz * toLz);
+      let spec = 0;
+      if (!inShadow && hitType === 1) {
+        const rx2 = toLx - dx, ry2 = toLy - dy, rz2 = toLz - dz;
+        const rl = Math.hypot(rx2, ry2, rz2) || 1;
+        spec = Math.pow(Math.max(0, (nx * rx2 + ny * ry2 + nz * rz2) / rl), 72);
+      }
+
+      const fog = hitType === 2 ? clamp(1 - minT / 26, 0.12, 1) : 1;
+      let cr = (baseR * (0.14 + diff * 0.82) + spec) * fog + 0.04 * (1 - fog);
+      let cg = (baseG * (0.14 + diff * 0.82) + spec) * fog + 0.07 * (1 - fog);
+      let cb = (baseB * (0.14 + diff * 0.82) + spec) * fog + 0.16 * (1 - fog);
+
+      if (depth > 0 && refl > 0.02) {
+        const dDotN = dx * nx + dy * ny + dz * nz;
+        const rdx = dx - 2 * dDotN * nx;
+        const rdy = dy - 2 * dDotN * ny;
+        const rdz = dz - 2 * dDotN * nz;
+        const rc = trace(hx + nx * 0.004, hy + ny * 0.004, hz + nz * 0.004, rdx, rdy, rdz, depth - 1);
+        cr = lerp(cr, rc[0], refl) + spec * 0.6;
+        cg = lerp(cg, rc[1], refl) + spec * 0.6;
+        cb = lerp(cb, rc[2], refl) + spec * 0.6;
+      }
+
+      return [cr, cg, cb];
+    }
+
+    const aspect = rw / rh;
+    let p = 0;
+    for (let y = 0; y < rh; y++) {
+      const ny = (0.5 - y / rh) * 1.15;
+      for (let x = 0; x < rw; x++) {
+        const nx = (x / rw - 0.5) * 1.15 * aspect;
+        const len = Math.hypot(nx, ny, 1.0);
+        const col = trace(camX, camY, camZ, nx / len, ny / len, 1.0 / len, 2);
+        data[p++] = clamp(Math.round(Math.pow(clamp(col[0], 0, 1), 0.92) * 255), 0, 255);
+        data[p++] = clamp(Math.round(Math.pow(clamp(col[1], 0, 1), 0.92) * 255), 0, 255);
+        data[p++] = clamp(Math.round(Math.pow(clamp(col[2], 0, 1), 0.92) * 255), 0, 255);
+        data[p++] = 255;
+      }
+    }
+    rayCtx.putImageData(rayImg, 0, 0);
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(rayBuf, 0, 0, W, H);
+
+    // Crisp vector optical ray-path diagram overlay
+    const rayAlpha = smoothstep(0.3, 0.9, localT) * (1 - smoothstep(3.4, 3.9, localT));
+    if (rayAlpha > 0.01) {
+      ctx.globalAlpha = rayAlpha;
+      const eyeX = 560, eyeY = 690;
+      const hit1X = 1140 + Math.sin(localT * 0.9) * 52;
+      const hit1Y = 515 - Math.cos(localT * 1.4) * 24;
+      const lightX = 1540, lightY = 190;
+      const bounceX = 960, bounceY = 760;
+
+      ctx.strokeStyle = "#fde047";
+      ctx.lineWidth = 2.2;
+      ctx.shadowColor = "#facc15";
+      ctx.shadowBlur = 14;
+      ctx.setLineDash([10, 6]);
+      ctx.beginPath();
+      ctx.moveTo(eyeX, eyeY); ctx.lineTo(hit1X, hit1Y);
+      ctx.lineTo(bounceX, bounceY);
+      ctx.moveTo(hit1X, hit1Y); ctx.lineTo(lightX, lightY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = "#fef08a";
+      for (const [px, py, label] of [
+        [eyeX, eyeY, "PRIMARY EYE RAY"],
+        [hit1X, hit1Y, "RECURSIVE BOUNCE"],
+        [lightX, lightY, "SHADOW RAY → LIGHT"],
+      ]) {
+        ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.font = '600 13px "JetBrains Mono", monospace';
+        ctx.fillText(label, px + 14, py - 8);
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 9. SCENE 5 (19.5–23.5s): 1993–1999 — REAL-TIME 3D, TEXTURES & THE GPU
+  // =========================================================================
+  function renderEraGPU(localT) {
+    ctx.fillStyle = "#080b14";
+    ctx.fillRect(0, 0, W, H);
+
+    // 1. Perspective-correct 3D architectural tunnel dive (1990s real-time engine feel)
+    const cx = W * 0.64;
+    const cy = H * 0.50;
+    const speed = localT * 2.4;
+    ctx.save();
+    for (let ring = 14; ring >= 1; ring--) {
+      const z = ((ring - (speed % 1)) + 0.45);
+      const s = 920 / z;
+      const rw = s * 1.35;
+      const rh = s * 0.85;
+      const shade = clamp(1 - z / 15, 0.08, 1);
+      ctx.strokeStyle = `rgba(56, 189, 248, ${shade * 0.55})`;
+      ctx.lineWidth = 2.2 * shade + 0.6;
+      ctx.strokeRect(cx - rw, cy - rh, rw * 2, rh * 2);
+
+      // Perspective floor/ceiling tile ribs
+      if (ring < 14) {
+        const zPrev = z + 1;
+        const sPrev = 920 / zPrev;
+        const rwP = sPrev * 1.35, rhP = sPrev * 0.85;
+        ctx.fillStyle = (ring % 2 === 0)
+          ? `rgba(28, 45, 78, ${shade * 0.42})`
+          : `rgba(14, 24, 46, ${shade * 0.42})`;
+        // Floor quad
+        ctx.beginPath();
+        ctx.moveTo(cx - rwP, cy + rhP);
+        ctx.lineTo(cx + rwP, cy + rhP);
+        ctx.lineTo(cx + rw, cy + rh);
+        ctx.lineTo(cx - rw, cy + rh);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    // Corner converging rails
+    ctx.strokeStyle = "rgba(245, 165, 58, 0.45)";
+    ctx.lineWidth = 1.6;
+    for (const [sx, sy] of [[-1,-1],[1,-1],[1,1],[-1,1]]) {
+      ctx.beginPath();
+      ctx.moveTo(cx + sx * 90, cy + sy * 56);
+      ctx.lineTo(cx + sx * 1280, cy + sy * 800);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. Textured Utah Teapot with moving Z-buffer / Wireframe debug scanner
+    const splitX = cx - 280 + easeInOutCubic((localT % 3.2) / 3.2) * 560;
+
+    // Left of scanner: UV Textured Polygons
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, splitX, H); ctx.clip();
+    drawTeapot3D(ctx, {
+      mesh: TEAPOT,
+      cx, cy,
+      fov: 800,
+      camDist: 4.35,
+      rx: 0.22 + Math.sin(localT * 1.1) * 0.1,
+      ry: localT * 1.05,
+      mode: "textured",
+      lightDir: vNorm({ x: 0.6, y: 0.7, z: -0.7 }),
+    });
+    ctx.restore();
+
+    // Right of scanner: Z-Buffer / Hardware T&L wireframe overlay
+    ctx.save();
+    ctx.beginPath(); ctx.rect(splitX, 0, W - splitX, H); ctx.clip();
+    drawTeapot3D(ctx, {
+      mesh: TEAPOT,
+      cx, cy,
+      fov: 800,
+      camDist: 4.35,
+      rx: 0.22 + Math.sin(localT * 1.1) * 0.1,
+      ry: localT * 1.05,
+      mode: "flat",
+      baseColor: [75, 225, 255],
+    });
+    drawTeapot3D(ctx, {
+      mesh: TEAPOT,
+      cx, cy,
+      fov: 800,
+      camDist: 4.35,
+      rx: 0.22 + Math.sin(localT * 1.1) * 0.1,
+      ry: localT * 1.05,
+      mode: "wireframe",
+      wireColor: "#f59e0b",
+    });
+    ctx.restore();
+
+    // Scanner bar
+    ctx.save();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = "#f59e0b";
+    ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.moveTo(splitX, 140); ctx.lineTo(splitX, H - 150); ctx.stroke();
+    ctx.font = '600 13px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#fcd34d";
+    ctx.textAlign = "right";
+    ctx.fillText("UV TEXTURE MAP", splitX - 14, 168);
+    ctx.textAlign = "left";
+    ctx.fillText("HARDWARE T&L / Z-BUFFER", splitX + 14, 168);
+
+    // Rising polygon throughput telemetry
+    const tris = Math.round(lerp(12000, 15000000, easeInOutCubic(localT / 3.8)));
+    ctx.textAlign = "right";
+    ctx.font = '700 28px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText(`${tris.toLocaleString()} TRIS/SEC`, W - 150, 160);
+    ctx.font = '500 14px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("1999 · NVIDIA GEFORCE 256 GPU ERA", W - 150, 186);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 10. SCENE 6 (23.5–27.5s): 2001–2015 — PROGRAMMABLE SHADERS & PBR
+  // =========================================================================
+  function renderEraPBR(localT) {
+    // Architectural dark studio backdrop with warm/cool softbox glow
+    const bg = ctx.createRadialGradient(W * 0.64, H * 0.45, 60, W * 0.64, H * 0.5, 1100);
+    bg.addColorStop(0, "#1c1f2c");
+    bg.addColorStop(0.6, "#0d0f17");
+    bg.addColorStop(1, "#05060a");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle studio floor reflection gradient
+    const floor = ctx.createLinearGradient(0, H * 0.68, 0, H);
+    floor.addColorStop(0, "rgba(255, 255, 255, 0.04)");
+    floor.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = floor;
+    ctx.fillRect(0, H * 0.68, W, H * 0.32);
+
+    // Animated Metallic & Roughness sweep
+    const sweep = smoothstep(0.3, 3.6, localT);
+    const metallic = lerp(0.15, 0.98, smoothstep(0.2, 2.2, localT));
+    const roughness = lerp(0.62, 0.10, sweep);
+    const envRot = localT * 1.1;
+
+    // Ground contact shadow
+    ctx.save();
+    const sh = ctx.createRadialGradient(W * 0.64, H * 0.72, 12, W * 0.64, H * 0.72, 250);
+    sh.addColorStop(0, "rgba(0,0,0,0.72)");
+    sh.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = sh;
+    ctx.beginPath(); ctx.ellipse(W * 0.64, H * 0.72, 250, 42, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // Hero PBR Gold/Copper Utah Teapot
+    drawTeapot3D(ctx, {
+      mesh: TEAPOT,
+      cx: W * 0.64,
+      cy: H * 0.47,
+      fov: 800,
+      camDist: 4.3,
+      rx: 0.22,
+      ry: localT * 0.65 + 0.5,
+      mode: "pbr",
+      lightDir: vNorm({ x: 0.7, y: 0.8, z: -0.65 }),
+      baseColor: [242, 192, 108],
+      metallic,
+      roughness,
+      envRot,
+    });
+
+    // 4 PBR Material Calibration Spheres along lower-right shelf
+    const mats = [
+      { label: "MATTE 0.85", c1: "#d6d3d1", c2: "#57534e", spec: 0.15 },
+      { label: "PLASTIC 0.35", c1: "#60a5fa", c2: "#1e3a8a", spec: 0.55 },
+      { label: "COPPER 0.22", c1: "#fb923c", c2: "#7c2d12", spec: 0.82 },
+      { label: "CHROME 0.05", c1: "#f8fafc", c2: "#334155", spec: 1.0 },
+    ];
+    ctx.save();
+    for (let i = 0; i < mats.length; i++) {
+      const mx = W * 0.44 + i * 165;
+      const my = H * 0.80;
+      const r = 34;
+      const m = mats[i];
+      const g = ctx.createRadialGradient(mx - r * 0.35, my - r * 0.35, r * 0.08, mx, my, r);
+      g.addColorStop(0, m.c1);
+      g.addColorStop(0.75, m.c2);
+      g.addColorStop(1, "#090b10");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(mx, my, r, 0, Math.PI * 2); ctx.fill();
+
+      // Specular IBL highlight dot
+      ctx.fillStyle = `rgba(255,255,255,${m.spec * 0.85})`;
+      ctx.beginPath(); ctx.ellipse(mx - r * 0.32, my - r * 0.34, r * (0.28 - m.spec * 0.14), r * 0.14, -0.6, 0, Math.PI * 2); ctx.fill();
+
+      ctx.font = '600 12px "JetBrains Mono", monospace';
+      ctx.fillStyle = "#94a3b8";
+      ctx.textAlign = "center";
+      ctx.fillText(m.label, mx, my + r + 22);
+    }
+
+    // Live Shader Parameter Readout (top right)
+    ctx.textAlign = "right";
+    ctx.font = '600 15px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#fbbf24";
+    ctx.fillText(`METALLIC   ${metallic.toFixed(2)}`, W - 150, 148);
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText(`ROUGHNESS  ${roughness.toFixed(2)}`, W - 150, 174);
+    ctx.fillStyle = "#cbd5e1";
+    ctx.fillText(`BRDF       COOK-TORRANCE GGX`, W - 150, 200);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 11. SCENE 7 (27.5–31.5s): 2018–2026 — PATH TRACING & 3D GAUSSIAN SPLATTING
+  // =========================================================================
+  function renderCornellPathTrace(localT) {
+    const pw = ptBuf.width;
+    const ph = ptBuf.height;
+    const data = ptImg.data;
+    // Progressive convergence from noisy 1-spp Monte Carlo to smooth denoised GI
+    const converge = easeOutCubic(clamp(localT / 1.75, 0, 1));
+    const noiseAmp = (1 - converge) * 0.42;
+    const frameSeed = Math.floor(localT * 30);
+
+    // Analytic Cornell Box with warm global illumination color bleeding + soft shadow
+    const s1 = { x: -0.35, y: -0.42, z: 2.35, r: 0.38 };
+    const s2 = { x:  0.42, y: -0.50, z: 2.05, r: 0.30 };
+
+    let p = 0;
+    const aspect = pw / ph;
+    for (let y = 0; y < ph; y++) {
+      const vy = (0.5 - y / ph) * 1.12;
+      for (let x = 0; x < pw; x++) {
+        const vx = (x / pw - 0.5) * 1.12 * aspect;
+        const len = Math.hypot(vx, vy, 1.0);
+        const dx = vx / len, dy = vy / len, dz = 1.0 / len;
+
+        // Intersect Cornell Box planes: x in [-1.25,1.25], y in [-0.8,0.85], z = 3.2
+        let minT = 1e9;
+        let hitKind = 0; // 1=left red, 2=right cyan, 3=floor, 4=ceil, 5=back, 6=s1, 7=s2
+        let hx = 0, hy = 0, hz = 0, nx = 0, ny = 0, nz = 0;
+
+        const tBack = 3.2 / dz;
+        if (tBack > 0 && tBack < minT) { minT = tBack; hitKind = 5; nx = 0; ny = 0; nz = -1; }
+        if (dx < -0.001) {
+          const tL = -1.25 / dx;
+          if (tL > 0 && tL < minT) { minT = tL; hitKind = 1; nx = 1; ny = 0; nz = 0; }
+        } else if (dx > 0.001) {
+          const tR = 1.25 / dx;
+          if (tR > 0 && tR < minT) { minT = tR; hitKind = 2; nx = -1; ny = 0; nz = 0; }
+        }
+        if (dy < -0.001) {
+          const tF = -0.80 / dy;
+          if (tF > 0 && tF < minT) { minT = tF; hitKind = 3; nx = 0; ny = 1; nz = 0; }
+        } else if (dy > 0.001) {
+          const tC = 0.85 / dy;
+          if (tC > 0 && tC < minT) { minT = tC; hitKind = 4; nx = 0; ny = -1; nz = 0; }
+        }
+
+        // Spheres
+        for (const [idx, sp] of [[6, s1], [7, s2]]) {
+          const ex = -sp.x, ey = -sp.y, ez = -sp.z;
+          const b = ex * dx + ey * dy + ez * dz;
+          const c = ex * ex + ey * ey + ez * ez - sp.r * sp.r;
+          const disc = b * b - c;
+          if (disc > 0) {
+            const st = -b - Math.sqrt(disc);
+            if (st > 0.01 && st < minT) {
+              minT = st; hitKind = idx;
+              hx = dx * st; hy = dy * st; hz = dz * st;
+              nx = (hx - sp.x) / sp.r; ny = (hy - sp.y) / sp.r; nz = (hz - sp.z) / sp.r;
+            }
+          }
+        }
+        hx = dx * minT; hy = dy * minT; hz = dz * minT;
+
+        // Area light on ceiling: x in [-0.42, 0.42], z in [1.75, 2.55]
+        let r = 0, g = 0, b = 0;
+        if (hitKind === 4 && Math.abs(hx) < 0.42 && hz > 1.75 && hz < 2.55) {
+          r = 1.6; g = 1.5; b = 1.35;
+        } else {
+          // Base albedo
+          let ar = 0.86, ag = 0.84, ab = 0.80;
+          if (hitKind === 1) { ar = 0.92; ag = 0.20; ab = 0.22; }
+          else if (hitKind === 2) { ar = 0.14; ag = 0.72; ab = 0.82; }
+          else if (hitKind === 6) { ar = 0.96; ag = 0.88; ab = 0.72; }
+          else if (hitKind === 7) { ar = 0.88; ag = 0.94; ab = 0.98; }
+
+          // Direct soft area light lighting
+          const lx = 0 - hx, ly = 0.84 - hy, lz = 2.15 - hz;
+          const lDist = Math.hypot(lx, ly, lz) || 1;
+          const ndotl = Math.max(0, (nx * lx + ny * ly + nz * lz) / lDist);
+          const atten = 2.3 / (lDist * lDist + 0.6);
+
+          // Soft occlusion shadow on floor from spheres
+          let occ = 1.0;
+          if (hitKind === 3) {
+            const d1 = Math.hypot(hx - s1.x, hz - s1.z);
+            const d2 = Math.hypot(hx - s2.x, hz - s2.z);
+            occ *= smoothstep(0.18, 0.56, d1);
+            occ *= smoothstep(0.14, 0.46, d2);
+          }
+
+          // Radiosity / GI color bleeding from red left wall & cyan right wall
+          const redBleed = clamp(1 - (hx + 1.25) / 2.2, 0, 1) * 0.28;
+          const cyanBleed = clamp(1 - (1.25 - hx) / 2.2, 0, 1) * 0.28;
+
+          const direct = ndotl * atten * occ;
+          r = ar * (direct * 1.1 + 0.14 + redBleed * 1.25);
+          g = ag * (direct * 1.05 + 0.14 + cyanBleed * 0.95);
+          b = ab * (direct * 0.98 + 0.14 + cyanBleed * 1.25);
+
+          // Specular glossy glow on sphere 2
+          if (hitKind === 7) {
+            const spec = Math.pow(Math.max(0, (nx * lx + ny * ly + nz * lz) / lDist), 28);
+            r += spec * 0.9; g += spec * 0.95; b += spec * 1.0;
+          }
+        }
+
+        // Monte Carlo path-tracing noise decaying as SPP increases
+        if (noiseAmp > 0.005) {
+          const n = (hash2(x, y, frameSeed) - 0.5) * noiseAmp * 2.2;
+          r += n; g += n; b += n;
+        }
+
+        // ACES-like filmic tone mapping
+        r = r / (r + 0.65);
+        g = g / (g + 0.65);
+        b = b / (b + 0.65);
+        data[p++] = clamp(Math.round(Math.pow(clamp(r, 0, 1), 0.85) * 255), 0, 255);
+        data[p++] = clamp(Math.round(Math.pow(clamp(g, 0, 1), 0.85) * 255), 0, 255);
+        data[p++] = clamp(Math.round(Math.pow(clamp(b, 0, 1), 0.85) * 255), 0, 255);
+        data[p++] = 255;
+      }
+    }
+    ptCtx.putImageData(ptImg, 0, 0);
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(ptBuf, 0, 0, W, H);
+    const spp = Math.round(lerp(1, 2048, converge * converge));
+    ctx.font = '600 16px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#e2e8f0";
+    ctx.textAlign = "right";
+    ctx.fillText(`MONTE CARLO GI · ${spp} SPP · DENOISED`, W - 150, 152);
+    ctx.restore();
+  }
+
+  function renderGaussianSplats(targetCtx, localT, cx, cy, ry, coalesce = 1.0, alphaScale = 1.0) {
+    const projected = [];
+    const rx = 0.24;
+    for (let i = 0; i < SPLATS.length; i++) {
+      const sp = SPLATS[i];
+      const px = lerp(sp.scatter.x, sp.base.x, coalesce);
+      const py = lerp(sp.scatter.y, sp.base.y, coalesce);
+      const pz = lerp(sp.scatter.z, sp.base.z, coalesce);
+      const r = rotateXYZ({ x: px, y: py, z: pz }, rx, ry, 0);
+      const pr = project(r, cx, cy, 800, 4.4);
+      projected.push({ sp, pr, z: r.z });
+    }
+    projected.sort((a, b) => b.z - a.z);
+
+    targetCtx.save();
+    targetCtx.globalCompositeOperation = "screen";
+    for (let i = 0; i < projected.length; i++) {
+      const { sp, pr } = projected[i];
+      const depthScale = clamp(pr.scale / 190, 0.45, 1.5);
+      const radX = sp.rx * depthScale * lerp(1.5, 0.92, coalesce);
+      const radY = sp.ry * depthScale * lerp(1.4, 0.85, coalesce);
+      const hue = (sp.hue + localT * 28) % 360;
+      const a = sp.alpha * alphaScale * lerp(0.55, 0.95, coalesce);
+
+      targetCtx.save();
+      targetCtx.translate(pr.x, pr.y);
+      targetCtx.rotate(sp.angle + ry * 0.5);
+      const g = targetCtx.createRadialGradient(0, 0, 0, 0, 0, radX);
+      g.addColorStop(0, `hsla(${hue}, 92%, 72%, ${a})`);
+      g.addColorStop(0.55, `hsla(${(hue + 24) % 360}, 88%, 55%, ${a * 0.42})`);
+      g.addColorStop(1, `hsla(${hue}, 90%, 50%, 0)`);
+      targetCtx.fillStyle = g;
+      targetCtx.scale(1, radY / radX);
+      targetCtx.beginPath();
+      targetCtx.arc(0, 0, radX, 0, Math.PI * 2);
+      targetCtx.fill();
+      targetCtx.restore();
+    }
+    targetCtx.restore();
+  }
+
+  function renderEraNeural(localT) {
+    if (localT < 2.0) {
+      renderCornellPathTrace(localT);
+      // Crossfade last 0.35s into neural space
+      const fade = smoothstep(1.65, 2.0, localT);
+      if (fade > 0.01) {
+        ctx.save();
+        ctx.fillStyle = `rgba(5, 6, 14, ${fade})`;
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+      }
+    } else {
+      const nt = localT - 2.0; // 0..2.0s
+      const bg = ctx.createRadialGradient(W * 0.64, H * 0.49, 40, W * 0.64, H * 0.49, 1000);
+      bg.addColorStop(0, "#12102b");
+      bg.addColorStop(0.55, "#070814");
+      bg.addColorStop(1, "#03040a");
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+
+      // Subtle neural radiance field camera rays converging on center
+      ctx.save();
+      ctx.strokeStyle = "rgba(167, 139, 250, 0.14)";
+      ctx.lineWidth = 1.2;
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2 + nt * 0.25;
+        ctx.beginPath();
+        ctx.moveTo(W * 0.64 + Math.cos(a) * 620, H * 0.49 + Math.sin(a) * 420);
+        ctx.lineTo(W * 0.64, H * 0.49);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      const coalesce = easeOutExpo(clamp(nt / 1.35, 0, 1));
+      renderGaussianSplats(ctx, nt, W * 0.64, H * 0.49, nt * 0.9 + 0.4, coalesce, 1.0);
+
+      ctx.save();
+      ctx.font = '600 16px "JetBrains Mono", monospace';
+      ctx.fillStyle = "#c084fc";
+      ctx.textAlign = "right";
+      ctx.fillText("3D GAUSSIAN SPLATTING · 1,650 ANISOTROPIC SPLATS", W - 150, 152);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 12. SCENE 8 (31.5–36.0s): FINALE — 4-ERA EVOLUTION WIPE & CLOSING
+  // =========================================================================
+  function renderFinale(localT) {
+    const bg = ctx.createRadialGradient(W * 0.5, H * 0.47, 50, W * 0.5, H * 0.47, 1150);
+    bg.addColorStop(0, "#13192c");
+    bg.addColorStop(0.65, "#070912");
+    bg.addColorStop(1, "#030408");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const cx = W * 0.5;
+    const cy = H * 0.44;
+    const ry = localT * 0.72 + 0.55;
+    const rx = 0.22;
+
+    // 4 vertical era bands across the centered hero Utah Teapot
+    const bandShift = Math.sin(localT * 0.9) * 55;
+    const cuts = [0, W * 0.34 + bandShift, W * 0.50 + bandShift * 0.6, W * 0.66 + bandShift * 0.3, W];
+    const eraLabels = ["1963 VECTOR", "1975 PHONG", "2012 PBR GOLD", "2026 NEURAL SPLAT"];
+    const eraColors = ["#39ff88", "#38bdf8", "#fbbf24", "#c084fc"];
+
+    // Band 0: 1963 Vector
+    ctx.save();
+    ctx.beginPath(); ctx.rect(cuts[0], 0, cuts[1] - cuts[0], H); ctx.clip();
+    drawTeapot3D(ctx, { mesh: TEAPOT_LOW, cx, cy, fov: 860, camDist: 4.3, rx, ry, mode: "wireframe", wireColor: "#39ff88" });
+    ctx.restore();
+
+    // Band 1: 1975 Phong
+    ctx.save();
+    ctx.beginPath(); ctx.rect(cuts[1], 0, cuts[2] - cuts[1], H); ctx.clip();
+    drawTeapot3D(ctx, { mesh: TEAPOT, cx, cy, fov: 860, camDist: 4.3, rx, ry, mode: "phong", baseColor: [96, 175, 255], specularPower: 48 });
+    ctx.restore();
+
+    // Band 2: 2012 PBR Gold
+    ctx.save();
+    ctx.beginPath(); ctx.rect(cuts[2], 0, cuts[3] - cuts[2], H); ctx.clip();
+    drawTeapot3D(ctx, { mesh: TEAPOT, cx, cy, fov: 860, camDist: 4.3, rx, ry, mode: "pbr", baseColor: [245, 195, 108], metallic: 0.95, roughness: 0.12, envRot: localT * 1.2 });
+    ctx.restore();
+
+    // Band 3: 2026 Neural Gaussian Splat
+    ctx.save();
+    ctx.beginPath(); ctx.rect(cuts[3], 0, cuts[4] - cuts[3], H); ctx.clip();
+    renderGaussianSplats(ctx, localT, cx, cy, ry, 1.0, 1.0);
+    ctx.restore();
+
+    // Thin vertical divider lines + era tags
+    ctx.save();
+    const uiA = easeOutCubic(clamp(localT / 0.8, 0, 1));
+    ctx.globalAlpha = uiA;
+    for (let i = 1; i < 4; i++) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(cuts[i], 130); ctx.lineTo(cuts[i], H * 0.72); ctx.stroke();
+    }
+    ctx.font = '600 14px "JetBrains Mono", monospace';
+    ctx.textAlign = "center";
+    for (let i = 0; i < 4; i++) {
+      const midX = (cuts[i] + cuts[i + 1]) * 0.5;
+      ctx.fillStyle = eraColors[i];
+      ctx.fillText(eraLabels[i], midX, 152);
+    }
+
+    // Closing title lockup in lower title-safe area
+    const textP = easeOutExpo(clamp((localT - 0.6) / 1.0, 0, 1));
+    ctx.globalAlpha = textP;
+    const yOff = (1 - textP) * 26;
+    ctx.font = '800 54px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillText("FROM PHOSPHOR LINES TO WORLDS OF LIGHT", W * 0.5, H * 0.81 + yOff);
+    ctx.font = '500 20px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("SIXTY-THREE YEARS OF COMPUTER GRAPHICS  ·  1963 — 2026", W * 0.5, H * 0.865 + yOff);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 13. EDITORIAL ERA CARDS & PERSISTENT TIMELINE SCRUBBER HUD
+  // =========================================================================
+  const CHAPTERS = [
+    { start: 0.0,  end: 3.5,  year: "1963",      short: "INTRO",      accent: "#39ff88", title: null },
+    { start: 3.5,  end: 7.5,  year: "1963",      short: "VECTOR",     accent: "#39ff88", era: "ERA 01", title: "VECTOR\nGRAPHICS",     sub: "Ivan Sutherland's Sketchpad · Oscilloscope CRT", note: "Electron beams draw pure geometric lines directly onto phosphor glass." },
+    { start: 7.5,  end: 11.5, year: "1971–1975", short: "SHADING",    accent: "#38bdf8", era: "ERA 02", title: "SMOOTH\nSHADING",      sub: "Gouraud (1971) · Phong (1975) · Utah Teapot",    note: "Polygons gain interpolated normals, smooth gradients, and glossy highlights." },
+    { start: 11.5, end: 15.5, year: "1978–1985", short: "RASTER",     accent: "#ffbe48", era: "ERA 03", title: "RASTER &\n8-BIT COLOR", sub: "Framebuffers · Bayer Dithering · Pixel Art",     note: "Discrete RGB pixels and ordered dithering bring color graphics to home screens." },
+    { start: 15.5, end: 19.5, year: "1980",      short: "RAY TRACE",  accent: "#fde047", era: "ERA 04", title: "WHITTED\nRAY TRACING", sub: "Recursive Reflections · Shadows · Refraction",   note: "Light rays traced backward from the eye unlock mirror-sharp realism." },
+    { start: 19.5, end: 23.5, year: "1993–1999", short: "3D & GPU",   accent: "#f59e0b", era: "ERA 05", title: "REAL-TIME\n3D & GPUS", sub: "Z-Buffer · Texture Mapping · GeForce 256",       note: "Dedicated graphics chips push millions of textured polygons every second." },
+    { start: 23.5, end: 27.5, year: "2001–2015", short: "PBR",        accent: "#fbbf24", era: "ERA 06", title: "SHADERS\n& PBR",       sub: "Programmable Pipelines · Cook-Torrance BRDF",    note: "Energy-conserving materials unify cinema VFX and real-time engines." },
+    { start: 27.5, end: 31.5, year: "2018–2026", short: "NEURAL",     accent: "#c084fc", era: "ERA 07", title: "PATH TRACING\n& NEURAL", sub: "Real-Time GI · NeRFs · 3D Gaussian Splatting", note: "Denoised Monte Carlo light meets learned 3D radiance fields." },
+    { start: 31.5, end: 36.0, year: "2026",      short: "FINALE",     accent: "#38bdf8", title: null },
+  ];
+
+  function drawEditorialCard(ch, localT, dur) {
+    if (!ch.title) return;
+    const enter = easeOutExpo(clamp(localT / 0.55, 0, 1));
+    const exit = 1 - smoothstep(dur - 0.35, dur, localT);
+    const alpha = enter * exit;
+    if (alpha <= 0.005) return;
+
+    const x = 148;
+    const y = 260 + (1 - enter) * 24;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    // Subtle dark editorial scrim behind left typography for contrast across all eras
+    const scrim = ctx.createLinearGradient(0, 0, 720, 0);
+    scrim.addColorStop(0, "rgba(4, 6, 12, 0.84)");
+    scrim.addColorStop(0.72, "rgba(4, 6, 12, 0.52)");
+    scrim.addColorStop(1, "rgba(4, 6, 12, 0)");
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, 720, H);
+
+    // Accent pill + Era badge
+    ctx.fillStyle = ch.accent;
+    ctx.fillRect(x, y - 42, 46, 4);
+    ctx.font = '700 16px "JetBrains Mono", "Space Mono", monospace';
+    ctx.fillStyle = ch.accent;
+    ctx.textAlign = "left";
+    ctx.fillText(`${ch.era}  ·  ${ch.year}`, x + 60, y - 34);
+
+    // Big kinetic headline
+    const lines = ch.title.split("\n");
+    ctx.font = '800 66px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = "#f8fafc";
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], x, y + 42 + i * 74);
+    }
+
+    const bodyY = y + 42 + lines.length * 74 + 14;
+    ctx.font = '600 18px "JetBrains Mono", "Space Mono", monospace';
+    ctx.fillStyle = ch.accent;
+    ctx.fillText(ch.sub, x, bodyY);
+
+    // Wrapped 2-line editorial caption
+    ctx.font = '400 21px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = "#cbd5e1";
+    const words = ch.note.split(" ");
+    let line = "";
+    let ly = bodyY + 40;
+    for (const w of words) {
+      const test = line ? `${line} ${w}` : w;
+      if (ctx.measureText(test).width > 460) {
+        ctx.fillText(line, x, ly);
+        line = w;
+        ly += 30;
+      } else {
+        line = test;
+      }
+    }
+    if (line) ctx.fillText(line, x, ly);
+
+    ctx.restore();
+  }
+
+  function drawTimelineBar(t) {
+    const barAlpha = smoothstep(0.9, 1.5, t);
+    if (barAlpha <= 0.005) return;
+
+    const left = 148;
+    const right = W - 148;
+    const width = right - left;
+    const y = H - 74;
+    const prog = clamp(t / DURATION, 0, 1);
+
+    ctx.save();
+    ctx.globalAlpha = barAlpha;
+
+    // Subtle dark footer vignette
+    const fg = ctx.createLinearGradient(0, H - 140, 0, H);
+    fg.addColorStop(0, "rgba(3, 5, 10, 0)");
+    fg.addColorStop(1, "rgba(3, 5, 10, 0.78)");
+    ctx.fillStyle = fg;
+    ctx.fillRect(0, H - 140, W, 140);
+
+    // Base rail
+    ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.fillRect(left, y, width, 3);
+
+    // Active progress fill
+    const activeGrad = ctx.createLinearGradient(left, 0, right, 0);
+    activeGrad.addColorStop(0, "#39ff88");
+    activeGrad.addColorStop(0.45, "#38bdf8");
+    activeGrad.addColorStop(0.75, "#fbbf24");
+    activeGrad.addColorStop(1, "#c084fc");
+    ctx.fillStyle = activeGrad;
+    ctx.fillRect(left, y, width * prog, 3);
+
+    // Chapter markers
+    ctx.font = '600 12px "JetBrains Mono", "Space Mono", monospace';
+    ctx.textAlign = "center";
+    for (let i = 1; i < CHAPTERS.length; i++) {
+      const ch = CHAPTERS[i];
+      const cx = left + (ch.start / DURATION) * width;
+      const reached = t >= ch.start;
+      ctx.fillStyle = reached ? ch.accent : "rgba(255, 255, 255, 0.28)";
+      ctx.fillRect(cx - 1, y - 5, 2, 13);
+      ctx.fillStyle = reached ? "#e2e8f0" : "rgba(148, 163, 184, 0.58)";
+      ctx.fillText(ch.short, cx, y + 24);
+    }
+
+    // Playhead dot
+    const px = left + width * prog;
+    ctx.fillStyle = "#ffffff";
+    ctx.shadowColor = "#38bdf8";
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.arc(px, y + 1.5, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 14. MAIN DETERMINISTIC FRAME DIRECTOR: renderAt(t)
+  // =========================================================================
+  function renderAt(rawT) {
+    const t = clamp(Number.isFinite(rawT) ? rawT : 0, 0, DURATION);
+
+    // Find active chapter
+    let ch = CHAPTERS[CHAPTERS.length - 1];
+    for (let i = 0; i < CHAPTERS.length; i++) {
+      if (t >= CHAPTERS[i].start && t < CHAPTERS[i].end) {
+        ch = CHAPTERS[i];
+        break;
+      }
+    }
+    const localT = t - ch.start;
+    const dur = ch.end - ch.start;
+
+    if (t < 3.5) {
+      renderColdOpen(t);
+    } else if (t < 7.5) {
+      renderEraVector(t - 3.5);
+    } else if (t < 11.5) {
+      renderEraShading(t - 7.5);
+    } else if (t < 15.5) {
+      renderEraRaster(t - 11.5);
+    } else if (t < 19.5) {
+      renderEraRayTracing(t - 15.5);
+    } else if (t < 23.5) {
+      renderEraGPU(t - 19.5);
+    } else if (t < 27.5) {
+      renderEraPBR(t - 23.5);
+    } else if (t < 31.5) {
+      renderEraNeural(t - 27.5);
+    } else {
+      renderFinale(t - 31.5);
+    }
+
+    // Editorial typography card + bottom timeline bar
+    drawEditorialCard(ch, localT, dur);
+    drawTimelineBar(t);
+
+    // Crisp subtle chapter transition dip (first 0.14s of each chapter after Cold Open)
+    if (ch.start > 0 && localT < 0.18) {
+      const dip = 1 - smoothstep(0, 0.18, localT);
+      ctx.save();
+      ctx.fillStyle = `rgba(3, 5, 10, ${dip * 0.78})`;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 15. HYPERFRAMES SEEK PROTOCOL + STANDALONE BROWSER PLAYBACK
+  // =========================================================================
+  window.renderAt = renderAt;
+  window.DURATION = DURATION;
+
+  // Register HyperFrames timeline handle if GSAP is present, else deterministic seek stub
+  window.__timelines = window.__timelines || {};
+  if (window.gsap && typeof window.gsap.timeline === "function") {
+    const tl = window.gsap.timeline({ paused: true });
+    const proxy = { t: 0 };
+    tl.to(proxy, {
+      t: DURATION,
+      duration: DURATION,
+      ease: "none",
+      onUpdate: () => renderAt(proxy.t),
+    }, 0);
+    window.__timelines["main"] = tl;
+  }
+
+  let hfControlled = false;
+  let playing = true;
+  let currentT = 0;
+  let lastPerf = null;
+  let rafId = null;
+
+  const controlsEl = document.getElementById("controls");
+  const btnPlay = document.getElementById("btn-play");
+  const scrubber = document.getElementById("scrubber");
+  const timeReadout = document.getElementById("time-readout");
+
+  function updateUI(t) {
+    if (hfControlled) return;
+    scrubber.value = t.toFixed(3);
+    timeReadout.textContent = `${t.toFixed(1).padStart(4, "0")}s / ${DURATION.toFixed(1)}s`;
+  }
+
+  window.addEventListener("hf-seek", (e) => {
+    if (!hfControlled) {
+      hfControlled = true;
+      playing = false;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (controlsEl) controlsEl.classList.add("hf-hidden");
+    }
+    const seekT = e && e.detail && typeof e.detail.time === "number" ? e.detail.time : 0;
+    renderAt(seekT);
+  });
+
+  btnPlay.addEventListener("click", () => {
+    playing = !playing;
+    btnPlay.textContent = playing ? "Pause" : "Play";
+    lastPerf = null;
+  });
+
+  scrubber.addEventListener("input", () => {
+    currentT = parseFloat(scrubber.value) || 0;
+    renderAt(currentT);
+    updateUI(currentT);
+  });
+
+  function tick(now) {
+    if (hfControlled) return;
+    if (lastPerf === null) lastPerf = now;
+    const dt = Math.min(0.1, (now - lastPerf) / 1000);
+    lastPerf = now;
+    if (playing) {
+      currentT = (currentT + dt) % DURATION;
+      renderAt(currentT);
+      updateUI(currentT);
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  // Initial deterministic frame 0 render
+  renderAt(0);
+  updateUI(0);
+  rafId = requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

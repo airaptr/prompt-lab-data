@@ -1,0 +1,1489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Wind Tunnel — Aero Test Session</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070a; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  .hud {
+    position: fixed; pointer-events: none; color: rgba(210, 225, 235, 0.78);
+    font: 500 11px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: 0.08em; text-transform: uppercase; text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  }
+  #tl { left: 22px; top: 18px; }
+  #tl b { color: #fff; font-weight: 600; letter-spacing: 0.16em; }
+  #tl .rec { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #ff3b2f;
+             margin-right: 8px; vertical-align: 1px; animation: blink 1.6s infinite; }
+  #br { right: 22px; bottom: 18px; text-align: right; }
+  #bl { left: 22px; bottom: 18px; opacity: 0.65; transition: opacity 1.2s; }
+  @keyframes blink { 0%, 60% { opacity: 1 } 61%, 100% { opacity: 0.15 } }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+         color: #ddd; font: 15px/1.5 system-ui, sans-serif; text-align: center; padding: 40px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud" id="tl"><span class="rec"></span><b>WT-2 Rolling Road</b><br>
+  Run 0417 · Smoke visualisation<br><span id="spd">U∞ 50.0 m/s</span> · Yaw 0.0° · RH F30 / R75 mm</div>
+<div class="hud" id="br">Playback 0.08× · <span id="fps">-- fps</span><br><span id="cam">Auto camera</span></div>
+<div class="hud" id="bl">Drag to look around · Scroll / pinch to zoom</div>
+<div id="err"></div>
+
+<script type="x-shader/x-vertex" id="vsQuad">#version 300 es
+in vec2 aP;
+out vec2 vUv;
+void main(){ vUv = aP*0.5+0.5; gl_Position = vec4(aP,0.,1.); }
+</script>
+
+<script type="x-shader/x-fragment" id="fsScene">#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform vec3 uCamPos;
+uniform mat3 uCamRot;
+uniform float uTanHalf;
+uniform float uTime;      // simulated (slow-motion) time
+uniform float uRealTime;
+uniform float uWheelAng;
+uniform float uRoad;      // rolling road travel (m)
+uniform float uDepthScale;
+
+#define PI 3.14159265
+#define MAT_BODY 1.
+#define MAT_CARBON 2.
+#define MAT_TIRE 3.
+#define MAT_RIM 4.
+#define MAT_DARK 5.
+#define MAT_HALO 6.
+#define MAT_HELMET 7.
+#define MAT_LIGHT 8.
+#define MAT_SUSP 9.
+#define MAT_FLOOR 10.
+#define MAT_WALL 11.
+#define MAT_RIG 12.
+
+// ---------------------------------------------------------------- helpers
+float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+float hash13(vec3 p3){ p3=fract(p3*.1031); p3+=dot(p3,p3.zyx+31.32); return fract((p3.x+p3.y)*p3.z); }
+float vnoise(vec3 x){
+  vec3 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  return mix(mix(mix(hash13(i),hash13(i+vec3(1,0,0)),f.x),mix(hash13(i+vec3(0,1,0)),hash13(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(hash13(i+vec3(0,0,1)),hash13(i+vec3(1,0,1)),f.x),mix(hash13(i+vec3(0,1,1)),hash13(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+float vnoise2(vec2 x){
+  vec2 i=floor(x), f=fract(x); f=f*f*(3.-2.*f);
+  return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x),mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x),f.y);
+}
+float fbm3(vec3 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.03+17.1; a*=.5; } return s; }
+
+float sdBox(vec3 p, vec3 b){ vec3 q=abs(p)-b; return length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.); }
+float sdRBox(vec3 p, vec3 b, float r){ return sdBox(p,b-r)-r; }
+float sdBox2(vec2 p, vec2 b){ vec2 q=abs(p)-b; return length(max(q,0.))+min(max(q.x,q.y),0.); }
+float sdCap(vec3 p, vec3 a, vec3 b, float r){ vec3 pa=p-a, ba=b-a; float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.); return length(pa-ba*h)-r; }
+float sdEll(vec3 p, vec3 r){ float k0=length(p/r); float k1=length(p/(r*r)); return k0*(k0-1.)/k1; }
+float smin(float a,float b,float k){ float h=max(k-abs(a-b),0.)/k; return min(a,b)-h*h*k*.25; }
+float smax(float a,float b,float k){ return -smin(-a,-b,k); }
+// cambered airfoil section in the x/y plane; le = leading edge, te = trailing edge
+float sdFoil(vec2 p, vec2 le, vec2 te, float th, float camber){
+  vec2 ba=te-le, pa=p-le; float L=length(ba); vec2 d=ba/L; vec2 nrm=vec2(-d.y,d.x);
+  float h=clamp(dot(pa,d)/L,0.,1.);
+  vec2 c = le + ba*h + nrm*camber*4.*h*(1.-h);
+  float r = th*(0.62+0.38*smoothstep(0.,.3,h))*(1.-h*h*0.97)+0.0012;
+  return length(p-c)-r;
+}
+
+// ---------------------------------------------------------------- lofted bodywork
+// loft profiles are baked from the station tables (in JS) into a float texture
+uniform highp sampler2D uProf;
+const float PX0=-2.35, PX1=2.85, PN=4096.;
+vec3 profTex(float x, int row){
+  float u=clamp((x-PX0)/(PX1-PX0),0.,1.)*(PN-1.);
+  float i=floor(u);
+  vec3 a=texelFetch(uProf,ivec2(int(i),row),0).xyz;
+  vec3 b=texelFetch(uProf,ivec2(min(int(i)+1,4095),row),0).xyz;
+  return mix(a,b,u-i);
+}
+vec3 bodyProf(float x){ return profTex(x,0); }
+vec3 podProf(float x){ return profTex(x,1); }
+float sdLoft(vec3 p, vec3 pr, float n){
+  float W=pr.x, H=.5*(pr.z-pr.y), cy=.5*(pr.z+pr.y);
+  vec2 q=abs(vec2(p.z/W,(p.y-cy)/H));
+  // superellipse approximated by blending the 2- and 4-norms (no pow(): fast-math pow is too noisy for normals)
+  vec2 q2=q*q;
+  float L2=sqrt(q2.x+q2.y), L4=sqrt(sqrt(q2.x*q2.x+q2.y*q2.y));
+  float L=mix(L2,L4,clamp((n-2.)*0.5,0.,1.));
+  return (L-1.)*min(W,H);
+}
+
+// ---------------------------------------------------------------- car parts
+vec2 opU(vec2 a, vec2 b){ return a.x<b.x?a:b; }
+
+vec2 mapWheel(vec3 q, float hw, float ang){
+  // q: local wheel space, axle along z, +z faces outboard
+  float r=length(q.xy);
+  float bb=max(r-0.37,abs(q.z)-hw-0.03);
+  if(bb>0.05) return vec2(bb,MAT_TIRE);
+  // tyre: rounded section with bulged sidewall and slightly crowned tread
+  vec2 cs=vec2(r-0.2945,q.z);
+  float dT=sdBox2(cs,vec2(0.0655-0.05,hw-0.05))-0.05;
+  vec2 res=vec2(dT,MAT_TIRE);
+  // rim cup
+  float face=hw-0.032;
+  float dCup=max(r-0.232,max(q.z-face,-hw+0.025-q.z));
+  dCup=max(dCup,-max(r-0.207,max(q.z-(face-0.022),-hw+0.06-q.z)));
+  // spoke holes through the face
+  float a=atan(q.y,q.x)+ang;
+  float sec=2.*PI/10.;
+  float la=mod(a+sec*.5,sec)-sec*.5;
+  float sw=0.016+0.022*(0.2-r)/0.13;
+  float dHole=max(max(0.072-r,r-0.193),sw-abs(r*sin(la)));
+  dCup=max(dCup,-max(dHole,(face-0.034)-q.z));
+  res=opU(res,vec2(dCup,MAT_RIM));
+  // centre-lock nut
+  float dNut=max(r-0.048,abs(q.z-face)-0.024);
+  res=opU(res,vec2(dNut,MAT_RIM));
+  // brake drum behind the spokes
+  float dDrum=max(r-0.21,abs(q.z+0.01)-0.05);
+  res=opU(res,vec2(dDrum,MAT_DARK));
+  return res;
+}
+
+vec2 mapWheels(vec3 p){
+  bool front=p.x>0.;
+  float cx=front?1.62:-1.95, tz=front?0.80:0.78, hw=front?0.15:0.19;
+  vec3 q=vec3(p.x-cx,p.y-0.355,abs(p.z)-tz);
+  return mapWheel(q,hw,uWheelAng);
+}
+
+vec2 mapFrontWing(vec3 p){
+  float bb=sdBox(p-vec3(2.47,0.22,0.),vec3(0.50,0.21,0.98));
+  if(bb>0.05) return vec2(bb,MAT_CARBON);
+  float az=abs(p.z);
+  float rise=0.07*smoothstep(0.25,0.92,az)*smoothstep(0.25,0.92,az)-0.012*(1.-smoothstep(0.,0.3,az));
+  float sweep=-0.11*smoothstep(0.15,0.95,az);
+  vec2 xy=vec2(p.x-sweep,p.y-rise);
+  float d=sdFoil(xy,vec2(2.90,0.075),vec2(2.55,0.098),0.019,-0.006);
+  float d2=sdFoil(xy,vec2(2.59,0.122),vec2(2.38,0.160),0.014,-0.004);
+  d2=min(d2,sdFoil(xy,vec2(2.42,0.180),vec2(2.25,0.238),0.012,-0.003));
+  d2=min(d2,sdFoil(xy,vec2(2.29,0.255),vec2(2.14,0.318),0.010,-0.002));
+  d2=max(d2,0.24-az);
+  d=min(d,d2);
+  d=max(d,az-0.95);
+  vec2 res=vec2(d,MAT_CARBON);
+  // endplates with a footplate
+  vec3 e=vec3(p.x-2.42,p.y-0.20,az-0.9525);
+  float dE=sdRBox(e,vec3(0.38,0.135,0.0065),0.005);
+  dE=smax(dE,(p.y-0.37)+(p.x-2.04)*0.32,0.03);
+  dE=min(dE,sdRBox(vec3(p.x-2.42,p.y-0.04,az-0.92),vec3(0.38,0.006,0.035),0.004));
+  res=opU(res,vec2(dE,MAT_CARBON));
+  return res;
+}
+
+vec2 mapRearWing(vec3 p){
+  float bb=sdBox(p-vec3(-2.56,0.74,0.),vec3(0.31,0.37,0.54));
+  if(bb>0.05) return vec2(bb,MAT_CARBON);
+  float az=abs(p.z);
+  vec2 xy=p.xy;
+  float dip=0.02*(1.-smoothstep(0.,0.45,az));
+  xy.y+=dip;
+  float d=sdFoil(xy,vec2(-2.35,0.84),vec2(-2.66,0.895),0.030,0.012);
+  d=min(d,sdFoil(xy,vec2(-2.60,0.928),vec2(-2.80,1.040),0.019,0.006));
+  d=max(d,az-0.502);
+  float dB=max(sdFoil(p.xy,vec2(-2.25,0.43),vec2(-2.45,0.47),0.018,0.004),az-0.47);
+  d=min(d,dB);
+  vec2 res=vec2(d,MAT_CARBON);
+  // endplates, rounded where they sweep into the tip
+  vec3 e=vec3(p.x+2.57,p.y-0.80,az-0.508);
+  float dE=sdRBox(e,vec3(0.26,0.28,0.007),0.006);
+  dE=smax(dE,0.62-p.y+(p.x+2.83)*0.55,0.04);
+  dE=smax(dE,p.y-(1.08-(p.x+2.83)*0.38),0.03);
+  res=opU(res,vec2(dE,MAT_CARBON));
+  // swan-neck pylons
+  vec3 s=vec3(p.x,p.y,az-0.065);
+  float dS=max(sdCap(vec3(s.xy,0.),vec3(-2.26,0.34,0.),vec3(-2.47,0.86,0.),0.035),abs(s.z)-0.005);
+  res=opU(res,vec2(dS,MAT_CARBON));
+  return res;
+}
+
+vec2 mapBody(vec3 p){
+  float bb=sdBox(p-vec3(0.25,0.55,0.),vec3(2.62,0.52,0.86));
+  if(bb>0.05) return vec2(bb,MAT_BODY);
+  float az=abs(p.z);
+  // monocoque / nose / engine cover
+  float n=mix(2.2,2.8,smoothstep(1.8,0.2,p.x));
+  float d=sdLoft(p,bodyProf(p.x),n)*0.85;
+  d=smax(d,p.x-2.82,0.04);
+  d=smax(d,-2.31-p.x,0.015);
+  // sidepods with undercut and falling shoulder
+  vec3 pr=podProf(p.x);
+  vec3 pp=p; pp.y+=0.10*pow(clamp(az/pr.x,0.,1.),2.);
+  pr.x*=0.70+0.30*smoothstep(pr.y,pr.y+0.30,pp.y);
+  float dP=sdLoft(pp,pr,3.4)*0.8;
+  dP=smax(dP,p.x-0.15,0.03);
+  dP=smax(dP,-1.97-p.x,0.03);
+  d=smin(d,dP,0.10);
+  // sidepod inlets
+  float dIn=sdRBox(vec3(p.x-0.16,p.y-0.37,az-0.60),vec3(0.17,0.09,0.15),0.035);
+  d=smax(d,-dIn,0.012);
+  // airbox / roll hoop
+  float dA=sdEll(p-vec3(-0.66,0.72,0.),vec3(0.46,0.25,0.115));
+  dA=smin(dA,sdEll(p-vec3(-0.40,0.86,0.),vec3(0.14,0.09,0.085)),0.1);
+  d=smin(d,dA,0.09);
+  float dAi=sdEll(p-vec3(-0.27,0.90,0.),vec3(0.05,0.055,0.06));
+  d=smax(d,-dAi,0.01);
+  // cockpit opening
+  float dC=sdRBox(p-vec3(0.08,0.70,0.),vec3(0.36,0.25,0.215),0.08);
+  d=smax(d,-dC,0.02);
+  // shark fin
+  float top=mix(0.93,0.845,clamp((-0.95-p.x)/1.4,0.,1.));
+  float dF=max(max(az-0.0045,p.y-top),max(-p.x-2.34,p.x+0.95));
+  d=min(d,dF);
+  vec2 res=vec2(d,MAT_BODY);
+  // floor + plank
+  float wf=mix(0.45,0.82,smoothstep(1.15,0.55,p.x));
+  wf=mix(wf,0.53,smoothstep(-1.2,-1.5,p.x));
+  float dFl=max(max(abs(p.y-0.047)-0.011,az-wf),abs(p.x+0.35)-1.50);
+  // floor edge lip
+  dFl=min(dFl,max(max(abs(az-wf+0.01)-0.006,abs(p.y-0.085)-0.035),abs(p.x+0.3)-1.2));
+  res=opU(res,vec2(dFl,MAT_CARBON));
+  // diffuser ramp and fences
+  float dD=max(sdCap(vec3(p.xy,0.),vec3(-1.55,0.06,0.),vec3(-2.25,0.33,0.),0.007),az-0.52);
+  float ramp=0.06+(0.33-0.06)*clamp((-1.55-p.x)/0.70,0.,1.);
+  float dFe=max(max(min(abs(az-0.52),abs(az-0.27))-0.004,p.y-ramp),max(max(0.04,ramp-0.16)-p.y,max(p.x+1.55,-2.25-p.x)));
+  res=opU(res,vec2(min(dD,dFe),MAT_CARBON));
+  // halo
+  vec3 h=p-vec3(0.03,0.84,0.);
+  vec2 ab=vec2(0.40,0.25);
+  float ell=(length(h.xz/ab)-1.)*min(ab.x,ab.y)*1.15;
+  float dH=length(vec2(ell,h.y))-0.027;
+  dH=min(dH,sdCap(p,vec3(0.42,0.84,0.),vec3(0.63,0.635,0.),0.032));
+  dH=min(dH,sdCap(vec3(p.x,p.y,az),vec3(-0.28,0.84,0.165),vec3(-0.37,0.63,0.25),0.030));
+  res=opU(res,vec2(dH,MAT_HALO));
+  // helmet
+  float dHe=sdEll(p-vec3(-0.10,0.665,0.),vec3(0.13,0.12,0.115));
+  res=opU(res,vec2(dHe,MAT_HELMET));
+  // mirrors
+  vec3 mz=vec3(p.x,p.y,az);
+  float dM=sdRBox(mz-vec3(0.24,0.675,0.47),vec3(0.035,0.032,0.075),0.016);
+  dM=min(dM,sdCap(mz,vec3(0.22,0.60,0.30),vec3(0.24,0.665,0.43),0.009));
+  res=opU(res,vec2(dM,MAT_BODY));
+  // rain light
+  float dL=sdBox(p-vec3(-2.315,0.30,0.),vec3(0.008,0.035,0.055));
+  res=opU(res,vec2(dL,MAT_LIGHT));
+  return res;
+}
+
+vec2 mapSusp(vec3 p){
+  vec3 q=vec3(p.x,p.y,abs(p.z));
+  if(abs(p.x)<1.25) return vec2(1e3,MAT_SUSP);
+  float r=0.0135, d;
+  if(p.x>0.){
+    d=sdCap(q,vec3(1.45,0.47,0.17),vec3(1.62,0.50,0.62),r);
+    d=min(d,sdCap(q,vec3(1.82,0.47,0.17),vec3(1.62,0.50,0.62),r));
+    d=min(d,sdCap(q,vec3(1.35,0.21,0.13),vec3(1.62,0.20,0.64),r));
+    d=min(d,sdCap(q,vec3(1.90,0.23,0.13),vec3(1.62,0.20,0.64),r));
+    d=min(d,sdCap(q,vec3(1.62,0.22,0.60),vec3(1.48,0.50,0.18),r*0.85));
+    d=min(d,sdCap(q,vec3(1.78,0.30,0.15),vec3(1.76,0.30,0.62),r*0.8));
+    d=min(d,sdRBox(q-vec3(1.62,0.355,0.585),vec3(0.07,0.12,0.04),0.02));
+  } else {
+    d=sdCap(q,vec3(-1.70,0.50,0.16),vec3(-1.95,0.53,0.58),r);
+    d=min(d,sdCap(q,vec3(-2.10,0.50,0.12),vec3(-1.95,0.53,0.58),r));
+    d=min(d,sdCap(q,vec3(-1.65,0.20,0.15),vec3(-1.95,0.19,0.60),r));
+    d=min(d,sdCap(q,vec3(-2.15,0.22,0.12),vec3(-1.95,0.19,0.60),r));
+    d=min(d,sdCap(q,vec3(-1.95,0.50,0.58),vec3(-1.80,0.24,0.18),r*0.85));
+    d=min(d,sdCap(q,vec3(-2.15,0.32,0.12),vec3(-2.12,0.32,0.58),r*0.8));
+    d=min(d,sdRBox(q-vec3(-1.95,0.355,0.545),vec3(0.07,0.12,0.04),0.02));
+  }
+  return vec2(d,MAT_SUSP);
+}
+
+vec2 mapCar(vec3 p){
+  vec2 r=mapBody(p);
+  r=opU(r,mapWheels(p));
+  r=opU(r,mapFrontWing(p));
+  r=opU(r,mapRearWing(p));
+  r=opU(r,mapSusp(p));
+  return r;
+}
+
+// smoke rake heights (must match JS)
+const float RAKE_Y[4] = float[4](0.16,0.40,0.66,0.94);
+const float RAKE_X = 5.4;
+
+vec2 mapRig(vec3 p){
+  // overhead balance strut
+  float dS=max((length(vec2((p.x+0.76)/0.11,p.z/0.032))-1.)*0.032,1.0-p.y);
+  dS=min(dS,sdRBox(p-vec3(-0.76,7.75,0.),vec3(0.9,0.3,0.6),0.05));
+  vec2 res=vec2(dS,MAT_RIG);
+  // smoke rake
+  float bb=sdBox(p-vec3(RAKE_X,0.55,0.),vec3(0.08,0.6,1.5));
+  if(bb<0.05){
+    float d=1e3;
+    for(int i=0;i<4;i++) d=min(d,sdCap(p,vec3(RAKE_X,RAKE_Y[i],-1.32),vec3(RAKE_X,RAKE_Y[i],1.32),0.008));
+    vec3 q=vec3(p.x,p.y,abs(p.z));
+    d=min(d,sdCap(q,vec3(RAKE_X,0.0,1.36),vec3(RAKE_X,1.0,1.36),0.016));
+    d=min(d,sdRBox(q-vec3(RAKE_X,0.012,1.36),vec3(0.12,0.012,0.05),0.005));
+    res=opU(res,vec2(d,MAT_RIG));
+  } else res.x=min(res.x,bb);
+  return res;
+}
+
+vec2 map(vec3 p){
+  vec2 res=vec2(p.y,MAT_FLOOR);
+  float dW=min(8.-abs(p.z),8.-p.y);
+  dW=min(dW,min(p.x+30.,22.-p.x));
+  res=opU(res,vec2(dW,MAT_WALL));
+  float bb=sdBox(p-vec3(0.05,0.55,0.),vec3(2.95,0.58,1.0));
+  if(bb<0.1) res=opU(res,mapCar(p)); else res.x=min(res.x,bb);
+  res=opU(res,mapRig(p));
+  return res;
+}
+float mapD(vec3 p){ return map(p).x; }
+
+// ---------------------------------------------------------------- utilities for shading
+vec3 calcNormal(vec3 p, float t){
+  float e=0.0004+0.00018*t;
+  const vec2 k=vec2(1,-1);
+  return normalize(k.xyy*mapD(p+k.xyy*e)+k.yyx*mapD(p+k.yyx*e)+k.yxy*mapD(p+k.yxy*e)+k.xxx*mapD(p+k.xxx*e));
+}
+float softShadow(vec3 ro, vec3 rd, float mint, float maxt, float k, int steps){
+  float res=1., t=mint, ph=1e10;
+  for(int i=0;i<48;i++){
+    if(i>=steps) break;
+    float h=mapD(ro+rd*t);
+    float y=h*h/(2.*ph), d=sqrt(max(h*h-y*y,0.));
+    res=min(res,k*d/max(t-y,1e-4)); ph=h;
+    t+=clamp(h,0.012,maxt/float(steps)*1.6);
+    if(res<0.002||t>maxt) break;
+  }
+  res=clamp(res,0.,1.);
+  return res*res*(3.-2.*res);
+}
+float calcAO(vec3 p, vec3 n, float scale){
+  float occ=0., sca=1.;
+  for(int i=0;i<6;i++){
+    float h=(0.008+0.05*float(i))*scale;
+    occ+=(h-mapD(p+n*h))*sca; sca*=0.8;
+  }
+  return clamp(1.-2.0*occ/scale,0.,1.);
+}
+float D_GGX(float nh, float a){ float a2=a*a; float d=nh*nh*(a2-1.)+1.; return a2/(PI*d*d+1e-6); }
+float V_Smith(float nl, float nv, float a){ float k=a*.5; return 1./((nl*(1.-k)+k)*(nv*(1.-k)+k)); }
+vec3 F_Sch(vec3 f0, float c){ return f0+(1.-f0)*pow(1.-c,5.); }
+
+// approximate car footprint on the floor (used for env lookups that cannot raymarch)
+float carFootShadow(vec2 xz){
+  float d=sdBox2(xz-vec2(0.15,0.),vec2(2.55,0.75));
+  return mix(0.18,1.,smoothstep(-0.3,0.9,d));
+}
+
+// ---------------------------------------------------------------- tunnel surfaces
+const vec3 SOFTBOX_C = vec3(-0.2,8.0,0.);
+bool gRefl=false;
+void floorSurf(vec3 p, out vec3 alb, out float rough, out float metal, out float belt){
+  belt=0.; metal=0.;
+  float rr=length(p.xz);
+  // dark polished epoxy with subtle mottling
+  float m=fbm3(vec3(p.xz*1.3,0.))*0.5+fbm3(vec3(p.xz*9.,3.))*0.5;
+  alb=vec3(0.028,0.030,0.033)*(0.8+0.4*m);
+  rough=0.22+0.22*vnoise(vec3(p.xz*2.,7.));
+  // turntable
+  if(rr<4.4){ alb*=1.12; }
+  float ring=abs(rr-4.4); if(!gRefl) alb*=mix(0.25,1.,smoothstep(0.004,0.02,ring));
+  // panel seams
+  vec2 sg=abs(fract(p.xz/3.+.5)-.5)*3.;
+  if(rr>4.4&&!gRefl) alb*=mix(0.5,1.,smoothstep(0.003,0.012,min(sg.x,sg.y)));
+  // safety lines
+  float ly=abs(abs(p.z)-2.65);
+  if(ly<0.05&&!gRefl) { alb=mix(alb,vec3(0.55,0.42,0.06),smoothstep(0.05,0.04,ly)*0.9); rough=0.4; }
+  float lx=abs(abs(p.x+0.15)-5.0);
+  if(lx<0.03&&abs(p.z)<2.65&&!gRefl){ alb=mix(alb,vec3(0.5),0.8); rough=0.4; }
+  // rolling road belt
+  if(abs(p.z)<1.22&&abs(p.x+0.15)<3.75){
+    belt=1.; metal=1.;
+    float x=p.x+uRoad;
+    float brush=gRefl?0.5:vnoise(vec3(x*0.6,p.z*260.,0.))*0.6+vnoise(vec3(x*0.15,p.z*40.,5.))*0.4;
+    float marks=gRefl?0.1:smoothstep(0.62,0.8,vnoise(vec3(x*1.2,p.z*6.,9.)));
+    alb=vec3(0.20,0.21,0.22)*(0.75+0.35*brush)*(1.-0.35*marks);
+    rough=0.38+0.12*brush;
+    float edge=min(1.22-abs(p.z),3.75-abs(p.x+0.15));
+    alb*=mix(0.05,1.,smoothstep(0.006,gRefl?0.5:0.02,edge));
+  }
+  // dark slot around the belt
+  float slot=sdBox2(p.xz-vec2(-0.15,0.),vec2(3.80,1.27));
+  if(slot<0.&&slot>-0.05) { alb*=0.15; metal=0.; }
+}
+
+void tunnelSurf(vec3 p, int face, out vec3 alb, out vec3 emi){
+  emi=vec3(0.); alb=vec3(0.2);
+  if(face==1){ // ceiling
+    vec2 sg=abs(fract(p.xz/2.+.5)-.5)*2.;
+    alb=vec3(0.07,0.075,0.08)*mix(gRefl?1.:0.6,1.,smoothstep(0.01,0.03,min(sg.x,sg.y)));
+    vec2 sb=p.xz-SOFTBOX_C.xz;
+    if(abs(sb.x)<4.6&&abs(sb.y)<2.3){
+      vec2 g=abs(fract(sb/1.15+.5)-.5)*1.15;
+      float panel=mix(smoothstep(0.025,0.045,min(g.x,g.y)),0.93,gRefl?0.8:0.)*smoothstep(0.,gRefl?0.6:0.05,min(4.6-abs(sb.x),2.3-abs(sb.y)));
+      emi=vec3(0.93,0.97,1.0)*7.5*panel; alb=vec3(0.03);
+    }
+    float az=abs(p.z);
+    float sx=abs(fract(p.x/3.2)-.5)*3.2;
+    for(int i=0;i<2;i++){
+      float z0=i==0?3.7:6.2;
+      float w=gRefl?exp(-pow((az-z0)/0.45,2.))*0.13:smoothstep(0.14,0.11,abs(az-z0))*smoothstep(0.1,0.16,sx);
+      emi+=vec3(0.9,0.95,1.)*4.5*w;
+    }
+  } else if(face==2){ // side walls
+    vec2 c=vec2(p.x,p.y);
+    vec2 sg=abs(fract(c/vec2(2.4,2.)+.5)-.5)*vec2(2.4,2.);
+    alb=vec3(0.085,0.09,0.10)*mix(gRefl?1.:0.45,1.,smoothstep(0.008,0.025,min(sg.x,sg.y)));
+    alb*=0.9+0.1*vnoise(vec3(c*0.7,p.z));
+    if(p.y<0.6) alb=vec3(0.04);
+    emi+=vec3(0.25,0.75,1.0)*0.9*(gRefl?0.25*exp(-pow((p.y-0.62)/0.08,2.)):smoothstep(0.025,0.012,abs(p.y-0.62)));
+    if(p.z>0.&&abs(p.x)<3.6&&p.y>1.3&&p.y<3.7){ // control-room window
+      vec2 w=vec2(p.x,p.y-2.5);
+      float mull=min(abs(fract(w.x/1.2+.5)-.5)*1.2,1.2-abs(w.y));
+      float glass=smoothstep(0.03,0.05,mull);
+      vec3 room=vec3(0.55,0.42,0.30)*0.5*(0.7+0.3*vnoise(vec3(w*3.,1.)));
+      vec2 s=vec2(mod(w.x+0.6,1.2)-0.6,w.y+0.45);
+      float scr=step(abs(s.x),0.33)*step(abs(s.y),0.17);
+      room=mix(room,vec3(0.25,0.55,0.95)*1.6*(0.85+0.15*sin(w.y*300.)),scr);
+      emi+=room*glass; alb=mix(alb,vec3(0.01),glass);
+    }
+    if(p.z<0.){ // vertical light columns on the far wall
+      float cx=abs(fract(p.x/6.+.5)-.5)*6.;
+      emi+=vec3(0.95,0.97,1.)*1.2*(gRefl?0.3*exp(-pow((p.y-6.9)/0.3,2.)):smoothstep(0.06,0.04,abs(p.y-6.9))*smoothstep(0.1,0.2,cx));
+    }
+  } else if(face==3){ // upstream: honeycomb flow conditioner, back-lit
+    vec2 h=p.zy*9.;
+    vec2 r=vec2(1.,1.732);
+    vec2 a1=mod(h,r)-r*.5, a2=mod(h-r*.5,r)-r*.5;
+    vec2 g=dot(a1,a1)<dot(a2,a2)?a1:a2;
+    float hx=max(abs(g.x)*0.866+abs(g.y)*0.5,abs(g.y));
+    float wall=smoothstep(0.36,0.44,hx);
+    float fr=sdBox2(vec2(p.z,p.y-4.),vec2(7.,3.6));
+    alb=vec3(0.06);
+    emi=vec3(0.80,0.86,0.92)*(0.55*(gRefl?0.75:1.-wall)+0.04)*(0.75+0.25*vnoise(vec3(p.zy*0.4,1.)))*smoothstep(0.05,-0.1,fr);
+  } else if(face==4){ // downstream: fan collector
+    vec2 c=vec2(p.z,p.y-4.);
+    float r=length(c);
+    alb=vec3(0.12);
+    if(r<3.6){
+      float a=atan(c.y,c.x)+uRealTime*1.5;
+      float blade=smoothstep(0.05,0.0,abs(sin(a*4.+r*0.6))-0.55);
+      alb=vec3(0.02+0.05*blade*smoothstep(0.6,1.,r));
+      emi=vec3(0.2,0.25,0.3)*0.25*(1.-blade)*smoothstep(3.6,1.,r);
+      if(r<0.7) alb=vec3(0.08);
+    }
+    alb*=mix(0.3,1.,smoothstep(0.03,0.08,abs(r-3.65)));
+  }
+}
+
+vec3 envColor(vec3 ro, vec3 rd){
+  vec3 bmin=vec3(-30.,0.,-8.), bmax=vec3(22.,8.,8.);
+  vec3 t1=(bmin-ro)/rd, t2=(bmax-ro)/rd;
+  vec3 tf=max(t1,t2);
+  float t=min(min(tf.x,tf.y),tf.z);
+  vec3 p=ro+rd*t;
+  vec3 alb, emi;
+  if(t==tf.y){
+    if(rd.y>0.){ tunnelSurf(p,1,alb,emi); return emi+alb*0.35; }
+    float r,m,b; floorSurf(p,alb,r,m,b);
+    return alb*mix(1.3,1.5,m)*carFootShadow(p.xz);
+  }
+  if(t==tf.z){ tunnelSurf(p,2,alb,emi); return emi+alb*0.5; }
+  tunnelSurf(p,rd.x>0.?3:4,alb,emi); return emi+alb*0.5;
+}
+
+// ---------------------------------------------------------------- materials
+void carbonWeave(vec3 p, vec3 n, float fp, inout vec3 nn, out vec3 T, out float tone, out float vis){
+  vec3 an=abs(n); vec2 uv; vec3 U,V;
+  if(an.x>an.y&&an.x>an.z){ uv=p.zy; U=vec3(0,0,1); V=vec3(0,1,0); }
+  else if(an.y>an.z){ uv=p.xz; U=vec3(1,0,0); V=vec3(0,0,1); }
+  else { uv=p.xy; U=vec3(1,0,0); V=vec3(0,1,0); }
+  float cs=0.0085;
+  vis=1.-smoothstep(0.22,0.75,fp/cs);
+  vec2 g=uv/cs, c=floor(g), f=fract(g);
+  float k=mod(c.x-c.y,4.);
+  bool warp=k<2.;
+  float across=warp?f.y:f.x;
+  float along=warp?(k+f.x)*.5:((3.-k)+f.y)*.5;
+  float fib=0.9+0.1*sin(across*PI*10.+hash12(c)*6.);
+  float sa=-cos(PI*across), sl=-cos(PI*along);
+  vec3 A=warp?V:U, L=warp?U:V;
+  vec3 pn=nn+(A*sa*0.32+L*sl*0.10)*vis;
+  nn=normalize(pn);
+  T=normalize(L-nn*dot(L,nn));
+  tone=mix(1.,(warp?1.0:0.78)*fib*(0.75+0.25*sin(PI*across)),vis);
+}
+
+vec3 lightKey(vec3 p){ return normalize(SOFTBOX_C-p); }
+
+// full surface shading; hq toggles shadows/occlusion
+vec3 shade(vec3 p, vec3 n, vec3 rd, float mat, float t, bool hq){
+  vec3 v=-rd;
+  float fp=t*2.*uTanHalf/uRes.y/max(abs(dot(n,v)),0.2);
+  vec3 alb=vec3(0.05), f0=vec3(0.04), emi=vec3(0.);
+  float rough=0.5, coat=0., metal=0., kk=0.;
+  vec3 nn=n, T=vec3(1,0,0);
+  float weaveTone=1.;
+
+  if(mat==MAT_WALL){
+    int face = (p.y>7.9)?1:(abs(p.z)>7.9)?2:(p.x>0.)?3:4;
+    tunnelSurf(p,face,alb,emi);
+    float ao=hq?calcAO(p,n,2.):1.;
+    return emi+alb*0.55*ao;
+  }
+  if(mat==MAT_FLOOR){
+    float b; floorSurf(p,alb,rough,metal,b);
+    f0=mix(vec3(0.04),alb*1.6,metal); alb*=1.-metal;
+  }
+  else if(mat==MAT_BODY){
+    float az=abs(p.z);
+    // livery: abyss-blue paint, exposed carbon lower body, signal-orange accents, pearl spine
+    float carbonLine=0.255+0.05*sin(p.x*1.6+0.4)+0.06*smoothstep(-1.,-2.2,p.x);
+    bool isCarbon = p.y<carbonLine || (p.x<-1.55&&p.y<0.62);
+    float stripe=abs(p.y-(0.47+0.045*p.x+0.03*smoothstep(-1.3,-1.9,p.x)))-0.010;
+    bool isOrange = (stripe<0.&&az>0.30&&p.x<0.12&&p.x>-1.75) || p.x>2.64 || (az<0.016&&p.x>0.7&&p.y>0.3);
+    bool isPearl = (az<0.0046&&p.y>0.72);
+    if(mat==MAT_BODY && sdRBox(vec3(p.x,p.y,az)-vec3(0.24,0.675,0.47),vec3(0.035,0.032,0.075),0.016)<0.004){
+      isCarbon=false; isOrange=false; isPearl=false;
+      if(p.x<0.205) { alb=vec3(0.6); f0=vec3(0.9); rough=0.02; metal=1.; }
+    }
+    // inlets & cockpit interior
+    float dIn=sdRBox(vec3(p.x-0.16,p.y-0.37,az-0.60),vec3(0.17,0.09,0.15),0.035);
+    float dC=sdRBox(p-vec3(0.08,0.70,0.),vec3(0.36,0.25,0.215),0.08);
+    float dAi=sdEll(p-vec3(-0.27,0.90,0.),vec3(0.05,0.055,0.06));
+    if(dIn<0.006||dC<0.004||dAi<0.004){ alb=vec3(0.008); rough=0.7; isCarbon=false; isOrange=false; isPearl=false; coat=0.; }
+    else if(isCarbon){ mat=MAT_CARBON; }
+    else if(isOrange){ alb=vec3(0.95,0.26,0.03); coat=1.; rough=0.3; }
+    else if(isPearl){ alb=vec3(0.78,0.80,0.83); coat=1.; rough=0.25; }
+    else if(metal<0.5){
+      alb=vec3(0.018,0.042,0.115); coat=1.; rough=0.34; metal=0.55; f0=vec3(0.14,0.22,0.42);
+      // metallic flake sparkle
+      vec3 fc=floor(p*1400.);
+      float h=hash13(fc);
+      vec3 fn=normalize(vec3(hash13(fc+1.),hash13(fc+2.),hash13(fc+3.))-.5);
+      float fv=1.-smoothstep(0.0004,0.0012,fp);
+      nn=normalize(n+fn*0.35*fv*step(0.6,h));
+    }
+  }
+  if(mat==MAT_CARBON||mat==MAT_HALO){
+    vec3 nw=n;
+    carbonWeave(p,n,fp,nw,T,weaveTone,kk);
+    nn=nw; alb=vec3(0.020,0.021,0.023)*weaveTone; coat=1.; rough=0.38; kk=max(kk,0.25);
+    if(mat==MAT_CARBON){
+      // orange edge accents on wing endplates
+      float az=abs(p.z);
+      if((az>0.94&&az<0.97&&p.y>0.34-(p.x-2.04)*0.32)||(az>0.5&&az<0.52&&p.y>1.0)){ alb=vec3(0.95,0.26,0.03); kk=0.; nn=n; }
+    }
+  }
+  else if(mat==MAT_SUSP){ alb=vec3(0.02); coat=1.; rough=0.3; }
+  else if(mat==MAT_TIRE||mat==MAT_RIM||mat==MAT_DARK){
+    bool front=p.x>0.;
+    float cx=front?1.62:-1.95, tz=front?0.80:0.78, hw=front?0.15:0.19;
+    vec3 q=vec3(p.x-cx,p.y-0.355,abs(p.z)-tz);
+    float r=length(q.xy);
+    float a=atan(q.y,q.x)+uWheelAng;
+    if(mat==MAT_TIRE){
+      alb=vec3(0.028,0.028,0.03); rough=0.62;
+      bool tread = r>0.338 && abs(q.z)<hw-0.035;
+      if(tread){
+        // graining & rubber pick-up, smeared slightly by motion
+        float g=fbm3(vec3(a*0.36*14.,q.z*70.,0.))*0.6+vnoise(vec3(a*0.36*3.,q.z*12.,4.))*0.4;
+        alb*=0.75+0.5*g; rough=0.72-0.14*g;
+        float shoulder=smoothstep(hw-0.07,hw-0.035,abs(q.z));
+        alb=mix(alb,vec3(0.06,0.058,0.055),shoulder*0.6*g);
+      } else if(q.z>0.){
+        // outboard sidewall: compound ring with breaks, moulded ridges
+        float band=smoothstep(0.0065,0.004,abs(r-0.302));
+        float gaps=smoothstep(0.02,0.06,abs(sin(a*2.)));
+        alb=mix(alb,vec3(0.92,0.70,0.08),band*gaps);
+        float thin=smoothstep(0.0022,0.001,abs(r-0.318))*0.6;
+        alb=mix(alb,vec3(0.7),thin);
+        float rib=smoothstep(0.003,0.0015,abs(r-0.262))+smoothstep(0.003,0.0015,abs(r-0.285));
+        float blocks=step(0.5,fract(a*9./PI))*step(abs(r-0.2735),0.0075)*step(0.6,hash12(vec2(floor(a*9./PI),2.)));
+        alb*=1.+0.8*rib+1.2*blocks; rough=0.48-0.1*blocks;
+        nn=normalize(n+vec3(normalize(q.xy),0.)*0.0*rib);
+      }
+      // a dusting of brake dust near the bead
+      alb=mix(alb,vec3(0.07,0.06,0.05),smoothstep(0.25,0.232,r)*0.5);
+      f0=vec3(0.035);
+    } else if(mat==MAT_RIM){
+      float face=hw-0.032;
+      alb=vec3(0.05); metal=0.85; f0=vec3(0.36,0.37,0.39); rough=0.38;
+      if(r>0.214 && q.z>face-0.004){ f0=vec3(0.75); rough=0.12; }
+      if(r<0.05) { f0=vec3(0.95,0.36,0.08); rough=0.22; }
+    } else { alb=vec3(0.015); rough=0.6; }
+  }
+  else if(mat==MAT_HELMET){
+    vec3 hp=p-vec3(-0.10,0.665,0.);
+    alb=vec3(0.85); coat=1.; rough=0.2;
+    if(abs(hp.y+0.005)<0.03 && hp.x>0.04){ alb=vec3(0.0); metal=1.; f0=vec3(0.5,0.35,0.2); rough=0.05; }
+    else if(abs(hp.y-0.06+hp.x*0.3)<0.02) alb=vec3(0.95,0.26,0.03);
+  }
+  else if(mat==MAT_LIGHT){
+    float blink=step(0.5,fract(uRealTime*2.));
+    emi=vec3(1.,0.05,0.02)*(0.8+12.*blink); alb=vec3(0.05);
+  }
+  else if(mat==MAT_RIG){
+    if(p.y>0.99&&abs(p.x+0.76)<1.){ alb=vec3(0.30,0.31,0.32); rough=0.35; coat=0.5; }
+    else { alb=vec3(0.03); rough=0.4; metal=0.; }
+  }
+
+  // --- lighting
+  vec3 col=vec3(0.);
+  float nv=max(dot(nn,v),1e-3);
+  float ao=hq?calcAO(p,n,1.):0.8;
+  if(mat==MAT_FLOOR&&hq) ao=min(ao,calcAO(p,n,5.));
+  vec3 Lk=lightKey(p);
+  float sh=1.;
+  if(hq) sh=softShadow(p+n*0.004,Lk,0.01,mat==MAT_FLOOR?3.5:2.5,mat==MAT_FLOOR?3.:6.,40);
+  vec3 keyC=vec3(0.95,0.97,1.0)*5.2;
+  float nl=max(dot(nn,Lk),0.);
+  vec3 diff=alb*(1.-metal);
+  // key light diffuse
+  col+=diff*keyC*nl*sh/PI;
+  // hemispherical fill from walls/strips, side strip lights
+  float hemi=0.5+0.5*nn.y;
+  col+=diff*mix(vec3(0.06,0.065,0.07),vec3(0.55,0.6,0.66),hemi)*ao;
+  col+=diff*vec3(0.6,0.65,0.7)*max(dot(nn,normalize(vec3(0.,0.7,1.))),0.)*0.5*ao;
+  col+=diff*vec3(0.6,0.65,0.7)*max(dot(nn,normalize(vec3(0.,0.7,-1.))),0.)*0.5*ao;
+  // base-layer specular (key, GGX)
+  vec3 H=normalize(Lk+v);
+  float nh=max(dot(nn,H),0.);
+  float a=max(rough*rough,0.02);
+  vec3 F=F_Sch(f0,max(dot(H,v),0.));
+  col+=D_GGX(nh,a)*V_Smith(nl,nv,a)*0.25*F*keyC*nl*sh*smoothstep(0.08,0.4,rough);
+  // anisotropic fibre sheen (Kajiya-Kay) on carbon tows
+  if(kk>0.){
+    vec3 sheen=vec3(0.);
+    for(int i=0;i<3;i++){
+      vec3 Lp=i==0?SOFTBOX_C:vec3(p.x+0.5,8.,i==1?3.7:-3.7);
+      vec3 L=normalize(Lp-p);
+      vec3 Hh=normalize(L+v);
+      float th=dot(T,Hh);
+      float s=pow(sqrt(max(1.-th*th,0.)),28.)*max(dot(nn,L),0.);
+      sheen+=s*(i==0?1.:0.45);
+    }
+    col+=sheen*vec3(0.5,0.52,0.56)*0.16*kk*(0.4+0.6*sh)*weaveTone;
+  }
+  // environment reflection (clear coat uses the smooth geometric normal)
+  vec3 rn = coat>0.?n:nn;
+  vec3 r=reflect(rd,rn);
+  float rv=max(dot(rn,v),0.);
+  gRefl=true; vec3 env=envColor(p,r); gRefl=false;
+  float occ=1.;
+  if(hq&&mat!=MAT_FLOOR) occ=softShadow(p+rn*0.006,r,0.01,2.0,5.,22)*0.85+0.15*ao;
+  else if(mat!=MAT_FLOOR) occ=0.6;
+  float effR=coat>0.?0.02:rough;
+  vec3 envBlur=mix(env,vec3(dot(env,vec3(0.33)))*0.0+vec3(0.5,0.53,0.56)*hemi+vec3(0.05),smoothstep(0.1,0.7,effR));
+  if(coat>0.){
+    vec3 Fc=F_Sch(vec3(0.045),rv);
+    col=col*(1.-Fc*coat)+env*Fc*coat*occ;
+    // metallic base under the coat
+    col+=envBlur*F_Sch(f0,rv)*metal*occ*0.6*(1.-Fc);
+    vec3 envR=mix(env,vec3(0.5,0.53,0.56)*hemi,smoothstep(0.1,0.6,rough));
+    col+=envR*F_Sch(f0,rv)*(1.-metal)*0.3*occ;
+  } else {
+    col+=envBlur*F_Sch(f0,rv)*occ*(1.-0.6*smoothstep(0.3,0.9,rough));
+  }
+  col+=emi;
+  return col;
+}
+
+// ---------------------------------------------------------------- main
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.-uRes)/uRes.y;
+  vec3 ro=uCamPos;
+  vec3 rd=normalize(uCamRot*vec3(uv*uTanHalf,1.));
+  float t=0.02, mat=-1.;
+  for(int i=0;i<220;i++){
+    vec2 h=map(ro+rd*t);
+    if(abs(h.x)<0.0005*t){ mat=h.y; break; }
+    t+=h.x*0.85;
+    if(t>90.) break;
+  }
+  vec3 col;
+  if(mat<0.){ col=envColor(ro,rd); t=90.; }
+  else {
+    // converge onto the surface so normals don't band with march step count
+    for(int i=0;i<4;i++) t+=mapD(ro+rd*t);
+    vec3 p=ro+rd*t;
+    vec3 n=calcNormal(p,t);
+    col=shade(p,n,rd,mat,t,true);
+    if(mat==MAT_FLOOR){
+      // raymarched floor reflection
+      vec3 a; float rough,metal,belt; floorSurf(p,a,rough,metal,belt);
+      vec3 r=reflect(rd,n);
+      float tr=0.01, rm=-1.;
+      for(int i=0;i<64;i++){
+        vec2 h=map(p+r*tr);
+        if(h.x<0.001*tr){ rm=h.y; break; }
+        tr+=h.x*0.92;
+        if(tr>9.||(r.y*tr+p.y)>1.25) break;
+      }
+      vec3 rc;
+      if(rm>0.&&rm!=MAT_WALL){ vec3 rp=p+r*tr; rc=shade(rp,calcNormal(rp,tr),r,rm,t+tr,false); }
+      else { gRefl=true; rc=envColor(p,r); gRefl=false; }
+      float fr=0.04+0.96*pow(1.-max(dot(n,-rd),0.),5.);
+      float gloss=mix(1.,0.45,smoothstep(0.1,0.4,rough));
+      vec3 f=mix(vec3(fr),a*1.6*mix(1.,fr,0.3),metal);
+      // fade sharp reflection with distance travelled (rough-ish surface)
+      float fade=exp(-tr*mix(0.08,0.7,rough));
+      col+=rc*f*gloss*mix(0.25,1.,fade)*(belt>0.?0.45:0.8);
+    }
+  }
+  // tunnel haze
+  float fog=1.-exp(-t*0.012);
+  col=mix(col,vec3(0.11,0.13,0.15),fog);
+  col=max(col,vec3(0.));
+  if(any(isnan(col))||any(isinf(col))) col=vec3(0.);
+  col=min(col,vec3(60.));
+  fragColor=vec4(col,t*uDepthScale);
+}
+</script>
+
+<script type="x-shader/x-vertex" id="noiseLib">
+vec3 mod289(vec3 x){ return x-floor(x*(1./289.))*289.; }
+vec4 mod289(vec4 x){ return x-floor(x*(1./289.))*289.; }
+vec4 permute(vec4 x){ return mod289(((x*34.)+1.)*x); }
+vec4 taylorInvSqrt(vec4 r){ return 1.79284291400159-0.85373472095314*r; }
+float snoise(vec3 v){
+  const vec2 C=vec2(1./6.,1./3.); const vec4 D=vec4(0.,.5,1.,2.);
+  vec3 i=floor(v+dot(v,C.yyy)); vec3 x0=v-i+dot(i,C.xxx);
+  vec3 g=step(x0.yzx,x0.xyz); vec3 l=1.-g; vec3 i1=min(g.xyz,l.zxy); vec3 i2=max(g.xyz,l.zxy);
+  vec3 x1=x0-i1+C.xxx; vec3 x2=x0-i2+C.yyy; vec3 x3=x0-D.yyy;
+  i=mod289(i);
+  vec4 p=permute(permute(permute(i.z+vec4(0.,i1.z,i2.z,1.))+i.y+vec4(0.,i1.y,i2.y,1.))+i.x+vec4(0.,i1.x,i2.x,1.));
+  float n_=0.142857142857; vec3 ns=n_*D.wyz-D.xzx;
+  vec4 j=p-49.*floor(p*ns.z*ns.z); vec4 x_=floor(j*ns.z); vec4 y_=floor(j-7.*x_);
+  vec4 x=x_*ns.x+ns.yyyy; vec4 y=y_*ns.x+ns.yyyy; vec4 h=1.-abs(x)-abs(y);
+  vec4 b0=vec4(x.xy,y.xy); vec4 b1=vec4(x.zw,y.zw);
+  vec4 s0=floor(b0)*2.+1.; vec4 s1=floor(b1)*2.+1.; vec4 sh=-step(h,vec4(0.));
+  vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy; vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+  vec3 p0=vec3(a0.xy,h.x); vec3 p1=vec3(a0.zw,h.y); vec3 p2=vec3(a1.xy,h.z); vec3 p3=vec3(a1.zw,h.w);
+  vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+  p0*=norm.x; p1*=norm.y; p2*=norm.z; p3*=norm.w;
+  vec4 m=max(.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.); m=m*m;
+  return 42.*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+}
+uniform float uTime;
+uniform float uFlow;
+uniform float uDepthScale;
+// turbulent displacement field, advected downstream with the free stream
+vec3 turbField(vec3 p, float scale){
+  vec3 q=p*scale+vec3(uTime*uFlow*scale,0.,0.);
+  vec3 d=vec3(snoise(q),snoise(q+vec3(31.4,7.1,2.3)),snoise(q+vec3(-11.7,23.9,5.1)));
+  vec3 q2=q*2.17+vec3(uTime*0.6,0.,0.);
+  d+=0.5*vec3(snoise(q2+4.),snoise(q2+vec3(13.,-3.,8.)),snoise(q2+vec3(-7.,19.,-2.)));
+  return d;
+}
+float smokeLight(vec3 p){
+  // brighter where the overhead light reaches, darker under the car
+  float l=0.55+0.45*smoothstep(0.,1.1,p.y);
+  float under=(1.-smoothstep(0.82,0.95,abs(p.z)))*(1.-smoothstep(2.6,2.9,abs(p.x+0.05)))*(1.-smoothstep(0.12,0.3,p.y));
+  return l*(1.-0.6*under);
+}
+</script>
+
+<script type="x-shader/x-vertex" id="vsRibbon">
+in vec3 aPos;
+in vec3 aTan;
+in vec4 aInfo; // side, arc length, turbulence, turbulence age (m)
+uniform mat4 uVP;
+uniform vec3 uCam;
+uniform float uPix;   // world size of one pixel at 1 m
+out float vSide;
+out float vAlpha;
+out vec3 vWorld;
+out float vLight;
+void main(){
+  float s=aInfo.y, turb=aInfo.z, age=aInfo.w;
+  float amp=0.0025+turb*(0.012+0.085*min(age,4.5));
+  vec3 d0=turbField(aPos,1.5);
+  vec3 d1=turbField(aPos+aTan*0.05,1.5);
+  vec3 sc=vec3(0.45,1.,1.)*amp;
+  vec3 p=aPos+d0*sc;
+  vec3 tg=normalize(aTan*0.05+(d1-d0)*sc);
+  vec3 vd=normalize(p-uCam);
+  vec3 side=cross(normalize(mix(aTan,tg,0.35)),vd);
+  float sl=length(side);
+  side=sl>1e-4?side/sl:vec3(0.,1.,0.);
+  float dist=length(p-uCam);
+  float w=(0.0045+0.0011*min(s,12.))*(0.8+0.4*snoise(vec3(s*0.9-uTime*uFlow*0.9,aPos.y*5.,aPos.z*5.)))+turb*0.035*min(age,4.);
+  float wpx=dist*uPix*1.1;
+  float wf=max(w,wpx);
+  // conserve brightness when widening for anti-aliasing / diffusion
+  float a=0.42/(1.+turb*min(age,4.)*1.8);
+  a*=w/wf;
+  // smoke density pulses emitted by the rake travel along the line
+  float pulse=smoothstep(-0.55,0.6,snoise(vec3((s-uTime*uFlow)*0.7,0.,aPos.z*3.+aPos.y*7.)))*0.85+0.15;
+  a*=pulse;
+  a*=smoothstep(0.0,0.25,s)*smoothstep(-13.,-9.,aPos.x);
+  a*=1.-0.75*smoothstep(0.8,1.2,turb*min(age,4.));
+  p+=side*aInfo.x*wf;
+  a*=smoothstep(0.5,1.7,dist);
+  vSide=aInfo.x; vAlpha=a; vWorld=p; vLight=smokeLight(p);
+  gl_Position=uVP*vec4(p,1.);
+}
+</script>
+
+<script type="x-shader/x-fragment" id="fsSmoke">
+precision highp float;
+in float vSide;
+in float vAlpha;
+in vec3 vWorld;
+in float vLight;
+uniform sampler2D uScene;
+uniform vec3 uCam;
+out vec4 fragColor;
+void main(){
+  float sceneT=texelFetch(uScene,ivec2(gl_FragCoord.xy),0).a/uDepthScale;
+  float d=length(vWorld-uCam);
+  float occ=smoothstep(0.,0.05,sceneT-d);
+  float prof=exp(-vSide*vSide*3.2);
+  float a=prof*vAlpha*occ;
+  vec3 c=vec3(0.84,0.89,0.95)*vLight*1.25;
+  fragColor=vec4(c*a,a);
+}
+</script>
+
+<script type="x-shader/x-vertex" id="vsPuff">
+in vec2 aCorner;
+in vec4 aSeed; // x0, y0, z0, phase
+in vec4 aRnd;
+uniform mat4 uVP;
+uniform vec3 uCam;
+uniform float uLen;
+out vec2 vUv;
+out float vAlpha;
+out vec3 vWorld;
+out float vLight;
+out float vSize;
+out vec4 vRnd;
+void main(){
+  float age=fract(aSeed.w+uTime*uFlow/uLen);
+  float dist=age*uLen;
+  vec3 p=vec3(aSeed.x-dist,aSeed.y,aSeed.z);
+  float up=smoothstep(0.62,0.95,aSeed.y);
+  p.y+=up*0.2*dist*exp(-dist*0.2)+0.015*dist;
+  p.z*=1.+0.09*dist;
+  p+=turbField(p,1.1)*(0.03+0.07*min(dist,5.))*vec3(0.5,1.,1.);
+  float size=0.05+0.075*dist*(0.7+0.6*aRnd.x);
+  vec3 f=normalize(p-uCam);
+  vec3 ax=vec3(-1.,0.,0.)-f*dot(f,vec3(-1.,0.,0.));
+  float al=length(ax);
+  vec3 r=al>0.15?ax/al:normalize(cross(f,vec3(0.,1.,0.)));
+  vec3 u=normalize(cross(r,f));
+  float stretch=mix(1.,1.9,smoothstep(0.15,0.6,al));
+  vec2 c=aCorner;
+  vec3 wp=p+(r*c.x*stretch+u*c.y)*size;
+  vUv=aCorner; vWorld=wp; vSize=size; vRnd=aRnd;
+  vAlpha=0.06*smoothstep(0.,0.08,age)*pow(1.-age,1.5)/(1.+dist*0.3);
+  vLight=smokeLight(p);
+  gl_Position=uVP*vec4(wp,1.);
+}
+</script>
+
+<script type="x-shader/x-fragment" id="fsPuff">
+precision highp float;
+in vec2 vUv;
+in float vAlpha;
+in vec3 vWorld;
+in float vLight;
+in float vSize;
+in vec4 vRnd;
+uniform sampler2D uScene;
+uniform vec3 uCam;
+out vec4 fragColor;
+void main(){
+  float r2=dot(vUv,vUv);
+  if(r2>1.) discard;
+  float sceneT=texelFetch(uScene,ivec2(gl_FragCoord.xy),0).a/uDepthScale;
+  float d=length(vWorld-uCam);
+  float occ=smoothstep(0.,vSize*0.8,sceneT-d);
+  float n=snoise(vec3(vUv*vec2(0.8,1.4)+vRnd.xy*10.,vRnd.w*5.+uTime*0.3))*0.5+0.5;
+  n=n*0.8+0.2*(snoise(vec3(vUv*3.1+vRnd.zw*7.,uTime*0.5))*0.5+0.5);
+  float a=exp(-r2*3.)*smoothstep(0.15,0.85,n)*vAlpha*occ;
+  vec3 c=vec3(0.84,0.89,0.95)*vLight*1.35;
+  fragColor=vec4(c*a,a*0.6);
+}
+</script>
+
+<script type="x-shader/x-fragment" id="fsComposite">#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uScene;
+uniform sampler2D uSmoke;
+uniform vec2 uRes;
+uniform float uTime;
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.,1.); }
+float h12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+void main(){
+  vec2 uv=vUv, cc=uv-.5;
+  float ca=0.0028*dot(cc,cc);
+  vec3 sc=vec3(texture(uScene,uv-cc*ca).r,texture(uScene,uv).g,texture(uScene,uv+cc*ca).b);
+  vec4 sm=texture(uSmoke,uv);
+  vec3 col=sc*(1.-clamp(sm.a,0.,1.)*0.3)+sm.rgb;
+  vec3 b=textureLod(uScene,uv,2.).rgb*0.25+textureLod(uScene,uv,4.).rgb*0.35+textureLod(uScene,uv,6.).rgb*0.4;
+  col+=max(b-0.7,0.)*0.22+b*0.025;
+  col=aces(col*1.05);
+  // gentle grade: cool shadows, neutral highlights
+  float l=dot(col,vec3(0.299,0.587,0.114));
+  col=mix(col*vec3(0.93,1.0,1.06),col,smoothstep(0.,0.6,l));
+  col=pow(col,vec3(1./2.2));
+  col*=1.-0.55*pow(length(cc*vec2(1.,0.8))*1.25,2.2);
+  col+=(h12(gl_FragCoord.xy+fract(uTime)*731.)-.5)*0.022;
+  fragColor=vec4(col,1.);
+}
+</script>
+
+<script>
+"use strict";
+(() => {
+const Q = new URLSearchParams(location.search);
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance', preserveDrawingBuffer: Q.has('still') });
+function fail(msg) { window.__ready = true; const e = document.getElementById('err'); e.style.display = 'flex'; e.textContent = msg; }
+if (!gl) { fail('This scene needs WebGL2. Please use a recent version of Chrome, Edge, Firefox or Safari.'); return; }
+const hasFloat = !!gl.getExtension('EXT_color_buffer_float');
+gl.getExtension('OES_texture_float_linear');
+
+const src = id => document.getElementById(id).textContent;
+const HEAD = '#version 300 es\nprecision highp float;\n';
+function compile(type, code) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, code); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    console.error(log, code.split('\n').map((l, i) => (i + 1) + ': ' + l).join('\n'));
+    throw new Error(log);
+  }
+  return s;
+}
+function program(vs, fs, attribs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  (attribs || []).forEach((a, i) => gl.bindAttribLocation(p, i, a));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
+  return { p, u };
+}
+
+let progScene, progComp, progRibbon, progPuff;
+try {
+  progScene = program(src('vsQuad'), src('fsScene'), ['aP']);
+  progComp = program(src('vsQuad'), src('fsComposite'), ['aP']);
+  const noise = src('noiseLib');
+  progRibbon = program(HEAD + noise + src('vsRibbon'), HEAD + noise + src('fsSmoke'), ['aPos', 'aTan', 'aInfo']);
+  progPuff = program(HEAD + noise + src('vsPuff'), HEAD + noise + src('fsPuff'), ['aCorner', 'aSeed', 'aRnd']);
+} catch (e) { fail('Shader error: ' + e.message); return; }
+
+// fullscreen triangle
+const quadVAO = gl.createVertexArray();
+gl.bindVertexArray(quadVAO);
+const qb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// render targets
+function makeTarget(w, h, mips) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const levels = mips ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1;
+  gl.texStorage2D(gl.TEXTURE_2D, levels, hasFloat ? gl.RGBA16F : gl.RGBA8, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+let rtScene = null, rtSmoke = null;
+let renderScale = Q.has('scale') ? parseFloat(Q.get('scale')) : 0.66;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cw = Math.round(canvas.clientWidth * dpr), ch = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  // cap the internal resolution so the raymarcher stays interactive
+  const maxPix = 2.2e6;
+  let s = renderScale;
+  if (cw * ch * s * s > maxPix) s = Math.sqrt(maxPix / (cw * ch));
+  const w = Math.max(64, Math.round(cw * s)), h = Math.max(64, Math.round(ch * s));
+  if (!rtScene || rtScene.w !== w || rtScene.h !== h) {
+    [rtScene, rtSmoke].forEach(t => { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); } });
+    rtScene = makeTarget(w, h, true);
+    rtSmoke = makeTarget(w, h, false);
+  }
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ======================================================================
+// Flow model: an SDF proxy of the car, a slip/deflection velocity field
+// with inertia, wing up-wash and wing-tip vortices. Streamlines are
+// integrated once; turbulence is animated on the GPU.
+// ======================================================================
+const BODY = [[-2.30,0.07,0.22,0.36],[-2.00,0.12,0.14,0.46],[-1.60,0.17,0.10,0.56],[-1.10,0.23,0.08,0.66],
+  [-0.60,0.28,0.08,0.70],[-0.20,0.31,0.08,0.66],[0.30,0.30,0.09,0.63],[0.95,0.24,0.12,0.57],
+  [1.60,0.18,0.15,0.48],[2.20,0.12,0.17,0.37],[2.58,0.08,0.18,0.30],[2.80,0.03,0.21,0.25]];
+const POD = [[-1.95,0.20,0.08,0.30],[-1.50,0.36,0.08,0.38],[-1.00,0.60,0.08,0.47],[-0.50,0.76,0.08,0.54],
+  [-0.05,0.79,0.09,0.56],[0.15,0.74,0.12,0.52]];
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+function prof(S, x) {
+  const n = S.length;
+  x = clamp(x, S[0][0], S[n - 1][0]);
+  for (let i = 0; i < n - 1; i++) {
+    if (x <= S[i + 1][0]) {
+      const p0 = S[Math.max(i - 1, 0)], p1 = S[i], p2 = S[i + 1], p3 = S[Math.min(i + 2, n - 1)];
+      const dx = p2[0] - p1[0], t = clamp((x - p1[0]) / dx, 0, 1), t2 = t * t, t3 = t2 * t;
+      const out = [0, 0, 0];
+      for (let k = 1; k < 4; k++) {
+        const m1 = (p2[k] - p0[k]) / Math.max(p2[0] - p0[0], 1e-3) * dx;
+        const m2 = (p3[k] - p1[k]) / Math.max(p3[0] - p1[0], 1e-3) * dx;
+        out[k - 1] = (2 * t3 - 3 * t2 + 1) * p1[k] + (t3 - 2 * t2 + t) * m1 + (-2 * t3 + 3 * t2) * p2[k] + (t3 - t2) * m2;
+      }
+      return out;
+    }
+  }
+  return S[n - 1].slice(1);
+}
+function sdLoft(y, z, pr, n) {
+  const W = pr[0], H = 0.5 * (pr[2] - pr[1]), cy = 0.5 * (pr[2] + pr[1]);
+  const qx = Math.abs(z / W), qy = Math.abs((y - cy) / H), x2 = qx * qx, y2 = qy * qy;
+  const L = Math.sqrt(x2 + y2) + (Math.sqrt(Math.sqrt(x2 * x2 + y2 * y2)) - Math.sqrt(x2 + y2)) * clamp((n - 2) * 0.5, 0, 1);
+  return (L - 1) * Math.min(W, H);
+}
+function sdBox(x, y, z, bx, by, bz) {
+  const qx = Math.abs(x) - bx, qy = Math.abs(y) - by, qz = Math.abs(z) - bz;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qy, qz), 0);
+}
+function sdSeg2(x, y, ax, ay, bx, by) {
+  const pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay;
+  const h = clamp((pax * bax + pay * bay) / (bax * bax + bay * bay), 0, 1);
+  return Math.hypot(pax - bax * h, pay - bay * h);
+}
+function sdWheels(x, y, z) {
+  const front = x > 0, cx = front ? 1.62 : -1.95, tz = front ? 0.80 : 0.78, hw = front ? 0.15 : 0.19;
+  const r = Math.hypot(x - cx, y - 0.355) - 0.36, w = Math.abs(Math.abs(z) - tz) - hw;
+  return Math.min(Math.max(r, w), 0) + Math.hypot(Math.max(r, 0), Math.max(w, 0));
+}
+function carSDF(x, y, z) {
+  const az = Math.abs(z);
+  let d = 1e9;
+  if (x > -2.4 && x < 2.9) {
+    const n = 2.2 + 0.6 * sstep(1.8, 0.2, x);
+    let b = sdLoft(y, z, prof(BODY, x), n) * 0.85;
+    b = Math.max(b, x - 2.82, -2.31 - x);
+    d = Math.min(d, b);
+  }
+  if (x > -2.0 && x < 0.2) {
+    const pr = prof(POD, x);
+    const yy = y + 0.10 * Math.pow(clamp(az / pr[0], 0, 1), 2);
+    pr[0] *= 0.70 + 0.30 * sstep(pr[1], pr[1] + 0.30, yy);
+    d = Math.min(d, Math.max(sdLoft(yy, z, pr, 3.4) * 0.8, x - 0.15, -1.97 - x));
+  }
+  // airbox
+  { const ex = (x + 0.66) / 0.46, ey = (y - 0.72) / 0.25, ez = z / 0.115; d = Math.min(d, (Math.hypot(ex, ey, ez) - 1) * 0.115); }
+  // helmet + halo blob
+  d = Math.min(d, Math.hypot(x + 0.1, y - 0.68, z) - 0.14);
+  // front wing as a sloped multi-element cascade
+  { const rise = 0.07 * Math.pow(sstep(0.25, 0.92, az), 2), sw = -0.11 * sstep(0.15, 0.95, az);
+    d = Math.min(d, Math.max(sdSeg2(x - sw, y - rise, 2.90, 0.085, 2.12, 0.33) - 0.028, az - 0.95)); }
+  d = Math.min(d, sdBox(x - 2.42, y - 0.22, az - 0.9525, 0.38, 0.17, 0.008));
+  // rear wing
+  d = Math.min(d, Math.max(sdSeg2(x, y, -2.35, 0.855, -2.80, 1.04) - 0.04, az - 0.51));
+  d = Math.min(d, sdBox(x + 2.56, y - 0.74, az - 0.508, 0.27, 0.34, 0.01));
+  d = Math.min(d, Math.max(sdSeg2(x, y, -2.25, 0.43, -2.45, 0.47) - 0.02, az - 0.47));
+  // floor and diffuser
+  d = Math.min(d, sdBox(x + 0.35, y - 0.047, z, 1.5, 0.012, 0.72));
+  d = Math.min(d, Math.max(sdSeg2(x, y, -1.55, 0.06, -2.25, 0.33) - 0.01, az - 0.52));
+  d = Math.min(d, sdWheels(x, y, z));
+  // overhead strut
+  return d;
+}
+function grad(x, y, z) {
+  const e = 0.004;
+  const gx = carSDF(x + e, y, z) - carSDF(x - e, y, z);
+  const gy = carSDF(x, y + e, z) - carSDF(x, y - e, z);
+  const gz = carSDF(x, y, z + e) - carSDF(x, y, z - e);
+  const l = Math.hypot(gx, gy, gz) || 1;
+  return [gx / l, gy / l, gz / l];
+}
+function vortex(v, y, z, cy, cz, gamma, core) {
+  const dy = y - cy, dz = z - cz, r2 = dy * dy + dz * dz;
+  const k = gamma / (r2 + core * core) * Math.sign(cz);
+  v[1] += -dz * k; v[2] += dy * k;
+}
+function fieldVel(x, y, z, d, n, y0, z0) {
+  const v = [-1, 0, 0];
+  // pressure recovery: away from the body, displaced streamlines relax back toward
+  // their undisturbed position (strongest downstream, where the wake closes)
+  const rec = sstep(0.05, 0.35, d) * (0.5 + 0.5 * sstep(-1.0, -2.6, x));
+  v[1] += (y0 + 0.06 * sstep(-2.0, -4.0, x) - y) * 0.75 * rec;
+  v[2] += (z0 - z) * 0.55 * rec;
+  const az = Math.abs(z);
+  // front wing: up-wash over the cascade and out-wash around the endplates
+  if (x < 2.95 && x > 1.2 && az < 1.05) {
+    v[1] += 0.20 * Math.exp(-Math.pow((y - 0.35) / 0.25, 2)) * sstep(2.6, 2.1, x) * sstep(1.2, 1.9, x) * sstep(0.2, 0.4, az);
+    v[2] += Math.sign(z) * 0.16 * sstep(0.45, 0.85, az) * sstep(2.9, 2.2, x) * sstep(1.3, 1.9, x) * Math.exp(-Math.pow((y - 0.25) / 0.3, 2));
+  }
+  // rear wing up-wash (wing throws the flow upward), diffuser up-wash
+  if (x < -2.25 && az < 0.75) {
+    const ramp = sstep(-2.3, -2.75, x) * (1 - sstep(-3.2, -5.5, x));
+    v[1] += 0.34 * ramp * Math.exp(-Math.pow((y - 0.98) / 0.32, 2)) * (1 - sstep(0.45, 0.7, az));
+    v[1] += 0.22 * sstep(-1.6, -2.3, x) * (1 - sstep(-2.6, -4.0, x)) * Math.exp(-Math.pow((y - 0.25) / 0.22, 2)) * (1 - sstep(0.4, 0.6, az));
+  }
+  // wing-tip vortices
+  if (x < -2.55) {
+    const decay = Math.exp((x + 2.6) / 7) * sstep(-2.55, -2.85, x);
+    vortex(v, y, z, 1.02 + 0.12 * sstep(-2.6, -5, x), 0.51, 0.085 * decay, 0.045);
+    vortex(v, y, z, 1.02 + 0.12 * sstep(-2.6, -5, x), -0.51, 0.085 * decay, 0.045);
+  }
+  if (x < 2.15 && x > -1.0) {
+    const decay = sstep(2.15, 1.95, x) * Math.exp((x - 2.1) / 3);
+    vortex(v, y, z, 0.32, 0.96, 0.03 * decay, 0.04);
+    vortex(v, y, z, 0.32, -0.96, 0.03 * decay, 0.04);
+  }
+  return v;
+}
+function deflect(v, d, n) {
+  const w = Math.exp(-Math.max(d, 0) / 0.22);
+  const vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+  if (vn < 0) { v[0] -= n[0] * vn * w; v[1] -= n[1] * vn * w; v[2] -= n[2] * vn * w; }
+  const rep = 0.6 * Math.exp(-Math.max(d, 0) / 0.035);
+  v[0] += n[0] * rep; v[1] += n[1] * rep; v[2] += n[2] * rep;
+}
+
+const RAKE_Y = [0.16, 0.40, 0.66, 0.94], RAKE_X = 5.4;
+function traceLine(y0, z0) {
+  const pts = [];
+  let x = RAKE_X - 0.03, y = y0, z = z0;
+  let vel = [-1, 0, 0], s = 0, turb = 0, onset = -1;
+  for (let i = 0; i < 900 && x > -13.5; i++) {
+    const d = carSDF(x, y, z);
+    const n = grad(x, y, z);
+    const target = fieldVel(x, y, z, d, n, y0, z0);
+    deflect(target, d, n);
+    // inertia: the flow relaxes toward the local field over ~0.35 m
+    const ds = d < 0.25 ? 0.018 : 0.04;
+    const k = 1 - Math.exp(-ds / 0.24);
+    for (let c = 0; c < 3; c++) vel[c] += (target[c] - vel[c]) * k;
+    deflect(vel, d, n);
+    let l = Math.hypot(vel[0], vel[1], vel[2]);
+    if (l < 0.25) { vel[2] += (z >= 0 ? 1 : -1) * 0.35; vel[1] += 0.1; l = Math.hypot(vel[0], vel[1], vel[2]); }
+    const dir = [vel[0] / l, vel[1] / l, vel[2] / l];
+    // turbulence generation: tyre wakes, separated flow near bodywork, the car's wake
+    let gen = 0;
+    const dw = sdWheels(x, y, z);
+    const wheelX = x > 0 ? 1.62 : -1.95;
+    if (dw < 0.12 && x < wheelX + 0.1) gen = Math.max(gen, (1 - dw / 0.12) * (x > 0 ? 0.45 : 0.7));
+    if (d < 0.045 && x < -0.6) gen = Math.max(gen, 0.55);
+    gen = Math.max(gen, Math.exp(-Math.pow(z / 0.85, 2) - Math.pow((y - 0.55) / 0.55, 2)) * sstep(-2.15, -2.9, x));
+    turb = Math.max(turb * 0.9993, gen);
+    if (turb > 0.06 && onset < 0) onset = s;
+    pts.push(x, y, z, dir[0], dir[1], dir[2], s, turb, onset < 0 ? 0 : s - onset);
+    x += dir[0] * ds; y += dir[1] * ds; z += dir[2] * ds;
+    y = Math.max(y, 0.02);
+    s += ds;
+  }
+  return pts;
+}
+
+function buildRibbons() {
+  const verts = [], idx = [];
+  let base = 0;
+  for (const y0 of RAKE_Y) {
+    for (let zi = -5; zi <= 5; zi++) {
+      const z0 = zi * 0.24 + (RAKE_Y.indexOf(y0) % 2 ? 0.12 : 0);
+      if (Math.abs(z0) > 1.25) continue;
+      const pts = traceLine(y0, z0);
+      const n = pts.length / 9;
+      for (let i = 0; i < n; i++) {
+        const o = i * 9;
+        for (const side of [-1, 1]) verts.push(pts[o], pts[o + 1], pts[o + 2], pts[o + 3], pts[o + 4], pts[o + 5], side, pts[o + 6], pts[o + 7], pts[o + 8]);
+        if (i < n - 1) { const a = base + i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+      }
+      base += n * 2;
+    }
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  const stride = 40;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 24);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  return { vao, count: idx.length };
+}
+
+let seed = 1234567;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+function buildPuffs(N) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const cb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, cb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const data = [];
+  for (let i = 0; i < N; i++) {
+    const u = rnd();
+    let y, z;
+    if (u < 0.4) { y = 0.82 + rnd() * 0.28; z = (rnd() * 2 - 1) * 0.5; }          // rear wing wake
+    else if (u < 0.7) { y = 0.08 + rnd() * 0.32; z = (rnd() * 2 - 1) * 0.55; }    // diffuser
+    else if (u < 0.85) { y = 0.1 + rnd() * 0.55; z = Math.sign(rnd() - 0.5) * (0.6 + rnd() * 0.38); } // rear tyres
+    else { y = 0.35 + rnd() * 0.5; z = (rnd() * 2 - 1) * 0.35; }                  // engine cover / beam wing
+    data.push(-2.3 - rnd() * 0.5, y, z, rnd(), rnd(), rnd(), rnd(), rnd());
+  }
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+  return { vao, count: N };
+}
+
+const ribbons = buildRibbons();
+// bake loft profiles: row 0 = monocoque/nose/engine cover, row 1 = sidepods
+const profTex = gl.createTexture();
+{
+  const N = 4096, data = new Float32Array(N * 2 * 4);
+  for (let row = 0; row < 2; row++) for (let i = 0; i < N; i++) {
+    const x = -2.35 + (2.85 + 2.35) * i / (N - 1);
+    const pr = prof(row ? POD : BODY, x);
+    data.set([pr[0], pr[1], pr[2], 0], (row * N + i) * 4);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, profTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, N, 2, 0, gl.RGBA, gl.FLOAT, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+}
+const puffs = buildPuffs(1400);
+
+// ======================================================================
+// Camera: cinematic auto-glide + drag / wheel / touch with idle resume
+// ======================================================================
+const TARGET = [Q.has('tx') ? +Q.get('tx') : 0.05, Q.has('ty') ? +Q.get('ty') : 0.40, Q.has('tz') ? +Q.get('tz') : 0];
+const MIN_D = Q.has('still') ? 0.3 : 2.4, MAX_D = 7.4, MIN_P = -0.05, MAX_P = 1.40;
+const cam = {
+  yaw: Q.has('yaw') ? +Q.get('yaw') : 0.75, pitch: Q.has('pitch') ? +Q.get('pitch') : 0.17,
+  dist: Q.has('dist') ? +Q.get('dist') : 6.2, vyaw: 0, vpitch: 0,
+  lastInput: -1e9, auto: 1,
+};
+const autoPitch = t => 0.16 + 0.11 * Math.sin(t * 0.045 + 0.6) + 0.05 * Math.sin(t * 0.11);
+const autoDist = t => (5.9 + 1.0 * Math.sin(t * 0.033 + 1.1)) * (1 - 0.3 * Math.pow(Math.max(0, Math.cos(cam.yaw)), 3));
+const AUTO_YAW = 0.06;   // rad/s
+const IDLE = 3.5;        // seconds before the glide resumes
+let nowS = 0;
+const touch = new Map();
+let pinch0 = 0, pinchD0 = 0;
+function poke() { cam.lastInput = nowS; }
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  touch.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touch.size === 2) { const [a, b] = [...touch.values()]; pinch0 = Math.hypot(a.x - b.x, a.y - b.y); pinchD0 = cam.dist; }
+  canvas.classList.add('drag'); cam.vyaw = cam.vpitch = 0; poke();
+});
+canvas.addEventListener('pointermove', e => {
+  const t = touch.get(e.pointerId);
+  if (!t) return;
+  const dx = e.clientX - t.x, dy = e.clientY - t.y;
+  t.x = e.clientX; t.y = e.clientY;
+  if (touch.size === 1) {
+    const k = 0.0055 * (e.pointerType === 'touch' ? 1.2 : 1);
+    cam.yaw -= dx * k; cam.pitch = clamp(cam.pitch + dy * k * 0.75, MIN_P, MAX_P);
+    cam.vyaw = -dx * k * 60; cam.vpitch = dy * k * 0.75 * 60;
+  } else if (touch.size === 2) {
+    const [a, b] = [...touch.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch0 > 0) cam.dist = clamp(pinchD0 * pinch0 / Math.max(d, 1), MIN_D, MAX_D);
+  }
+  poke();
+});
+const up = e => {
+  touch.delete(e.pointerId);
+  if (touch.size < 2) pinch0 = 0;
+  if (touch.size === 0) canvas.classList.remove('drag');
+  poke();
+};
+canvas.addEventListener('pointerup', up);
+canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  cam.dist = clamp(cam.dist * Math.exp(dy * 0.0012), MIN_D, MAX_D); poke();
+}, { passive: false });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function updateCamera(dt, t) {
+  const idle = nowS - cam.lastInput;
+  const dragging = touch.size > 0;
+  // after IDLE seconds the auto-glide eases back in over ~3 s
+  const autoTarget = dragging ? 0 : sstep(IDLE, IDLE + 3, idle);
+  cam.auto += (autoTarget - cam.auto) * Math.min(1, dt * 3);
+  if (!dragging) {
+    // inertia from the last drag
+    cam.yaw += cam.vyaw * dt; cam.pitch = clamp(cam.pitch + cam.vpitch * dt, MIN_P, MAX_P);
+    const damp = Math.exp(-dt * 3.5); cam.vyaw *= damp; cam.vpitch *= damp;
+  }
+  const a = cam.auto;
+  cam.yaw += AUTO_YAW * dt * a;
+  const kk = 1 - Math.exp(-dt * 0.5 * a);
+  cam.pitch += (autoPitch(t) - cam.pitch) * kk;
+  cam.dist += (autoDist(t) - cam.dist) * kk;
+}
+
+function cameraBasis() {
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const tgt = [TARGET[0] + 0.15 * Math.sin(nowS * 0.07) * cam.auto, TARGET[1], TARGET[2]];
+  let d = cam.dist;
+  let eye;
+  // keep the lens out of the bodywork and above the floor
+  for (let i = 0; i < 40; i++) {
+    eye = [tgt[0] + Math.cos(cam.yaw) * cp * d, tgt[1] + sp * d, tgt[2] + Math.sin(cam.yaw) * cp * d];
+    if (still || carSDF(eye[0], eye[1], eye[2]) > 0.45) break;
+    d += 0.08;
+  }
+  eye[1] = Math.max(eye[1], 0.14);
+  const f = norm([tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]]);
+  const r = norm(cross(f, [0, 1, 0]));
+  const u = cross(r, f);
+  return { eye, f, r, u };
+}
+function norm(v) { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function viewProj(B, tanHalf, aspect) {
+  const { eye, f, r, u } = B, n = 0.03, fa = 200;
+  const V = [r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0,
+    -(r[0] * eye[0] + r[1] * eye[1] + r[2] * eye[2]), -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]), f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2], 1];
+  const ff = 1 / tanHalf;
+  const P = [ff / aspect, 0, 0, 0, 0, ff, 0, 0, 0, 0, (fa + n) / (n - fa), -1, 0, 0, 2 * fa * n / (n - fa), 0];
+  const M = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += P[k * 4 + rr] * V[c * 4 + k]; M[c * 4 + rr] = s;
+  }
+  return M;
+}
+
+// ======================================================================
+// Frame loop
+// ======================================================================
+const PLAYBACK = 0.08, U_INF = 50;           // slow-motion playback of a 50 m/s run
+const FLOW = U_INF * PLAYBACK;                // visible flow speed (m/s)
+const WHEEL_W = FLOW / 0.36;                  // rad/s for a 0.36 m tyre on the belt
+const FOV_Y = 36 * Math.PI / 180;
+const fpsEl = document.getElementById('fps'), camEl = document.getElementById('cam'), hintEl = document.getElementById('bl');
+const still = Q.has('still');
+let last = performance.now(), frames = 0, acc = 0, adaptT = 0, simT = Q.has('t') ? +Q.get('t') : 0;
+
+function frame(ms) {
+  let dt = Math.min(0.1, (ms - last) / 1000); last = ms;
+  if (still) dt = 0;
+  nowS += dt; simT += dt;
+  if (!still) updateCamera(dt, nowS + 8);
+  resize();
+  const B = cameraBasis();
+  const tanHalf = Math.tan(FOV_Y / 2);
+  const W = rtScene.w, H = rtScene.h;
+  const VP = viewProj(B, tanHalf, W / H);
+  const depthScale = hasFloat ? 1 : 1 / 90;
+
+  // 1) raymarched scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER, rtScene.fb);
+  gl.viewport(0, 0, W, H);
+  gl.disable(gl.BLEND);
+  gl.useProgram(progScene.p);
+  let u = progScene.u;
+  gl.uniform2f(u.uRes, W, H);
+  gl.uniform3fv(u.uCamPos, B.eye);
+  gl.uniformMatrix3fv(u.uCamRot, false, [...B.r, ...B.u, ...B.f]);
+  gl.uniform1f(u.uTanHalf, tanHalf);
+  gl.uniform1f(u.uTime, simT * PLAYBACK);
+  gl.uniform1f(u.uRealTime, simT);
+  gl.uniform1f(u.uWheelAng, (simT * WHEEL_W) % (Math.PI * 2));
+  gl.uniform1f(u.uRoad, (simT * FLOW) % 1000);
+  gl.uniform1f(u.uDepthScale, depthScale);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, profTex);
+  gl.uniform1i(u.uProf, 2);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindVertexArray(quadVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindTexture(gl.TEXTURE_2D, rtScene.tex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+
+  // 2) smoke: streamline ribbons + turbulent wake puffs, additively blended
+  gl.bindFramebuffer(gl.FRAMEBUFFER, rtSmoke.fb);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, rtScene.tex);
+  for (const [prog, geo] of [[progRibbon, ribbons], [progPuff, puffs]]) {
+    gl.useProgram(prog.p); u = prog.u;
+    gl.uniformMatrix4fv(u.uVP, false, VP);
+    gl.uniform3fv(u.uCam, B.eye);
+    gl.uniform1f(u.uTime, simT);
+    gl.uniform1f(u.uFlow, FLOW);
+    gl.uniform1f(u.uDepthScale, depthScale);
+    gl.uniform1i(u.uScene, 0);
+    if (u.uPix) gl.uniform1f(u.uPix, 2 * tanHalf / H);
+    if (u.uLen) gl.uniform1f(u.uLen, 9.0);
+    gl.bindVertexArray(geo.vao);
+    if (prog === progRibbon) gl.drawElements(gl.TRIANGLES, geo.count, gl.UNSIGNED_INT, 0);
+    else gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, geo.count);
+  }
+  gl.disable(gl.BLEND);
+
+  // 3) composite, bloom, grade
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progComp.p); u = progComp.u;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, rtScene.tex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, rtSmoke.tex);
+  gl.uniform1i(u.uScene, 0); gl.uniform1i(u.uSmoke, 1);
+  gl.uniform2f(u.uRes, canvas.width, canvas.height);
+  gl.uniform1f(u.uTime, simT);
+  gl.bindVertexArray(quadVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.activeTexture(gl.TEXTURE0);
+
+  // HUD + adaptive resolution
+  frames++; acc += dt; adaptT += dt;
+  if (acc > 0.5) {
+    const fps = frames / acc;
+    fpsEl.textContent = fps.toFixed(0) + ' fps · ' + Math.round(renderScale * 100) + '% res';
+    if (!Q.has('scale') && adaptT > 1.5) {
+      if (fps < 40 && renderScale > 0.42) { renderScale = Math.max(0.42, renderScale * 0.88); adaptT = 0; }
+      else if (fps > 57 && renderScale < 1.0) { renderScale = Math.min(1.0, renderScale * 1.06); adaptT = 0; }
+    }
+    frames = 0; acc = 0;
+  }
+  camEl.textContent = cam.auto > 0.5 ? 'Auto camera' : 'Manual camera';
+  hintEl.style.opacity = cam.auto > 0.5 ? 0.65 : 0.25;
+  if (!still) requestAnimationFrame(frame);
+  else { gl.finish(); window.__ready = true; }
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,2167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Wildfire Ridge — Night Valley</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #050406;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas.dragging {
+    cursor: grabbing;
+  }
+  #hud {
+    position: fixed;
+    left: 24px;
+    bottom: 22px;
+    pointer-events: none;
+    color: rgba(255, 224, 190, 0.72);
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.85);
+    transition: opacity 1.4s ease;
+    z-index: 10;
+  }
+  #hud .title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    color: rgba(255, 236, 212, 0.88);
+    margin-bottom: 4px;
+  }
+  #hud .hint {
+    font-size: 11px;
+    opacity: 0.78;
+  }
+  #hud.faded {
+    opacity: 0.18;
+  }
+  #fallback {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: #0a0707;
+    color: #f3d5b5;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 32px;
+    font-size: 16px;
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="hud">
+  <div class="title">Wildfire Ridge</div>
+  <div class="hint">Drag to look 360&deg; &middot; Scroll or pinch to zoom</div>
+</div>
+<div id="fallback">
+  <div>
+    <strong>WebGL 2 is required</strong><br />
+    Please open this page in a modern browser with hardware acceleration enabled.
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('glcanvas');
+  const hud = document.getElementById('hud');
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false
+  });
+
+  if (!gl) {
+    document.getElementById('fallback').style.display = 'flex';
+    return;
+  }
+
+  // Float render target support for true HDR bloom
+  const extColorFloat = gl.getExtension('EXT_color_buffer_float');
+  const extFloatLinear = gl.getExtension('OES_texture_float_linear');
+  const useHDR = Boolean(extColorFloat);
+  const HDR_INTERNAL = useHDR ? gl.RGBA16F : gl.RGBA8;
+  const HDR_TYPE = useHDR ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  const HDR_FILTER = (!useHDR || extFloatLinear) ? gl.LINEAR : gl.NEAREST;
+
+  // ---------------------------------------------------------------------------
+  // Math & Matrix Utilities
+  // ---------------------------------------------------------------------------
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const fract = (x) => x - Math.floor(x);
+
+  function mat4Perspective(out, fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy * 0.5);
+    const nf = 1.0 / (near - far);
+    out[0] = f / aspect; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = f; out[6] = 0; out[7] = 0;
+    out[8] = 0; out[9] = 0; out[10] = (far + near) * nf; out[11] = -1;
+    out[12] = 0; out[13] = 0; out[14] = (2 * far * near) * nf; out[15] = 0;
+    return out;
+  }
+
+  function mat4LookAt(out, eye, center, up) {
+    let zx = eye[0] - center[0], zy = eye[1] - center[1], zz = eye[2] - center[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    out[15] = 1;
+    return out;
+  }
+
+  function mat4Multiply(out, a, b) {
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+      out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared Deterministic Terrain Height Function (matches GLSL exact macro/mid)
+  // ---------------------------------------------------------------------------
+  function hash12(px, py) {
+    let x = fract(px * 0.1031);
+    let y = fract(py * 0.1031);
+    let z = fract(px * 0.1031);
+    const d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
+    x += d; y += d; z += d;
+    return fract((x + y) * z);
+  }
+
+  function vnoise2(x, z) {
+    const ix = Math.floor(x), iz = Math.floor(z);
+    const fx = x - ix, fz = z - iz;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uz = fz * fz * (3 - 2 * fz);
+    const a = hash12(ix, iz);
+    const b = hash12(ix + 1, iz);
+    const c = hash12(ix, iz + 1);
+    const d = hash12(ix + 1, iz + 1);
+    return mix(mix(a, b, ux), mix(c, d, ux), uz);
+  }
+
+  function fbm2_3(x, z) {
+    let v = 0, amp = 0.5;
+    let px = x, pz = z;
+    for (let i = 0; i < 3; i++) {
+      v += amp * vnoise2(px, pz);
+      const nx = 0.8 * px - 0.6 * pz;
+      const nz = 0.6 * px + 0.8 * pz;
+      px = nx * 2.03 + 17.3;
+      pz = nz * 2.03 + 31.7;
+      amp *= 0.5;
+    }
+    return v;
+  }
+
+  // Ridge crest Z-curve as a function of X (curves slightly like a valley amphitheater)
+  function ridgeCrestZ(x) {
+    return -225.0 + 0.00055 * x * x + 22.0 * Math.sin(x * 0.009 + 0.4) + 11.0 * Math.cos(x * 0.021 - 0.8);
+  }
+
+  // Winding valley creek Z-curve
+  function creekZ(x) {
+    return -12.0 + 18.0 * Math.sin(x * 0.014 + 0.6) + 7.0 * Math.cos(x * 0.031);
+  }
+
+  // Shared terrain height (meters)
+  function terrainHeight(x, z) {
+    const cz = ridgeCrestZ(x);
+    const dRidge = z - cz;
+
+    // Main dramatic mountain ridge profile (asymmetric: steep rocky south face)
+    const ridgeWidth = dRidge > 0 ? 108.0 : 145.0;
+    const ridgeProfile = Math.exp(-(dRidge * dRidge) / (2.0 * ridgeWidth * ridgeWidth));
+
+    // Peaks and saddles along the ridge
+    const peakMod = 1.0
+      + 0.28 * Math.sin(x * 0.012 + 0.7)
+      + 0.18 * Math.cos(x * 0.027 - 1.1)
+      + 0.10 * Math.sin(x * 0.053 + 2.1);
+
+    const nMacro = fbm2_3(x * 0.0075, z * 0.0075);
+    const nMid = fbm2_3(x * 0.024 + 11.2, z * 0.024 - 5.4);
+
+    // Craggy ridge line
+    const mainRidge = ridgeProfile * (112.0 * peakMod + 42.0 * (nMacro - 0.42) + 14.0 * (nMid - 0.5));
+
+    // Secondary lower foothills behind the viewer (South, z > 80)
+    const dBack = z - 210.0 - 25.0 * Math.sin(x * 0.011);
+    const backHills = Math.exp(-(dBack * dBack) / (2.0 * 115.0 * 115.0)) * (56.0 + 28.0 * nMacro + 9.0 * nMid);
+
+    // Far distant mountain range behind the burning ridge (North, z < -340)
+    const dFar = z - (-470.0 + 38.0 * Math.sin(x * 0.0065));
+    const farRange = Math.exp(-(dFar * dFar) / (2.0 * 140.0 * 140.0)) * (195.0 + 65.0 * nMacro);
+
+    // Valley floor rolling meadows + gentle lateral rise
+    const valleyFloor = 2.5 + 4.8 * nMacro + 2.2 * (nMid - 0.5) + 0.00018 * x * x;
+
+    let h = Math.max(valleyFloor, mainRidge);
+    h = Math.max(h, backHills);
+    h = Math.max(h, farRange);
+
+    // Carve gentle valley creek bed
+    const dc = Math.abs(z - creekZ(x));
+    const creekCut = (1.0 - smoothstep(4.0, 22.0, dc)) * (1.0 - smoothstep(10.0, 35.0, h));
+    h -= creekCut * 4.8;
+
+    return h;
+  }
+
+  // Fire intensity mask along the main ridge (0..1)
+  function ridgeFireBase(x, z) {
+    const cz = ridgeCrestZ(x);
+    const d = z - (cz + 14.0); // Fire burns on the crest and upper south-facing slope
+    const band = Math.exp(-(d * d) / (2.0 * 30.0 * 30.0));
+    // Longitudinal pockets of intense fire along the ridge
+    const xEnvelope = Math.exp(-((x - 10.0) * (x - 10.0)) / (2.0 * 240.0 * 240.0));
+    const pockets = 0.55
+      + 0.45 * Math.sin(x * 0.023 + 0.5)
+      + 0.25 * Math.cos(x * 0.057 - 1.2);
+    return clamp(band * xEnvelope * clamp(pockets, 0.12, 1.0), 0.0, 1.0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // WebGL Compilation & FBO Helpers
+  // ---------------------------------------------------------------------------
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(s));
+      throw new Error(gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      console.error('Program link error:', gl.getProgramInfoLog(p));
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+  }
+
+  function createTexture2D(w, h, internalFormat, format, type, filter) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  // Fullscreen triangle VAO (no vertex buffer needed)
+  const fsVAO = gl.createVertexArray();
+  const FS_VS = `#version 300 es
+    precision highp float;
+    out vec2 vUv;
+    void main() {
+      vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+      vUv = p;
+      gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    }
+  `;
+
+  // ---------------------------------------------------------------------------
+  // Interactive 360 Camera + Touch + Zoom + Auto-Drift Resume
+  // ---------------------------------------------------------------------------
+  const camera = {
+    // Current smoothed orientation (yaw 0 = looking North -Z)
+    yaw: 0.04,
+    pitch: 0.21,
+    fov: 52.0,
+    // Target orientation when user interacts
+    targetYaw: 0.04,
+    targetPitch: 0.21,
+    targetFov: 52.0,
+    // Interaction state
+    dragging: false,
+    lastInputTime: -999,
+    autoResumeDelay: 4.5, // seconds after last input before resuming auto-drift
+    userActive: false,
+    // Valley drift state
+    pos: [0, 10, 52],
+    dir: [0, 0.2, -1],
+    right: [1, 0, 0],
+    up: [0, 1, 0],
+    view: new Float32Array(16),
+    proj: new Float32Array(16),
+    viewProj: new Float32Array(16),
+    near: 0.6,
+    far: 1800.0
+  };
+
+  let hudTimer = setTimeout(() => hud.classList.add('faded'), 5500);
+  function noteInteraction(nowSec) {
+    camera.lastInputTime = nowSec;
+    camera.userActive = true;
+    hud.classList.remove('faded');
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => hud.classList.add('faded'), 4500);
+  }
+
+  // Pointer / Mouse drag
+  let lastPtrX = 0, lastPtrY = 0;
+  let activePointers = new Map();
+  let pinchStartDist = 0;
+  let pinchStartFov = 52.0;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 1) {
+      camera.dragging = true;
+      canvas.classList.add('dragging');
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+    } else if (activePointers.size === 2) {
+      camera.dragging = false;
+      const pts = Array.from(activePointers.values());
+      pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchStartFov = camera.targetFov;
+    }
+    noteInteraction(performance.now() * 0.001);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!activePointers.has(e.pointerId)) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const nowSec = performance.now() * 0.001;
+
+    if (activePointers.size === 1 && camera.dragging) {
+      const dx = e.clientX - lastPtrX;
+      const dy = e.clientY - lastPtrY;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      const sens = (camera.fov / 52.0) * 0.0036;
+      camera.targetYaw -= dx * sens;
+      camera.targetPitch = clamp(camera.targetPitch + dy * sens, -1.25, 1.42);
+      noteInteraction(nowSec);
+    } else if (activePointers.size === 2) {
+      const pts = Array.from(activePointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (pinchStartDist > 10) {
+        const scale = pinchStartDist / Math.max(dist, 10);
+        camera.targetFov = clamp(pinchStartFov * scale, 22.0, 86.0);
+        noteInteraction(nowSec);
+      }
+    }
+  });
+
+  function endPointer(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size === 1) {
+      const remaining = Array.from(activePointers.values())[0];
+      lastPtrX = remaining.x;
+      lastPtrY = remaining.y;
+      camera.dragging = true;
+    } else {
+      camera.dragging = false;
+      canvas.classList.remove('dragging');
+    }
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+    camera.targetFov = clamp(camera.targetFov + delta * 0.032, 22.0, 86.0);
+    noteInteraction(performance.now() * 0.001);
+  }, { passive: false });
+
+  // Double-click / double-tap gently returns view to the burning ridge
+  canvas.addEventListener('dblclick', () => {
+    camera.lastInputTime = -999;
+    camera.userActive = false;
+  });
+
+  function updateCamera(tSec, dt, aspect) {
+    // Slow cinematic drift along the valley floor (continuous sinusoidal figure-8/sweep)
+    const driftPhase = tSec * 0.042;
+    const camX = Math.sin(driftPhase) * 95.0 + Math.sin(driftPhase * 0.43) * 28.0;
+    const camZ = 48.0 + Math.cos(driftPhase * 0.72) * 20.0;
+    const groundY = Math.max(0.0, terrainHeight(camX, camZ));
+    const camY = groundY + 8.8 + Math.sin(tSec * 0.28) * 0.45;
+
+    camera.pos[0] = camX;
+    camera.pos[1] = camY;
+    camera.pos[2] = camZ;
+
+    // Auto-drift target orientation: gazes up toward the burning ridge crest ahead
+    const lookX = camX * 0.45 + Math.sin(tSec * 0.09) * 55.0;
+    const lookZ = ridgeCrestZ(lookX) + 10.0;
+    const lookY = terrainHeight(lookX, lookZ) + 26.0 + Math.sin(tSec * 0.13) * 6.0;
+    const dx = lookX - camX;
+    const dy = lookY - camY;
+    const dz = lookZ - camZ;
+    const horiz = Math.hypot(dx, dz) || 1;
+    const autoYaw = Math.atan2(dx, -dz);
+    const autoPitch = Math.atan2(dy, horiz);
+    const autoFov = 50.0 + Math.sin(tSec * 0.07) * 4.5;
+
+    const nowSec = performance.now() * 0.001;
+    const idleTime = nowSec - camera.lastInputTime;
+
+    if (!camera.dragging && activePointers.size === 0 && idleTime > camera.autoResumeDelay) {
+      // Smoothly unwrap yaw to shortest angular distance back to autoYaw
+      const twoPi = Math.PI * 2;
+      let diff = ((autoYaw - camera.targetYaw) % twoPi + Math.PI * 3) % twoPi - Math.PI;
+      const blend = 1.0 - Math.exp(-dt * 0.55);
+      camera.targetYaw += diff * blend;
+      camera.targetPitch = mix(camera.targetPitch, autoPitch, blend);
+      camera.targetFov = mix(camera.targetFov, autoFov, blend * 0.75);
+    }
+
+    // Smooth exponential damping for responsive, cinematic feel
+    const damp = 1.0 - Math.exp(-dt * 8.5);
+    camera.yaw = mix(camera.yaw, camera.targetYaw, damp);
+    camera.pitch = mix(camera.pitch, camera.targetPitch, damp);
+    camera.fov = mix(camera.fov, camera.targetFov, 1.0 - Math.exp(-dt * 7.0));
+
+    // Build orthonormal basis
+    const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
+    const sy = Math.sin(camera.yaw), cy = Math.cos(camera.yaw);
+    const fx = sy * cp, fy = sp, fz = -cy * cp;
+    camera.dir[0] = fx; camera.dir[1] = fy; camera.dir[2] = fz;
+
+    const rx = cy, ry = 0, rz = sy;
+    camera.right[0] = rx; camera.right[1] = ry; camera.right[2] = rz;
+
+    // up = cross(right, forward)
+    camera.up[0] = ry * fz - rz * fy;
+    camera.up[1] = rz * fx - rx * fz;
+    camera.up[2] = rx * fy - ry * fx;
+
+    mat4LookAt(camera.view, camera.pos, [camX + fx, camY + fy, camZ + fz], [0, 1, 0]);
+    mat4Perspective(camera.proj, camera.fov * Math.PI / 180.0, aspect, camera.near, camera.far);
+    mat4Multiply(camera.viewProj, camera.proj, camera.view);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared GLSL Noise, Terrain, Fire & Lighting Library
+  // ---------------------------------------------------------------------------
+  const GLSL_COMMON = `
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float hash13(vec3 p3) {
+      p3 = fract(p3 * 0.1031);
+      p3 += dot(p3, p3.zyx + 31.32);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float vnoise2(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      float a = hash12(i);
+      float b = hash12(i + vec2(1.0, 0.0));
+      float c = hash12(i + vec2(0.0, 1.0));
+      float d = hash12(i + vec2(1.0, 1.0));
+      return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    }
+
+    float vnoise3(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      vec3 u = f * f * (3.0 - 2.0 * f);
+      float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
+      float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+      float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+      float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+      float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+      float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+      float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+      float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+      float nx00 = mix(n000, n100, u.x);
+      float nx10 = mix(n010, n110, u.x);
+      float nx01 = mix(n001, n101, u.x);
+      float nx11 = mix(n011, n111, u.x);
+      float nxy0 = mix(nx00, nx10, u.y);
+      float nxy1 = mix(nx01, nx11, u.y);
+      return mix(nxy0, nxy1, u.z);
+    }
+
+    float fbm2_3(vec2 p) {
+      float v = 0.0;
+      float amp = 0.5;
+      for (int i = 0; i < 3; i++) {
+        v += amp * vnoise2(p);
+        p = mat2(0.8, 0.6, -0.6, 0.8) * p * 2.03 + vec2(17.3, 31.7);
+        amp *= 0.5;
+      }
+      return v;
+    }
+
+    float fbm2_4(vec2 p) {
+      float v = 0.0;
+      float amp = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += amp * vnoise2(p);
+        p = mat2(0.8, 0.6, -0.6, 0.8) * p * 2.03 + vec2(17.3, 31.7);
+        amp *= 0.5;
+      }
+      return v;
+    }
+
+    float fbm3_4(vec3 p) {
+      float v = 0.0;
+      float amp = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += amp * vnoise3(p);
+        p = p * 2.04 + vec3(13.7, 29.1, 7.3);
+        amp *= 0.5;
+      }
+      return v;
+    }
+
+    float ridgeCrestZ(float x) {
+      return -225.0 + 0.00055 * x * x + 22.0 * sin(x * 0.009 + 0.4) + 11.0 * cos(x * 0.021 - 0.8);
+    }
+
+    float creekZ(float x) {
+      return -12.0 + 18.0 * sin(x * 0.014 + 0.6) + 7.0 * cos(x * 0.031);
+    }
+
+    float terrainHeightBase(vec2 xz) {
+      float x = xz.x;
+      float z = xz.y;
+      float cz = ridgeCrestZ(x);
+      float dRidge = z - cz;
+      float ridgeWidth = dRidge > 0.0 ? 108.0 : 145.0;
+      float ridgeProfile = exp(-(dRidge * dRidge) / (2.0 * ridgeWidth * ridgeWidth));
+
+      float peakMod = 1.0
+        + 0.28 * sin(x * 0.012 + 0.7)
+        + 0.18 * cos(x * 0.027 - 1.1)
+        + 0.10 * sin(x * 0.053 + 2.1);
+
+      float nMacro = fbm2_3(xz * 0.0075);
+      float nMid = fbm2_3(xz * 0.024 + vec2(11.2, -5.4));
+
+      float mainRidge = ridgeProfile * (112.0 * peakMod + 42.0 * (nMacro - 0.42) + 14.0 * (nMid - 0.5));
+
+      float dBack = z - 210.0 - 25.0 * sin(x * 0.011);
+      float backHills = exp(-(dBack * dBack) / (2.0 * 115.0 * 115.0)) * (56.0 + 28.0 * nMacro + 9.0 * nMid);
+
+      float dFar = z - (-470.0 + 38.0 * sin(x * 0.0065));
+      float farRange = exp(-(dFar * dFar) / (2.0 * 140.0 * 140.0)) * (195.0 + 65.0 * nMacro);
+
+      float valleyFloor = 2.5 + 4.8 * nMacro + 2.2 * (nMid - 0.5) + 0.00018 * x * x;
+
+      float h = max(valleyFloor, mainRidge);
+      h = max(h, backHills);
+      h = max(h, farRange);
+
+      float dc = abs(z - creekZ(x));
+      float creekCut = (1.0 - smoothstep(4.0, 22.0, dc)) * (1.0 - smoothstep(10.0, 35.0, h));
+      h -= creekCut * 4.8;
+      return h;
+    }
+
+    float ridgeFireBase(vec2 xz) {
+      float cz = ridgeCrestZ(xz.x);
+      float d = xz.y - (cz + 14.0);
+      float band = exp(-(d * d) / (2.0 * 30.0 * 30.0));
+      float xEnv = exp(-((xz.x - 10.0) * (xz.x - 10.0)) / (2.0 * 240.0 * 240.0));
+      float pockets = 0.55 + 0.45 * sin(xz.x * 0.023 + 0.5) + 0.25 * cos(xz.x * 0.057 - 1.2);
+      return clamp(band * xEnv * clamp(pockets, 0.12, 1.0), 0.0, 1.0);
+    }
+
+    // Multi-frequency wildfire flicker (wind gusts + convective surges + crackle)
+    float fireFlicker(float x, float t) {
+      float gust = 0.84 + 0.16 * sin(x * 0.018 - t * 0.65);
+      float surge = 0.88 + 0.12 * sin(x * 0.065 - t * 2.1 + sin(t * 0.7));
+      float crackle = 0.93 + 0.07 * sin(x * 0.21 + t * 8.3) * cos(t * 5.7 - x * 0.11);
+      return gust * surge * crackle;
+    }
+
+    // Physically inspired blackbody fire color ramp (HDR)
+    vec3 blackbodyFire(float temp) {
+      float t = clamp(temp, 0.0, 1.5);
+      vec3 c1 = vec3(0.55, 0.03, 0.004);  // deep ember crimson
+      vec3 c2 = vec3(1.85, 0.34, 0.02);   // vivid wildfire orange
+      vec3 c3 = vec3(4.0,  1.55, 0.22);   // hot golden flame
+      vec3 c4 = vec3(7.2,  5.2,  2.4);    // incandescent white-yellow core
+      vec3 col = mix(vec3(0.0), c1, smoothstep(0.0, 0.28, t));
+      col = mix(col, c2, smoothstep(0.24, 0.58, t));
+      col = mix(col, c3, smoothstep(0.54, 0.88, t));
+      col = mix(col, c4, smoothstep(0.84, 1.32, t));
+      return col;
+    }
+
+    // Evaluate dynamic flickering firelight from 6 ridge-line fire clusters
+    vec3 evalRidgeFireLight(vec3 p, vec3 N, float t, float roughness) {
+      const float xs[6] = float[6](-185.0, -108.0, -34.0, 32.0, 102.0, 178.0);
+      const float pows[6] = float[6](0.75, 1.15, 1.35, 1.25, 1.05, 0.70);
+      vec3 sum = vec3(0.0);
+      for (int i = 0; i < 6; i++) {
+        float fx = xs[i];
+        float fz = ridgeCrestZ(fx) + 12.0;
+        float fy = terrainHeightBase(vec2(fx, fz)) + 26.0;
+        vec3 lp = vec3(fx, fy, fz);
+        vec3 toL = lp - p;
+        float dist2 = dot(toL, toL) + 180.0;
+        float dist = sqrt(dist2);
+        vec3 L = toL / dist;
+        float ndl = max(dot(N, L), 0.0);
+        // Subtle wrap lighting for smoky atmospheric scatter
+        float wrap = max(0.0, (dot(N, L) + 0.32) / 1.32);
+        float flick = fireFlicker(fx * 1.3 + float(i) * 19.0, t);
+        float atten = 56000.0 * pows[i] * flick / (dist2 * (1.0 + dist * 0.0014));
+        vec3 lcol = mix(vec3(1.0, 0.28, 0.04), vec3(1.0, 0.46, 0.10), clamp(flick - 0.5, 0.0, 1.0));
+        sum += lcol * atten * mix(ndl, wrap, roughness);
+      }
+      return sum;
+    }
+  `;
+
+  // ---------------------------------------------------------------------------
+  // Pass 1A: Night Sky, Stars, Horizon Fire-Glow, Terrain & Creek Reflection
+  // ---------------------------------------------------------------------------
+  const TERRAIN_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+
+    uniform vec3 uCamPos;
+    uniform vec3 uCamDir;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform float uTanHalfFov;
+    uniform float uAspect;
+    uniform float uTime;
+    uniform mat4 uViewProj;
+
+    ${GLSL_COMMON}
+
+    float terrainHeightDetail(vec2 xz) {
+      float h = terrainHeightBase(xz);
+      float micro = (vnoise2(xz * 0.14) - 0.5) * 1.15 + (vnoise2(xz * 0.38) - 0.5) * 0.32;
+      return h + micro;
+    }
+
+    vec3 terrainNormal(vec2 xz, float tDist) {
+      float eps = clamp(0.18 + tDist * 0.0018, 0.18, 1.4);
+      float hL = terrainHeightDetail(xz - vec2(eps, 0.0));
+      float hR = terrainHeightDetail(xz + vec2(eps, 0.0));
+      float hD = terrainHeightDetail(xz - vec2(0.0, eps));
+      float hU = terrainHeightDetail(xz + vec2(0.0, eps));
+      return normalize(vec3(hL - hR, 2.0 * eps, hD - hU));
+    }
+
+    // Procedural crisp night sky + stars + wildfire horizon dome glow
+    vec3 evalSky(vec3 rd, float t) {
+      float elev = clamp(rd.y, -0.2, 1.0);
+      // Base cold midnight sky gradient
+      vec3 zenith = vec3(0.005, 0.009, 0.022);
+      vec3 horizonNight = vec3(0.022, 0.026, 0.044);
+      vec3 sky = mix(horizonNight, zenith, pow(clamp(elev, 0.0, 1.0), 0.55));
+
+      // Subtle cool moonlight glow in the SSW high sky (opposite the fire)
+      vec3 moonDir = normalize(vec3(-0.45, 0.52, 0.72));
+      float moonDot = max(dot(rd, moonDir), 0.0);
+      sky += vec3(0.035, 0.048, 0.078) * pow(moonDot, 5.0);
+      sky += vec3(0.18, 0.22, 0.30) * pow(moonDot, 160.0);
+
+      // Wildfire atmospheric glow dome over the northern ridge
+      float globalFlick = fireFlicker(12.0, t) * 0.55 + fireFlicker(-75.0, t) * 0.45;
+      // Azimuth alignment toward the burning ridge (-Z)
+      vec2 hDir = normalize(rd.xz + vec2(1e-5));
+      float northAlign = clamp(dot(hDir, vec2(0.03, -0.9995)), -1.0, 1.0);
+      float azBroad = pow(clamp(northAlign * 0.5 + 0.5, 0.0, 1.0), 2.2);
+      float azCore = pow(max(northAlign, 0.0), 2.6);
+
+      // Wide smoky amber horizon wash
+      float lowBand = exp(-max(elev - 0.04, 0.0) * 3.8);
+      float highWash = exp(-max(elev, 0.0) * 1.9);
+      vec3 fireGlowCore = vec3(1.15, 0.34, 0.05) * azCore * lowBand * 1.45 * globalFlick;
+      vec3 fireGlowWide = vec3(0.55, 0.14, 0.035) * azBroad * highWash * 0.75 * globalFlick;
+      // High smoky scattering tint
+      vec3 smokyVeil = vec3(0.16, 0.055, 0.025) * azBroad * exp(-max(elev, 0.0) * 1.1) * 0.65;
+      sky += fireGlowCore + fireGlowWide + smokyVeil;
+
+      // Subtle drifting high smoke wisps across the night sky
+      if (rd.y > 0.02) {
+        vec2 skyUv = rd.xz / (rd.y + 0.22);
+        float wisp = fbm2_3(skyUv * 1.3 - vec2(t * 0.018, -t * 0.008));
+        float wispMask = smoothstep(0.38, 0.78, wisp) * smoothstep(0.02, 0.35, rd.y);
+        vec3 wispLit = vec3(0.28, 0.075, 0.018) * azCore * exp(-elev * 2.8) * globalFlick;
+        sky = mix(sky, wispLit + vec3(0.008, 0.008, 0.012), wispMask * 0.45);
+      }
+
+      // Crisp dual-layer procedural starfield (dimmed by horizon haze & fire glow)
+      if (rd.y > 0.04) {
+        float fireSuppress = 1.0 / (1.0 + (azCore * lowBand) * 9.0);
+        float vis = smoothstep(0.05, 0.30, rd.y) * fireSuppress;
+        // Brighter primary stars
+        vec3 sp1 = rd * 260.0;
+        float r1 = hash13(floor(sp1));
+        if (r1 > 0.987) {
+          float dist = length(fract(sp1) - 0.5);
+          float mag = smoothstep(0.987, 1.0, r1);
+          float twinkle = 0.72 + 0.28 * sin(t * (2.5 + r1 * 5.0) + r1 * 90.0);
+          float star = exp(-dist * dist * 58.0) * mag * twinkle;
+          vec3 starCol = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.90, 0.78), fract(r1 * 47.0));
+          sky += starCol * star * vis * 1.4;
+        }
+        // Finer pinpoint background stars (stays crisp when zoomed in)
+        vec3 sp2 = rd * 480.0;
+        float r2 = hash13(floor(sp2));
+        if (r2 > 0.991) {
+          float dist = length(fract(sp2) - 0.5);
+          float mag = smoothstep(0.991, 1.0, r2);
+          float twinkle = 0.78 + 0.22 * sin(t * (3.2 + r2 * 6.0) + r2 * 130.0);
+          float star = exp(-dist * dist * 72.0) * mag * twinkle;
+          sky += vec3(0.85, 0.90, 1.0) * star * vis * 0.85;
+        }
+      }
+      return sky;
+    }
+
+    void main() {
+      vec2 ndc = vUv * 2.0 - 1.0;
+      vec3 rd = normalize(
+        uCamDir
+        + uCamRight * (ndc.x * uAspect * uTanHalfFov)
+        + uCamUp * (ndc.y * uTanHalfFov)
+      );
+      vec3 ro = uCamPos;
+
+      // Raymarch terrain
+      float t = 0.8;
+      float tMax = 1350.0;
+      bool hit = false;
+      float prevT = t;
+      float prevDiff = 1.0;
+
+      for (int i = 0; i < 128; i++) {
+        vec3 p = ro + rd * t;
+        float h = terrainHeightBase(p.xz);
+        float diff = p.y - h;
+        if (diff < 0.0) {
+          // Binary search refinement for razor-sharp ridge silhouettes
+          float lo = prevT;
+          float hi = t;
+          for (int j = 0; j < 6; j++) {
+            float mid = 0.5 * (lo + hi);
+            vec3 mp = ro + rd * mid;
+            if (mp.y - terrainHeightBase(mp.xz) < 0.0) hi = mid;
+            else lo = mid;
+          }
+          t = 0.5 * (lo + hi);
+          hit = true;
+          break;
+        }
+        prevT = t;
+        prevDiff = diff;
+        // Conservative adaptive step
+        float stepSize = max(0.45, min(diff * 0.48, 0.024 * t + 0.5));
+        t += stepSize;
+        if (t > tMax) break;
+        // Early exit if ray is climbing well above max mountain height
+        if (p.y > 280.0 && rd.y > 0.04) break;
+      }
+
+      // Check valley creek water plane intersection (y = 0.0)
+      bool hitWater = false;
+      float tWater = -1.0;
+      if (rd.y < -0.001 && ro.y > 0.0) {
+        float tw = -ro.y / rd.y;
+        if (tw > 0.8 && (!hit || tw < t) && tw < 420.0) {
+          vec3 wp = ro + rd * tw;
+          float groundAtW = terrainHeightBase(wp.xz);
+          if (groundAtW < 0.08 && abs(wp.z - creekZ(wp.x)) < 20.0) {
+            hitWater = true;
+            tWater = tw;
+          }
+        }
+      }
+
+      vec3 col;
+      if (hitWater) {
+        vec3 wp = ro + rd * tWater;
+        // Animated creek ripples
+        vec2 flow = vec2(uTime * 0.45, -uTime * 0.18);
+        float r1 = vnoise2(wp.xz * 0.75 + flow);
+        float r2 = vnoise2(wp.xz * 1.9 - flow * 1.4);
+        vec3 wN = normalize(vec3((r1 - 0.5) * 0.18 + (r2 - 0.5) * 0.10, 1.0, (r2 - 0.5) * 0.18 - (r1 - 0.5) * 0.08));
+        vec3 refl = reflect(rd, wN);
+        refl.y = abs(refl.y);
+        float fresnel = 0.06 + 0.94 * pow(1.0 - max(dot(-rd, wN), 0.0), 4.0);
+
+        vec3 reflCol = evalSky(refl, uTime) * 1.35;
+        // Specular dancing glints from the burning ridge
+        vec3 fireDir = normalize(vec3(wp.x * 0.25, 130.0, ridgeCrestZ(wp.x) + 12.0) - wp);
+        vec3 H = normalize(fireDir - rd);
+        float spec = pow(max(dot(wN, H), 0.0), 48.0);
+        float flick = fireFlicker(wp.x * 0.8, uTime);
+        reflCol += vec3(2.8, 0.85, 0.15) * spec * flick * 1.8;
+
+        vec3 waterBase = vec3(0.006, 0.008, 0.012);
+        col = mix(waterBase, reflCol, fresnel);
+
+        // Distance haze
+        float haze = 1.0 - exp(-tWater * 0.0018);
+        col = mix(col, vec3(0.11, 0.04, 0.018), haze * 0.55);
+
+        vec4 clip = uViewProj * vec4(wp, 1.0);
+        gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
+      } else if (hit) {
+        vec3 p = ro + rd * t;
+        vec3 N = terrainNormal(p.xz, t);
+        float slope = 1.0 - N.y;
+
+        // Material albedo: dark pine duff, alpine rock scree, charred ash near fire
+        float rockMask = smoothstep(0.22, 0.58, slope) + 0.25 * vnoise2(p.xz * 0.08);
+        vec3 forestFloor = vec3(0.022, 0.026, 0.020);
+        vec3 rockCol = vec3(0.055, 0.048, 0.044);
+        vec3 albedo = mix(forestFloor, rockCol, clamp(rockMask, 0.0, 1.0));
+
+        float fireMask = ridgeFireBase(p.xz);
+        // Darken charred ground near fire
+        albedo = mix(albedo, vec3(0.015, 0.012, 0.012), smoothstep(0.08, 0.45, fireMask));
+
+        // Ambient night skylight + subtle moonlight
+        vec3 moonDir = normalize(vec3(-0.45, 0.52, 0.72));
+        float moonDiff = max(dot(N, moonDir), 0.0);
+        vec3 lighting = vec3(0.014, 0.020, 0.036) * (0.45 + 0.55 * N.y);
+        lighting += vec3(0.045, 0.058, 0.088) * moonDiff;
+
+        // Dynamic flickering firelight across the valley and slopes
+        lighting += evalRidgeFireLight(p, N, uTime, 0.35);
+
+        col = albedo * lighting;
+
+        // Glowing ground ember veins, smoldering logs & creeping fireline on the ridge
+        if (fireMask > 0.04) {
+          float nVein = fbm2_4(p.xz * 0.095 + vec2(0.0, -uTime * 0.04));
+          float nHot = fbm2_3(p.xz * 0.26 - vec2(uTime * 0.12, uTime * 0.07));
+          float emberShape = smoothstep(0.32, 0.76, nVein * 0.72 + fireMask * 0.55);
+          float crack = smoothstep(0.46, 0.78, nHot);
+          float flick = fireFlicker(p.x * 1.1 + p.z * 0.4, uTime);
+          float temp = (emberShape * 0.75 + crack * emberShape * 0.65) * fireMask * (0.75 + 0.55 * flick);
+          // Intense glowing coal bed + bright creeping fireline edge
+          vec3 emberGlow = blackbodyFire(temp * 1.15) * (1.2 + 1.4 * crack);
+          col += emberGlow;
+        }
+
+        // Atmospheric night-smoke haze (aerial perspective)
+        float hazeAmt = 1.0 - exp(-t * 0.00145);
+        float northness = clamp(-rd.z * 0.5 + 0.5, 0.0, 1.0);
+        float globalFlick = fireFlicker(0.0, uTime);
+        vec3 hazeCol = mix(
+          vec3(0.014, 0.018, 0.032),
+          vec3(0.32, 0.095, 0.022) * globalFlick,
+          pow(northness, 1.8) * (0.55 + 0.45 * smoothstep(20.0, 130.0, p.y))
+        );
+        col = mix(col, hazeCol, clamp(hazeAmt * 0.82, 0.0, 0.88));
+
+        vec4 clip = uViewProj * vec4(p, 1.0);
+        gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
+      } else {
+        col = evalSky(rd, uTime);
+        gl_FragDepth = 0.999999;
+      }
+
+      fragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const terrainProg = createProgram(FS_VS, TERRAIN_FS);
+  const terrainLoc = {
+    uCamPos: gl.getUniformLocation(terrainProg, 'uCamPos'),
+    uCamDir: gl.getUniformLocation(terrainProg, 'uCamDir'),
+    uCamRight: gl.getUniformLocation(terrainProg, 'uCamRight'),
+    uCamUp: gl.getUniformLocation(terrainProg, 'uCamUp'),
+    uTanHalfFov: gl.getUniformLocation(terrainProg, 'uTanHalfFov'),
+    uAspect: gl.getUniformLocation(terrainProg, 'uAspect'),
+    uTime: gl.getUniformLocation(terrainProg, 'uTime'),
+    uViewProj: gl.getUniformLocation(terrainProg, 'uViewProj')
+  };
+
+  // ---------------------------------------------------------------------------
+  // Pass 1B: Procedural 3D Conifer Trees (Crisp Silhouettes + Backlit Rim)
+  // ---------------------------------------------------------------------------
+  function buildConiferGeometry() {
+    const positions = [];
+    const normals = [];
+    const tips = []; // 0 = trunk/core, 1 = outer needle tips
+    const indices = [];
+
+    function pushVert(x, y, z, nx, ny, nz, tip) {
+      const len = Math.hypot(nx, ny, nz) || 1;
+      positions.push(x, y, z);
+      normals.push(nx / len, ny / len, nz / len);
+      tips.push(tip);
+      return (positions.length / 3) - 1;
+    }
+
+    // Tapered 6-sided trunk (height 0..0.92)
+    const trunkSegs = 6;
+    const rBot = 0.048, rTop = 0.008;
+    const baseIdx = 0;
+    for (let i = 0; i < trunkSegs; i++) {
+      const a = (i / trunkSegs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      pushVert(ca * rBot, -0.06, sa * rBot, ca, 0.0, sa, 0.0);
+      pushVert(ca * rTop, 0.92, sa * rTop, ca, 0.1, sa, 0.0);
+    }
+    for (let i = 0; i < trunkSegs; i++) {
+      const j = (i + 1) % trunkSegs;
+      const b0 = baseIdx + i * 2, t0 = b0 + 1;
+      const b1 = baseIdx + j * 2, t1 = b1 + 1;
+      indices.push(b0, b1, t1, b0, t1, t0);
+    }
+
+    // 9 tiered jagged conifer bough whorls (creates authentic lacy pine silhouettes)
+    const tiers = 9;
+    let seed = 13.7;
+    const rand = () => {
+      seed = fract(Math.sin(seed * 78.233 + 1.13) * 43758.5453);
+      return seed;
+    };
+
+    for (let tier = 0; tier < tiers; tier++) {
+      const f = tier / (tiers - 1); // 0 = lowest boughs, 1 = spire top
+      const yCenter = 0.17 + f * 0.79;
+      const maxRad = (1.0 - Math.pow(f, 0.82)) * 0.34 + 0.045;
+      const droop = (1.0 - f * 0.65) * 0.085;
+      const boughs = tier < 4 ? 8 : (tier < 7 ? 7 : 5);
+      const angleOffset = tier * 0.73;
+
+      for (let b = 0; b < boughs; b++) {
+        const angle = angleOffset + (b / boughs) * Math.PI * 2 + (rand() - 0.5) * 0.28;
+        const rad = maxRad * (0.76 + rand() * 0.42);
+        const halfW = rad * (0.34 + rand() * 0.14);
+        const yTip = yCenter - droop * (0.7 + rand() * 0.6);
+        const yMid = yCenter + 0.025 * (1.0 - f);
+
+        const ca = Math.cos(angle), sa = Math.sin(angle);
+        const px = -sa, pz = ca; // perpendicular in XZ
+
+        // 4-vertex diamond/kite bough frond with slight downward ridge
+        const iRoot = pushVert(0.0, yCenter + 0.04, 0.0, ca * 0.3, 0.85, sa * 0.3, 0.15);
+        const iLeft = pushVert(ca * rad * 0.48 + px * halfW, yMid - droop * 0.35, sa * rad * 0.48 + pz * halfW, px * 0.6 + ca * 0.4, 0.45, pz * 0.6 + sa * 0.4, 0.72);
+        const iRight = pushVert(ca * rad * 0.48 - px * halfW, yMid - droop * 0.35, sa * rad * 0.48 - pz * halfW, -px * 0.6 + ca * 0.4, 0.45, -pz * 0.6 + sa * 0.4, 0.72);
+        const iTip = pushVert(ca * rad, yTip, sa * rad, ca * 0.85, 0.25, sa * 0.85, 1.0);
+
+        indices.push(iRoot, iLeft, iTip);
+        indices.push(iRoot, iTip, iRight);
+      }
+    }
+
+    // Crown spire tip
+    const iApex = pushVert(0.0, 1.04, 0.0, 0.0, 1.0, 0.0, 1.0);
+    for (let k = 0; k < 4; k++) {
+      const a0 = (k / 4) * Math.PI * 2;
+      const a1 = ((k + 1) / 4) * Math.PI * 2;
+      const r = 0.045;
+      const v0 = pushVert(Math.cos(a0) * r, 0.90, Math.sin(a0) * r, Math.cos(a0), 0.3, Math.sin(a0), 0.85);
+      const v1 = pushVert(Math.cos(a1) * r, 0.90, Math.sin(a1) * r, Math.cos(a1), 0.3, Math.sin(a1), 0.85);
+      indices.push(iApex, v0, v1);
+    }
+
+    return {
+      positions: new Float32Array(positions),
+      normals: new Float32Array(normals),
+      tips: new Float32Array(tips),
+      indices: new Uint16Array(indices)
+    };
+  }
+
+  function generateTreeInstances() {
+    const data = []; // per instance: x, y, z, scaleY, scaleXZ, rotY, seed, fireProximity
+    let s = 42.19;
+    const rnd = () => {
+      s = fract(Math.sin(s * 127.1 + 311.7) * 43758.5453123);
+      return s;
+    };
+
+    function tryAddTree(x, z, minH, maxH, allowNearCamera) {
+      // Keep camera drift corridor clear (camX in [-125, 125], camZ in [28, 68])
+      if (!allowNearCamera && Math.abs(x) < 138 && z > 18 && z < 78) {
+        // Keep immediate drift path open, allow trees on outer edges
+        if (Math.abs(z - 48) < 25) return;
+      }
+      // Don't place trees inside the creek water
+      const y = terrainHeight(x, z);
+      if (y < 0.8) return;
+      const fireProx = ridgeFireBase(x, z);
+      const scaleY = mix(minH, maxH, Math.pow(rnd(), 0.7));
+      const scaleXZ = scaleY * mix(0.72, 1.15, rnd());
+      const rotY = rnd() * Math.PI * 2;
+      const seed = rnd();
+      data.push(x, y - 0.5, z, scaleY, scaleXZ, rotY, seed, fireProx);
+    }
+
+    // 1. Ridge-line silhouetted pines (standing dramatically along & in front of the fire)
+    for (let i = 0; i < 360; i++) {
+      const x = mix(-320, 320, rnd());
+      const cz = ridgeCrestZ(x);
+      const z = cz + mix(-24, 52, rnd());
+      tryAddTree(x, z, 11.0, 22.0, true);
+    }
+
+    // 2. Mid-ground valley slopes climbing toward the ridge
+    for (let i = 0; i < 520; i++) {
+      const x = mix(-360, 360, rnd());
+      const cz = ridgeCrestZ(x);
+      const z = mix(cz + 45, -18, rnd());
+      tryAddTree(x, z, 10.0, 23.0, true);
+    }
+
+    // 3. Foreground valley floor & framing clusters (north of camera & flanks)
+    for (let i = 0; i < 340; i++) {
+      const x = mix(-240, 240, rnd());
+      const z = mix(-28, 125, rnd());
+      tryAddTree(x, z, 11.0, 26.0, false);
+    }
+
+    // 4. Back foothills behind the viewer (full 360 surround)
+    for (let i = 0; i < 260; i++) {
+      const x = mix(-320, 320, rnd());
+      const z = mix(95, 280, rnd());
+      tryAddTree(x, z, 11.0, 24.0, true);
+    }
+
+    return {
+      array: new Float32Array(data),
+      count: data.length / 8
+    };
+  }
+
+  const treeGeo = buildConiferGeometry();
+  const treeInst = generateTreeInstances();
+
+  const treeVAO = gl.createVertexArray();
+  gl.bindVertexArray(treeVAO);
+
+  function bindStaticBuffer(loc, data, size) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  bindStaticBuffer(0, treeGeo.positions, 3);
+  bindStaticBuffer(1, treeGeo.normals, 3);
+  bindStaticBuffer(2, treeGeo.tips, 1);
+
+  const treeInstBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, treeInstBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, treeInst.array, gl.STATIC_DRAW);
+  // loc 3: pos (x,y,z) + scaleY
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 32, 0);
+  gl.vertexAttribDivisor(3, 1);
+  // loc 4: scaleXZ, rotY, seed, fireProx
+  gl.enableVertexAttribArray(4);
+  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 32, 16);
+  gl.vertexAttribDivisor(4, 1);
+
+  const treeIBO = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, treeIBO);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, treeGeo.indices, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+
+  const TREE_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec3 aPos;
+    layout(location = 1) in vec3 aNormal;
+    layout(location = 2) in float aTip;
+    layout(location = 3) in vec4 aInstPosScale;   // xyz, scaleY
+    layout(location = 4) in vec4 aInstMeta;       // scaleXZ, rotY, seed, fireProx
+
+    uniform mat4 uViewProj;
+    uniform float uTime;
+
+    out vec3 vWorldPos;
+    out vec3 vNormal;
+    out float vTip;
+    out float vHeightF;
+    out float vFireProx;
+    out float vSeed;
+
+    void main() {
+      vec3 basePos = aInstPosScale.xyz;
+      float scaleY = aInstPosScale.w;
+      float scaleXZ = aInstMeta.x;
+      float rotY = aInstMeta.y;
+      float seed = aInstMeta.z;
+      float fireProx = aInstMeta.w;
+
+      float c = cos(rotY), s = sin(rotY);
+      mat2 rot = mat2(c, s, -s, c);
+
+      vec3 local = vec3(aPos.x * scaleXZ, aPos.y * scaleY, aPos.z * scaleXZ);
+      local.xz = rot * local.xz;
+
+      // Wind sway (stronger near top & stronger in fire updrafts)
+      float hNorm = clamp(aPos.y, 0.0, 1.0);
+      float windAmp = (0.32 + 0.55 * fireProx) * hNorm * hNorm * (scaleY / 16.0);
+      float swayPhase = uTime * (1.1 + 0.5 * seed) + basePos.x * 0.05 + basePos.z * 0.03;
+      local.x += (sin(swayPhase) + 0.45 * sin(swayPhase * 2.3 + 1.2)) * windAmp;
+      local.z += cos(swayPhase * 0.85) * windAmp * 0.45;
+
+      vec3 worldPos = basePos + local;
+      vec3 n = aNormal;
+      n.xz = rot * n.xz;
+
+      vWorldPos = worldPos;
+      vNormal = normalize(n);
+      vTip = aTip;
+      vHeightF = hNorm;
+      vFireProx = fireProx;
+      vSeed = seed;
+      gl_Position = uViewProj * vec4(worldPos, 1.0);
+    }
+  `;
+
+  const TREE_FS = `#version 300 es
+    precision highp float;
+    in vec3 vWorldPos;
+    in vec3 vNormal;
+    in float vTip;
+    in float vHeightF;
+    in float vFireProx;
+    in float vSeed;
+
+    uniform vec3 uCamPos;
+    uniform float uTime;
+
+    out vec4 fragColor;
+
+    ${GLSL_COMMON}
+
+    void main() {
+      vec3 N = normalize(vNormal);
+      if (!gl_FrontFacing) N = -N;
+      vec3 V = normalize(uCamPos - vWorldPos);
+      float dist = length(uCamPos - vWorldPos);
+
+      // Deep dark conifer needle albedo
+      vec3 albedo = mix(vec3(0.014, 0.011, 0.010), vec3(0.018, 0.028, 0.018), vTip);
+
+      // Night ambient + subtle moonlight
+      vec3 lighting = vec3(0.008, 0.012, 0.022) * (0.4 + 0.6 * vHeightF);
+      // Dynamic firelight from the burning ridge
+      lighting += evalRidgeFireLight(vWorldPos, N, uTime, 0.55);
+
+      vec3 col = albedo * lighting;
+
+      // Iconic backlit fire rim on silhouetted pine needles facing the viewer
+      vec3 fireCenter = vec3(vWorldPos.x * 0.55, terrainHeightBase(vec2(vWorldPos.x * 0.55, ridgeCrestZ(vWorldPos.x * 0.55))) + 24.0, ridgeCrestZ(vWorldPos.x * 0.55) + 12.0);
+      vec3 toFire = normalize(fireCenter - vWorldPos);
+      float backScatter = pow(max(dot(-V, toFire), 0.0), 3.0);
+      float rim = pow(1.0 - max(dot(N, V), 0.0), 2.0);
+      float flick = fireFlicker(vWorldPos.x * 0.9 + vSeed * 20.0, uTime);
+      float distAtten = 1.0 / (1.0 + length(fireCenter - vWorldPos) * 0.0065);
+      col += vec3(1.15, 0.34, 0.04) * backScatter * (0.25 + 0.75 * vTip) * (0.35 + 0.65 * rim) * flick * distAtten * 0.95;
+
+      // Trees standing right inside the active fire line catch glowing charred ember edges
+      if (vFireProx > 0.38) {
+        float charEdge = smoothstep(0.38, 0.85, vFireProx) * (1.0 - vHeightF * 0.55);
+        float pulse = 0.65 + 0.35 * sin(uTime * 5.2 + vSeed * 40.0 + vWorldPos.y * 0.6);
+        col += blackbodyFire(charEdge * (0.45 + 0.55 * vTip) * pulse) * 0.65;
+      }
+
+      // Distance smoky aerial haze (matches terrain shader)
+      float hazeAmt = 1.0 - exp(-dist * 0.00145);
+      vec3 rd = -V;
+      float northness = clamp(-rd.z * 0.5 + 0.5, 0.0, 1.0);
+      float globalFlick = fireFlicker(0.0, uTime);
+      vec3 hazeCol = mix(
+        vec3(0.014, 0.018, 0.032),
+        vec3(0.32, 0.095, 0.022) * globalFlick,
+        pow(northness, 1.8) * (0.55 + 0.45 * smoothstep(20.0, 130.0, vWorldPos.y))
+      );
+      col = mix(col, hazeCol, clamp(hazeAmt * 0.82, 0.0, 0.88));
+
+      fragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const treeProg = createProgram(TREE_VS, TREE_FS);
+  const treeLoc = {
+    uViewProj: gl.getUniformLocation(treeProg, 'uViewProj'),
+    uCamPos: gl.getUniformLocation(treeProg, 'uCamPos'),
+    uTime: gl.getUniformLocation(treeProg, 'uTime')
+  };
+
+  // ---------------------------------------------------------------------------
+  // Pass 1C: Volumetric Wildfire Flames & Bottom-Lit Smoke Plumes
+  // ---------------------------------------------------------------------------
+  const VOL_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+
+    uniform sampler2D uSceneDepth;
+    uniform vec3 uCamPos;
+    uniform vec3 uCamDir;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform float uTanHalfFov;
+    uniform float uAspect;
+    uniform float uTime;
+    uniform float uNear;
+    uniform float uFar;
+
+    ${GLSL_COMMON}
+
+    float ign(vec2 p) {
+      return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    }
+
+    vec2 intersectAABB(vec3 ro, vec3 rd, vec3 bMin, vec3 bMax) {
+      vec3 invD = 1.0 / (rd + vec3(1e-7));
+      vec3 t0 = (bMin - ro) * invD;
+      vec3 t1 = (bMax - ro) * invD;
+      vec3 tMin = min(t0, t1);
+      vec3 tMax = max(t0, t1);
+      float tEnter = max(max(tMin.x, tMin.y), tMin.z);
+      float tExit = min(min(tMax.x, tMax.y), tMax.z);
+      return vec2(max(tEnter, 0.5), tExit);
+    }
+
+    // Distinct convective smoke column weights along the ridge
+    float smokeColumnMask(vec2 srcXZ) {
+      float base = ridgeFireBase(srcXZ);
+      // 5 dramatic convective plumes along the ridge
+      const float cx[5] = float[5](-145.0, -64.0, 12.0, 88.0, 162.0);
+      const float cw[5] = float[5](44.0, 52.0, 58.0, 48.0, 42.0);
+      float cols = 0.0;
+      for (int i = 0; i < 5; i++) {
+        float dx = srcXZ.x - cx[i];
+        float cz = ridgeCrestZ(cx[i]) + 10.0;
+        float dz = srcXZ.y - cz;
+        float r2 = (dx * dx + dz * dz * 1.4) / (cw[i] * cw[i]);
+        cols = max(cols, exp(-r2));
+      }
+      return clamp(base * 0.72 + cols * 0.65, 0.0, 1.0);
+    }
+
+    void main() {
+      vec2 ndc = vUv * 2.0 - 1.0;
+      vec3 rd = normalize(
+        uCamDir
+        + uCamRight * (ndc.x * uAspect * uTanHalfFov)
+        + uCamUp * (ndc.y * uTanHalfFov)
+      );
+      vec3 ro = uCamPos;
+
+      // Reconstruct exact ray distance to terrain/trees from scene depth buffer
+      float rawDepth = texture(uSceneDepth, vUv).r;
+      float tScene = uFar;
+      if (rawDepth < 0.99999) {
+        float ndcZ = rawDepth * 2.0 - 1.0;
+        float eyeZ = (2.0 * uNear * uFar) / (uFar + uNear - ndcZ * (uFar - uNear));
+        tScene = eyeZ / max(dot(rd, uCamDir), 0.0001);
+      }
+
+      // World-space bounding box enclosing flames & towering smoke plumes
+      vec3 boxMin = vec3(-380.0, 22.0, -395.0);
+      vec3 boxMax = vec3(460.0, 440.0, -25.0);
+      vec2 hitBox = intersectAABB(ro, rd, boxMin, boxMax);
+      float tStart = hitBox.x;
+      float tEnd = min(hitBox.y, tScene);
+
+      if (tEnd <= tStart) {
+        fragColor = vec4(0.0);
+        return;
+      }
+
+      // Adaptive-step volumetric march (fine steps in flame front, broader in smoke/air)
+      const int MAX_STEPS = 54;
+      float span = min(tEnd - tStart, 540.0);
+      float baseStep = max(span / 38.0, 6.5);
+      float jitter = ign(gl_FragCoord.xy + fract(uTime * 0.07) * 64.0);
+      float t = tStart + baseStep * jitter * 0.65;
+
+      vec3 accum = vec3(0.0);
+      float transmittance = 1.0;
+
+      for (int i = 0; i < MAX_STEPS; i++) {
+        if (t >= tEnd || transmittance < 0.025) break;
+        vec3 p = ro + rd * t;
+        float groundY = terrainHeightBase(p.xz);
+        float dy = p.y - groundY;
+
+        // Use finer step size when inside the active ridge flame zone for crisp tongues
+        float distToRidgeZ = abs(p.z - (ridgeCrestZ(p.x) + 14.0));
+        bool inFlameZone = (dy > -4.0 && dy < 62.0 && distToRidgeZ < 68.0);
+        float stepLen = inFlameZone ? min(baseStep, 3.8) : baseStep;
+        stepLen = min(stepLen, tEnd - t);
+
+        if (dy > -3.0) {
+          // ---------------------------------------------------------------
+          // 1. Volumetric Crowning Flames along the ridge
+          // ---------------------------------------------------------------
+          if (dy < 58.0 && distToRidgeZ < 72.0) {
+            float fBase = ridgeFireBase(p.xz);
+            if (fBase > 0.06) {
+              float flick = fireFlicker(p.x * 1.15 + p.z * 0.35, uTime);
+              float maxFlameH = (16.0 + 38.0 * fBase) * (0.78 + 0.38 * flick);
+              float hNorm = clamp(dy / max(maxFlameH, 1.0), 0.0, 1.0);
+
+              if (hNorm < 1.0) {
+                // Upward + wind-sheared turbulent flame advection
+                vec3 fp = p * vec3(0.060, 0.040, 0.060);
+                fp.x -= uTime * 0.62 + dy * 0.017;
+                fp.y -= uTime * 3.05;
+                fp.z += uTime * 0.14;
+
+                // Domain warp for organic licking flame tongues & curl
+                float w1 = vnoise3(fp * 0.88);
+                float w2 = fbm3_4(fp + vec3(w1 * 1.4, -w1 * 0.85, w1 * 0.95));
+
+                // Flame density tapers sharply into breaking tongues near top
+                float shape = (1.0 - pow(hNorm, 0.72)) * (0.54 + 0.76 * fBase);
+                float flameField = shape + (w2 - 0.52) * (0.74 + 0.48 * hNorm);
+                float flameDens = smoothstep(0.24, 0.68, flameField) * smoothstep(-3.0, 2.5, dy);
+
+                if (flameDens > 0.002) {
+                  // Temperature hottest at lower-mid core, cooling toward licking tips
+                  float temp = (0.36 + 1.08 * flameDens) * (1.16 - 0.58 * hNorm) * (0.86 + 0.32 * flick);
+                  vec3 fCol = blackbodyFire(temp) * 0.14;
+                  float sigmaF = flameDens * 0.072;
+                  accum += transmittance * fCol * flameDens * stepLen;
+                  transmittance *= exp(-sigmaF * stepLen);
+                }
+              }
+            }
+          }
+
+          // ---------------------------------------------------------------
+          // 2. Towering Smoke Columns Lit From Below (with billow self-shadowing)
+          // ---------------------------------------------------------------
+          if (dy > 5.0 && dy < 340.0) {
+            // Wind shear: smoke drifts East (+X) and slightly South (+Z) as it rises
+            float shearX = dy * 0.46 + pow(max(dy, 0.0), 1.12) * 0.08;
+            float shearZ = dy * 0.13;
+            vec2 srcXZ = p.xz - vec2(shearX, shearZ);
+            float colMask = smokeColumnMask(srcXZ);
+
+            if (colMask > 0.04) {
+              float riseFade = smoothstep(5.0, 28.0, dy) * (1.0 - smoothstep(210.0, 340.0, dy));
+              vec3 sp = (p - vec3(uTime * 7.8, uTime * 11.2, uTime * 2.1)) * 0.0135;
+              float nLarge = fbm3_4(sp);
+              float nBillow = vnoise3(sp * 2.45 + vec3(nLarge * 1.1, -uTime * 0.25, nLarge * 0.8));
+
+              float smokeShape = colMask * riseFade * (0.65 + 0.55 * nLarge) + (nBillow - 0.5) * 0.36;
+              float smokeDens = smoothstep(0.28, 0.78, smokeShape) * 0.022;
+
+              if (smokeDens > 0.0002) {
+                // Vertical directional derivative to sculpt fire-lit undersides vs dark tops
+                float nAbove = vnoise3(sp + vec3(0.0, 0.18, 0.0));
+                float underLit = mix(0.38, 1.58, smoothstep(-0.18, 0.22, nAbove - nLarge * 0.95));
+
+                float srcFlick = fireFlicker(srcXZ.x * 0.9, uTime);
+                float bottomLight = exp(-max(dy - 8.0, 0.0) * 0.0142) * (0.55 + 0.85 * colMask) * srcFlick;
+                float scatterEdge = mix(0.45, 1.35, 1.0 - smoothstep(0.004, 0.019, smokeDens));
+                vec3 fireLit = mix(
+                  vec3(0.45, 0.075, 0.015),
+                  vec3(2.05, 0.56, 0.09),
+                  clamp(bottomLight * 1.15, 0.0, 1.0)
+                ) * bottomLight * scatterEdge * underLit * 1.25;
+
+                // Secondary warm glow from surrounding ridge horizon
+                vec3 horizonFill = vec3(0.14, 0.038, 0.014) * exp(-dy * 0.0055) * srcFlick;
+                // Dark charcoal soot + faint cool moonlight on highest upper billow tops
+                float topRim = 1.0 - smoothstep(-0.12, 0.22, nAbove - nLarge * 0.95);
+                vec3 darkSoot = vec3(0.015, 0.017, 0.025) + vec3(0.024, 0.034, 0.054) * smoothstep(95.0, 250.0, dy) * topRim * nBillow;
+
+                vec3 smokeCol = darkSoot + horizonFill + fireLit;
+                float alphaStep = 1.0 - exp(-smokeDens * stepLen);
+                accum += transmittance * smokeCol * alphaStep;
+                transmittance *= (1.0 - alphaStep);
+              }
+            }
+          }
+        }
+
+        t += stepLen;
+      }
+
+      fragColor = vec4(accum, 1.0 - transmittance);
+    }
+  `;
+
+  const volProg = createProgram(FS_VS, VOL_FS);
+  const volLoc = {
+    uSceneDepth: gl.getUniformLocation(volProg, 'uSceneDepth'),
+    uCamPos: gl.getUniformLocation(volProg, 'uCamPos'),
+    uCamDir: gl.getUniformLocation(volProg, 'uCamDir'),
+    uCamRight: gl.getUniformLocation(volProg, 'uCamRight'),
+    uCamUp: gl.getUniformLocation(volProg, 'uCamUp'),
+    uTanHalfFov: gl.getUniformLocation(volProg, 'uTanHalfFov'),
+    uAspect: gl.getUniformLocation(volProg, 'uAspect'),
+    uTime: gl.getUniformLocation(volProg, 'uTime'),
+    uNear: gl.getUniformLocation(volProg, 'uNear'),
+    uFar: gl.getUniformLocation(volProg, 'uFar')
+  };
+
+  // Pass 1D: Composite volumetric buffer onto scene buffer (premultiplied alpha)
+  const COMP_VOL_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+    uniform sampler2D uVolTex;
+    void main() {
+      fragColor = texture(uVolTex, vUv);
+    }
+  `;
+  const compVolProg = createProgram(FS_VS, COMP_VOL_FS);
+  const compVolLoc = { uVolTex: gl.getUniformLocation(compVolProg, 'uVolTex') };
+
+  // ---------------------------------------------------------------------------
+  // Pass 2A: GPU-Animated 3D Rising Embers (1,800 wind-swept glowing sparks)
+  // ---------------------------------------------------------------------------
+  const EMBER_COUNT = 1800;
+  const emberSeeds = new Float32Array(EMBER_COUNT * 4);
+  {
+    let s = 91.37;
+    const rnd = () => { s = fract(Math.sin(s * 127.1 + 311.7) * 43758.5453123); return s; };
+    for (let i = 0; i < EMBER_COUNT; i++) {
+      // 78% spawn along the burning ridge; 22% spawn closer in the valley wind stream for foreground parallax
+      let x, z;
+      if (i < EMBER_COUNT * 0.78) {
+        x = (rnd() - 0.5) * 440.0;
+        z = ridgeCrestZ(x) + mix(-18.0, 48.0, rnd());
+      } else {
+        x = (rnd() - 0.5) * 280.0;
+        z = mix(-90.0, 95.0, rnd());
+      }
+      const phase = rnd();
+      const seed = rnd();
+      emberSeeds[i * 4 + 0] = x;
+      emberSeeds[i * 4 + 1] = z;
+      emberSeeds[i * 4 + 2] = phase;
+      emberSeeds[i * 4 + 3] = seed;
+    }
+  }
+
+  const quadVerts = new Float32Array([
+    -1, -1,  1, -1,  -1, 1,
+     1, -1,  1,  1,  -1, 1
+  ]);
+
+  const emberVAO = gl.createVertexArray();
+  gl.bindVertexArray(emberVAO);
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const emberInstBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, emberInstBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, emberSeeds, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+
+  const EMBER_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec2 aQuad;
+    layout(location = 1) in vec4 aEmber; // spawnX, spawnZ, phase, seed
+
+    uniform mat4 uViewProj;
+    uniform vec3 uCamPos;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform float uTime;
+
+    out vec2 vQuad;
+    out float vHeat;
+    out float vAlpha;
+
+    ${GLSL_COMMON}
+
+    vec3 evalEmberPos(vec4 e, float age) {
+      float sx = e.x;
+      float sz = e.y;
+      float seed = e.w;
+      float y0 = terrainHeightBase(vec2(sx, sz)) + 2.0 + seed * 12.0;
+
+      // Buoyant climb + strong prevailing wind shear (+X, +Z toward valley)
+      float rise = age * (65.0 + 135.0 * seed);
+      float driftX = age * (55.0 + 95.0 * fract(seed * 7.3)) + pow(age, 1.5) * 40.0;
+      float driftZ = age * (22.0 + 68.0 * fract(seed * 13.1));
+
+      // Swirling 3D turbulence
+      float p1 = age * 7.5 + seed * 40.0 + uTime * 0.4;
+      float p2 = age * 12.0 + seed * 19.0;
+      float swirlX = sin(p1) * (4.0 + age * 14.0) + cos(p2) * 3.0;
+      float swirlY = cos(p1 * 0.85) * (2.5 + age * 7.0);
+      float swirlZ = cos(p1 * 1.15) * (4.0 + age * 12.0) + sin(p2) * 2.5;
+
+      return vec3(sx + driftX + swirlX, y0 + rise + swirlY, sz + driftZ + swirlZ);
+    }
+
+    void main() {
+      float speed = 0.045 + 0.065 * fract(aEmber.w * 5.7);
+      float age = fract(aEmber.z + uTime * speed);
+
+      vec3 pos = evalEmberPos(aEmber, age);
+      vec3 posNext = evalEmberPos(aEmber, age + 0.0025);
+      vec3 vel = posNext - pos;
+
+      // Project velocity onto camera plane to stretch spark into a glowing motion streak
+      vec2 velScreen = vec2(dot(vel, uCamRight), dot(vel, uCamUp));
+      float vLen = length(velScreen);
+      vec2 fwd = vLen > 1e-4 ? (velScreen / vLen) : vec2(0.0, 1.0);
+      vec2 side = vec2(-fwd.y, fwd.x);
+
+      float dist = length(pos - uCamPos);
+      // Keep embers crisp and legible at both valley-floor and ridge distances
+      float baseSize = mix(0.14, 0.42, fract(aEmber.w * 11.3)) * (1.0 + dist * 0.0024);
+      float streak = clamp(vLen * 2.6, 1.3, 4.8);
+
+      vec2 offset2D = side * (aQuad.x * baseSize) + fwd * (aQuad.y * baseSize * streak);
+      vec3 worldPos = pos + uCamRight * offset2D.x + uCamUp * offset2D.y;
+
+      // Rapid individual ember tumble/flicker
+      float twinkle = 0.55 + 0.45 * sin(uTime * (11.0 + 14.0 * aEmber.w) + aEmber.z * 80.0);
+      float lifeFade = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.68, 1.0, age));
+
+      vQuad = aQuad;
+      vHeat = clamp((1.15 - age * 0.88) * (0.75 + 0.45 * twinkle), 0.15, 1.35);
+      vAlpha = lifeFade * twinkle * smoothstep(1.2, 6.0, dist);
+      gl_Position = uViewProj * vec4(worldPos, 1.0);
+    }
+  `;
+
+  const EMBER_FS = `#version 300 es
+    precision highp float;
+    in vec2 vQuad;
+    in float vHeat;
+    in float vAlpha;
+    out vec4 fragColor;
+
+    ${GLSL_COMMON}
+
+    void main() {
+      float r2 = dot(vQuad, vQuad);
+      if (r2 > 1.0) discard;
+      float core = exp(-r2 * 5.2);
+      float halo = exp(-r2 * 1.8) * 0.35;
+      vec3 col = blackbodyFire(vHeat * (0.65 + 0.55 * core)) * (core * 2.2 + halo);
+      fragColor = vec4(col * vAlpha, vAlpha);
+    }
+  `;
+
+  const emberProg = createProgram(EMBER_VS, EMBER_FS);
+  const emberLoc = {
+    uViewProj: gl.getUniformLocation(emberProg, 'uViewProj'),
+    uCamPos: gl.getUniformLocation(emberProg, 'uCamPos'),
+    uCamRight: gl.getUniformLocation(emberProg, 'uCamRight'),
+    uCamUp: gl.getUniformLocation(emberProg, 'uCamUp'),
+    uTime: gl.getUniformLocation(emberProg, 'uTime')
+  };
+
+  // ---------------------------------------------------------------------------
+  // Pass 2B: GPU-Animated 3D Tumbling Falling Ash (900 wrap-around ash flakes)
+  // ---------------------------------------------------------------------------
+  const ASH_COUNT = 900;
+  const ashSeeds = new Float32Array(ASH_COUNT * 4);
+  {
+    let s = 204.91;
+    const rnd = () => { s = fract(Math.sin(s * 127.1 + 311.7) * 43758.5453123); return s; };
+    for (let i = 0; i < ASH_COUNT; i++) {
+      ashSeeds[i * 4 + 0] = rnd() * 110.0;
+      ashSeeds[i * 4 + 1] = rnd() * 52.0;
+      ashSeeds[i * 4 + 2] = rnd() * 110.0;
+      ashSeeds[i * 4 + 3] = rnd();
+    }
+  }
+
+  const ashVAO = gl.createVertexArray();
+  gl.bindVertexArray(ashVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const ashInstBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ashInstBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, ashSeeds, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+
+  const ASH_VS = `#version 300 es
+    precision highp float;
+    layout(location = 0) in vec2 aQuad;
+    layout(location = 1) in vec4 aAsh; // base x,y,z, seed
+
+    uniform mat4 uViewProj;
+    uniform vec3 uCamPos;
+    uniform vec3 uCamRight;
+    uniform vec3 uCamUp;
+    uniform float uTime;
+
+    out vec2 vQuad;
+    out float vAlpha;
+    out float vSeed;
+    out float vGlint;
+    out vec3 vWorldPos;
+
+    void main() {
+      vec3 box = vec3(110.0, 52.0, 110.0);
+      float seed = aAsh.w;
+
+      // Gentle falling ash + wind drift + fluttering sway
+      vec3 drift = vec3(
+        uTime * (2.6 + 1.4 * seed) + sin(uTime * (0.9 + seed) + seed * 31.0) * 2.2,
+        -uTime * (1.35 + 1.15 * fract(seed * 7.1)),
+        uTime * (1.1 + 0.9 * fract(seed * 3.7)) + cos(uTime * (0.75 + seed) + seed * 19.0) * 1.8
+      );
+
+      // Wrap infinitely around the moving camera so ash surrounds the viewer in 360°
+      vec3 rel = mod(aAsh.xyz + drift - uCamPos + box * 0.5, box) - box * 0.5;
+      vec3 worldPos = uCamPos + rel;
+
+      // Smooth fade near wrap box edges and very near camera lens
+      vec3 edge = 1.0 - smoothstep(box * 0.36, box * 0.5, abs(rel));
+      float dist = length(rel);
+      float nearFade = smoothstep(1.6, 5.5, dist);
+      float boxFade = edge.x * edge.y * edge.z;
+
+      // Tumbling rotation & fluttering squash (simulates flat ash flake rotating in 3D)
+      float rot = uTime * (1.8 + 2.4 * seed) + seed * 40.0;
+      float c = cos(rot), s = sin(rot);
+      float flutter = 0.42 + 0.58 * abs(sin(uTime * (2.5 + 3.0 * fract(seed * 9.3)) + seed * 20.0));
+      vec2 q = vec2(aQuad.x * c - aQuad.y * s, (aQuad.x * s + aQuad.y * c) * flutter);
+
+      float size = mix(0.055, 0.145, fract(seed * 13.7));
+      vec3 vp = worldPos + uCamRight * (q.x * size) + uCamUp * (q.y * size);
+
+      vQuad = aQuad;
+      vAlpha = boxFade * nearFade * mix(0.45, 0.85, fract(seed * 5.1));
+      vSeed = seed;
+      vGlint = pow(abs(cos(uTime * (2.8 + 2.5 * seed) + seed * 17.0)), 3.0);
+      vWorldPos = worldPos;
+      gl_Position = uViewProj * vec4(vp, 1.0);
+    }
+  `;
+
+  const ASH_FS = `#version 300 es
+    precision highp float;
+    in vec2 vQuad;
+    in float vAlpha;
+    in float vSeed;
+    in float vGlint;
+    in vec3 vWorldPos;
+    uniform float uTime;
+    out vec4 fragColor;
+
+    ${GLSL_COMMON}
+
+    void main() {
+      // Irregular jagged ash flake silhouette
+      float angle = atan(vQuad.y, vQuad.x);
+      float jagged = 0.72 + 0.22 * sin(angle * 3.0 + vSeed * 25.0) + 0.12 * cos(angle * 5.0 - vSeed * 13.0);
+      float r = length(vQuad) / jagged;
+      if (r > 1.0) discard;
+
+      float mask = smoothstep(1.0, 0.45, r);
+      float flick = fireFlicker(vWorldPos.x * 0.5 + vSeed * 15.0, uTime);
+
+      // Dark charred ash flake catching warm flickering orange firelight on tumbling faces
+      vec3 darkAsh = vec3(0.045, 0.042, 0.046);
+      vec3 warmGlint = vec3(0.68, 0.24, 0.06) * (0.28 + 0.72 * vGlint) * flick;
+      vec3 col = darkAsh + warmGlint;
+
+      fragColor = vec4(col, mask * vAlpha);
+    }
+  `;
+
+  const ashProg = createProgram(ASH_VS, ASH_FS);
+  const ashLoc = {
+    uViewProj: gl.getUniformLocation(ashProg, 'uViewProj'),
+    uCamPos: gl.getUniformLocation(ashProg, 'uCamPos'),
+    uCamRight: gl.getUniformLocation(ashProg, 'uCamRight'),
+    uCamUp: gl.getUniformLocation(ashProg, 'uCamUp'),
+    uTime: gl.getUniformLocation(ashProg, 'uTime')
+  };
+
+  // ---------------------------------------------------------------------------
+  // Pass 3: HDR Bloom (Tight + Wide Halation) & Cinematic ACES Filmic Post
+  // ---------------------------------------------------------------------------
+  const BRIGHT_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+    uniform sampler2D uSceneTex;
+    uniform float uThreshold;
+    void main() {
+      vec3 c = texture(uSceneTex, vUv).rgb;
+      float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      // Soft knee extraction for smooth fire halation
+      float knee = 0.45;
+      float soft = clamp((luma - uThreshold + knee) / (2.0 * knee), 0.0, 1.0);
+      soft = soft * soft * knee;
+      float contrib = max(luma - uThreshold, soft) / max(luma, 1e-4);
+      fragColor = vec4(c * contrib, 1.0);
+    }
+  `;
+
+  const BLUR_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+    uniform sampler2D uTex;
+    uniform vec2 uDir; // texelSize * axis * radius
+
+    void main() {
+      // 9-tap Gaussian kernel
+      const float w[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+      vec3 sum = texture(uTex, vUv).rgb * w[0];
+      for (int i = 1; i < 5; i++) {
+        vec2 off = uDir * float(i);
+        sum += texture(uTex, vUv + off).rgb * w[i];
+        sum += texture(uTex, vUv - off).rgb * w[i];
+      }
+      fragColor = vec4(sum, 1.0);
+    }
+  `;
+
+  const FINAL_FS = `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    out vec4 fragColor;
+
+    uniform sampler2D uSceneTex;
+    uniform sampler2D uBloomTight;
+    uniform sampler2D uBloomWide;
+    uniform float uTime;
+    uniform vec2 uResolution;
+
+    float hash12f(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    vec3 acesFilm(vec3 x) {
+      const float a = 2.51;
+      const float b = 0.03;
+      const float c = 2.43;
+      const float d = 0.59;
+      const float e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
+    void main() {
+      vec3 bloomT = texture(uBloomTight, vUv).rgb;
+      vec3 bloomW = texture(uBloomWide, vUv).rgb;
+
+      // Subtle rising heat-haze distortion directly over bright flame zones
+      float heat = clamp(dot(bloomT, vec3(0.5, 0.35, 0.15)) * 0.55, 0.0, 1.0);
+      vec2 shimmer = vec2(
+        sin(vUv.y * 140.0 - uTime * 11.0 + vUv.x * 24.0),
+        cos(vUv.x * 110.0 - uTime * 9.5)
+      ) * heat * 0.0014;
+
+      vec2 sampleUv = clamp(vUv + shimmer, vec2(0.001), vec2(0.999));
+
+      // Subtle lens chromatic dispersion near screen edges
+      vec2 centered = vUv - 0.5;
+      float edgeDist = dot(centered, centered);
+      vec2 caOff = centered * edgeDist * 0.0045;
+      float r = texture(uSceneTex, clamp(sampleUv + caOff, 0.001, 0.999)).r;
+      float g = texture(uSceneTex, sampleUv).g;
+      float b = texture(uSceneTex, clamp(sampleUv - caOff, 0.001, 0.999)).b;
+      vec3 hdr = vec3(r, g, b);
+
+      // Add dual-scale cinematic fire halation & glow
+      hdr += bloomT * 0.52 + bloomW * 0.42;
+
+      // Exposure & ACES Filmic tonemapping
+      hdr *= 1.12;
+      vec3 col = acesFilm(hdr);
+
+      // Gentle cinematic contrast & night color grade
+      col = pow(col, vec3(1.0 / 2.2));
+
+      // Subtle natural lens vignette
+      float vig = 1.0 - edgeDist * 0.72;
+      col *= clamp(vig, 0.58, 1.0);
+
+      // Ultra-fine animated film grain (eliminates dark night-sky banding)
+      float grain = (hash12f(gl_FragCoord.xy + fract(uTime * 17.3) * 120.0) - 0.5) * 0.022;
+      col = clamp(col + grain, 0.0, 1.0);
+
+      fragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const brightProg = createProgram(FS_VS, BRIGHT_FS);
+  const brightLoc = {
+    uSceneTex: gl.getUniformLocation(brightProg, 'uSceneTex'),
+    uThreshold: gl.getUniformLocation(brightProg, 'uThreshold')
+  };
+
+  const blurProg = createProgram(FS_VS, BLUR_FS);
+  const blurLoc = {
+    uTex: gl.getUniformLocation(blurProg, 'uTex'),
+    uDir: gl.getUniformLocation(blurProg, 'uDir')
+  };
+
+  const finalProg = createProgram(FS_VS, FINAL_FS);
+  const finalLoc = {
+    uSceneTex: gl.getUniformLocation(finalProg, 'uSceneTex'),
+    uBloomTight: gl.getUniformLocation(finalProg, 'uBloomTight'),
+    uBloomWide: gl.getUniformLocation(finalProg, 'uBloomWide'),
+    uTime: gl.getUniformLocation(finalProg, 'uTime'),
+    uResolution: gl.getUniformLocation(finalProg, 'uResolution')
+  };
+
+  // ---------------------------------------------------------------------------
+  // Offscreen Framebuffers & Resize Management
+  // ---------------------------------------------------------------------------
+  let W = 1, H = 1;
+  let volW = 1, volH = 1;
+  let b1W = 1, b1H = 1;
+  let b2W = 1, b2H = 1;
+
+  let fboScene = null, sceneColorTex = null, sceneDepthTex = null;
+  let fboVol = null, volTex = null;
+  let fboB1A = null, texB1A = null, fboB1B = null, texB1B = null;
+  let fboB2A = null, texB2A = null, fboB2B = null, texB2B = null;
+
+  function makeColorFBO(w, h) {
+    const tex = createTexture2D(w, h, HDR_INTERNAL, gl.RGBA, HDR_TYPE, HDR_FILTER);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { fbo, tex };
+  }
+
+  function destroyTargets() {
+    const fbos = [fboScene, fboVol, fboB1A, fboB1B, fboB2A, fboB2B];
+    const texs = [sceneColorTex, sceneDepthTex, volTex, texB1A, texB1B, texB2A, texB2B];
+    fbos.forEach((f) => f && gl.deleteFramebuffer(f));
+    texs.forEach((t) => t && gl.deleteTexture(t));
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    const cw = Math.max(2, Math.floor(window.innerWidth * dpr));
+    const ch = Math.max(2, Math.floor(window.innerHeight * dpr));
+    if (cw === W && ch === H && fboScene) return;
+
+    W = cw; H = ch;
+    canvas.width = W;
+    canvas.height = H;
+
+    destroyTargets();
+
+    // Main HDR scene FBO with readable DEPTH_COMPONENT24 texture
+    sceneColorTex = createTexture2D(W, H, HDR_INTERNAL, gl.RGBA, HDR_TYPE, HDR_FILTER);
+    sceneDepthTex = createTexture2D(W, H, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.NEAREST);
+    fboScene = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneColorTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, sceneDepthTex, 0);
+
+    // Volumetric fire & smoke FBO (0.72x resolution for crisp quality at 60fps)
+    volW = Math.max(2, Math.floor(W * 0.72));
+    volH = Math.max(2, Math.floor(H * 0.72));
+    ({ fbo: fboVol, tex: volTex } = makeColorFBO(volW, volH));
+
+    // Tight bloom pyramid level (0.35x)
+    b1W = Math.max(2, Math.floor(W * 0.35));
+    b1H = Math.max(2, Math.floor(H * 0.35));
+    ({ fbo: fboB1A, tex: texB1A } = makeColorFBO(b1W, b1H));
+    ({ fbo: fboB1B, tex: texB1B } = makeColorFBO(b1W, b1H));
+
+    // Wide halation bloom level (0.16x)
+    b2W = Math.max(2, Math.floor(W * 0.16));
+    b2H = Math.max(2, Math.floor(H * 0.16));
+    ({ fbo: fboB2A, tex: texB2A } = makeColorFBO(b2W, b2H));
+    ({ fbo: fboB2B, tex: texB2B } = makeColorFBO(b2W, b2H));
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------------------------------------------------------------------
+  // Main Render Loop
+  // ---------------------------------------------------------------------------
+  let startMs = performance.now();
+  let lastMs = startMs;
+
+  function drawFullscreen() {
+    gl.bindVertexArray(fsVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function render(nowMs) {
+    requestAnimationFrame(render);
+
+    const dt = clamp((nowMs - lastMs) * 0.001, 0.001, 0.08);
+    lastMs = nowMs;
+    const tSec = (nowMs - startMs) * 0.001;
+    const aspect = W / H;
+
+    updateCamera(tSec, dt, aspect);
+    const tanHalfFov = Math.tan((camera.fov * Math.PI / 180.0) * 0.5);
+
+    // -----------------------------------------------------------------------
+    // Pass 1A: Night Sky, Horizon Glow, Raymarched Terrain & Creek -> fboScene
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene);
+    gl.viewport(0, 0, W, H);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.ALWAYS);
+    gl.depthMask(true);
+
+    gl.useProgram(terrainProg);
+    gl.uniform3fv(terrainLoc.uCamPos, camera.pos);
+    gl.uniform3fv(terrainLoc.uCamDir, camera.dir);
+    gl.uniform3fv(terrainLoc.uCamRight, camera.right);
+    gl.uniform3fv(terrainLoc.uCamUp, camera.up);
+    gl.uniform1f(terrainLoc.uTanHalfFov, tanHalfFov);
+    gl.uniform1f(terrainLoc.uAspect, aspect);
+    gl.uniform1f(terrainLoc.uTime, tSec);
+    gl.uniformMatrix4fv(terrainLoc.uViewProj, false, camera.viewProj);
+    drawFullscreen();
+
+    // -----------------------------------------------------------------------
+    // Pass 1B: 3D Instanced Silhouetted Conifer Forest -> fboScene
+    // -----------------------------------------------------------------------
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    gl.disable(gl.CULL_FACE);
+
+    gl.useProgram(treeProg);
+    gl.uniformMatrix4fv(treeLoc.uViewProj, false, camera.viewProj);
+    gl.uniform3fv(treeLoc.uCamPos, camera.pos);
+    gl.uniform1f(treeLoc.uTime, tSec);
+    gl.bindVertexArray(treeVAO);
+    gl.drawElementsInstanced(gl.TRIANGLES, treeGeo.indices.length, gl.UNSIGNED_SHORT, 0, treeInst.count);
+
+    // -----------------------------------------------------------------------
+    // Pass 1C: Volumetric Flames & Bottom-Lit Smoke Plumes -> fboVol
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboVol);
+    gl.viewport(0, 0, volW, volH);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+
+    gl.useProgram(volProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneDepthTex);
+    gl.uniform1i(volLoc.uSceneDepth, 0);
+    gl.uniform3fv(volLoc.uCamPos, camera.pos);
+    gl.uniform3fv(volLoc.uCamDir, camera.dir);
+    gl.uniform3fv(volLoc.uCamRight, camera.right);
+    gl.uniform3fv(volLoc.uCamUp, camera.up);
+    gl.uniform1f(volLoc.uTanHalfFov, tanHalfFov);
+    gl.uniform1f(volLoc.uAspect, aspect);
+    gl.uniform1f(volLoc.uTime, tSec);
+    gl.uniform1f(volLoc.uNear, camera.near);
+    gl.uniform1f(volLoc.uFar, camera.far);
+    drawFullscreen();
+
+    // -----------------------------------------------------------------------
+    // Pass 1D: Composite Volumetric Fire & Smoke onto fboScene
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene);
+    gl.viewport(0, 0, W, H);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.useProgram(compVolProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, volTex);
+    gl.uniform1i(compVolLoc.uVolTex, 0);
+    drawFullscreen();
+
+    // -----------------------------------------------------------------------
+    // Pass 2A: GPU-Animated 3D Rising Embers (Additive, Depth-Tested)
+    // -----------------------------------------------------------------------
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    gl.useProgram(emberProg);
+    gl.uniformMatrix4fv(emberLoc.uViewProj, false, camera.viewProj);
+    gl.uniform3fv(emberLoc.uCamPos, camera.pos);
+    gl.uniform3fv(emberLoc.uCamRight, camera.right);
+    gl.uniform3fv(emberLoc.uCamUp, camera.up);
+    gl.uniform1f(emberLoc.uTime, tSec);
+    gl.bindVertexArray(emberVAO);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, EMBER_COUNT);
+
+    // -----------------------------------------------------------------------
+    // Pass 2B: GPU-Animated 3D Falling Ash (Alpha-Blended, Depth-Tested)
+    // -----------------------------------------------------------------------
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(ashProg);
+    gl.uniformMatrix4fv(ashLoc.uViewProj, false, camera.viewProj);
+    gl.uniform3fv(ashLoc.uCamPos, camera.pos);
+    gl.uniform3fv(ashLoc.uCamRight, camera.right);
+    gl.uniform3fv(ashLoc.uCamUp, camera.up);
+    gl.uniform1f(ashLoc.uTime, tSec);
+    gl.bindVertexArray(ashVAO);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, ASH_COUNT);
+
+    // -----------------------------------------------------------------------
+    // Pass 3A: Bright-Pass Bloom Extract -> fboB1A
+    // -----------------------------------------------------------------------
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB1A);
+    gl.viewport(0, 0, b1W, b1H);
+    gl.useProgram(brightProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneColorTex);
+    gl.uniform1i(brightLoc.uSceneTex, 0);
+    gl.uniform1f(brightLoc.uThreshold, useHDR ? 0.65 : 0.45);
+    drawFullscreen();
+
+    // -----------------------------------------------------------------------
+    // Pass 3B: Dual-Scale Separable Gaussian Blur (Tight + Wide Halation)
+    // -----------------------------------------------------------------------
+    gl.useProgram(blurProg);
+    gl.uniform1i(blurLoc.uTex, 0);
+
+    // Tight bloom H -> fboB1B
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB1B);
+    gl.viewport(0, 0, b1W, b1H);
+    gl.bindTexture(gl.TEXTURE_2D, texB1A);
+    gl.uniform2f(blurLoc.uDir, 1.35 / b1W, 0.0);
+    drawFullscreen();
+
+    // Tight bloom V -> fboB1A
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB1A);
+    gl.bindTexture(gl.TEXTURE_2D, texB1B);
+    gl.uniform2f(blurLoc.uDir, 0.0, 1.35 / b1H);
+    drawFullscreen();
+
+    // Downsample + Wide halation H -> fboB2B
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB2B);
+    gl.viewport(0, 0, b2W, b2H);
+    gl.bindTexture(gl.TEXTURE_2D, texB1A);
+    gl.uniform2f(blurLoc.uDir, 2.2 / b2W, 0.0);
+    drawFullscreen();
+
+    // Wide halation V -> fboB2A
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB2A);
+    gl.bindTexture(gl.TEXTURE_2D, texB2B);
+    gl.uniform2f(blurLoc.uDir, 0.0, 2.2 / b2H);
+    drawFullscreen();
+
+    // Second wide pass for silky atmospheric fire halation
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB2B);
+    gl.bindTexture(gl.TEXTURE_2D, texB2A);
+    gl.uniform2f(blurLoc.uDir, 3.0 / b2W, 0.0);
+    drawFullscreen();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboB2A);
+    gl.bindTexture(gl.TEXTURE_2D, texB2B);
+    gl.uniform2f(blurLoc.uDir, 0.0, 3.0 / b2H);
+    drawFullscreen();
+
+    // -----------------------------------------------------------------------
+    // Pass 3C: Final Cinematic ACES Composite -> Screen
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.useProgram(finalProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneColorTex);
+    gl.uniform1i(finalLoc.uSceneTex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texB1A);
+    gl.uniform1i(finalLoc.uBloomTight, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texB2A);
+    gl.uniform1i(finalLoc.uBloomWide, 2);
+    gl.uniform1f(finalLoc.uTime, tSec);
+    gl.uniform2f(finalLoc.uResolution, W, H);
+    drawFullscreen();
+  }
+
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

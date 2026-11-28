@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Ridge Fire — Night</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
+  canvas.drag{cursor:grabbing}
+  #hint{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);color:#d9c2a8;
+    font:500 12px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
+    letter-spacing:.14em;text-transform:uppercase;opacity:.0;transition:opacity 1.6s ease;
+    pointer-events:none;text-shadow:0 0 8px #000;white-space:nowrap}
+  #hint.on{opacity:.55}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#caa;
+    font:14px -apple-system,Helvetica,Arial,sans-serif;text-align:center;padding:2em}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Drag to look around &nbsp;·&nbsp; Scroll or pinch to zoom</div>
+<div id="err">This scene needs WebGL2 with half-float render targets.</div>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Shared GLSL: hashing, noise, terrain, fire field. Used by every shader so
+// particles spawn exactly on the same ridge and fire line the raymarcher draws.
+// ---------------------------------------------------------------------------
+const COMMON = `
+uniform float uTime;
+uniform vec3 uCamPos;
+
+float hash12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+float hash13(vec3 p3){p3=fract(p3*.1031);p3+=dot(p3,p3.zyx+31.32);return fract((p3.x+p3.y)*p3.z);}
+vec2 hash22(vec2 p){vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.xx+p3.yz)*p3.zy);}
+vec3 hash31(float p){vec3 p3=fract(vec3(p)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.xxy+p3.yzz)*p3.zyx);}
+
+float vnoise(vec2 p){
+  vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+  float a=hash12(i),b=hash12(i+vec2(1,0)),c=hash12(i+vec2(0,1)),d=hash12(i+vec2(1,1));
+  return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);
+}
+float noise3(vec3 p){
+  vec3 i=floor(p),f=fract(p);vec3 u=f*f*(3.-2.*f);
+  return mix(mix(mix(hash13(i),hash13(i+vec3(1,0,0)),u.x),mix(hash13(i+vec3(0,1,0)),hash13(i+vec3(1,1,0)),u.x),u.y),
+             mix(mix(hash13(i+vec3(0,0,1)),hash13(i+vec3(1,0,1)),u.x),mix(hash13(i+vec3(0,1,1)),hash13(i+vec3(1,1,1)),u.x),u.y),u.z);
+}
+float smax(float a,float b,float k){float h=clamp(.5+.5*(a-b)/k,0.,1.);return mix(b,a,h)+k*h*(1.-h);}
+
+// World: x = east, y = up, z = north. Valley floor runs along x near z = 0;
+// the burning ridge rises to the north.
+float ridgeZ(float x){ return 820.+140.*sin(x*.0013+.6)+55.*sin(x*.0037+2.1)+20.*sin(x*.011); }
+
+float terrainBase(vec2 p){
+  float x=p.x,z=p.y;
+  float s=z-ridgeZ(x);
+  float amp=340.+90.*sin(x*.0021+1.3)+45.*sin(x*.0057+.2);
+  float sig=s<0.?300.:520.;
+  float ridge=amp*exp(-s*s/(2.*sig*sig));
+  float far=(600.+170.*sin(x*.0011+2.))*smoothstep(1500.,3400.,z);
+  float south=(230.+70.*sin(x*.0017+.4))*smoothstep(-160.,-1200.,z);
+  return smax(ridge,far,120.)+south;
+}
+float terrain(vec2 p){
+  float h=terrainBase(p);
+  float m=smoothstep(15.,160.,h);
+  float n=0.,a=.5;vec2 q=p*.0022;
+  for(int i=0;i<5;i++){float v=1.-abs(vnoise(q)*2.-1.);n+=a*v*v;a*=.5;q=mat2(1.6,-1.2,1.2,1.6)*q+3.1;}
+  h+=m*(n-.42)*150.;
+  h+=(vnoise(p*.008)-.5)*10.+(vnoise(p*.04)-.5)*2.;
+  return h;
+}
+
+// Fire: a front line on the near flank of the ridge, broken into segments,
+// with scattered spot fires and smouldering ground behind it.
+float fireMaskX(float x){
+  float n=vnoise(vec2(x*.0032,3.7))*.65+vnoise(vec2(x*.011,9.1))*.35;
+  return smoothstep(.30,.50,n)*smoothstep(-2800.,-2000.,x)*smoothstep(2800.,2000.,x);
+}
+float fireFrontZ(float x){ return ridgeZ(x)-150.+45.*sin(x*.0049+1.)+18.*sin(x*.017); }
+float fireAt(vec2 p){
+  float m=fireMaskX(p.x);
+  if(m<.001) return 0.;
+  float zf=fireFrontZ(p.x)+(vnoise(vec2(p.x*.04,1.3))-.5)*26.;
+  float d=p.y-zf;
+  float front=exp(-d*d/(2.*8.*8.));
+  float spot=0.;
+  if(d>6.&&d<300.) spot=smoothstep(.74,.92,vnoise(p*.035))*smoothstep(300.,90.,d)*.45;
+  return m*max(front,spot);
+}
+`;
+// ---------------------------------------------------------------------------
+// Scene pass: raymarched terrain + conifers, volumetric flames, fire-lit haze
+// and smoke plumes. RGB = HDR radiance, A = distance (for particle occlusion).
+// ---------------------------------------------------------------------------
+const SCENE_FS = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform vec3 uCamR,uCamU,uCamF;
+uniform float uTanH,uFrame;
+out vec4 outCol;
+${COMMON}
+const vec3 MOON_DIR=normalize(vec3(-.45,.40,-.80));
+const float LAYER=36.;
+
+float treeLayer(vec2 p,float hb,out float tallH){
+  tallH=0.;
+  float dens=mix(.12,.9,smoothstep(.35,.65,vnoise(p*.003+7.3)));
+  dens*=smoothstep(520.,400.,hb);
+  dens*=smoothstep(45.,70.,abs(p.y+70.))*mix(.05,1.,smoothstep(70.,240.,abs(p.y+70.)));
+  vec2 cell=floor(p/9.);
+  float hc=hash12(cell);
+  if(hc>dens) return -1.;
+  vec2 c=(cell+.3+.4*hash22(cell))*9.;
+  float H=9.+13.*hash12(cell+3.7);
+  vec2 lc=c/9.-cell;
+  float edge=min(min(lc.x,1.-lc.x),min(lc.y,1.-lc.y))*9.;
+  float rad=min(H*.23,edge*.8);
+  vec2 d2=p-c;
+  float d=length(d2);
+  vec2 dir=d2/(d+1e-4);
+  tallH=d<rad*1.15?H:0.;
+  float yN=clamp(1.-d/rad,0.,1.);
+  float tier=floor(yN*7.+hc*3.);
+  d*=.78+.30*vnoise(dir*3.+cell*7.1+hc*40.)+.22*vnoise(dir*(7.+tier)+tier*3.1+hc*13.);
+  float th=H*(1.-d/rad);
+  th-=H*.07*fract(d/rad*6.5+hc)*smoothstep(.0,.15,yN);
+  return th;
+}
+float mapH(vec2 p){float hb=terrain(p);float th;return hb+max(treeLayer(p,hb,th),0.);}
+
+vec3 fireRamp(float v){
+  return vec3(1.,.22,.03)*v*v*1.6+vec3(1.,.55,.18)*pow(v,4.)*4.+vec3(1.,.9,.7)*pow(v,10.)*7.;
+}
+vec3 flameEmit(vec3 p,float ha,float amt,float treeH){
+  // tall tongues where clumps of fuel burn, low licking flames between them
+  float clump=vnoise(vec2(p.x*.09+p.z*.05,uTime*.35))*.7+vnoise(vec2(p.x*.31-p.z*.2,uTime*1.1))*.3;
+  float fh=amt*(3.+30.*clump*clump+6.*vnoise(vec2(p.x*.7,uTime*2.3)));
+  float torch=step(.55,hash12(floor(p.xz/9.)+.37));
+  fh=max(fh,torch*treeH*amt*(1.25+.35*vnoise(vec2(p.x*.4,uTime*1.4))));
+  if(ha>fh*1.15) return vec3(0.);
+  vec3 q=vec3(p.x*.16,ha*.09-uTime*2.6,p.z*.16);
+  float n=noise3(q)*.6+noise3(q*2.4+vec3(0.,-uTime*2.2,0.))*.4;
+  float f=1.-ha/max(fh,.01);
+  float v=clamp(f*1.25-(1.-n)*1.35+.2,0.,1.);
+  return fireRamp(v)*amt;
+}
+float fireFlicker(float x){
+  return .72+.28*vnoise(vec2(uTime*5.+x*.02,x*.013))*(.6+.4*vnoise(vec2(uTime*13.,x*.05)));
+}
+vec3 fireLight(vec3 p,out vec3 L){
+  float x=p.x;
+  float zf=fireFrontZ(x);
+  float hf=terrainBase(vec2(x,zf))+14.;
+  vec3 d=vec3(0.,hf-p.y,zf-p.z);
+  float dist=length(d)+1.;
+  L=d/dist;
+  float m=fireMaskX(x)*.85+.15*fireMaskX(x+260.)+.15*fireMaskX(x-260.);
+  return vec3(1.,.40,.11)*m*fireFlicker(x)*9./(1.+dist/35.)/(1.+dist/500.);
+}
+
+vec3 skyCol(vec3 rd){
+  float up=max(rd.y,0.);
+  vec3 c=mix(vec3(.010,.010,.016),vec3(.0015,.002,.006),sqrt(up));
+  vec2 hd=normalize(rd.xz+1e-5);
+  float north=smoothstep(-.4,1.,hd.y);
+  c+=vec3(.55,.15,.035)*north*north*exp(-up*8.)*.22;
+  c+=vec3(.22,.06,.015)*north*exp(-up*2.5)*.08;
+  float md=dot(rd,MOON_DIR);
+  c+=vec3(1.,.62,.36)*smoothstep(.99993,.99996,md)*1.6;
+  c+=vec3(.20,.13,.09)*pow(max(md,0.),600.)*.35+vec3(.03,.025,.03)*pow(max(md,0.),16.);
+  vec3 sd=rd*300.;vec3 si=floor(sd);
+  float h=hash13(si);
+  if(h>.982){
+    vec3 sp=si+.5+.6*(hash31(h*917.)-.5);
+    float dd=length(sd-sp);
+    float tw=.55+.45*sin(uTime*(1.5+h*9.)+h*300.);
+    c+=vec3(.75,.82,1.)*smoothstep(.32,0.,dd)*tw*(h-.982)*55.*smoothstep(.0,.25,rd.y);
+  }
+  return c;
+}
+
+// Plume shape: smoke rises from the fire line and leans downwind (+x, +z).
+float plumeMask(vec3 p,out float hu){
+  float hf0=terrainBase(vec2(p.x,fireFrontZ(p.x)));
+  hu=max(p.y-hf0,0.);
+  float x0=p.x-hu*.55;
+  float z0=p.z-hu*.30;
+  float w=22.+hu*.30;
+  float dz=z0-fireFrontZ(x0)-w*.25;
+  float m=fireMaskX(x0)*.8+.2*fireMaskX(x0+180.);
+  return m*exp(-dz*dz/(2.*w*w))*exp(-hu/1300.)*sqrt(60./(w+38.));
+}
+float smokeNoise(vec3 p){
+  vec3 q=(p-vec3(6.,9.,3.)*uTime)*.0055;
+  float n=noise3(q)*.5; q=q*2.03+vec3(1.7,9.2,3.1);
+  n+=noise3(q)*.25; q=q*2.01+vec3(5.,1.,7.);
+  n+=noise3(q)*.125; q=q*2.02;
+  n+=noise3(q-vec3(0.,uTime*.05,0.))*.0625;
+  return n/.9375;
+}
+vec2 boxHit(vec3 ro,vec3 rd,vec3 bmin,vec3 bmax){
+  vec3 inv=1./rd;
+  vec3 t0=(bmin-ro)*inv,t1=(bmax-ro)*inv;
+  vec3 tn=min(t0,t1),tf=max(t0,t1);
+  return vec2(max(max(tn.x,tn.y),max(tn.z,0.)),min(min(tf.x,tf.y),tf.z));
+}
+
+void main(){
+  vec2 frag=gl_FragCoord.xy;
+  vec2 uv=(frag-.5*uRes)/uRes.y*2.;
+  vec3 rd=normalize(uCamF+uv.x*uTanH*uCamR+uv.y*uTanH*uCamU);
+  vec3 ro=uCamPos;
+  float jit=fract(hash12(frag)+uFrame*.61803);
+
+  // ---- terrain / trees / flames ------------------------------------------
+  float pixA=2.*uTanH/uRes.y;
+  float kStep=clamp(pixA*3.5,.0015,.014);
+  float t=.3,tPrev=.3,hit=-1.;
+  vec3 flame=vec3(0.);
+  for(int i=0;i<520;i++){
+    vec3 p=ro+rd*t;
+    if((p.y>1500.&&rd.y>0.)||t>9000.) break;
+    float hb=terrain(p.xz);
+    float dy=p.y-hb;
+    float st;
+    if(dy>LAYER){
+      st=max((dy-LAYER)*.5,.5+t*min(.004,kStep));
+    }else{
+      float tallH;float tr=treeLayer(p.xz,hb,tallH);
+      float d2=p.y-(hb+max(tr,0.));
+      if(d2<0.){hit=t;break;}
+      st=clamp(d2*.4,.1+t*min(.004,kStep*.5),.5+t*kStep);
+      float fa=fireAt(p.xz);
+      if(fa>.01){
+        st=min(st,.8+t*.0025);
+        flame+=flameEmit(p,dy,fa,tallH)*st*.11;
+      }
+    }
+    tPrev=t;
+    t+=st*(.75+.5*fract(jit+float(i)*.618034));
+  }
+  if(hit<0.&&t<9000.){vec3 p=ro+rd*t;if(p.y<terrain(p.xz)+LAYER){hit=t;tPrev=t;}}
+  vec3 col;
+  float depth=60000.;
+  if(hit>0.){
+    float a=tPrev,b=t;
+    for(int k=0;k<6;k++){float m=(a+b)*.5;vec3 p=ro+rd*m;if(p.y<mapH(p.xz))b=m;else a=m;}
+    t=b;depth=t;
+    vec3 p=ro+rd*t;
+    float e=.25+t*.0016;
+    vec3 n=normalize(vec3(mapH(p.xz-vec2(e,0))-mapH(p.xz+vec2(e,0)),2.*e,mapH(p.xz-vec2(0,e))-mapH(p.xz+vec2(0,e))));
+    float hb=terrain(p.xz);
+    bool isTree=p.y-hb>.6;
+    float m=fireMaskX(p.x);
+    float dzf=p.z-fireFrontZ(p.x);
+    float burnt=m*smoothstep(-6.,20.,dzf)*smoothstep(420.,260.,dzf);
+    vec3 alb=mix(vec3(.050,.043,.036),vec3(.034,.034,.024),smoothstep(.6,1.,n.y));
+    if(isTree) alb=vec3(.016,.018,.012)*(.8+.4*hash12(floor(p.xz/9.)));
+    alb=mix(alb,vec3(.012,.010,.009),burnt);
+    vec3 L;vec3 fl=fireLight(p,L);
+    float wrap=isTree?.12:.06;
+    float dif=max(dot(n,L),0.)*(1.-wrap)+wrap;
+    col=alb*fl*dif;
+    col+=alb*vec3(.035,.045,.075)*.9*max(dot(n,MOON_DIR),0.);
+    if(!isTree) alb*=.75+.5*vnoise(p.xz*.35)*vnoise(p.xz*.06+4.);
+    col+=alb*vec3(.07,.03,.014)*(.35+.65*n.y)*(1.2+1.5*exp(-abs(p.z-fireFrontZ(p.x))/500.));
+    float coal=burnt*smoothstep(.55,.85,vnoise(p.xz*.16))*(.55+.45*vnoise(vec2(uTime*2.,p.x*.3+p.z*.2)));
+    coal*=exp(-max(dzf,0.)/140.)*(isTree?.3:1.);
+    col+=vec3(1.,.20,.025)*coal*1.6;
+    col+=vec3(1.,.32,.06)*fireAt(p.xz)*1.6;
+  }else{
+    col=skyCol(rd);
+  }
+  col+=flame;
+
+  // ---- fire-lit haze (analytic-ish, quadratic sample spacing) -----------
+  float tEnd=hit>0.?t:7000.;
+  vec3 haze=vec3(0.);float hT=1.;
+  const int HN=10;
+  for(int k=0;k<HN;k++){
+    float s0=(float(k)+jit)/float(HN);
+    float tt=tEnd*s0*s0;
+    float dt=tEnd*(2.*s0+.0)/float(HN);
+    vec3 p=ro+rd*tt;
+    float dens=.00011*exp(-max(p.y,0.)/450.);
+    vec3 L;vec3 li=fireLight(p,L);li=li*.28*vec3(1.,.8,.65)/(1.+li.r*.6)+vec3(.0025,.003,.006);
+    haze+=hT*dens*dt*li;
+    hT*=exp(-dens*dt);
+  }
+  col=col*hT+haze;
+
+  // ---- smoke plumes ----------------------------------------------------
+  vec2 bh=boxHit(ro,rd,vec3(ro.x-3200.,60.,320.),vec3(ro.x+3200.,2300.,2300.));
+  float t1=min(bh.y,hit>0.?t:1e9);
+  if(t1>bh.x){
+    const int SN=56;
+    float dt=(t1-bh.x)/float(SN);
+    float ts=bh.x+dt*jit;
+    vec3 sc=vec3(0.);float sT=1.;
+    for(int k=0;k<SN;k++){
+      vec3 p=ro+rd*ts;
+      float hu;
+      float pm=plumeMask(p,hu);
+      if(pm>.01){
+        float n=smokeNoise(p);
+        float dens=pm*smoothstep(.38,.8,n+pm*.2)*.016;
+        if(dens>1e-5){
+          vec3 L;vec3 fl=fireLight(p,L)*vec3(.8,.62,.5);
+          fl*=vec3(1.,.82,.7);fl/=1.+fl.r*1.4;
+          float under=exp(-hu/420.);
+          float shade=exp(-hu*.0016*pm);
+          vec3 li=fl*(.06+1.1*under)*shade*(.45+.75*smoothstep(.85,.35,n))+vec3(.004,.005,.008)*(.4+n);
+          float a=1.-exp(-dens*dt);
+          sc+=sT*a*li*.85;
+          sT*=1.-a;
+          if(sT<.02) break;
+        }
+      }
+      ts+=dt;
+    }
+    col=col*sT+sc;
+  }
+  outCol=vec4(col,depth);
+}
+`;
+// ---------------------------------------------------------------------------
+// Particles: stateless GPU particles driven by gl_VertexID + time.
+// mode 0 = embers lofted from the fire line, mode 1 = embers blown into the
+// valley near the camera, mode 2 = falling ash around the camera.
+// ---------------------------------------------------------------------------
+const PART_VS = `#version 300 es
+precision highp float;
+uniform vec3 uCamR,uCamU,uCamF;
+uniform float uTanH,uAspect,uFocalPx;
+uniform int uMode;
+out vec3 vCol;out float vA;out float vDist;flat out int vMode;
+${COMMON}
+void kill(){gl_Position=vec4(2.,2.,2.,1.);gl_PointSize=0.;}
+void main(){
+  float id=float(gl_VertexID);
+  vMode=uMode;
+  vec3 p;vec3 col;float a;float wsize;
+  vec3 wind=vec3(7.,0.,3.5);
+  if(uMode==0){
+    vec3 r=hash31(id*1.37+.5);
+    float life=4.+8.*r.x;
+    float ph=uTime/life+r.y;
+    float cyc=floor(ph);
+    float age=fract(ph)*life;
+    vec3 r2=hash31(id*.731+cyc*17.13+3.);
+    float x=uCamPos.x+(r2.x-.5)*2600.;
+    if(r2.y>fireMaskX(x)){kill();return;}
+    float zf=fireFrontZ(x)+(r2.z-.5)*40.;
+    vec3 sp=vec3(x,terrain(vec2(x,zf))+2.+r2.y*14.,zf);
+    float rise=10.+22.*r.z*r.z;
+    float up=rise*(1.-exp(-age*.32))/.32;
+    p=sp+wind*age*(.5+.6*r.x)+vec3(0.,up,0.);
+    float ta=age*.8+r.z*30.;
+    p+=vec3(sin(ta*1.3+r.x*20.)+.5*sin(ta*3.1),.6*sin(ta*1.7+r.y*30.),cos(ta*1.1+r.z*40.)+.5*cos(ta*2.7))*(age*1.4+1.);
+    float heat=exp(-age*.30);
+    float fl=.55+.45*sin(uTime*(9.+r.x*25.)+id*1.7);
+    col=mix(vec3(1.,.18,.02),vec3(1.,.62,.24),heat)*fl*(10.+22.*heat);
+    a=smoothstep(.3,1.6,age)*smoothstep(life,life*.7,age);
+    wsize=.35+.5*r.y;
+  }else if(uMode==1){
+    vec3 r=hash31(id*3.11+7.);
+    float B=160.;
+    vec3 q=r*B+wind*uTime*.8+vec3(0.,uTime*.6,0.);
+    q+=vec3(sin(uTime*.7+r.x*40.),sin(uTime*.9+r.y*40.)*.6,cos(uTime*.6+r.z*40.))*3.;
+    vec3 rel=mod(q-uCamPos+B*.5,B)-B*.5;
+    rel.y=rel.y*.35+20.;
+    p=uCamPos+rel;
+    float edge=max(max(abs(rel.x),abs(rel.z))/(B*.5),0.);
+    float fl=.5+.5*sin(uTime*(5.+r.x*14.)+id);
+    col=vec3(1.,.32,.06)*fl*fl*(4.+8.*r.z);
+    a=smoothstep(1.,.75,edge)*smoothstep(.2,.6,fract(uTime*.05+r.y));
+    wsize=.04+.05*r.x;
+  }else{
+    vec3 r=hash31(id*2.17+11.);
+    float B=60.;
+    vec3 q=r*B+vec3(1.6,-.75,.9)*uTime;
+    q+=vec3(sin(uTime*.7+r.x*30.)*1.3,sin(uTime*1.3+r.y*20.)*.35,cos(uTime*.9+r.z*25.)*1.3);
+    vec3 rel=mod(q-uCamPos+B*.5,B)-B*.5;
+    p=uCamPos+rel;
+    float edge=max(max(abs(rel.x),abs(rel.y)),abs(rel.z))/(B*.5);
+    vec3 L=normalize(vec3(0.,.35,1.));
+    col=vec3(.10,.085,.075)*.6+vec3(.9,.38,.12)*.22*(.75+.25*sin(uTime*3.+r.x*9.));
+    if(r.x>.965) col+=vec3(1.,.3,.05)*(1.2+sin(uTime*6.+id))*.9;
+    a=smoothstep(1.,.8,edge)*.75;
+    wsize=.018+.03*r.y*r.y;
+    float tumble=.55+.45*abs(sin(uTime*(1.+r.z*3.)+id));
+    wsize*=tumble;
+  }
+  vec3 v=p-uCamPos;
+  float z=dot(v,uCamF);
+  if(z<.3){kill();return;}
+  float dist=length(v);
+  vDist=dist;
+  float px=wsize*uFocalPx/z;
+  float minPx=uMode==2?1.2:1.6;
+  float s=max(px,minPx);
+  float energy=(px*px)/(s*s);
+  if(uMode==2){ energy=min(1.,px/minPx); a*=smoothstep(.5,1.6,dist); s=min(s,48.); }
+  else { s=min(s,24.); }
+  gl_PointSize=s;
+  vCol=col;vA=a*energy;
+  gl_Position=vec4(dot(v,uCamR)/(uTanH*uAspect),dot(v,uCamU)/uTanH,0.,z);
+}
+`;
+const PART_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform vec2 uRes;
+in vec3 vCol;in float vA;in float vDist;flat in int vMode;
+out vec4 o;
+void main(){
+  float sd=texture(uScene,gl_FragCoord.xy/uRes).a;
+  if(vDist>sd) discard;
+  vec2 c=gl_PointCoord*2.-1.;
+  float r2=dot(c,c);
+  if(r2>1.) discard;
+  if(vMode==2){
+    float a=smoothstep(1.,.35,r2)*vA;
+    o=vec4(vCol*a,a);
+  }else{
+    float g=exp(-r2*5.)+.25*exp(-r2*1.5);
+    o=vec4(vCol*g*vA,0.);
+  }
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Post: composite, dual-filter bloom, filmic tonemap, grain, vignette.
+// ---------------------------------------------------------------------------
+const QUAD_VS = `#version 300 es
+out vec2 vUv;
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);vUv=p;gl_Position=vec4(p*2.-1.,0.,1.);}
+`;
+const COMPOSITE_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uScene,uPart;
+in vec2 vUv;out vec4 o;
+void main(){
+  vec4 s=texture(uScene,vUv);vec4 p=texture(uPart,vUv);
+  o=vec4(s.rgb*(1.-p.a)+p.rgb,1.);
+}
+`;
+const DOWN_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;uniform vec2 uTexel;uniform float uFirst;
+in vec2 vUv;out vec4 o;
+vec3 pre(vec3 c){ if(uFirst>.5){ float l=max(max(c.r,c.g),c.b); c*=max(l-.35,0.)/max(l,1e-4); c=min(c,vec3(60.)); } return c; }
+void main(){
+  vec2 h=uTexel;
+  vec3 c=pre(texture(uTex,vUv).rgb)*4.;
+  c+=pre(texture(uTex,vUv+vec2(-h.x,-h.y)).rgb);
+  c+=pre(texture(uTex,vUv+vec2( h.x,-h.y)).rgb);
+  c+=pre(texture(uTex,vUv+vec2(-h.x, h.y)).rgb);
+  c+=pre(texture(uTex,vUv+vec2( h.x, h.y)).rgb);
+  o=vec4(c/8.,1.);
+}
+`;
+const UP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;uniform vec2 uTexel;
+in vec2 vUv;out vec4 o;
+void main(){
+  vec2 h=uTexel;
+  vec3 c=texture(uTex,vUv+vec2(-2.*h.x,0.)).rgb+texture(uTex,vUv+vec2(2.*h.x,0.)).rgb
+        +texture(uTex,vUv+vec2(0.,-2.*h.y)).rgb+texture(uTex,vUv+vec2(0.,2.*h.y)).rgb;
+  c+=(texture(uTex,vUv+vec2(-h.x,h.y)).rgb+texture(uTex,vUv+vec2(h.x,h.y)).rgb
+     +texture(uTex,vUv+vec2(-h.x,-h.y)).rgb+texture(uTex,vUv+vec2(h.x,-h.y)).rgb)*2.;
+  o=vec4(c/12.,1.);
+}
+`;
+const FINAL_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uHdr,uBloom;
+uniform float uTime,uExposure,uBloomAmt;
+uniform vec2 uOutRes;
+in vec2 vUv;out vec4 o;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+void main(){
+  vec2 d=vUv-.5;
+  float r2=dot(d,d);
+  vec2 ca=d*r2*.012;
+  vec3 c=vec3(texture(uHdr,vUv-ca).r,texture(uHdr,vUv).g,texture(uHdr,vUv+ca).b);
+  vec3 b=texture(uBloom,vUv).rgb;
+  c+=b*uBloomAmt;
+  c*=uExposure;
+  c=aces(c);
+  c=pow(c,vec3(1./2.2));
+  c=mix(c,c*vec3(1.02,.98,.94),.5);
+  c*=1.-smoothstep(.12,.75,r2)*.55;
+  float g=h12(gl_FragCoord.xy+fract(uTime*7.31)*vec2(311.,173.))-.5;
+  c+=g*.022;
+  o=vec4(c,1.);
+}
+`;
+// ---------------------------------------------------------------------------
+// JS port of the terrain so the camera can hug the valley floor.
+// ---------------------------------------------------------------------------
+const fract = x => x - Math.floor(x);
+const smoothstep = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+function hash12(x, y) {
+  let a = fract(x * .1031), b = fract(y * .1031), c = fract(x * .1031);
+  const d = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+  a += d; b += d; c += d;
+  return fract((a + b) * c);
+}
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  const a = hash12(ix, iy), b = hash12(ix + 1, iy), c = hash12(ix, iy + 1), d = hash12(ix + 1, iy + 1);
+  return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+}
+function smax(a, b, k) { const h = Math.min(Math.max(.5 + .5 * (a - b) / k, 0), 1); return b + (a - b) * h + k * h * (1 - h); }
+function ridgeZ(x) { return 820 + 140 * Math.sin(x * .0013 + .6) + 55 * Math.sin(x * .0037 + 2.1) + 20 * Math.sin(x * .011); }
+function terrainBase(x, z) {
+  const s = z - ridgeZ(x);
+  const amp = 340 + 90 * Math.sin(x * .0021 + 1.3) + 45 * Math.sin(x * .0057 + .2);
+  const sig = s < 0 ? 300 : 520;
+  const ridge = amp * Math.exp(-s * s / (2 * sig * sig));
+  const far = (600 + 170 * Math.sin(x * .0011 + 2)) * smoothstep(1500, 3400, z);
+  const south = (230 + 70 * Math.sin(x * .0017 + .4)) * smoothstep(-160, -1200, z);
+  return smax(ridge, far, 120) + south;
+}
+function terrainH(x, z) {
+  let h = terrainBase(x, z);
+  const m = smoothstep(15, 160, h);
+  let n = 0, a = .5, qx = x * .0022, qz = z * .0022;
+  for (let i = 0; i < 5; i++) {
+    const v = 1 - Math.abs(vnoise(qx, qz) * 2 - 1);
+    n += a * v * v; a *= .5;
+    const nx = 1.6 * qx + 1.2 * qz + 3.1, nz = -1.2 * qx + 1.6 * qz + 3.1;
+    qx = nx; qz = nz;
+  }
+  h += m * (n - .42) * 150;
+  h += (vnoise(x * .008, z * .008) - .5) * 10 + (vnoise(x * .04, z * .04) - .5) * 2;
+  return h;
+}
+
+// ---------------------------------------------------------------------------
+// GL plumbing
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: true });
+const fail = () => { document.getElementById('err').style.display = 'flex'; throw new Error('WebGL2 unavailable'); };
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) fail();
+
+function makeProgram(vs, fs) {
+  const sh = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s)); throw new Error('shader compile'); }
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); throw new Error('link'); }
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+const progScene = makeProgram(QUAD_VS, SCENE_FS);
+const progPart = makeProgram(PART_VS, PART_FS);
+const progComp = makeProgram(QUAD_VS, COMPOSITE_FS);
+const progDown = makeProgram(QUAD_VS, DOWN_FS);
+const progUp = makeProgram(QUAD_VS, UP_FS);
+const progFinal = makeProgram(QUAD_VS, FINAL_FS);
+gl.bindVertexArray(gl.createVertexArray());
+
+function makeTarget(w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+function freeTarget(t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
+
+const params = new URLSearchParams(location.search);
+const BLOOM_LEVELS = 6;
+let targets = null, renderScale = params.has('scale') ? +params.get('scale') : 0.6;
+function allocTargets() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cw = Math.max(2, Math.round(canvas.clientWidth * dpr)), ch = Math.max(2, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const w = Math.max(64, Math.round(cw * renderScale)), h = Math.max(36, Math.round(ch * renderScale));
+  if (targets && targets.w === w && targets.h === h) return;
+  if (targets) { freeTarget(targets.scene); freeTarget(targets.part); freeTarget(targets.hdr); targets.bloom.forEach(freeTarget); }
+  const bloom = [];
+  let bw = w, bh = h;
+  for (let i = 0; i < BLOOM_LEVELS; i++) { bw = Math.max(1, bw >> 1); bh = Math.max(1, bh >> 1); bloom.push(makeTarget(bw, bh)); }
+  targets = { w, h, scene: makeTarget(w, h), part: makeTarget(w, h), hdr: makeTarget(w, h), bloom };
+}
+
+// ---------------------------------------------------------------------------
+// Camera: slow cinematic drift along the valley, with user look/zoom layered
+// on top that eases back to the drift after a few idle seconds.
+// ---------------------------------------------------------------------------
+function autoCam(t) {
+  const x = 380 * Math.sin(t * .0105) + 60 * Math.sin(t * .031);
+  const z = -70 + 38 * Math.sin(t * .0173 + 1.0);
+  const y = terrainH(x, z) + 2.3 + .9 * Math.sin(t * .05);
+  const yaw = .30 * Math.sin(t * .0201 + .4) + .09 * Math.sin(t * .057);
+  const pitch = .27 + .05 * Math.sin(t * .029 + 2.0);
+  // subtle handheld breathing
+  const sx = .0025 * (Math.sin(t * 1.31) + .6 * Math.sin(t * 2.71 + 1.3));
+  const sy = .0020 * (Math.sin(t * 1.73 + .4) + .5 * Math.sin(t * 3.11));
+  return { x, y, z, yaw: yaw + sx, pitch: pitch + sy };
+}
+const DEFAULT_FOV = 52;
+const view = { userYaw: 0, userPitch: 0, velYaw: 0, velPitch: 0, fov: DEFAULT_FOV, targetFov: DEFAULT_FOV, lastInput: -1e9 };
+if (params.has('yaw')) view.userYaw = +params.get('yaw');
+if (params.has('pitch')) view.userPitch = +params.get('pitch');
+if (params.has('fov')) view.fov = view.targetFov = +params.get('fov');
+if (params.has('yaw') || params.has('pitch') || params.has('fov')) view.lastInput = 1e9;
+const pointers = new Map();
+let pinchDist = 0;
+const now = () => performance.now() / 1000;
+function touchInput() { view.lastInput = now(); hint.classList.remove('on'); }
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchDist = Math.hypot(a.x - b.x, a.y - b.y); }
+  canvas.classList.add('drag'); view.velYaw = view.velPitch = 0; touchInput();
+});
+canvas.addEventListener('pointermove', e => {
+  const p = pointers.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (pointers.size === 1) {
+    const k = 2 * Math.tan(view.fov * Math.PI / 360) / canvas.clientHeight;
+    view.userYaw -= dx * k; view.userPitch += dy * k;
+    view.velYaw = -dx * k; view.velPitch = dy * k;
+  } else if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchDist > 0 && d > 0) view.targetFov = Math.min(85, Math.max(8, view.targetFov * pinchDist / d));
+    pinchDist = d;
+  }
+  touchInput();
+});
+const endPointer = e => {
+  pointers.delete(e.pointerId); pinchDist = 0;
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchDist = Math.hypot(a.x - b.x, a.y - b.y); }
+  if (!pointers.size) canvas.classList.remove('drag');
+  touchInput();
+};
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const d = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  view.targetFov = Math.min(85, Math.max(8, view.targetFov * Math.exp(d * .0011)));
+  touchInput();
+}, { passive: false });
+window.addEventListener('keydown', e => { if (e.key === 'f') showFps = !showFps; });
+
+const hint = document.getElementById('hint');
+setTimeout(() => hint.classList.add('on'), 1200);
+setTimeout(() => hint.classList.remove('on'), 9000);
+
+// ---------------------------------------------------------------------------
+// Frame loop
+// ---------------------------------------------------------------------------
+const IDLE_RESUME = 3.5;
+const freeze = params.has('freeze');
+const T0 = params.has('t') ? +params.get('t') : 30;
+const startWall = now();
+let frame = 0, lastWall = startWall, avgDt = 1 / 60, lastScaleChange = startWall, showFps = params.has('fps');
+const fixedScale = params.has('scale');
+
+function drawQuad(prog, target, setup) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+  gl.viewport(0, 0, target ? target.w : canvas.width, target ? target.h : canvas.height);
+  gl.useProgram(prog.p);
+  setup(prog.u);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function bindTex(unit, tex, loc) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(loc, unit); }
+
+function render() {
+  const wall = now();
+  const dt = Math.min(.1, wall - lastWall); lastWall = wall;
+  avgDt += (dt - avgDt) * .05;
+  const time = freeze ? T0 : T0 + (wall - startWall);
+
+  // dynamic resolution to hold a smooth frame rate
+  if (!fixedScale && wall - lastScaleChange > 1.2 && frame > 30) {
+    if (avgDt > 1 / 40 && renderScale > .32) { renderScale = Math.max(.32, renderScale * .85); lastScaleChange = wall; }
+    else if (avgDt < 1 / 57 && renderScale < .85) { renderScale = Math.min(.85, renderScale * 1.08); lastScaleChange = wall; }
+  }
+  allocTargets();
+
+  // user look: inertia while free, ease back to the drift after idle
+  const idle = wall - view.lastInput;
+  if (!pointers.size) {
+    view.userYaw += view.velYaw; view.userPitch += view.velPitch;
+    const damp = Math.exp(-dt * 6); view.velYaw *= damp; view.velPitch *= damp;
+  }
+  if (idle > IDLE_RESUME && !pointers.size) {
+    view.userYaw = Math.atan2(Math.sin(view.userYaw), Math.cos(view.userYaw));
+    const k = 1 - Math.exp(-dt * .55 * Math.min(1, (idle - IDLE_RESUME) / 2));
+    view.userYaw -= view.userYaw * k; view.userPitch -= view.userPitch * k;
+    view.targetFov += (DEFAULT_FOV - view.targetFov) * k * .5;
+  }
+  view.fov += (view.targetFov - view.fov) * (1 - Math.exp(-dt * 8));
+
+  const cam = autoCam(time);
+  let pitch = cam.pitch + view.userPitch;
+  if (pitch > 1.45) { view.userPitch -= pitch - 1.45; pitch = 1.45; }
+  if (pitch < -1.25) { view.userPitch -= pitch + 1.25; pitch = -1.25; }
+  const yaw = cam.yaw + view.userYaw;
+  const F = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+  const R = [Math.cos(yaw), 0, -Math.sin(yaw)];
+  const U = [F[1] * R[2] - F[2] * R[1], F[2] * R[0] - F[0] * R[2], F[0] * R[1] - F[1] * R[0]];
+  const tanH = Math.tan(view.fov * Math.PI / 360);
+  const { w, h } = targets;
+  const camSet = u => {
+    gl.uniform1f(u.uTime, time); gl.uniform3f(u.uCamPos, cam.x, cam.y, cam.z);
+    gl.uniform3fv(u.uCamR, R); gl.uniform3fv(u.uCamU, U); gl.uniform3fv(u.uCamF, F);
+    gl.uniform1f(u.uTanH, tanH);
+  };
+
+  gl.disable(gl.BLEND);
+  drawQuad(progScene, targets.scene, u => { camSet(u); gl.uniform2f(u.uRes, w, h); gl.uniform1f(u.uFrame, frame % 64); });
+
+  // particles
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targets.part.fb);
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(progPart.p);
+  camSet(progPart.u);
+  gl.uniform1f(progPart.u.uAspect, w / h);
+  gl.uniform1f(progPart.u.uFocalPx, (h * .5) / tanH);
+  gl.uniform2f(progPart.u.uRes, w, h);
+  bindTex(0, targets.scene.tex, progPart.u.uScene);
+  const counts = [4200, 500, 3200];
+  for (let m = 0; m < 3; m++) { gl.uniform1i(progPart.u.uMode, m); gl.drawArrays(gl.POINTS, 0, counts[m]); }
+  gl.disable(gl.BLEND);
+
+  drawQuad(progComp, targets.hdr, u => { bindTex(0, targets.scene.tex, u.uScene); bindTex(1, targets.part.tex, u.uPart); });
+
+  // bloom chain
+  let src = targets.hdr;
+  targets.bloom.forEach((dst, i) => {
+    drawQuad(progDown, dst, u => { bindTex(0, src.tex, u.uTex); gl.uniform2f(u.uTexel, 1 / src.w, 1 / src.h); gl.uniform1f(u.uFirst, i === 0 ? 1 : 0); });
+    src = dst;
+  });
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  for (let i = BLOOM_LEVELS - 1; i > 0; i--) {
+    const s = targets.bloom[i], d = targets.bloom[i - 1];
+    drawQuad(progUp, d, u => { bindTex(0, s.tex, u.uTex); gl.uniform2f(u.uTexel, .5 / s.w, .5 / s.h); });
+  }
+  gl.disable(gl.BLEND);
+
+  drawQuad(progFinal, null, u => {
+    bindTex(0, targets.hdr.tex, u.uHdr); bindTex(1, targets.bloom[0].tex, u.uBloom);
+    gl.uniform1f(u.uTime, time); gl.uniform1f(u.uExposure, params.has('exp') ? +params.get('exp') : 1.35);
+    gl.uniform1f(u.uBloomAmt, .16); gl.uniform2f(u.uOutRes, canvas.width, canvas.height);
+  });
+
+  if (showFps && frame % 20 === 0) document.title = `${(1 / avgDt).toFixed(0)} fps · ${(renderScale * 100).toFixed(0)}%`;
+  frame++;
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

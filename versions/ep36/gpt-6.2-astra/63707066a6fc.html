@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Last Light</title>
+<style>
+html,body{height:100%;margin:0;overflow:hidden;background:#223649}canvas{display:block;width:100%;height:100%}#error{position:absolute;inset:40% 10% auto;text-align:center;color:ivory;font:16px system-ui}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="film" role="img" aria-label="A young penguin in an amber scarf watches the last sunlight shimmer across the Arctic sea."></canvas>
+<div id="error" role="alert"></div>
+<script>window.addEventListener('error',()=>{document.querySelector('#error').textContent='The scene could not start. Check the connection and enable WebGL 2.'})</script>
+<script type="module">
+import * as T from 'three';
+import {Reflector} from 'three/addons/objects/Reflector.js';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {ShaderPass} from 'three/addons/postprocessing/ShaderPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
+const R=new T.WebGLRenderer({canvas:document.querySelector('canvas'),antialias:true});
+R.setPixelRatio(Math.min(devicePixelRatio,1.6));R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
+R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.03;
+const scene=new T.Scene(),camera=new T.PerspectiveCamera(35,1,.05,160);
+const C=h=>new T.Color(h),ink=C('#223649'),glacier=C('#88bdd4'),ivory=C('#fff2d6'),amber=C('#ffab63');
+const mix=(a,b,f)=>a.clone().lerp(b,f),haze=mix(amber,ivory,.27);
+scene.fog=new T.FogExp2(haze,.024);
+const V=(x,y,z)=>new T.Vector3(x,y,z),sun=V(-.49,.145,-1).normalize();
+const hemi=new T.HemisphereLight(mix(glacier,ivory,.33),mix(ink,glacier,.2),1.85);
+const key=new T.DirectionalLight(mix(amber,ivory,.24),3.1);
+key.position.set(-5,5,-4);key.castShadow=true;key.shadow.mapSize.set(2048,2048);
+Object.assign(key.shadow.camera,{left:-4,right:4,top:4,bottom:-4,near:.1,far:22});
+key.shadow.normalBias=.012;key.shadow.bias=-.0002;scene.add(hemi,key);
+let seed=8175;const rand=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
+const tau=Math.PI*2,time={value:0};
+const noise=`
+float hash(vec2 p){vec3 a=fract(vec3(p.xyx)*.1031);a+=dot(a,a.yzx+33.33);return fract((a.x+a.y)*a.z);}
+float lattice(vec2 p){vec2 i=floor(p),u=fract(p);u=u*u*(3.-2.*u);return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+1.),u.x),u.y);}
+float fb(vec2 p){return .57*lattice(p)+.28*lattice(p*2.07+3.)+.15*lattice(p*4.31-2.);}
+`;
+const uniforms={sun:{value:sun},ice:{value:glacier},gold:{value:amber},mist:{value:haze},night:{value:ink},t:time};
+const sky=new T.Mesh(new T.SphereGeometry(125,40,24),new T.ShaderMaterial({
+side:T.BackSide,depthWrite:false,uniforms,
+vertexShader:`varying vec3 dir;void main(){dir=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+fragmentShader:`varying vec3 dir;uniform vec3 sun,ice,gold,mist,night;uniform float t;${noise}
+void main(){vec3 d=normalize(dir);float h=max(d.y,0.),a=length(d-sun);
+vec3 c=mix(mist,mix(ice*.68,night,.35),smoothstep(.0,.48,h));
+c=mix(c,night,smoothstep(.35,1.,h)*.68);
+vec2 q=d.xz/max(.055,h+.045);float cloud=fb(q*vec2(.65,3.)+vec2(t*.004,1.7));
+float veil=smoothstep(.44,.74,cloud)*smoothstep(.005,.08,h)*(1.-smoothstep(.35,.8,h));
+c=mix(c,mix(mist*.76,ice*.72,smoothstep(.48,.78,cloud)),veil*.64);
+c+=gold*(.27*exp(-a*3.4)+.48*exp(-a*13.)+4.8*(1.-smoothstep(.036,.039,a))*(1.-veil*.5));
+gl_FragColor=vec4(c,1.);}`}));
+scene.add(sky);
+function group(parent){const g=new T.Group();parent.add(g);return g}
+function mesh(parent,geo,mat){const m=new T.Mesh(geo,mat);parent.add(m);m.castShadow=m.receiveShadow=true;return m}
+const standard=(color,roughness=.8)=>new T.MeshStandardMaterial({color,roughness});
+const floe=group(scene),bird=group(floe),chest=group(bird),head=group(chest);
+// A shared latitude surface; the sculpt and plumage are sampled in the same coordinates.
+function sculpt(parent,pos,size,mat,taper=0,bend=0,paint=null){
+ const geo=new T.SphereGeometry(1,80,56),p=geo.attributes.position,colors=[];
+ for(let i=0;i<p.count;i++){
+  const x=p.getX(i),y=p.getY(i),z=p.getZ(i),w=1-taper*y;
+  p.setXYZ(i,x*w,y,z*w+bend*(1-y*y));
+  if(paint)paint(x,y,z).toArray(colors,i*3);
+ }
+ if(paint)geo.setAttribute('color',new T.Float32BufferAttribute(colors,3));
+ geo.computeVertexNormals();const m=mesh(parent,geo,mat);m.position.set(...pos);m.scale.set(...size);return m;
+}
+const smooth=T.MathUtils.smoothstep,down=new T.MeshStandardMaterial({vertexColors:true,roughness:.93});
+const fur=mix(ink,glacier,.37),cream=mix(ivory,glacier,.13);
+sculpt(chest,[0,.86,0],[.64,.85,.53],down,.17,-.05,(x,y,z)=>
+ mix(fur,cream,smooth(z+.13*y,-.12,.85)*.94));
+head.position.set(0,1.62,.02);
+sculpt(head,[0,.13,0],[.64,.57,.53],down,.035,.02,(x,y,z)=>{
+ const cheek=((Math.abs(x)-.46)/.545)**2+((y+.14)/.69)**2;
+ return mix(ink,ivory,(1-smooth(cheek,.95,1.08))*smooth(z,.04,.32));
+});
+const wingMat=standard(mix(ink,glacier,.09)),bill=standard(mix(amber,ink,.25),.46);
+const iris=standard(mix(amber,ink,.86),.32),pupil=standard(ink.clone().multiplyScalar(.16),.15);
+const glint=new T.MeshBasicMaterial({color:ivory.clone().multiplyScalar(1.5)}),eyes=[],wings=[];
+for(const s of [-1,1]){
+ const w=sculpt(chest,[s*.596,.92,-.025],[.161,.57,.235],wingMat,-.23,-.38);
+ w.rotation.z=s*.28;w.rotation.x=.22;wings.push(w);
+ const foot=sculpt(bird,[s*.29,.097,.135],[.234,.107,.316],bill,-.09,.12);foot.rotation.y=s*.15;
+ const eye=group(head);eye.position.set(s*.273,.205,.48);eye.rotation.y=s*.38;eyes.push(eye);
+ sculpt(eye,[0,0,0],[.099,.116,.048],iris);
+ sculpt(eye,[-.008,.003,.035],[.076,.09,.024],pupil);
+ sculpt(eye,[-.029,.041,.056],[.024,.026,.008],glint);
+ sculpt(eye,[.023,-.026,.059],[.009,.01,.004],glint);
+}
+const upper=sculpt(head,[0,.018,.537],[.129,.172,.081],bill,.54,.04);
+upper.rotation.x=1.43;
+sculpt(head,[0,-.038,.534],[.108,.047,.135],standard(mix(amber,ink,.52)));
+const wool=standard(amber.clone().multiplyScalar(.72));
+wool.onBeforeCompile=s=>{s.vertexShader='varying vec3 knit;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nknit=position;');
+s.fragmentShader='varying vec3 knit;\n'+s.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+diffuseColor.rgb*=.91+.09*sin(80.*atan(knit.x,knit.z)+1.2*sin(52.*knit.y));`);};
+function collar(y,r,h){const pts=[];for(let i=0;i<=24;i++){let a=tau*i/24;pts.push(new T.Vector2(r+.075*Math.cos(a),y+h*Math.sin(a)))}
+ const m=mesh(chest,new T.LatheGeometry(pts,96),wool);m.scale.z=.87;m.rotation.z=-.064;return m}
+collar(1.48,.473,.094);collar(1.55,.47,.072);
+const scarf=sculpt(chest,[-.473,1.29,.306],[.122,.284,.064],wool,-.04,.14);
+scarf.rotation.z=-.44;scarf.rotation.x=-.24;
+function surface(mat,code){
+ mat.onBeforeCompile=s=>{
+  s.uniforms.t=time;s.vertexShader='varying vec3 stone;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nstone=position;');
+  s.fragmentShader='varying vec3 stone;uniform float t;\n'+noise+s.fragmentShader.replace('#include <opaque_fragment>',code+'\n#include <opaque_fragment>');
+ };mat.customProgramCacheKey=()=>code;return mat;
+}
+const snow=surface(standard(cream,.86),`
+vec2 p=stone.xz;float dust=fb(p*7.);outgoingLight*=.94+.08*dust;
+vec2 cell=p*94.;float seed=hash(floor(cell));
+float fleck=(1.-smoothstep(.06,.32,length(fract(cell)-.5)))*smoothstep(.93,.99,seed);
+outgoingLight+=vec3(1.,.88,.65)*fleck*(.5+.5*sin(seed*134.+t*.74))*max(0.,1.-length(fwidth(cell))*.38)*1.6;`);
+const crystal=surface(new T.MeshPhysicalMaterial({color:glacier,roughness:.27,transparent:true,opacity:.91,clearcoat:.65}),`
+vec2 p=vec2(stone.x+.67*stone.z,stone.y);
+float vein=fb(p*vec2(4.,2.));float seam=abs(fract(p.y*6.+vein*.95)-.5);
+float rim=pow(1.-clamp(dot(normal,normalize(vViewPosition)),0.,1.),2.5);
+outgoingLight=outgoingLight*(.63+.32*vein)+vec3(.07,.22,.28)*(.45+rim)+vec3(.18,.28,.31)*(1.-smoothstep(.0,.046,seam))*.48;`);
+const farIce=standard(mix(glacier,ink,.18));farIce.flatShading=true;
+// Joined, offset cross-sections form a cut-blue underside, rounded shoulder and snow lip.
+function shelf(parent,rx,rz,height,rough,remote=false){
+ const n=remote?13:32,phase=rand()*tau,outline=[],crest=[];
+ for(let i=0;i<n;i++){let a=tau*i/n;outline.push(1+.073*Math.sin(3*a+phase)+.055*Math.cos(5*a-phase)+.075*(rand()-.5));crest.push(Math.sin(a*2+phase)*.52+rand()*.48)}
+ const rings=[[.83,-.65],[.96,-.27],[1,.21],[.98,.70],[.952,.83],[.948,.92],[.91,1],[.78,1.04],[.42,1.055],[.001,1.06]];
+ const geo=new T.BufferGeometry(),pts=[],idx=[];
+ rings.forEach(([r,y],k)=>{for(let i=0;i<n;i++){let a=tau*i/n,d=r*outline[i],h=height*(y+rough*crest[i]*Math.min(1,r*2));
+ pts.push(rx*(d*Math.cos(a)+(remote?.15*y:0)),h,rz*d*Math.sin(a));}
+ if(k)for(let i=0;i<n;i++){const j=(i+1)%n,b=(k-1)*n;idx.push(b+i,b+n+i,b+j,b+j,b+n+i,b+n+j)}});
+ for(let i=1;i<n-1;i++){const b=(rings.length-1)*n;idx.push(b,b+i+1,b+i)}
+ geo.addGroup(0,24*n,0);geo.addGroup(24*n,idx.length-24*n,1);
+ geo.setAttribute('position',new T.Float32BufferAttribute(pts,3));geo.setIndex(idx);geo.computeVertexNormals();
+ return mesh(parent,geo,[remote?farIce:crystal,snow]);
+}
+shelf(floe,2.52,1.65,.44,.10);bird.position.set(.13,.464,.03);bird.rotation.y=-.23;
+for(let i=0;i<62;i++){
+ const a=rand()*tau,r=5+rand()**.82*34,size=.24+rand()**2*1.35;
+ const m=shelf(scene,size,size*(.37+rand()*.49),.047+size*.095,.33,true);
+ m.position.set(r*Math.cos(a),-.036,r*Math.sin(a));m.rotation.y=rand()*tau;m.castShadow=false;
+}
+for(let i=0;i<35;i++){
+ const a=tau*(i+rand()*.67)/35,r=29+rand()*39,w=2+rand()*5;
+ const m=shelf(scene,w,w*(.44+rand()*.52),.6+rand()**1.5*4,.79,true);
+ m.position.set(r*Math.cos(a),-.15,r*Math.sin(a));m.rotation.y=rand()*tau;m.castShadow=false;
+}
+const waterShader={
+ uniforms:{...T.UniformsUtils.clone(Reflector.ReflectorShader.uniforms),...uniforms},
+ vertexShader:`uniform mat4 textureMatrix;varying vec4 proj;varying vec3 world;
+ void main(){proj=textureMatrix*vec4(position,1.);world=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+ fragmentShader:`uniform sampler2D tDiffuse;uniform vec3 sun,ice,gold,mist,night;uniform float t;varying vec4 proj;varying vec3 world;${noise}
+ float wave(vec2 p){return .027*sin(p.y*4.+p.x*1.45+t*.86+2.6*lattice(p*.56))+.012*sin(p.x*3.1-p.y*8.+t*1.2)+.052*fb(p*vec2(1.7,5.6)-vec2(.13*t,.32*t));}
+ void main(){vec2 p=world.xz;float h=wave(p);
+ vec3 n=normalize(vec3(h-wave(p+vec2(.026,0)),.026,h-wave(p+vec2(0,.026))));
+ vec3 v=normalize(cameraPosition-world),r=reflect(-v,n);
+ vec2 uv=proj.xy/proj.w;vec3 reflection=texture2D(tDiffuse,clamp(uv+n.xz*vec2(.022,.037),.002,.998)).rgb;
+ float fres=.15+.64*pow(1.-max(v.y,0.),3.);
+ vec3 c=mix(mix(night,ice,.13+.10*fb(p*.6)),reflection,fres);
+ float spec=pow(max(0.,dot(r,sun)),150.);c+=gold*(2.5*spec+.13*pow(max(0.,dot(r,sun)),12.));
+ float dist=length(world-cameraPosition);c=mix(c,mist,.85*(1.-exp(-.00045*dist*dist)));
+ gl_FragColor=vec4(c,1.);}`
+};
+const water=new Reflector(new T.PlaneGeometry(230,230),{shader:waterShader,textureWidth:768,textureHeight:512,clipBias:.001});
+water.material.uniforms.t=time;water.rotation.x=-Math.PI/2;scene.add(water);
+for(let i=0;i<3;i++){
+ const tuft=sculpt(head,[-.12+i*.069,.658,-.026-i*.027],[.057,.115-i*.012,.065],standard(ink),-.46,-.23);
+ tuft.rotation.z=.55-i*.09;tuft.rotation.x=-.31;
+}
+const drift=new T.BufferGeometry(),dust=[];
+for(let i=0;i<520;i++)dust.push((rand()-.5)*24,rand()*8,(rand()-.5)*24);
+drift.setAttribute('position',new T.Float32BufferAttribute(dust,3));
+const flakes=new T.Points(drift,new T.ShaderMaterial({transparent:true,depthWrite:false,uniforms:{t:time,pixel:{value:R.getPixelRatio()},color:{value:ivory}},
+vertexShader:`uniform float t,pixel;varying float alpha;
+void main(){float seed=fract(position.x*73.31);vec3 p=position;p.x=mod(p.x+12.+t*(.09+.06*seed)+.24*sin(t*.4+p.z),24.)-12.;
+p.y=mod(p.y-t*(.045+.076*seed),8.);p.z+=.17*cos(t*.32+position.y*3.);
+vec4 mv=modelViewMatrix*vec4(p,1.);gl_Position=projectionMatrix*mv;
+gl_PointSize=clamp(pixel*(5.+seed*9.)/max(1.,-mv.z),1.,4.5*pixel);
+alpha=(.18+.48*seed)*smoothstep(0.,.6,p.y)*smoothstep(.8,2.4,-mv.z);}`,
+fragmentShader:`uniform vec3 color;varying float alpha;void main(){float d=length(gl_PointCoord-.5);gl_FragColor=vec4(color*1.35,alpha*(1.-smoothstep(.09,.5,d)));}`}));
+scene.add(flakes);
+const composer=new EffectComposer(R);composer.addPass(new RenderPass(scene,camera));
+composer.addPass(new UnrealBloomPass(new T.Vector2(1,1),.26,.62,1.08));
+composer.addPass(new OutputPass());
+composer.addPass(new ShaderPass({uniforms:{tDiffuse:{value:null},t:time},
+vertexShader:`varying vec2 v;void main(){v=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+fragmentShader:`varying vec2 v;uniform sampler2D tDiffuse;uniform float t;${noise}
+void main(){vec3 c=texture2D(tDiffuse,v).rgb;vec2 p=(v-.5)*vec2(1.,.86);c*=1.-.145*smoothstep(.15,.64,length(p));
+c+=(hash(gl_FragCoord.xy+floor(t*22.))-.5)*.014;gl_FragColor=vec4(c,1.);}`}));
+const finish=composer.passes[composer.passes.length-1];finish.uniforms.t=time;
+const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+function resize(){
+ const w=innerWidth,h=innerHeight;R.setSize(w,h,false);composer.setSize(w,h);
+ camera.aspect=w/h;camera.fov=2*Math.atan(Math.max(.30,.39/camera.aspect))*180/Math.PI;camera.updateProjectionMatrix();
+}
+addEventListener('resize',resize);resize();
+let last=0,t=0;
+function frame(ms){
+ if(last&&!reduce.matches)t+=Math.min(.08,(ms-last)/1000);last=ms;time.value=t;
+ const a=.16+t*.028-.11*Math.sin(t*.13),radius=6.9+.13*Math.sin(.11*t);
+ camera.position.set(radius*Math.sin(a),1.73+.085*Math.sin(t*.16),radius*Math.cos(a));
+ camera.lookAt(-.21*Math.cos(a),1.34,.21*Math.sin(a));
+ sky.position.copy(camera.position);
+ floe.position.y=.018*Math.sin(.75*t);floe.rotation.z=.009*Math.sin(.56*t+.5);floe.rotation.x=.008*Math.cos(.42*t);
+ chest.scale.set(1+.008*Math.sin(t*1.85),1+.013*Math.sin(t*1.85),1+.009*Math.sin(t*1.85));
+ head.rotation.y=.27*Math.sin(.54*t)+.095*Math.sin(1.02*t+.3);
+ head.rotation.z=-.064+.052*Math.sin(t*.69);head.rotation.x=-.055+.045*Math.cos(.78*t);
+ const blink=Math.abs(((t+1.6)%4.85)-2.425);
+ for(const e of eyes)e.scale.y=.035+.965*smooth(blink,.014,.116);
+ wings.forEach((w,i)=>w.rotation.z=(i?1:-1)*(.28+.035*Math.sin(t*1.85+.5)));
+ scarf.rotation.x=-.24+.085*Math.sin(t*2.35);
+ composer.render();requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

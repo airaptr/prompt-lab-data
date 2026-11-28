@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Golden Hour — Penguin on the Floe</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#22385e}
+  canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ============================================================
+// PALETTE — four colours, everything else is a mix of these
+// ============================================================
+const PAL = {
+  gold: new THREE.Color('#ffb25e'),
+  rose: new THREE.Color('#e07b6b'),
+  navy: new THREE.Color('#22385e'),
+  ice:  new THREE.Color('#e8f2f6'),
+};
+const mix = (a, b, t) => a.clone().lerp(b, t);
+const shade = (c, k) => c.clone().multiplyScalar(k);
+
+const C = {
+  zenith:   shade(PAL.navy, 0.75),
+  mid:      shade(mix(PAL.rose, PAL.navy, 0.45), 0.95),
+  horizon:  shade(mix(PAL.rose, PAL.gold, 0.5), 1.05),
+  sun:      shade(PAL.gold, 1.0),
+  cloud:    shade(mix(PAL.rose, PAL.navy, 0.3), 0.85),
+  deep:     shade(PAL.navy, 0.28),
+  shallow:  shade(mix(PAL.navy, PAL.ice, 0.55), 0.55),
+  feather:  shade(PAL.navy, 0.6),
+  belly:    shade(PAL.ice, 0.9),
+};
+
+// ============================================================
+// HELPERS
+// ============================================================
+const clamp01 = x => Math.min(Math.max(x, 0), 1);
+const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function hash3(x, y, z) { const h = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return h - Math.floor(h); }
+function noise3(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const xf = x - xi, yf = y - yi, zf = z - zi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+  const L = (a, b, t) => a + (b - a) * t;
+  const c = (i, j, k) => hash3(xi + i, yi + j, zi + k);
+  return L(L(L(c(0,0,0), c(1,0,0), u), L(c(0,1,0), c(1,1,0), u), v),
+           L(L(c(0,0,1), c(1,0,1), u), L(c(0,1,1), c(1,1,1), u), v), w);
+}
+function fbm3(x, y, z, o = 4) {
+  let s = 0, a = 0.5, f = 1;
+  for (let i = 0; i < o; i++) { s += a * noise3(x * f + i * 7.1, y * f, z * f); f *= 2.03; a *= 0.5; }
+  return s / (1 - Math.pow(0.5, o));
+}
+
+// Shared GLSL noise
+const NOISE = /* glsl */`
+float n_hash12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+float n_hash13(vec3 p3){p3=fract(p3*.1031);p3+=dot(p3,p3.zyx+31.32);return fract((p3.x+p3.y)*p3.z);}
+vec3 n_hash33(vec3 p3){p3=fract(p3*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yxz+33.33);return fract((p3.xxy+p3.yxx)*p3.zyx);}
+float n_noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
+  return mix(mix(n_hash12(i),n_hash12(i+vec2(1,0)),u.x),mix(n_hash12(i+vec2(0,1)),n_hash12(i+vec2(1,1)),u.x),u.y);}
+float n_noise3(vec3 p){vec3 i=floor(p),f=fract(p);vec3 u=f*f*(3.-2.*f);
+  float a=n_hash13(i),b=n_hash13(i+vec3(1,0,0)),c=n_hash13(i+vec3(0,1,0)),d=n_hash13(i+vec3(1,1,0));
+  float e=n_hash13(i+vec3(0,0,1)),f1=n_hash13(i+vec3(1,0,1)),g=n_hash13(i+vec3(0,1,1)),h=n_hash13(i+vec3(1,1,1));
+  return mix(mix(mix(a,b,u.x),mix(c,d,u.x),u.y),mix(mix(e,f1,u.x),mix(g,h,u.x),u.y),u.z);}
+float n_fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*n_noise(p);p=p*2.03+vec2(1.7,9.2);a*=.5;}return s;}
+float n_fbm3(vec3 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*n_noise3(p);p=p*2.07+vec3(1.7,9.2,3.1);a*=.5;}return s;}
+`;
+
+// ============================================================
+// RENDERER / SCENE / CAMERA
+// ============================================================
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const FOG_DENSITY = 0.0048;
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(C.horizon.clone(), FOG_DENSITY);
+
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 4000);
+camera.filmGauge = 36;
+camera.setFocalLength(35);
+
+// Sun (visual) sits just above the horizon; the key light is cheated a little higher.
+const SUN_DIR = new THREE.Vector3(-0.98, 0.1, -0.22).normalize();
+const LIGHT_DIR = new THREE.Vector3(-0.94, 0.3, -0.24).normalize();
+
+const key = new THREE.DirectionalLight(mix(PAL.gold, PAL.ice, 0.18), 3.4);
+key.position.copy(LIGHT_DIR).multiplyScalar(40);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -5, right: 5, top: 5, bottom: -5, near: 10, far: 80 });
+key.shadow.camera.updateProjectionMatrix();
+key.shadow.bias = -0.0003;
+key.shadow.normalBias = 0.025;
+scene.add(key, key.target);
+
+const hemi = new THREE.HemisphereLight(mix(PAL.navy, PAL.ice, 0.45), mix(PAL.rose, PAL.navy, 0.6), 1.9);
+scene.add(hemi);
+
+const U = {
+  uTime:     { value: 0 },
+  uSunDir:   { value: SUN_DIR },
+  uLightDir: { value: LIGHT_DIR },
+  uZenith:   { value: C.zenith },
+  uMid:      { value: C.mid },
+  uHorizon:  { value: C.horizon },
+  uSunCol:   { value: C.sun },
+  uCloudCol: { value: C.cloud },
+};
+
+// ============================================================
+// SKY — gradient dome with sun disk and streaky golden-hour clouds
+// ============================================================
+const SKY_FN = /* glsl */`
+uniform vec3 uSunDir; uniform vec3 uZenith; uniform vec3 uMid; uniform vec3 uHorizon;
+uniform vec3 uSunCol; uniform vec3 uCloudCol; uniform float uTime;
+vec3 skyColor(vec3 d){
+  float h=d.y; float hp=max(h,0.0);
+  float sd=max(dot(d,uSunDir),0.0);
+  vec3 c=mix(uHorizon,uMid,smoothstep(0.0,0.17,hp));
+  c=mix(c,uZenith,smoothstep(0.1,0.75,hp));
+  float low=1.0-smoothstep(0.0,0.5,hp);
+  c+=uSunCol*(pow(sd,5.0)*0.5+pow(sd,48.0)*1.1)*(0.35+0.65*low);
+  if(h>0.004){
+    vec2 uv=d.xz/(h+0.1);
+    float n=n_fbm(uv*vec2(0.2,0.85)+vec2(uTime*0.004,0.0));
+    float band=smoothstep(0.012,0.06,h)*(1.0-smoothstep(0.2,0.42,h));
+    float cm=smoothstep(0.5,0.78,n)*band;
+    vec3 cc=mix(uCloudCol,uSunCol*1.7,pow(sd,6.0));
+    c=mix(c,cc,cm*0.8);
+  }
+  return c;
+}`;
+
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(1800, 64, 32),
+  new THREE.ShaderMaterial({
+    uniforms: U, side: THREE.BackSide, depthWrite: false, fog: false,
+    vertexShader: /* glsl */`
+      varying vec3 vDir;
+      void main(){ vDir=normalize(position);
+        vec4 p=projectionMatrix*modelViewMatrix*vec4(position,1.0); gl_Position=p.xyww; }`,
+    fragmentShader: NOISE + SKY_FN + /* glsl */`
+      varying vec3 vDir;
+      void main(){
+        vec3 d=normalize(vDir);
+        vec3 c=skyColor(d);
+        float sd=dot(d,uSunDir);
+        c+=uSunCol*vec3(1.0,0.9,0.75)*30.0*smoothstep(0.99962,0.99982,sd);
+        c=mix(c,uHorizon,(1.0-smoothstep(-0.04,0.0,d.y)));
+        gl_FragColor=vec4(c,1.0);
+      }`,
+  })
+);
+sky.renderOrder = -1;
+scene.add(sky);
+
+// ============================================================
+// ICE GEOMETRY — sculpted slabs: irregular polygon footprint,
+// rounded-rectangle profile (chunky bevel), noise displacement
+// ============================================================
+function makePoly(r, n, R, jag) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i + (r() - 0.5) * 0.6) / n * Math.PI * 2;
+    const rad = R * (1 + (r() - 0.5) * jag);
+    pts.push({ x: Math.cos(a) * rad, z: Math.sin(a) * rad, a });
+  }
+  pts.sort((p, q) => p.a - q.a);
+  return pts;
+}
+function polyRadius(poly, th) {
+  const dx = Math.cos(th), dz = Math.sin(th);
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const ex = b.x - a.x, ez = b.z - a.z;
+    const den = dx * ez - dz * ex;
+    if (Math.abs(den) < 1e-9) continue;
+    const t = (a.x * ez - a.z * ex) / den;
+    const u = (a.x * dz - a.z * dx) / den;
+    if (t > 0 && u >= -1e-6 && u <= 1 + 1e-6) return t;
+  }
+  return 1;
+}
+function profile(u, R, h, b) {
+  const F = [0.22, 0.14, 0.28, 0.14, 0.22];
+  const top = R - b, side = 2 * h - 2 * b;
+  if (u < F[0]) return [top * (u / F[0]), h];
+  u -= F[0]; if (u < F[1]) { const a = u / F[1] * Math.PI / 2; return [top + b * Math.sin(a), h - b + b * Math.cos(a)]; }
+  u -= F[1]; if (u < F[2]) return [R, h - b - side * (u / F[2])];
+  u -= F[2]; if (u < F[3]) { const a = u / F[3] * Math.PI / 2; return [top + b * Math.cos(a), -h + b - b * Math.sin(a)]; }
+  u -= F[3]; return [top * (1 - clamp01(u / F[4])), -h];
+}
+function makeSlab({ poly, h, b, seed = 0, amp = 0.05, bump = 0.02, peak = 0, taper = 0, seg = 192, rings = 96 }) {
+  const g0 = new THREE.SphereGeometry(1, seg, rings);
+  g0.deleteAttribute('normal'); g0.deleteAttribute('uv');
+  const g = mergeVertices(g0);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const th = Math.atan2(z, x);
+    const u = Math.acos(Math.max(-1, Math.min(1, y))) / Math.PI;
+    let R = 0; for (let k = -2; k <= 2; k++) R += polyRadius(poly, th + k * 0.03); R /= 5;
+    const [r, yy] = profile(u, R, h, b);
+    let X = Math.cos(th) * r, Z = Math.sin(th) * r, Y = yy;
+    const n1 = fbm3(X * 0.7 / Math.max(h, 0.3) * 0.5 + seed, Y * 0.7, Z * 0.7 / Math.max(h, 0.3) * 0.5) - 0.5;
+    const n2 = fbm3(X * 2.6 - seed, Y * 2.6, Z * 2.6) - 0.5;
+    const k = 1 + n1 * 2 * amp + n2 * amp * 0.7;
+    const tp = 1 - taper * smooth(-h, h, Y);
+    X *= k * tp; Z *= k * tp;
+    const w = smooth(h - b * 1.2, h, Y);
+    const rr = clamp01(r / R);
+    Y += w * (n1 * bump * 2 + n2 * bump);
+    Y += w * peak * Math.pow(1 - rr, 1.3) * (0.55 + fbm3(X * 0.08 + seed, 0, Z * 0.08) * 0.9);
+    Y += n2 * amp * 0.25 * h;
+    p.setXYZ(i, X, Y, Z);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+
+// ============================================================
+// ICE MATERIAL — snow cap, strata, Fresnel rim, fake translucency,
+// view-dependent noise sparkle. All procedural.
+// ============================================================
+const ICE_U = {
+  uLightDir: U.uLightDir,
+  uSnow:     { value: shade(PAL.ice, 1.0) },
+  uIceSide:  { value: mix(PAL.navy, PAL.ice, 0.62) },
+  uIceDeep:  { value: mix(PAL.navy, PAL.ice, 0.22) },
+  uRim:      { value: shade(mix(PAL.ice, PAL.navy, 0.2), 0.55) },
+  uGlow:     { value: shade(mix(PAL.ice, PAL.gold, 0.35), 0.45) },
+  uSparkCol: { value: shade(mix(PAL.ice, PAL.gold, 0.4), 14.0) },
+};
+const WORLD_VARY_VS = (sh) => {
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWN;')
+    .replace('#include <fog_vertex>', '#include <fog_vertex>\nvWP=(modelMatrix*vec4(transformed,1.0)).xyz; vWN=normalize(mat3(modelMatrix)*objectNormal);');
+};
+function makeIceMaterial({ snowLine = 0.55, sparkle = 1, strata = 1 } = {}) {
+  const m = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff, roughness: 0.3, metalness: 0, clearcoat: 0.5, clearcoatRoughness: 0.2,
+    ior: 1.31, specularIntensity: 0.7,
+  });
+  const local = { uSnowLine: { value: snowLine }, uSparkle: { value: sparkle }, uStrata: { value: strata } };
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, ICE_U, local);
+    WORLD_VARY_VS(sh);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + NOISE + /* glsl */`
+        varying vec3 vWP; varying vec3 vWN;
+        uniform vec3 uLightDir, uSnow, uIceSide, uIceDeep, uRim, uGlow, uSparkCol;
+        uniform float uSnowLine, uSparkle, uStrata;`)
+      .replace('#include <color_fragment>', /* glsl */`
+        #include <color_fragment>
+        vec3 Nw = normalize(vWN);
+        float nS = n_fbm3(vWP*2.2);
+        float snowM = smoothstep(uSnowLine, uSnowLine+0.2, Nw.y + (nS-0.5)*0.5);
+        float strataB = 0.5+0.5*sin(vWP.y*uStrata*7.0 + nS*5.0);
+        vec3 iceC = mix(uIceDeep, uIceSide, 0.55+0.45*strataB);
+        iceC = mix(iceC, uIceDeep, (1.0-smoothstep(-0.45,0.15,vWP.y)));
+        diffuseColor.rgb = mix(iceC, uSnow*(0.9+0.1*nS), snowM);`)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(0.14, 0.85, snowM);')
+      .replace('#include <emissivemap_fragment>', /* glsl */`
+        #include <emissivemap_fragment>
+        {
+          vec3 Vv = normalize(cameraPosition - vWP);
+          float ndv = clamp(dot(Nw,Vv),0.0,1.0);
+          float fres = pow(1.0-ndv, 3.0);
+          totalEmissiveRadiance += uRim * fres * mix(1.0, 0.25, snowM);
+          float thru = pow(clamp(dot(-Vv, uLightDir),0.0,1.0), 4.0);
+          totalEmissiveRadiance += uGlow * (1.0-snowM) * (0.12 + 0.9*thru) * (0.5+nS);
+          float dist = length(cameraPosition - vWP);
+          vec3 cp = vWP*38.0; vec3 cid = floor(cp); vec3 cf = fract(cp)-0.5;
+          vec3 rnd = n_hash33(cid);
+          float dm = (1.0-smoothstep(0.0,0.2,length(cf-(rnd-0.5)*0.55)));
+          vec3 fn = normalize(Nw + (rnd-0.5)*1.2);
+          vec3 Hh = normalize(uLightDir + Vv);
+          float glint = pow(max(dot(fn,Hh),0.0), 90.0);
+          totalEmissiveRadiance += uSparkCol * glint * dm * snowM * step(0.55, rnd.z) * uSparkle * (1.0-smoothstep(6.0, 25.0, dist));
+        }`);
+  };
+  return m;
+}
+
+// ============================================================
+// THE FLOE, DRIFTING CHUNKS AND DISTANT ICEBERGS
+// ============================================================
+const R0 = rng(7);
+const FLOE_N = 13;
+const floePoly = makePoly(R0, FLOE_N, 2.55, 0.42);
+const floeGroup = new THREE.Group();
+scene.add(floeGroup);
+
+const floeMat = makeIceMaterial({ snowLine: 0.5, sparkle: 1, strata: 1 });
+const floe = new THREE.Mesh(makeSlab({ poly: floePoly, h: 0.42, b: 0.16, seed: 1.3, amp: 0.045, bump: 0.025 }), floeMat);
+floe.position.y = -0.08;
+floe.castShadow = floe.receiveShadow = true;
+floeGroup.add(floe);
+
+const ray = new THREE.Raycaster();
+function topAt(x, z) {
+  floeGroup.updateMatrixWorld(true);
+  ray.set(new THREE.Vector3(x, 5, z), new THREE.Vector3(0, -1, 0));
+  const hit = ray.intersectObject(floe)[0];
+  return hit ? hit.point.y : 0.34;
+}
+
+// soft snow pillows on the floe
+const pillowMat = makeIceMaterial({ snowLine: -2, sparkle: 1 });
+[[-1.2, -0.7, 0.55], [1.05, -0.95, 0.4], [-0.5, 1.25, 0.32], [1.4, 0.6, 0.26]].forEach(([x, z, s], i) => {
+  const g = makeSlab({ poly: makePoly(rng(30 + i), 8, s, 0.3), h: s * 0.22, b: s * 0.2, seed: i * 3.1, amp: 0.06, bump: 0.03, seg: 96, rings: 48 });
+  const m = new THREE.Mesh(g, pillowMat);
+  m.position.set(x, topAt(x, z) - s * 0.05, z);
+  m.castShadow = m.receiveShadow = true;
+  floeGroup.add(m);
+});
+
+const chunkMat = makeIceMaterial({ snowLine: 0.6, sparkle: 0.6, strata: 1.4 });
+const chunks = [];
+const RC = rng(99);
+const chunkSpots = [[3.7, 2.0, 0.38], [-3.2, 2.6, 0.3]];
+for (let i = 0; i < 16; i++) {
+  const a = RC() * Math.PI * 2, d = 9 + RC() * 38;
+  chunkSpots.push([Math.cos(a) * d, Math.sin(a) * d, 0.35 + RC() * 1.4]);
+}
+chunkSpots.forEach(([x, z, s], i) => {
+  const h = s * (0.18 + RC() * 0.25);
+  const g = makeSlab({ poly: makePoly(rng(200 + i), 7 + (i % 4), s, 0.5), h, b: Math.min(h * 0.6, s * 0.25), seed: i * 1.7, amp: 0.06, bump: 0.04, seg: 96, rings: 48 });
+  const m = new THREE.Mesh(g, chunkMat);
+  m.position.set(x, -h * 0.35, z);
+  m.rotation.y = RC() * 6.28;
+  m.castShadow = m.receiveShadow = true;
+  m.userData = { baseY: -h * 0.35, ph: RC() * 6.28, sp: 0.5 + RC() * 0.5 };
+  scene.add(m);
+  chunks.push(m);
+});
+
+const bergMat = makeIceMaterial({ snowLine: 0.45, sparkle: 0, strata: 0.12 });
+const RB = rng(4242);
+const bergAngles = [Math.atan2(SUN_DIR.z, SUN_DIR.x) + 0.22, 0.4, 1.3, 2.2, 2.9, 3.9, 4.7, 5.4, 6.0];
+bergAngles.forEach((a, i) => {
+  const d = i === 0 ? 320 : 110 + RB() * 260;
+  const R = i === 0 ? 14 : 12 + RB() * 30;
+  const h = 6 + RB() * 14;
+  const g = makeSlab({ poly: makePoly(rng(500 + i), 9, R, 0.55), h, b: h * 0.45, seed: i * 2.3, amp: 0.07, bump: 0.08, peak: h * (1.2 + RB() * 2.2), taper: 0.25, seg: 128, rings: 64 });
+  const m = new THREE.Mesh(g, bergMat);
+  m.position.set(Math.cos(a) * d, -h * 0.4, Math.sin(a) * d);
+  m.rotation.y = RB() * 6.28;
+  scene.add(m);
+});
+
+// ============================================================
+// WATER — animated procedural normals, sky reflection, sun glitter,
+// submerged-ice glow and lapping foam around the floe
+// ============================================================
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: {
+    ...U,
+    uDeep: { value: C.deep }, uShallow: { value: C.shallow }, uFoam: { value: shade(PAL.ice, 0.85) },
+    uFog: { value: C.horizon }, uFogDensity: { value: FOG_DENSITY },
+    uFloe: { value: new THREE.Vector3() },
+    uPoly: { value: floePoly.map(p => new THREE.Vector2(p.x, p.z)) },
+  },
+  vertexShader: /* glsl */`
+    varying vec3 vW;
+    void main(){ vec4 w=modelMatrix*vec4(position,1.0); vW=w.xyz; gl_Position=projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `#define NPOLY ${FLOE_N}\n` + NOISE + SKY_FN + /* glsl */`
+    uniform vec3 uDeep, uShallow, uFoam, uFog, uFloe;
+    uniform float uFogDensity;
+    uniform vec2 uPoly[NPOLY];
+    varying vec3 vW;
+    float sdPoly(vec2 p){
+      float d=dot(p-uPoly[0],p-uPoly[0]); float s=1.0;
+      for(int i=0;i<NPOLY;i++){
+        int j = (i==0) ? NPOLY-1 : i-1;
+        vec2 vi=uPoly[i], vj=uPoly[j];
+        vec2 e=vj-vi, w=p-vi;
+        vec2 b=w-e*clamp(dot(w,e)/dot(e,e),0.0,1.0);
+        d=min(d,dot(b,b));
+        bvec3 c=bvec3(p.y>=vi.y, p.y<vj.y, e.x*w.y>e.y*w.x);
+        if(all(c)||all(not(c))) s*=-1.0;
+      }
+      return s*sqrt(d);
+    }
+    vec2 wave(vec2 p, vec2 d, float f, float a, float s, float t){
+      d=normalize(d); return d*f*a*cos(dot(d,p)*f + t*s);
+    }
+    void main(){
+      vec3 toCam=cameraPosition-vW; float dist=length(toCam); vec3 V=toCam/dist;
+      vec2 p=vW.xz; float t=uTime;
+      vec2 g=vec2(0.0);
+      g+=wave(p,vec2(1.0,0.35),0.55,0.05,1.1,t);
+      g+=wave(p,vec2(-0.4,1.0),0.9,0.03,1.5,t);
+      g+=wave(p,vec2(0.7,-0.8),1.6,0.016,2.1,t);
+      g+=wave(p,vec2(-1.0,-0.2),2.7,0.008,2.9,t);
+      float e=0.06;
+      vec2 q=p*1.1+vec2(t*0.22,t*0.1), q2=p*2.3-vec2(t*0.17,-t*0.26);
+      float n0=n_noise(q)+0.5*n_noise(q2);
+      float nx=n_noise(q+vec2(e,0.0))+0.5*n_noise(q2+vec2(e,0.0));
+      float nz=n_noise(q+vec2(0.0,e))+0.5*n_noise(q2+vec2(0.0,e));
+      g+=vec2(nx-n0,nz-n0)/e*0.05;
+      g*=1.0/(1.0+dist*0.03);
+      vec3 N=normalize(vec3(-g.x,1.0,-g.y));
+      vec3 R=reflect(-V,N); R.y=abs(R.y);
+      vec3 refl=skyColor(R);
+      float fres=0.02+0.98*pow(1.0-max(dot(N,V),0.0),5.0);
+
+      vec2 lp=p-uFloe.xz;
+      float sd=sdPoly(lp);
+      float glow=1.0-smoothstep(-0.6,1.4,sd);
+      vec3 body=mix(uDeep,uShallow,glow*0.75);
+      body+=uSunCol*0.05*pow(max(dot(-V,uSunDir),0.0),3.0);
+      vec3 col=mix(body,refl,fres);
+
+      float rs=max(dot(R,uSunDir),0.0);
+      col+=uSunCol*(pow(rs,900.0)*40.0+pow(rs,90.0)*1.2+pow(rs,12.0)*0.12);
+
+      float fn=n_fbm(p*3.0+vec2(t*0.3,-t*0.2));
+      float band=1.0-smoothstep(0.0,0.32+0.1*sin(t*0.9+lp.x*2.0),sd);
+      float foam=band*smoothstep(0.45,0.7,fn+band*0.3);
+      vec3 foamC=uFoam*(0.55+0.6*max(dot(N,uSunDir),0.0)+0.25);
+      col=mix(col,foamC,foam*0.85);
+
+      float f=1.0-exp(-pow(uFogDensity*dist,2.0));
+      col=mix(col,uFog,f);
+      gl_FragColor=vec4(col,1.0);
+    }`,
+});
+const water = new THREE.Mesh(new THREE.PlaneGeometry(3200, 3200).rotateX(-Math.PI / 2), waterMat);
+scene.add(water);
+
+// ============================================================
+// PENGUIN — sculpted entirely from lathe profiles, vertex-painted
+// ============================================================
+function lathe(fn, segs = 64, radial = 72) {
+  const pts = [];
+  for (let i = 0; i <= segs; i++) {
+    const [r, y] = fn(i / segs);
+    pts.push(new THREE.Vector2(Math.max(r, 1e-4), y));
+  }
+  return new THREE.LatheGeometry(pts, radial);
+}
+const ellipsoid = (R, egg = 0, segs = 40, radial = 48) =>
+  lathe(t => { const a = t * Math.PI; return [R * Math.sin(a) * (1 + egg * Math.cos(a)), -R * Math.cos(a)]; }, segs, radial);
+const teardrop = (L, W, segs = 40, radial = 40) =>
+  lathe(t => [W * Math.sin(Math.PI * Math.pow(t, 0.7)) * (1 - 0.25 * t), t * L], segs, radial);
+function paint(geo, fn) {
+  const p = geo.attributes.position, col = new Float32Array(p.count * 3), c = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    fn(p.getX(i), p.getY(i), p.getZ(i), c);
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+
+const RIM_U = { uRimCol: { value: shade(PAL.gold, 0.9) } };
+function featherMat(params, rimAmt = 0.6) {
+  const m = new THREE.MeshPhysicalMaterial(Object.assign({
+    roughness: 0.62, metalness: 0, sheen: 0.7, sheenRoughness: 0.45,
+    sheenColor: shade(mix(PAL.gold, PAL.rose, 0.3), 0.55),
+  }, params));
+  const local = { uRimAmt: { value: rimAmt } };
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, RIM_U, local, { uLightDir: U.uLightDir });
+    WORLD_VARY_VS(sh);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWN; uniform vec3 uRimCol; uniform vec3 uLightDir; uniform float uRimAmt;')
+      .replace('#include <emissivemap_fragment>', /* glsl */`
+        #include <emissivemap_fragment>
+        {
+          vec3 Vv=normalize(cameraPosition-vWP); vec3 Nw=normalize(vWN);
+          float fr=pow(1.0-clamp(dot(Nw,Vv),0.0,1.0),3.5);
+          float lit=clamp(dot(Nw,uLightDir)*0.6+0.4,0.0,1.0);
+          totalEmissiveRadiance+=uRimCol*fr*lit*uRimAmt;
+        }`);
+  };
+  return m;
+}
+const bodyMat = featherMat({ vertexColors: true });
+const darkMat = featherMat({ color: C.feather });
+const goldMat = featherMat({ color: shade(PAL.gold, 0.85), roughness: 0.38, sheen: 0, clearcoat: 0.5, clearcoatRoughness: 0.3 }, 0.35);
+const eyeMat = new THREE.MeshPhysicalMaterial({ color: shade(PAL.navy, 0.12), roughness: 0.08, clearcoat: 1, clearcoatRoughness: 0.05 });
+const glintMat = new THREE.MeshBasicMaterial({ color: shade(PAL.ice, 2.2) });
+
+const penguin = new THREE.Group();
+floeGroup.add(penguin);
+const shadowy = o => { o.castShadow = true; o.receiveShadow = true; return o; };
+
+// Body — egg profile, slightly flattened front-to-back
+const BODY_H = 1.0, BODY_ZS = 0.88;
+const bodyGeo = lathe(t => {
+  const a = t * Math.PI;
+  return [0.4 * Math.pow(Math.sin(a), 0.85) * (1.1 - 0.36 * t), (1 - Math.cos(a)) * 0.5 * BODY_H];
+}, 72, 80);
+bodyGeo.scale(1, 1, BODY_ZS);
+paint(bodyGeo, (x, y, z, c) => {
+  const nz = (z / BODY_ZS) / (Math.hypot(x, z / BODY_ZS) || 1);
+  const yN = y / BODY_H;
+  const thr = -0.12 + 1.05 * smooth(0.5, 0.95, yN);
+  c.copy(C.feather).lerp(C.belly, smooth(thr - 0.07, thr + 0.07, nz));
+});
+const bodyPivot = new THREE.Group();
+penguin.add(bodyPivot);
+const body = shadowy(new THREE.Mesh(bodyGeo, bodyMat));
+bodyPivot.add(body);
+
+// Tail
+const tailGeo = teardrop(0.2, 0.085); tailGeo.scale(1.3, 1, 0.45); tailGeo.rotateX(-Math.PI * 0.62);
+const tail = shadowy(new THREE.Mesh(tailGeo, darkMat));
+tail.position.set(0, 0.1, -0.24);
+bodyPivot.add(tail);
+
+// Flippers — flattened teardrops hanging from the shoulders
+const flippers = [-1, 1].map(s => {
+  const g = teardrop(0.56, 0.1, 40, 40); g.scale(0.3, 1, 1); g.rotateX(Math.PI);
+  const pivot = new THREE.Group();
+  pivot.position.set(s * 0.29, 0.72, -0.01);
+  const m = shadowy(new THREE.Mesh(g, darkMat));
+  pivot.add(m);
+  pivot.userData.side = s;
+  bodyPivot.add(pivot);
+  return pivot;
+});
+
+// Feet
+[-1, 1].forEach(s => {
+  const g = teardrop(0.22, 0.075, 30, 30); g.scale(1.4, 1, 0.38); g.rotateX(Math.PI / 2);
+  const m = shadowy(new THREE.Mesh(g, goldMat));
+  m.position.set(s * 0.13, 0.02, 0.02);
+  m.rotation.y = s * 0.28;
+  penguin.add(m);
+});
+
+// Head — pivot at the neck so turns feel anatomical
+const HEAD_R = 0.27;
+const headPivot = new THREE.Group();
+headPivot.position.set(0, 0.92, 0.0);
+bodyPivot.add(headPivot);
+const head = new THREE.Group();
+head.position.set(0, 0.17, 0.02);
+headPivot.add(head);
+const headGeo = ellipsoid(HEAD_R, 0.08, 48, 64);
+headGeo.scale(1, 0.96, 0.95);
+const faceDir = new THREE.Vector3(0, -0.05, 1).normalize();
+const cheekDirs = [-1, 1].map(s => new THREE.Vector3(s * 0.82, -0.28, 0.5).normalize());
+paint(headGeo, (x, y, z, c) => {
+  const n = new THREE.Vector3(x, y, z).normalize();
+  c.copy(C.feather);
+  c.lerp(C.belly, smooth(0.5, 0.6, n.dot(faceDir)));
+  const ch = Math.max(...cheekDirs.map(d => n.dot(d)));
+  c.lerp(shade(PAL.gold, 0.9), smooth(0.84, 0.9, ch));
+});
+head.add(shadowy(new THREE.Mesh(headGeo, bodyMat)));
+
+// Eyes with catch-lights
+const eyes = [-1, 1].map(s => {
+  const dir = new THREE.Vector3(s * 0.34, 0.14, 0.93).normalize();
+  const g = new THREE.Group();
+  g.position.copy(dir).multiplyScalar(HEAD_R * 0.95);
+  g.position.z *= 0.95;
+  g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+  const ball = new THREE.Mesh(ellipsoid(0.042, 0, 24, 32), eyeMat);
+  ball.scale.set(1, 1.12, 0.55);
+  g.add(ball);
+  const glint = new THREE.Mesh(ellipsoid(0.009, 0, 10, 12), glintMat);
+  glint.position.set(s * 0.012 - 0.004, 0.017, 0.025);
+  g.add(glint);
+  head.add(g);
+  return g;
+});
+
+// Beak
+const beakGeo = lathe(t => {
+  if (t < 0.06) return [0.058 * t / 0.06, 0];
+  const u = (t - 0.06) / 0.94;
+  return [0.058 * Math.pow(1 - u, 0.75) * (1 - 0.15 * u), u * 0.17];
+}, 40, 40);
+beakGeo.scale(1, 1, 0.75);
+beakGeo.rotateX(Math.PI / 2 + 0.2);
+const beak = shadowy(new THREE.Mesh(beakGeo, goldMat));
+beak.position.copy(new THREE.Vector3(0, -0.1, 1).normalize().multiplyScalar(HEAD_R * 0.86));
+head.add(beak);
+
+penguin.position.set(0.05, topAt(0.05, 0.05) - 0.01, 0.05);
+penguin.rotation.y = -0.52;
+
+// ============================================================
+// DRIFTING SNOW — soft procedural sprites, forward-scatter toward the sun
+// ============================================================
+const SNOW_N = 3200;
+const sp = new Float32Array(SNOW_N * 3), sSeed = new Float32Array(SNOW_N), sSize = new Float32Array(SNOW_N);
+const RS = rng(1234);
+for (let i = 0; i < SNOW_N; i++) {
+  sp[i * 3] = (RS() - 0.5) * 40; sp[i * 3 + 1] = RS() * 12; sp[i * 3 + 2] = (RS() - 0.5) * 40;
+  sSeed[i] = RS(); sSize[i] = 0.012 + Math.pow(RS(), 2.5) * 0.03;
+}
+const snowGeo = new THREE.BufferGeometry();
+snowGeo.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+snowGeo.setAttribute('aSeed', new THREE.BufferAttribute(sSeed, 1));
+snowGeo.setAttribute('aSize', new THREE.BufferAttribute(sSize, 1));
+const snowMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: {
+    uTime: U.uTime, uSunDir: U.uSunDir, uScale: { value: 1 },
+    uWarm: { value: shade(PAL.gold, 2.4) }, uCool: { value: shade(mix(PAL.ice, PAL.navy, 0.3), 0.9) },
+    uFog: { value: C.horizon },
+  },
+  vertexShader: /* glsl */`
+    attribute float aSeed; attribute float aSize;
+    uniform float uTime, uScale; uniform vec3 uSunDir;
+    varying float vA, vScat;
+    void main(){
+      vec3 p=position; float t=uTime;
+      p.x+=t*0.55+sin(t*0.6+aSeed*40.0)*0.35;
+      p.z+=t*0.2+cos(t*0.5+aSeed*30.0)*0.35;
+      p.y-=t*(0.22+aSeed*0.3);
+      vec3 c=cameraPosition;
+      p.x=c.x+mod(p.x-c.x+20.0,40.0)-20.0;
+      p.z=c.z+mod(p.z-c.z+20.0,40.0)-20.0;
+      p.y=mod(p.y,12.0)-0.5;
+      vec4 mv=modelViewMatrix*vec4(p,1.0);
+      float d=-mv.z;
+      float ps=aSize*uScale/max(d,0.01);
+      gl_PointSize=clamp(ps,1.5,40.0);
+      vA=smoothstep(0.35,1.4,d)*(1.0-smoothstep(13.0,19.0,d))*clamp(ps/2.0,0.25,1.0);
+      vScat=pow(max(dot(normalize(p-c),uSunDir),0.0),6.0);
+      gl_Position=projectionMatrix*mv;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uWarm, uCool, uFog;
+    varying float vA, vScat;
+    void main(){
+      float r=length(gl_PointCoord-0.5);
+      float a=(1.0-smoothstep(0.08,0.5,r));
+      vec3 col=mix(uCool,uWarm,vScat);
+      gl_FragColor=vec4(col,a*vA*0.85);
+    }`,
+});
+const snow = new THREE.Points(snowGeo, snowMat);
+snow.frustumCulled = false;
+scene.add(snow);
+
+// ============================================================
+// POST — bloom (HDR, pre-tonemap) → ACES output → vignette + grain
+// ============================================================
+const rt = new THREE.WebGLRenderTarget(innerWidth, innerHeight, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, rt);
+composer.setPixelRatio(renderer.getPixelRatio());
+composer.setSize(innerWidth, innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.7, 1.1);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+const finish = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2() }, uTint: { value: shade(PAL.navy, 0.6) } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; uniform vec3 uTint;
+    varying vec2 vUv;
+    float h(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+    void main(){
+      vec3 c=texture2D(tDiffuse,vUv).rgb;
+      vec2 d=vUv-0.5; d.x*=uRes.x/uRes.y;
+      float v=1.0-smoothstep(0.35,1.15,length(d));
+      c=mix(c*vec3(0.8,0.88,1.0),c,v);
+      c*=mix(0.7,1.0,v);
+      float g=h(floor(vUv*uRes)+fract(uTime*7.13)*517.0)-0.5;
+      c+=g*0.05*(1.0-0.6*dot(c,vec3(0.333)));
+      gl_FragColor=vec4(c,1.0);
+    }`,
+});
+composer.addPass(finish);
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+  renderer.setSize(w, h); composer.setSize(w, h); bloom.setSize(w, h);
+  const pr = renderer.getPixelRatio();
+  finish.uniforms.uRes.value.set(w * pr, h * pr);
+  snowMat.uniforms.uScale.value = h * pr / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+addEventListener('resize', resize);
+resize();
+
+// ============================================================
+// LIFE — eased orbit, breathing, blinking, head turns, bobbing ice
+// ============================================================
+const clock = new THREE.Clock();
+let orbit = 0.3, yaw = 0, yawT = 0, tilt = 0, tiltT = 0, nod = 0, nodT = 0;
+let nextLook = 2.5, nextBlink = 1.8, blinkT = -1, doubleBlink = false, flapT = -10;
+const camLocal = new THREE.Vector3(), lookAt = new THREE.Vector3();
+const damp = (a, b, k, dt) => a + (b - a) * (1 - Math.exp(-k * dt));
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  U.uTime.value = t;
+  finish.uniforms.uTime.value = t;
+
+  // camera: low, 35mm, slow orbit whose speed eases in and breathes
+  const ease = smooth(0, 6, t);
+  orbit += dt * (0.045 + 0.028 * Math.sin(t * 0.11)) * ease;
+  const rad = 5.7 + 0.45 * Math.sin(t * 0.07);
+  const hgt = 0.62 + 0.14 * Math.sin(t * 0.09 + 1.0);
+  camera.position.set(Math.sin(orbit) * rad, hgt, Math.cos(orbit) * rad);
+  lookAt.set(0, 0.98 + floeGroup.position.y, 0);
+  camera.lookAt(lookAt);
+  sky.position.copy(camera.position);
+
+  // ice bobs on the swell
+  floeGroup.position.y = 0.025 * Math.sin(t * 0.8);
+  floeGroup.rotation.x = 0.012 * Math.sin(t * 0.6);
+  floeGroup.rotation.z = 0.01 * Math.sin(t * 0.7 + 1.0);
+  waterMat.uniforms.uFloe.value.copy(floeGroup.position);
+  for (const c of chunks) {
+    const u = c.userData;
+    c.position.y = u.baseY + 0.04 * Math.sin(t * u.sp + u.ph);
+    c.rotation.x = 0.03 * Math.sin(t * u.sp * 0.8 + u.ph);
+    c.rotation.z = 0.03 * Math.cos(t * u.sp * 0.7 + u.ph);
+    c.rotation.y += dt * 0.004;
+  }
+
+  // breathing
+  const br = Math.sin(t * 1.55);
+  body.scale.set(1 + 0.012 * br, 1 + 0.016 * br, 1 + 0.014 * br);
+  headPivot.position.y = 0.92 + 0.012 * br;
+  bodyPivot.rotation.z = 0.018 * Math.sin(t * 0.45);
+  bodyPivot.rotation.x = 0.01 * Math.sin(t * 0.37 + 2.0);
+
+  // head: wander, sometimes look straight down the lens
+  if (t > nextLook) {
+    if (Math.random() < 0.4) {
+      penguin.updateMatrixWorld(true);
+      camLocal.copy(camera.position); penguin.worldToLocal(camLocal);
+      yawT = THREE.MathUtils.clamp(Math.atan2(camLocal.x, camLocal.z), -1.1, 1.1);
+      tiltT = (Math.random() - 0.5) * 0.35;
+      nodT = -0.08;
+    } else {
+      yawT = (Math.random() - 0.5) * 1.8;
+      tiltT = (Math.random() - 0.5) * 0.25;
+      nodT = (Math.random() - 0.4) * 0.25;
+    }
+    nextLook = t + 1.8 + Math.random() * 3.2;
+  }
+  yaw = damp(yaw, yawT, 3.2, dt);
+  tilt = damp(tilt, tiltT, 2.5, dt);
+  nod = damp(nod, nodT, 2.5, dt);
+  headPivot.rotation.set(nod + 0.02 * br, yaw, tilt);
+
+  // blink
+  if (t > nextBlink && blinkT < 0) { blinkT = 0; doubleBlink = Math.random() < 0.25; }
+  let lid = 1;
+  if (blinkT >= 0) {
+    blinkT += dt;
+    const D = 0.16;
+    lid = 1 - 0.92 * Math.sin(Math.PI * Math.min(blinkT / D, 1));
+    if (blinkT >= D) {
+      if (doubleBlink) { doubleBlink = false; blinkT = -1; nextBlink = t + 0.12; }
+      else { blinkT = -1; nextBlink = t + 2 + Math.random() * 4; }
+    }
+  }
+  for (const e of eyes) e.scale.y = lid;
+
+  // flippers: idle sway with the occasional happy flap
+  if (t - flapT > 9 && Math.random() < dt * 0.15) flapT = t;
+  const fl = t - flapT < 1.2 ? Math.sin((t - flapT) * Math.PI * 5) * Math.sin((t - flapT) / 1.2 * Math.PI) * 0.35 : 0;
+  for (const f of flippers) {
+    const s = f.userData.side;
+    f.rotation.z = s * (0.2 + 0.03 * br + Math.max(fl, 0) * 1.0);
+    f.rotation.x = 0.05 * Math.sin(t * 0.8 + s);
+  }
+
+  composer.render(dt);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

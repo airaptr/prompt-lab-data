@@ -1,0 +1,1596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arctic Sunset — Penguin on Ice Floe</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #101b2d;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+    // =========================================================================
+    // 4-COLOR ANIMATED FILM PALETTE
+    // 1. Sunset Gold / Amber      (#ffb35c)
+    // 2. Alpenglow Coral / Peach  (#e38162)
+    // 3. Glacial Slate / Ice Blue (#6d9bb8)
+    // 4. Deep Arctic Indigo       (#152338)
+    // =========================================================================
+    const PALETTE = {
+      gold: new THREE.Color(0xffb35c),
+      goldHot: new THREE.Color(0xffe1a8),
+      coral: new THREE.Color(0xe38162),
+      horizonFog: new THREE.Color(0xd98a70),
+      iceBlue: new THREE.Color(0x6d9bb8),
+      iceBright: new THREE.Color(0xa9cde0),
+      indigo: new THREE.Color(0x152338),
+      deepNavy: new THREE.Color(0x0c1626),
+      snowWarm: new THREE.Color(0xf6ece3),
+    };
+
+    // =========================================================================
+    // RENDERER, SCENE, 35MM CAMERA
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(PALETTE.horizonFog.getHex(), 0.0115);
+
+    // 35mm full-frame vertical FOV (~37.8 deg) for cinematic low-angle framing
+    const camera = new THREE.PerspectiveCamera(
+      37,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      400
+    );
+
+    // Sun direction: low golden-hour elevation behind-right of initial composition
+    const SUN_AZIMUTH = -0.58;
+    const SUN_ELEVATION = 0.145; // ~8.3 degrees above horizon
+    const SUN_DIR = new THREE.Vector3(
+      Math.cos(SUN_ELEVATION) * Math.sin(SUN_AZIMUTH),
+      Math.sin(SUN_ELEVATION),
+      Math.cos(SUN_ELEVATION) * Math.cos(SUN_AZIMUTH)
+    ).normalize();
+
+    // =========================================================================
+    // PROCEDURAL NOISE & TEXTURE GENERATORS (ZERO EXTERNAL ASSETS)
+    // =========================================================================
+    function hash2(x, y) {
+      const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    }
+
+    function valueNoise2D(x, y) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const fx = x - ix;
+      const fy = y - iy;
+      const ux = fx * fx * (3.0 - 2.0 * fx);
+      const uy = fy * fy * (3.0 - 2.0 * fy);
+      const a = hash2(ix, iy);
+      const b = hash2(ix + 1, iy);
+      const c = hash2(ix, iy + 1);
+      const d = hash2(ix + 1, iy + 1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function fbm2D(x, y, octaves = 4) {
+      let value = 0;
+      let amp = 0.5;
+      let freq = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        value += amp * valueNoise2D(x * freq, y * freq);
+        freq *= 2.03;
+        amp *= 0.5;
+      }
+      return value;
+    }
+
+    function createNormalMapFromHeight(heightFn, size = 256, strength = 2.0) {
+      const data = new Uint8Array(size * size * 4);
+      const heights = new Float32Array(size * size);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          heights[y * size + x] = heightFn(x / size, y / size);
+        }
+      }
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const xm = (x - 1 + size) % size;
+          const xp = (x + 1) % size;
+          const ym = (y - 1 + size) % size;
+          const yp = (y + 1) % size;
+          const dx = (heights[y * size + xp] - heights[y * size + xm]) * strength;
+          const dy = (heights[yp * size + x] - heights[ym * size + x]) * strength;
+          const nx = -dx;
+          const ny = -dy;
+          const nz = 1.0;
+          const invLen = 1.0 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+          const idx = (y * size + x) * 4;
+          data[idx] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+          data[idx + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+          data[idx + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+          data[idx + 3] = 255;
+        }
+      }
+      const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    function createSnowTextures() {
+      const size = 256;
+      const colorCanvas = document.createElement('canvas');
+      colorCanvas.width = colorCanvas.height = size;
+      const cCtx = colorCanvas.getContext('2d');
+      const cImg = cCtx.createImageData(size, size);
+
+      const roughCanvas = document.createElement('canvas');
+      roughCanvas.width = roughCanvas.height = size;
+      const rCtx = roughCanvas.getContext('2d');
+      const rImg = rCtx.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const u = x / size;
+          const v = y / size;
+          const drift = fbm2D(u * 6.0, v * 6.0, 4);
+          const grain = hash2(x * 1.37, y * 1.91);
+          const glint = grain > 0.985 ? 1.0 : 0.0;
+          const idx = (y * size + x) * 4;
+
+          const base = 236 + Math.floor(drift * 16);
+          cImg.data[idx] = Math.min(255, base + 4);
+          cImg.data[idx + 1] = Math.min(255, base);
+          cImg.data[idx + 2] = Math.min(255, base - 2 + (glint * 15));
+          cImg.data[idx + 3] = 255;
+
+          const rough = glint > 0.5 ? 25 : Math.floor(175 + drift * 55);
+          rImg.data[idx] = rough;
+          rImg.data[idx + 1] = rough;
+          rImg.data[idx + 2] = rough;
+          rImg.data[idx + 3] = 255;
+        }
+      }
+      cCtx.putImageData(cImg, 0, 0);
+      rCtx.putImageData(rImg, 0, 0);
+
+      const map = new THREE.CanvasTexture(colorCanvas);
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      map.repeat.set(3, 3);
+
+      const roughnessMap = new THREE.CanvasTexture(roughCanvas);
+      roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+      roughnessMap.repeat.set(3, 3);
+
+      const normalMap = createNormalMapFromHeight(
+        (u, v) => fbm2D(u * 8.0, v * 8.0, 4) * 0.7 + hash2(Math.floor(u * 256), Math.floor(v * 256)) * 0.08,
+        256,
+        2.6
+      );
+      normalMap.repeat.set(3, 3);
+
+      return { map, roughnessMap, normalMap };
+    }
+
+    function createIceNormalTexture() {
+      const normalMap = createNormalMapFromHeight((u, v) => {
+        const n1 = fbm2D(u * 5.0 + 3.1, v * 5.0 + 1.7, 4);
+        const ridge = Math.abs(fbm2D(u * 10.0, v * 10.0, 3) - 0.5) * 2.0;
+        return n1 * 0.65 + (1.0 - ridge) * 0.35;
+      }, 256, 3.2);
+      normalMap.repeat.set(2, 2);
+      return normalMap;
+    }
+
+    function createFeatherNormalTexture() {
+      const normalMap = createNormalMapFromHeight((u, v) => {
+        const streak = fbm2D(u * 48.0, v * 12.0, 3);
+        const micro = hash2(Math.floor(u * 256), Math.floor(v * 256)) * 0.15;
+        return streak * 0.85 + micro;
+      }, 256, 1.35);
+      normalMap.repeat.set(3, 3);
+      return normalMap;
+    }
+
+    function createSoftParticleTexture() {
+      const size = 64;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const grad = ctx.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
+      grad.addColorStop(0.0, 'rgba(255, 250, 242, 1.0)');
+      grad.addColorStop(0.35, 'rgba(255, 236, 215, 0.75)');
+      grad.addColorStop(0.75, 'rgba(180, 210, 235, 0.18)');
+      grad.addColorStop(1.0, 'rgba(180, 210, 235, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // =========================================================================
+    // SKY DOME SHADER (GOLDEN HOUR GRADIENT + PROCEDURAL CIRRUS + SUN HALO)
+    // =========================================================================
+    const skyGeo = new THREE.SphereGeometry(260, 48, 32);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uSunDir: { value: SUN_DIR.clone() },
+        uZenithColor: { value: PALETTE.indigo.clone() },
+        uMidSkyColor: { value: new THREE.Color(0x3a5d80) },
+        uHorizonColor: { value: PALETTE.horizonFog.clone() },
+        uSunGlowColor: { value: PALETTE.gold.clone() },
+        uSunCoreColor: { value: PALETTE.goldHot.clone() },
+        uTime: { value: 0 },
+      },
+      vertexShader: /* glsl */`
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform vec3 uSunDir;
+        uniform vec3 uZenithColor;
+        uniform vec3 uMidSkyColor;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uSunGlowColor;
+        uniform vec3 uSunCoreColor;
+        uniform float uTime;
+        varying vec3 vWorldDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = p * 2.04 + vec2(13.1, 7.7);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, 0.0, 1.0);
+
+          // 3-stop atmospheric sky gradient matching horizon fog
+          vec3 sky = mix(uHorizonColor, uMidSkyColor, smoothstep(0.0, 0.28, h));
+          sky = mix(sky, uZenithColor, smoothstep(0.22, 0.82, h));
+
+          // Golden-hour warm horizon band & Mie scatter toward the sun
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+          float horizonBand = exp(-abs(dir.y) * 7.5);
+          float sunAzimuthGlow = pow(sunDot, 3.0) * horizonBand;
+          sky += uSunGlowColor * sunAzimuthGlow * 0.62;
+          sky += uSunGlowColor * pow(sunDot, 10.0) * 0.45;
+
+          // Subtle high-altitude wispy sunset clouds
+          if (dir.y > 0.015) {
+            vec2 cloudUV = dir.xz / (dir.y + 0.16) * 0.72 + vec2(uTime * 0.004, -uTime * 0.002);
+            float c1 = fbm(cloudUV * vec2(1.6, 0.85));
+            float c2 = fbm(cloudUV * vec2(3.1, 1.7) + vec2(4.2, 1.9));
+            float cloud = smoothstep(0.47, 0.78, c1 * 0.7 + c2 * 0.3);
+            cloud *= smoothstep(0.015, 0.14, dir.y) * smoothstep(0.75, 0.18, dir.y);
+            vec3 cloudLit = mix(uMidSkyColor * 0.9, uSunGlowColor * 1.18, pow(sunDot, 1.6) * 0.75 + 0.25);
+            sky = mix(sky, cloudLit, cloud * 0.48);
+          }
+
+          // Crisp glowing solar disc (drives UnrealBloomPass)
+          float sunDisc = smoothstep(0.9986, 0.99945, sunDot);
+          float sunCorona = pow(sunDot, 96.0) * 1.45;
+          sky += uSunCoreColor * sunCorona;
+          sky += uSunCoreColor * sunDisc * 3.8;
+
+          // Smooth horizon match below y=0 so reflections & fog never seam
+          if (dir.y < 0.0) {
+            sky = mix(uHorizonColor, uZenithColor * 0.55, smoothstep(0.0, -0.35, dir.y));
+          }
+
+          gl_FragColor = vec4(sky, 1.0);
+        }
+      `,
+    });
+    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    scene.add(skyMesh);
+
+    // =========================================================================
+    // LIGHTING: ONE WARM KEY LIGHT + COOL BLUE HEMISPHERE FILL (NO AMBIENT)
+    // =========================================================================
+    const sunKeyLight = new THREE.DirectionalLight(0xffb56b, 3.25);
+    sunKeyLight.position.copy(SUN_DIR).multiplyScalar(28);
+    sunKeyLight.castShadow = true;
+    sunKeyLight.shadow.mapSize.set(2048, 2048);
+    sunKeyLight.shadow.camera.near = 6;
+    sunKeyLight.shadow.camera.far = 64;
+    const d = 8.5;
+    sunKeyLight.shadow.camera.left = -d;
+    sunKeyLight.shadow.camera.right = d;
+    sunKeyLight.shadow.camera.top = d;
+    sunKeyLight.shadow.camera.bottom = -d;
+    sunKeyLight.shadow.bias = -0.00035;
+    sunKeyLight.shadow.normalBias = 0.025;
+    sunKeyLight.shadow.radius = 3.5;
+    scene.add(sunKeyLight);
+
+    // Cool Arctic zenith + deep slate sea bounce for rich cool blue shadows
+    const hemiFill = new THREE.HemisphereLight(0x7ca7cc, 0x223854, 1.12);
+    scene.add(hemiFill);
+
+    // =========================================================================
+    // ANIMATED ARCTIC OCEAN WATER (PROCEDURAL ANIMATED NORMALS & SUN PATH)
+    // =========================================================================
+    const waterGeo = new THREE.PlaneGeometry(360, 360, 140, 140);
+    waterGeo.rotateX(-Math.PI / 2);
+
+    const waterMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uSunDir: { value: SUN_DIR.clone() },
+        uDeepColor: { value: PALETTE.deepNavy.clone() },
+        uShallowColor: { value: new THREE.Color(0x234763) },
+        uSkyHorizon: { value: PALETTE.horizonFog.clone() },
+        uSkyZenith: { value: PALETTE.indigo.clone() },
+        uSunColor: { value: PALETTE.goldHot.clone() },
+        uFogColor: { value: PALETTE.horizonFog.clone() },
+        uFogDensity: { value: 0.0115 },
+      },
+      vertexShader: /* glsl */`
+        uniform float uTime;
+        varying vec3 vWorldPos;
+        varying float vWaveH;
+
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          float dist = length(wp.xz);
+          float swell1 = sin(wp.x * 0.24 + uTime * 0.72) * cos(wp.z * 0.19 - uTime * 0.55) * 0.075;
+          float swell2 = sin((wp.x * 0.42 - wp.z * 0.36) + uTime * 1.08) * 0.032;
+          float damp = smoothstep(2.0, 7.5, dist) * 0.75 + 0.25;
+          wp.y += (swell1 + swell2) * damp;
+          vWaveH = (swell1 + swell2) * damp;
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uDeepColor;
+        uniform vec3 uShallowColor;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSunColor;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+
+        varying vec3 vWorldPos;
+        varying float vWaveH;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        // Animated multi-octave wave height for analytic normal perturbation
+        float waveHeight(vec2 p, float t) {
+          float h = 0.0;
+          h += noise(p * 0.55 + vec2(t * 0.22, -t * 0.16)) * 0.45;
+          h += noise(p * 1.35 + vec2(-t * 0.34, t * 0.28)) * 0.25;
+          h += noise(p * 3.10 + vec2(t * 0.52, t * 0.41)) * 0.12;
+          h += noise(p * 6.80 + vec2(-t * 0.75, -t * 0.48)) * 0.05;
+          return h;
+        }
+
+        void main() {
+          vec2 p = vWorldPos.xz;
+          float eps = 0.08;
+          float h0 = waveHeight(p, uTime);
+          float hx = waveHeight(p + vec2(eps, 0.0), uTime);
+          float hz = waveHeight(p + vec2(0.0, eps), uTime);
+
+          // Attenuate high-frequency ripple normal in distance to prevent aliasing
+          float camDist = length(cameraPosition - vWorldPos);
+          float distFade = clamp(1.0 - camDist / 160.0, 0.22, 1.0);
+          vec3 N = normalize(vec3((h0 - hx) * 1.45 * distFade, 1.0, (h0 - hz) * 1.45 * distFade));
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 L = normalize(uSunDir);
+
+          // Fresnel reflection
+          float ndotv = clamp(dot(N, V), 0.0, 1.0);
+          float fresnel = pow(1.0 - ndotv, 4.2) * 0.88 + 0.06;
+
+          // Reflected sky gradient + golden sun glow
+          vec3 R = reflect(-V, N);
+          float rY = clamp(R.y, 0.0, 1.0);
+          vec3 reflSky = mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.52, rY));
+          float reflSun = max(dot(R, L), 0.0);
+          reflSky += uSunColor * pow(reflSun, 8.0) * 0.55;
+
+          // Deep Arctic water body color + subtle ice-edge turquoise bounce near center floe
+          float floeDist = length(vWorldPos.xz);
+          float iceBounce = smoothstep(5.5, 2.3, floeDist);
+          vec3 waterBody = mix(uDeepColor, uShallowColor, iceBounce * 0.65 + clamp(vWaveH * 4.0 + 0.3, 0.0, 1.0) * 0.25);
+
+          vec3 col = mix(waterBody, reflSky, fresnel);
+
+          // Crisp golden-hour specular glitter path across the animated ripples
+          vec3 H = normalize(L + V);
+          float specBroad = pow(max(dot(N, H), 0.0), 42.0) * 0.45;
+          float specSharp = pow(max(dot(N, H), 0.0), 280.0) * 3.1;
+          col += uSunColor * (specBroad + specSharp);
+
+          // Subtle cold foam / slush ring hugging the hero ice floe shoreline
+          float shoreWave = noise(p * 2.2 + vec2(uTime * 0.35, -uTime * 0.25));
+          float shoreRing = smoothstep(3.15, 2.55, floeDist + (shoreWave - 0.5) * 0.55)
+                          * smoothstep(1.9, 2.45, floeDist);
+          col = mix(col, vec3(0.84, 0.88, 0.92), shoreRing * 0.32);
+
+          // Exponential horizon fog matching scene.fog
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * camDist * camDist);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+    waterMesh.position.y = 0;
+    scene.add(waterMesh);
+
+    // =========================================================================
+    // SHARED PROCEDURAL MATERIALS (SNOW SPARKLE & TRANSLUCENT FRESNEL ICE)
+    // =========================================================================
+    const snowTextures = createSnowTextures();
+    const iceNormalMap = createIceNormalTexture();
+    const featherNormalMap = createFeatherNormalTexture();
+
+    // Snow material with custom view-dependent micro-crystal sparkle glints
+    const snowMat = new THREE.MeshStandardMaterial({
+      color: PALETTE.snowWarm,
+      map: snowTextures.map,
+      normalMap: snowTextures.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: snowTextures.roughnessMap,
+      roughness: 0.78,
+      metalness: 0.02,
+    });
+    snowMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSunDir = { value: SUN_DIR };
+      shader.uniforms.uSparkleColor = { value: PALETTE.goldHot };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vSnowWorldPos;
+           varying vec3 vSnowWorldNormal;`
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+           vSnowWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+           vSnowWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform vec3 uSunDir;
+           uniform vec3 uSparkleColor;
+           varying vec3 vSnowWorldPos;
+           varying vec3 vSnowWorldNormal;
+           float snowHash(vec3 p) {
+             p = fract(p * 0.3183099 + 0.1);
+             p *= 17.0;
+             return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+           }`
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          `vec3 viewDirW = normalize(cameraPosition - vSnowWorldPos);
+           vec3 halfDir = normalize(normalize(uSunDir) + viewDirW);
+           vec3 cell = floor(vSnowWorldPos * 34.0);
+           float rnd = snowHash(cell);
+           vec3 microN = normalize(vSnowWorldNormal + vec3(
+             snowHash(cell + 1.3) - 0.5,
+             snowHash(cell + 2.7) - 0.5,
+             snowHash(cell + 4.1) - 0.5
+           ) * 0.95);
+           float glint = pow(max(dot(microN, halfDir), 0.0), 48.0) * step(0.84, rnd);
+           float sunFacing = smoothstep(0.05, 0.45, dot(vSnowWorldNormal, normalize(uSunDir)));
+           gl_FragColor.rgb += uSparkleColor * glint * sunFacing * 1.65;
+           #include <dithering_fragment>`
+        );
+    };
+
+    // Translucent glacial ice material with Fresnel rim & warm backlit scatter
+    const iceMat = new THREE.MeshPhysicalMaterial({
+      color: PALETTE.iceBlue,
+      normalMap: iceNormalMap,
+      normalScale: new THREE.Vector2(0.8, 0.8),
+      roughness: 0.24,
+      metalness: 0.04,
+      transmission: 0.28,
+      thickness: 1.4,
+      ior: 1.31,
+      clearcoat: 0.55,
+      clearcoatRoughness: 0.22,
+    });
+    iceMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSunDir = { value: SUN_DIR };
+      shader.uniforms.uRimCool = { value: PALETTE.iceBright };
+      shader.uniforms.uRimWarm = { value: PALETTE.gold };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vIceWorldPos;
+           varying vec3 vIceWorldNormal;`
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+           vIceWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+           vIceWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform vec3 uSunDir;
+           uniform vec3 uRimCool;
+           uniform vec3 uRimWarm;
+           varying vec3 vIceWorldPos;
+           varying vec3 vIceWorldNormal;`
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          `vec3 vDir = normalize(cameraPosition - vIceWorldPos);
+           vec3 nDir = normalize(vIceWorldNormal);
+           vec3 sDir = normalize(uSunDir);
+           float fresnelRim = pow(1.0 - abs(dot(nDir, vDir)), 2.8);
+           float backScatter = pow(clamp(dot(vDir, -sDir), 0.0, 1.0), 2.5) * 0.55
+                             + max(dot(nDir, sDir), 0.0) * 0.35;
+           vec3 rimTint = mix(uRimCool, uRimWarm, clamp(backScatter, 0.0, 1.0));
+           gl_FragColor.rgb += rimTint * fresnelRim * 0.72;
+           gl_FragColor.rgb += uRimWarm * backScatter * 0.14 * smoothstep(-0.3, 0.4, vIceWorldPos.y);
+           #include <dithering_fragment>`
+        );
+    };
+
+    // =========================================================================
+    // SCULPTED HERO ICE FLOE (CHUNKY BEVELS & IRREGULAR EDGES, NO RAW PRIMITIVES)
+    // =========================================================================
+    const floeGroup = new THREE.Group();
+    scene.add(floeGroup);
+
+    function floeRadiusAtAngle(angle) {
+      return (
+        2.68 +
+        Math.sin(angle * 2.0 + 0.5) * 0.32 +
+        Math.cos(angle * 3.0 - 0.8) * 0.24 +
+        Math.sin(angle * 5.0 + 1.4) * 0.14 +
+        Math.cos(angle * 7.0 + 2.1) * 0.07
+      );
+    }
+
+    function buildChunkyIceFloe() {
+      const radialSegs = 40;
+      // Multi-tiered profile: underwater keel -> waterline undercut -> chunky bevel -> top rim
+      const tiers = [
+        { y: -0.78, scale: 0.76, jitter: 0.06 },
+        { y: -0.32, scale: 0.94, jitter: 0.07 },
+        { y: -0.04, scale: 0.91, jitter: 0.05 }, // subtle waterline wave-carved undercut
+        { y: 0.16,  scale: 1.03, jitter: 0.08 }, // chunky lower shelf lip
+        { y: 0.36,  scale: 0.99, jitter: 0.06 }, // bevelled cliff edge
+        { y: 0.44,  scale: 0.89, jitter: 0.04 }, // top bevel shoulder
+      ];
+
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      // Ring vertices
+      for (let t = 0; t < tiers.length; t++) {
+        const tier = tiers[t];
+        for (let i = 0; i <= radialSegs; i++) {
+          const u = i / radialSegs;
+          const angle = u * Math.PI * 2;
+          const baseR = floeRadiusAtAngle(angle);
+          const n = fbm2D(Math.cos(angle) * 2.1 + t * 1.7, Math.sin(angle) * 2.1 + t * 0.9, 3);
+          const r = baseR * tier.scale + (n - 0.5) * tier.jitter * 2.0;
+          const yOff = (n - 0.5) * 0.06;
+          positions.push(Math.cos(angle) * r, tier.y + yOff, Math.sin(angle) * r);
+          uvs.push(u * 4.0, t / (tiers.length - 1));
+        }
+      }
+
+      const ringStride = radialSegs + 1;
+      for (let t = 0; t < tiers.length - 1; t++) {
+        for (let i = 0; i < radialSegs; i++) {
+          const a = t * ringStride + i;
+          const b = a + 1;
+          const c = (t + 1) * ringStride + i;
+          const d = c + 1;
+          indices.push(a, c, b);
+          indices.push(b, c, d);
+        }
+      }
+
+      // Close bottom keel cap
+      const bottomCenterIdx = positions.length / 3;
+      positions.push(0, -0.92, 0);
+      uvs.push(0.5, 0.5);
+      for (let i = 0; i < radialSegs; i++) {
+        indices.push(bottomCenterIdx, i, i + 1);
+      }
+
+      // Close top ice deck under snow cap
+      const topCenterIdx = positions.length / 3;
+      positions.push(0, 0.46, 0);
+      uvs.push(0.5, 0.5);
+      const topRingStart = (tiers.length - 1) * ringStride;
+      for (let i = 0; i < radialSegs; i++) {
+        indices.push(topCenterIdx, topRingStart + i + 1, topRingStart + i);
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+
+      const iceMesh = new THREE.Mesh(geo, iceMat);
+      iceMesh.castShadow = true;
+      iceMesh.receiveShadow = true;
+      return iceMesh;
+    }
+
+    function buildSnowCap() {
+      // Sculpted, softly mounded snow drift cap with bevelled overhanging lip
+      const radialSegs = 40;
+      const rings = 9;
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      // Center vertex
+      positions.push(0, 0.535, 0);
+      uvs.push(0.5, 0.5);
+
+      for (let rIdx = 1; rIdx <= rings; rIdx++) {
+        const frac = rIdx / rings;
+        for (let i = 0; i <= radialSegs; i++) {
+          const angle = (i / radialSegs) * Math.PI * 2;
+          const maxR = floeRadiusAtAngle(angle) * 0.96;
+          // Slight bevel roll-off at the outer two rings
+          const rScale = frac < 0.85 ? frac : 0.85 + (frac - 0.85) * 0.88;
+          const x = Math.cos(angle) * maxR * rScale;
+          const z = Math.sin(angle) * maxR * rScale;
+
+          const drift = (fbm2D(x * 0.65 + 4.1, z * 0.65 + 2.3, 4) - 0.5) * 0.14;
+          const edgeDrop = Math.pow(frac, 3.2) * 0.16;
+          // Gentle flat terrace near center where the penguin stands
+          const centerFlat = Math.exp(-(x * x + z * z) * 1.4);
+          const y = 0.525 - edgeDrop + drift * (1.0 - centerFlat * 0.78);
+
+          positions.push(x, y, z);
+          uvs.push(x * 0.22 + 0.5, z * 0.22 + 0.5);
+        }
+      }
+
+      const stride = radialSegs + 1;
+      for (let i = 0; i < radialSegs; i++) {
+        indices.push(0, 1 + i + 1, 1 + i);
+      }
+      for (let rIdx = 0; rIdx < rings - 1; rIdx++) {
+        const rowA = 1 + rIdx * stride;
+        const rowB = 1 + (rIdx + 1) * stride;
+        for (let i = 0; i < radialSegs; i++) {
+          indices.push(rowA + i, rowA + i + 1, rowB + i);
+          indices.push(rowA + i + 1, rowB + i + 1, rowB + i);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+
+      const snowMesh = new THREE.Mesh(geo, snowMat);
+      snowMesh.castShadow = true;
+      snowMesh.receiveShadow = true;
+      return snowMesh;
+    }
+
+    floeGroup.add(buildChunkyIceFloe());
+    floeGroup.add(buildSnowCap());
+
+    // Small sculpted bevelled ice chunks / brash ice floating nearby
+    function createChunkyIceChunk(radius, height, seed) {
+      const geo = new THREE.IcosahedronGeometry(radius, 2);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        let x = pos.getX(i);
+        let y = pos.getY(i);
+        let z = pos.getZ(i);
+        const n = fbm2D(x * 1.4 + seed, z * 1.4 + seed * 1.7, 3);
+        const flatTop = y > 0 ? Math.min(y, height * 0.45) + (n - 0.5) * 0.08 : y * 0.65;
+        x *= 0.85 + n * 0.42;
+        z *= 0.85 + n * 0.42;
+        pos.setXYZ(i, x, flatTop, z);
+      }
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, iceMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    const brashChunks = [];
+    const brashSpecs = [
+      { x: -3.8, z: 1.9,  r: 0.58, h: 0.34, s: 1.2 },
+      { x: 3.5,  z: 2.4,  r: 0.45, h: 0.28, s: 3.7 },
+      { x: 4.3,  z: -1.6, r: 0.72, h: 0.40, s: 5.4 },
+      { x: -3.2, z: -3.1, r: 0.52, h: 0.30, s: 8.1 },
+      { x: 1.4,  z: -4.2, r: 0.38, h: 0.22, s: 11.3 },
+      { x: -5.4, z: -0.7, r: 0.65, h: 0.36, s: 14.2 },
+    ];
+    for (const spec of brashSpecs) {
+      const chunk = createChunkyIceChunk(spec.r, spec.h, spec.s);
+      chunk.position.set(spec.x, 0.02, spec.z);
+      chunk.rotation.y = spec.s;
+      scene.add(chunk);
+      brashChunks.push({ mesh: chunk, baseY: 0.02, phase: spec.s });
+    }
+
+    // =========================================================================
+    // DISTANT SCULPTED ICEBERGS FADING INTO HORIZON HAZE
+    // =========================================================================
+    const icebergMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x9fb8cb),
+      normalMap: iceNormalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughness: 0.52,
+      metalness: 0.02,
+    });
+
+    function createDistantIceberg(width, height, depth, seed) {
+      const geo = new THREE.IcosahedronGeometry(1.0, 3);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        let x = pos.getX(i);
+        let y = pos.getY(i);
+        let z = pos.getZ(i);
+
+        const n1 = fbm2D(x * 1.8 + seed, z * 1.8 + seed * 0.7, 4);
+        const ridge = Math.abs(fbm2D(x * 3.2 - seed, y * 2.4 + z * 2.1, 3) - 0.5) * 2.0;
+
+        // Carve dramatic stepped cathedral spires & flat tabular shelves
+        let yMod = y < 0 ? y * 0.35 : Math.pow(y, 1.35) * (0.75 + n1 * 0.65);
+        if (y > 0.1) {
+          yMod += (1.0 - ridge) * 0.28;
+        }
+        const xMod = x * width * (0.8 + n1 * 0.38);
+        const zMod = z * depth * (0.8 + (1.0 - n1) * 0.38);
+        pos.setXYZ(i, xMod, yMod * height, zMod);
+      }
+      geo.computeVertexNormals();
+      const berg = new THREE.Mesh(geo, icebergMat);
+      berg.receiveShadow = false;
+      return berg;
+    }
+
+    // Arrange distant icebergs around the Arctic horizon (keeping sun path framed & open)
+    const icebergSpecs = [
+      { angle: -1.18, dist: 58, w: 12, h: 11.5, d: 8,  s: 2.1 },
+      { angle: -0.10, dist: 72, w: 16, h: 13.0, d: 10, s: 4.5 },
+      { angle: 0.48,  dist: 64, w: 11, h: 8.5,  d: 9,  s: 6.8 },
+      { angle: 1.25,  dist: 54, w: 14, h: 10.5, d: 10, s: 9.2 },
+      { angle: 2.05,  dist: 68, w: 18, h: 14.0, d: 12, s: 12.7 },
+      { angle: 2.85,  dist: 60, w: 13, h: 9.2,  d: 8,  s: 15.3 },
+      { angle: -2.42, dist: 74, w: 17, h: 12.8, d: 11, s: 18.4 },
+      { angle: -1.78, dist: 62, w: 10, h: 7.4,  d: 7,  s: 21.9 },
+    ];
+    for (const b of icebergSpecs) {
+      const berg = createDistantIceberg(b.w, b.h, b.d, b.s);
+      berg.position.set(Math.sin(b.angle) * b.dist, -0.35, Math.cos(b.angle) * b.dist);
+      berg.rotation.y = b.s * 0.7;
+      scene.add(berg);
+    }
+
+    // =========================================================================
+    // SCULPTED PENGUIN (LATHE & LOFTED ORGANIC FORMS — ZERO RAW PRIMITIVES)
+    // =========================================================================
+    const penguinRoot = new THREE.Group();
+    penguinRoot.position.set(0.05, 0.505, 0.08);
+    // Face slightly toward the golden sunset horizon
+    penguinRoot.rotation.y = -0.35;
+    floeGroup.add(penguinRoot);
+
+    const plumageMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      normalMap: featherNormalMap,
+      normalScale: new THREE.Vector2(0.28, 0.28),
+      roughness: 0.64,
+      metalness: 0.04,
+    });
+
+    const darkPlumageMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x16243a),
+      normalMap: featherNormalMap,
+      normalScale: new THREE.Vector2(0.26, 0.26),
+      roughness: 0.58,
+      metalness: 0.06,
+    });
+
+    const beakUpperMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x131d2d),
+      roughness: 0.26,
+      metalness: 0.05,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.25,
+    });
+
+    const beakLowerMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0xe6844e),
+      roughness: 0.32,
+      metalness: 0.04,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.3,
+    });
+
+    const footMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0x28364a),
+      roughness: 0.72,
+      metalness: 0.02,
+    });
+
+    const eyeMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x070b12),
+      roughness: 0.03,
+      metalness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.03,
+    });
+
+    // Helper: smoothstep
+    function smoothstep(edge0, edge1, x) {
+      const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+      return t * t * (3 - 2 * t);
+    }
+
+    // 1. SCULPTED TORSO (LatheGeometry with organic posture & vertex-colored plumage)
+    const torsoGroup = new THREE.Group();
+    penguinRoot.add(torsoGroup);
+
+    function buildPenguinTorso() {
+      const profile = [
+        new THREE.Vector2(0.001, 0.02),
+        new THREE.Vector2(0.16,  0.04),
+        new THREE.Vector2(0.27,  0.14),
+        new THREE.Vector2(0.325, 0.28),
+        new THREE.Vector2(0.33,  0.43),
+        new THREE.Vector2(0.305, 0.58),
+        new THREE.Vector2(0.265, 0.72),
+        new THREE.Vector2(0.215, 0.84),
+        new THREE.Vector2(0.165, 0.94),
+        new THREE.Vector2(0.145, 1.00),
+        new THREE.Vector2(0.001, 1.04),
+      ];
+      const geo = new THREE.LatheGeometry(profile, 44);
+      const pos = geo.attributes.position;
+      const colors = new Float32Array(pos.count * 3);
+
+      const cDark = new THREE.Color(0x142136);
+      const cBelly = new THREE.Color(0xf5ece2);
+      const cGold = new THREE.Color(0xf2a452);
+      const tmp = new THREE.Color();
+
+      for (let i = 0; i < pos.count; i++) {
+        let x = pos.getX(i);
+        let y = pos.getY(i);
+        let z = pos.getZ(i);
+
+        // Organic avian posture: fuller front belly (+z), gentle S-curve spine
+        const bellyBulge = Math.sin(Math.min(1, Math.max(0, y / 0.95)) * Math.PI);
+        if (z > 0) {
+          z *= 1.12;
+          z += bellyBulge * 0.045;
+        } else {
+          z *= 0.94;
+        }
+        // Subtle proud chest lean
+        z += smoothstep(0.4, 0.95, y) * 0.025;
+        x *= 0.96;
+
+        pos.setXYZ(i, x, y, z);
+
+        // Smooth tuxedo plumage pattern: white belly, indigo back, golden upper-chest glow
+        const angle = Math.atan2(x, z); // 0 is front (+z)
+        const absAngle = Math.abs(angle);
+        const bellyWidth = 1.02 - smoothstep(0.65, 0.98, y) * 0.42;
+        const bellyMask = (1.0 - smoothstep(bellyWidth - 0.14, bellyWidth + 0.14, absAngle))
+                        * smoothstep(0.05, 0.16, y)
+                        * (1.0 - smoothstep(0.88, 0.99, y));
+
+        // Emperor penguin golden upper-breast & neck blush
+        const goldBand = bellyMask
+                       * smoothstep(0.62, 0.82, y)
+                       * (1.0 - smoothstep(0.88, 0.98, y));
+
+        tmp.copy(cDark).lerp(cBelly, bellyMask);
+        tmp.lerp(cGold, goldBand * 0.72);
+
+        colors[i * 3] = tmp.r;
+        colors[i * 3 + 1] = tmp.g;
+        colors[i * 3 + 2] = tmp.b;
+      }
+
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+
+      const mesh = new THREE.Mesh(geo, plumageMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    torsoGroup.add(buildPenguinTorso());
+
+    // 2. SCULPTED TAIL (tapered loft tucked at lower back)
+    function buildPenguinTail() {
+      const profile = [
+        new THREE.Vector2(0.001, 0.0),
+        new THREE.Vector2(0.095, 0.04),
+        new THREE.Vector2(0.075, 0.13),
+        new THREE.Vector2(0.035, 0.22),
+        new THREE.Vector2(0.001, 0.25),
+      ];
+      const geo = new THREE.LatheGeometry(profile, 20);
+      geo.scale(1.15, 1.0, 0.55);
+      const mesh = new THREE.Mesh(geo, darkPlumageMat);
+      mesh.position.set(0, 0.14, -0.24);
+      mesh.rotation.x = -1.18;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+    torsoGroup.add(buildPenguinTail());
+
+    // 3. SCULPTED FLIPPERS (curved airfoil lofted wings)
+    function buildFlipper(side) {
+      // side: -1 left, +1 right
+      const lenSegs = 22;
+      const ringSegs = 18;
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      for (let i = 0; i <= lenSegs; i++) {
+        const t = i / lenSegs; // 0 = shoulder, 1 = wingtip
+        const length = 0.56;
+        const y = -t * length;
+        // Graceful outward & slightly backward sweep
+        const xOffset = side * (0.04 + Math.sin(t * Math.PI * 0.85) * 0.085);
+        const zOffset = -Math.pow(t, 1.5) * 0.075 + Math.sin(t * Math.PI) * 0.025;
+
+        // Airfoil chord (z) and thickness (x) tapering smoothly to rounded tip
+        const tipFade = Math.sqrt(Math.max(0.0004, 1.0 - Math.pow(t, 2.3)));
+        const chord = (0.105 * (1.0 - t * 0.22)) * tipFade;
+        const thick = (0.032 * (1.0 - t * 0.45)) * tipFade;
+
+        for (let j = 0; j <= ringSegs; j++) {
+          const theta = (j / ringSegs) * Math.PI * 2;
+          // Teardrop airfoil cross-section
+          const localZ = Math.cos(theta) * chord;
+          const localX = Math.sin(theta) * thick * (1.0 - 0.22 * Math.cos(theta));
+          positions.push(xOffset + localX, y, zOffset + localZ);
+          uvs.push(j / ringSegs, t);
+        }
+      }
+
+      const stride = ringSegs + 1;
+      for (let i = 0; i < lenSegs; i++) {
+        for (let j = 0; j < ringSegs; j++) {
+          const a = i * stride + j;
+          const b = a + 1;
+          const c = (i + 1) * stride + j;
+          const d = c + 1;
+          indices.push(a, c, b);
+          indices.push(b, c, d);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+
+      const mesh = new THREE.Mesh(geo, darkPlumageMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+
+      const pivot = new THREE.Group();
+      pivot.position.set(side * 0.245, 0.78, -0.01);
+      pivot.rotation.z = side * 0.14;
+      pivot.rotation.x = 0.06;
+      pivot.add(mesh);
+      return pivot;
+    }
+
+    const leftFlipper = buildFlipper(-1);
+    const rightFlipper = buildFlipper(1);
+    torsoGroup.add(leftFlipper, rightFlipper);
+
+    // 4. SCULPTED HEAD GROUP (pivots for natural head turns, tilts & blinking)
+    const headGroup = new THREE.Group();
+    headGroup.position.set(0, 0.94, 0.03);
+    torsoGroup.add(headGroup);
+
+    function buildPenguinHead() {
+      const profile = [
+        new THREE.Vector2(0.001, -0.06),
+        new THREE.Vector2(0.142, -0.02),
+        new THREE.Vector2(0.172,  0.07),
+        new THREE.Vector2(0.178,  0.16),
+        new THREE.Vector2(0.162,  0.245),
+        new THREE.Vector2(0.122,  0.305),
+        new THREE.Vector2(0.064,  0.338),
+        new THREE.Vector2(0.001,  0.348),
+      ];
+      const geo = new THREE.LatheGeometry(profile, 40);
+      const pos = geo.attributes.position;
+      const colors = new Float32Array(pos.count * 3);
+
+      const cHeadDark = new THREE.Color(0x111c2e);
+      const cEarGold = new THREE.Color(0xffb454);
+      const cCheekCream = new THREE.Color(0xf6e6d0);
+      const tmp = new THREE.Color();
+
+      for (let i = 0; i < pos.count; i++) {
+        let x = pos.getX(i);
+        let y = pos.getY(i);
+        let z = pos.getZ(i);
+
+        // Gentle forehead slope & soft cheek fullness
+        if (z > 0) {
+          z *= 1.12;
+        }
+        x *= 0.96;
+        pos.setXYZ(i, x, y, z);
+
+        // Emperor penguin golden-amber auricular ear patches on both cheeks
+        const absX = Math.abs(x);
+        const earPatch =
+          smoothstep(0.085, 0.145, absX) *
+          smoothstep(-0.02, 0.055, y) *
+          (1.0 - smoothstep(0.13, 0.21, y)) *
+          smoothstep(-0.06, 0.01, z) *
+          (1.0 - smoothstep(0.08, 0.15, z));
+
+        const earCore =
+          smoothstep(0.11, 0.16, absX) *
+          smoothstep(0.02, 0.075, y) *
+          (1.0 - smoothstep(0.11, 0.165, y)) *
+          smoothstep(-0.02, 0.03, z) *
+          (1.0 - smoothstep(0.06, 0.11, z));
+
+        tmp.copy(cHeadDark).lerp(cEarGold, earPatch * 0.95);
+        tmp.lerp(cCheekCream, earCore * 0.45);
+
+        colors[i * 3] = tmp.r;
+        colors[i * 3 + 1] = tmp.g;
+        colors[i * 3 + 2] = tmp.b;
+      }
+
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+
+      const mesh = new THREE.Mesh(geo, plumageMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+    headGroup.add(buildPenguinHead());
+
+    // 5. SCULPTED BEAK (smooth curved upper & lower mandibles)
+    function buildBeak() {
+      const beakGroup = new THREE.Group();
+      beakGroup.position.set(0, 0.135, 0.165);
+
+      // Upper mandible: tapered curved lathe
+      const upperProf = [
+        new THREE.Vector2(0.001, 0.0),
+        new THREE.Vector2(0.044, 0.015),
+        new THREE.Vector2(0.034, 0.075),
+        new THREE.Vector2(0.020, 0.135),
+        new THREE.Vector2(0.007, 0.185),
+        new THREE.Vector2(0.001, 0.198),
+      ];
+      const uGeo = new THREE.LatheGeometry(upperProf, 24);
+      uGeo.rotateX(Math.PI / 2);
+      const uPos = uGeo.attributes.position;
+      for (let i = 0; i < uPos.count; i++) {
+        let x = uPos.getX(i);
+        let y = uPos.getY(i);
+        let z = uPos.getZ(i);
+        // Flatten underside & gently curve beak tip downward
+        if (y < 0) y *= 0.25;
+        y -= Math.pow(Math.max(0, z) / 0.20, 1.9) * 0.032;
+        x *= 0.78;
+        uPos.setXYZ(i, x, y, z);
+      }
+      uGeo.computeVertexNormals();
+      const upperMesh = new THREE.Mesh(uGeo, beakUpperMat);
+      upperMesh.castShadow = true;
+
+      // Lower mandible: warm coral-amber Emperor penguin lower bill plate
+      const lowerProf = [
+        new THREE.Vector2(0.001, 0.0),
+        new THREE.Vector2(0.036, 0.015),
+        new THREE.Vector2(0.025, 0.075),
+        new THREE.Vector2(0.012, 0.132),
+        new THREE.Vector2(0.001, 0.165),
+      ];
+      const lGeo = new THREE.LatheGeometry(lowerProf, 20);
+      lGeo.rotateX(Math.PI / 2);
+      const lPos = lGeo.attributes.position;
+      for (let i = 0; i < lPos.count; i++) {
+        let x = lPos.getX(i);
+        let y = lPos.getY(i);
+        let z = lPos.getZ(i);
+        if (y > 0) y *= 0.25;
+        y -= Math.pow(Math.max(0, z) / 0.17, 1.8) * 0.022 + 0.003;
+        x *= 0.70;
+        lPos.setXYZ(i, x, y, z);
+      }
+      lGeo.computeVertexNormals();
+      const lowerMesh = new THREE.Mesh(lGeo, beakLowerMat);
+      lowerMesh.castShadow = true;
+
+      beakGroup.add(upperMesh, lowerMesh);
+      return beakGroup;
+    }
+    headGroup.add(buildBeak());
+
+    // 6. SCULPTED EYES + ANIMATED EYELIDS FOR BLINKING
+    const eyelids = [];
+    function buildEye(side) {
+      const eyeSocket = new THREE.Group();
+      eyeSocket.position.set(side * 0.095, 0.185, 0.132);
+      eyeSocket.rotation.y = side * 0.44;
+      eyeSocket.rotation.x = -0.06;
+
+      // Smooth rounded cornea (lathed organic dome, not a raw sphere)
+      const eyeProf = [
+        new THREE.Vector2(0.001, -0.022),
+        new THREE.Vector2(0.023, -0.016),
+        new THREE.Vector2(0.028,  0.0),
+        new THREE.Vector2(0.023,  0.016),
+        new THREE.Vector2(0.001,  0.022),
+      ];
+      const eyeGeo = new THREE.LatheGeometry(eyeProf, 22);
+      const eyeball = new THREE.Mesh(eyeGeo, eyeMat);
+      eyeSocket.add(eyeball);
+
+      // Sculpted upper eyelid cap wrapping cleanly over the cornea
+      const lidGeo = new THREE.SphereGeometry(0.0305, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.56);
+      const lidMesh = new THREE.Mesh(lidGeo, darkPlumageMat);
+      // Open state: tilted back behind brow; closed state: rotated forward over eye
+      lidMesh.rotation.x = -0.82;
+      eyeSocket.add(lidMesh);
+      eyelids.push(lidMesh);
+
+      return eyeSocket;
+    }
+    headGroup.add(buildEye(-1), buildEye(1));
+
+    // 7. SCULPTED WEBBED FEET (3 rounded toes + organic webbing)
+    function buildWebbedFoot(side) {
+      const footGroup = new THREE.Group();
+      footGroup.position.set(side * 0.125, 0.012, 0.055);
+      footGroup.rotation.y = side * 0.24;
+
+      // Three sculpted tapered toes
+      const toeAngles = [-0.34, 0.0, 0.34];
+      const toeLengths = [0.165, 0.195, 0.165];
+      for (let t = 0; t < 3; t++) {
+        const len = toeLengths[t];
+        const toeProf = [
+          new THREE.Vector2(0.001, 0.0),
+          new THREE.Vector2(0.024, 0.02),
+          new THREE.Vector2(0.022, len * 0.55),
+          new THREE.Vector2(0.016, len * 0.88),
+          new THREE.Vector2(0.001, len),
+        ];
+        const toeGeo = new THREE.LatheGeometry(toeProf, 14);
+        toeGeo.rotateX(Math.PI / 2);
+        toeGeo.scale(1.0, 0.65, 1.0);
+        const toe = new THREE.Mesh(toeGeo, footMat);
+        toe.rotation.y = toeAngles[t];
+        toe.position.y = 0.014;
+        toe.castShadow = true;
+        toe.receiveShadow = true;
+        footGroup.add(toe);
+      }
+
+      // Sculpted smooth webbing fan connecting the toes
+      const webShape = new THREE.Shape();
+      webShape.moveTo(-0.028, 0.0);
+      webShape.quadraticCurveTo(-0.068, 0.08, -0.055, 0.145);
+      webShape.quadraticCurveTo(-0.028, 0.132, 0.0, 0.172);
+      webShape.quadraticCurveTo(0.028, 0.132, 0.055, 0.145);
+      webShape.quadraticCurveTo(0.068, 0.08, 0.028, 0.0);
+      webShape.closePath();
+
+      const webGeo = new THREE.ExtrudeGeometry(webShape, {
+        depth: 0.012,
+        bevelEnabled: true,
+        bevelThickness: 0.005,
+        bevelSize: 0.005,
+        bevelSegments: 3,
+      });
+      webGeo.rotateX(Math.PI / 2);
+      const webMesh = new THREE.Mesh(webGeo, footMat);
+      webMesh.position.y = 0.016;
+      webMesh.castShadow = true;
+      webMesh.receiveShadow = true;
+      footGroup.add(webMesh);
+
+      return footGroup;
+    }
+    penguinRoot.add(buildWebbedFoot(-1), buildWebbedFoot(1));
+
+    // =========================================================================
+    // DRIFTING ARCTIC SNOW PARTICLES (PROCEDURAL SOFT SPRITE)
+    // =========================================================================
+    const SNOW_COUNT = 780;
+    const snowPositions = new Float32Array(SNOW_COUNT * 3);
+    const snowSeeds = new Float32Array(SNOW_COUNT * 3);
+
+    for (let i = 0; i < SNOW_COUNT; i++) {
+      const r = 1.4 + Math.random() * 24.0;
+      const theta = Math.random() * Math.PI * 2;
+      snowPositions[i * 3] = Math.cos(theta) * r;
+      snowPositions[i * 3 + 1] = 0.2 + Math.random() * 11.5;
+      snowPositions[i * 3 + 2] = Math.sin(theta) * r;
+
+      snowSeeds[i * 3] = 0.35 + Math.random() * 0.65;      // fall speed
+      snowSeeds[i * 3 + 1] = Math.random() * Math.PI * 2;  // sway phase
+      snowSeeds[i * 3 + 2] = 0.4 + Math.random() * 0.9;    // sway amp
+    }
+
+    const snowPartGeo = new THREE.BufferGeometry();
+    snowPartGeo.setAttribute('position', new THREE.BufferAttribute(snowPositions, 3));
+
+    const snowPartMat = new THREE.PointsMaterial({
+      color: PALETTE.goldHot,
+      map: createSoftParticleTexture(),
+      size: 0.085,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: true,
+    });
+    const snowParticles = new THREE.Points(snowPartGeo, snowPartMat);
+    scene.add(snowParticles);
+
+    // =========================================================================
+    // POST-PROCESSING: UNREAL BLOOM + ACES OUTPUT + VIGNETTE & FILM GRAIN
+    // =========================================================================
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.48,  // strength: cinematic halation on sun, water glints & snow sparkle
+      0.62,  // radius: soft filmic glow
+      0.82   // threshold: highlights & sun only
+    );
+    composer.addPass(bloomPass);
+
+    // OutputPass applies ACESFilmicToneMapping and sRGB conversion
+    composer.addPass(new OutputPass());
+
+    // Final sRGB film finish: subtle vignette + fine animated film grain
+    const FilmFinishShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        uTime: { value: 0 },
+        uGrainStrength: { value: 0.026 },
+        uVignetteStrength: { value: 0.34 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform sampler2D tDiffuse;
+        uniform float uTime;
+        uniform float uGrainStrength;
+        uniform float uVignetteStrength;
+        varying vec2 vUv;
+
+        float filmHash(vec2 p) {
+          vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+          p3 += dot(p3, p3.yzx + 33.33);
+          return fract((p3.x + p3.y) * p3.z);
+        }
+
+        void main() {
+          vec4 texel = texture2D(tDiffuse, vUv);
+          vec3 col = texel.rgb;
+
+          // Subtle cinematic 35mm lens vignette
+          vec2 centered = (vUv - 0.5) * vec2(1.15, 1.0);
+          float dist = length(centered);
+          float vig = 1.0 - smoothstep(0.42, 0.96, dist) * uVignetteStrength;
+          col *= vig;
+
+          // Fine organic film grain (slightly stronger in midtones/shadows)
+          float n = filmHash(gl_FragCoord.xy + fract(uTime * 17.3) * 100.0) - 0.5;
+          float lum = dot(col, vec3(0.299, 0.587, 0.114));
+          float grainWeight = mix(1.15, 0.55, smoothstep(0.25, 0.9, lum));
+          col += n * uGrainStrength * grainWeight;
+
+          gl_FragColor = vec4(clamp(col, 0.0, 1.0), texel.a);
+        }
+      `,
+    };
+    const filmPass = new ShaderPass(FilmFinishShader);
+    composer.addPass(filmPass);
+
+    // =========================================================================
+    // LIFE & CINEMATIC ANIMATION STATE
+    // =========================================================================
+    // Natural penguin head-turn choreography (glances toward sunset, horizon & camera)
+    const headState = {
+      currentYaw: 0.05,
+      currentPitch: -0.02,
+      currentRoll: 0.0,
+      targetYaw: 0.22,
+      targetPitch: -0.05,
+      targetRoll: 0.04,
+      nextChangeTime: 2.2,
+    };
+
+    // Natural randomized blink state (including occasional double-blinks)
+    const blinkState = {
+      nextBlinkTime: 1.8,
+      blinkStart: -10,
+      blinkDuration: 0.19,
+      doubleBlinkPending: false,
+    };
+
+    const lookTarget = new THREE.Vector3(0.04, 1.18, 0.06);
+    const clock = new THREE.Clock();
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.elapsedTime;
+
+      // 1. Sky & Ocean Water animation
+      skyMat.uniforms.uTime.value = t;
+      waterMat.uniforms.uTime.value = t;
+      filmPass.uniforms.uTime.value = t;
+
+      // 2. Gentle buoyant heave & pitch of hero ice floe + brash ice
+      floeGroup.position.y = Math.sin(t * 0.78) * 0.028 + Math.sin(t * 1.23) * 0.012;
+      floeGroup.rotation.z = Math.sin(t * 0.62 + 0.4) * 0.011;
+      floeGroup.rotation.x = Math.cos(t * 0.54 - 0.3) * 0.009;
+
+      for (const b of brashChunks) {
+        b.mesh.position.y = b.baseY + Math.sin(t * 1.05 + b.phase) * 0.032;
+        b.mesh.rotation.z = Math.sin(t * 0.85 + b.phase) * 0.035;
+        b.mesh.rotation.x = Math.cos(t * 0.72 + b.phase) * 0.028;
+      }
+
+      // 3. Penguin breathing: soft chest expansion & gentle flipper sway
+      const breathCycle = Math.sin(t * 1.55);
+      const breathSmooth = breathCycle * 0.5 + 0.5;
+      torsoGroup.scale.set(
+        1.0 + breathSmooth * 0.018,
+        1.0 + breathSmooth * 0.014,
+        1.0 + breathSmooth * 0.026
+      );
+      torsoGroup.position.y = breathSmooth * 0.008;
+      leftFlipper.rotation.z = -0.14 - breathSmooth * 0.032;
+      rightFlipper.rotation.z = 0.14 + breathSmooth * 0.032;
+      leftFlipper.rotation.x = 0.06 + Math.sin(t * 0.9) * 0.02;
+      rightFlipper.rotation.x = 0.06 - Math.sin(t * 0.9) * 0.02;
+
+      // 4. Penguin curious head turns & subtle tilt (eased interpolation)
+      if (t >= headState.nextChangeTime) {
+        const poseRoll = Math.random();
+        if (poseRoll < 0.35) {
+          // Gaze out toward the warm sunset
+          headState.targetYaw = -0.32 + (Math.random() - 0.5) * 0.18;
+          headState.targetPitch = -0.08 + (Math.random() - 0.5) * 0.06;
+          headState.targetRoll = 0.05;
+        } else if (poseRoll < 0.7) {
+          // Curious glance to the other side
+          headState.targetYaw = 0.36 + (Math.random() - 0.5) * 0.22;
+          headState.targetPitch = -0.02 + (Math.random() - 0.5) * 0.08;
+          headState.targetRoll = -0.06;
+        } else {
+          // Centered calm posture
+          headState.targetYaw = (Math.random() - 0.5) * 0.16;
+          headState.targetPitch = -0.03 + (Math.random() - 0.5) * 0.05;
+          headState.targetRoll = (Math.random() - 0.5) * 0.04;
+        }
+        headState.nextChangeTime = t + 2.4 + Math.random() * 3.2;
+      }
+
+      const headLerp = 1.0 - Math.exp(-dt * 2.1);
+      headState.currentYaw += (headState.targetYaw - headState.currentYaw) * headLerp;
+      headState.currentPitch += (headState.targetPitch - headState.currentPitch) * headLerp;
+      headState.currentRoll += (headState.targetRoll - headState.currentRoll) * headLerp;
+
+      headGroup.rotation.y = headState.currentYaw + Math.sin(t * 0.45) * 0.025;
+      headGroup.rotation.x = headState.currentPitch + breathCycle * 0.012;
+      headGroup.rotation.z = headState.currentRoll;
+
+      // 5. Penguin blinking (smooth eyelid closure & opening)
+      if (t >= blinkState.nextBlinkTime) {
+        blinkState.blinkStart = t;
+        if (blinkState.doubleBlinkPending) {
+          blinkState.doubleBlinkPending = false;
+          blinkState.nextBlinkTime = t + 2.6 + Math.random() * 3.4;
+        } else if (Math.random() < 0.24) {
+          blinkState.doubleBlinkPending = true;
+          blinkState.nextBlinkTime = t + 0.34;
+        } else {
+          blinkState.nextBlinkTime = t + 2.5 + Math.random() * 3.6;
+        }
+      }
+
+      let blinkAmount = 0;
+      const blinkElapsed = t - blinkState.blinkStart;
+      if (blinkElapsed >= 0 && blinkElapsed <= blinkState.blinkDuration) {
+        const u = blinkElapsed / blinkState.blinkDuration;
+        // Quick close, slightly softer open
+        blinkAmount = u < 0.42 ? smoothstep(0, 0.42, u) : 1.0 - smoothstep(0.42, 1.0, u);
+      }
+      const lidAngle = -0.82 + blinkAmount * 2.17;
+      for (let i = 0; i < eyelids.length; i++) {
+        eyelids[i].rotation.x = lidAngle;
+      }
+
+      // 6. Drifting Arctic snow particles
+      const pAttr = snowPartGeo.attributes.position;
+      const arr = pAttr.array;
+      for (let i = 0; i < SNOW_COUNT; i++) {
+        const idx = i * 3;
+        const speed = snowSeeds[idx];
+        const phase = snowSeeds[idx + 1];
+        const amp = snowSeeds[idx + 2];
+
+        arr[idx] += (0.28 + Math.sin(t * 0.65 + phase) * 0.18 * amp) * dt;
+        arr[idx + 1] -= (0.42 * speed) * dt;
+        arr[idx + 2] += (Math.cos(t * 0.52 + phase) * 0.16 * amp - 0.12) * dt;
+
+        // Wrap particles smoothly within volume around the floe
+        if (arr[idx + 1] < 0.05) {
+          arr[idx + 1] = 10.5 + Math.random() * 2.0;
+        }
+        if (arr[idx] > 22) arr[idx] -= 44;
+        if (arr[idx] < -22) arr[idx] += 44;
+        if (arr[idx + 2] > 22) arr[idx + 2] -= 44;
+        if (arr[idx + 2] < -22) arr[idx + 2] += 44;
+      }
+      pAttr.needsUpdate = true;
+
+      // 7. Slow eased low-angle 35mm cinematic camera orbit
+      const baseAngle = 2.38 + t * 0.088 + Math.sin(t * 0.176) * 0.16;
+      const orbitRadius = 4.85 + Math.sin(t * 0.13) * 0.32;
+      const orbitHeight = 1.16 + Math.sin(t * 0.19 + 0.8) * 0.14;
+
+      camera.position.set(
+        Math.sin(baseAngle) * orbitRadius,
+        orbitHeight,
+        Math.cos(baseAngle) * orbitRadius
+      );
+      camera.lookAt(
+        lookTarget.x,
+        lookTarget.y + floeGroup.position.y * 0.4,
+        lookTarget.z
+      );
+
+      composer.render();
+    }
+
+    // Handle responsive resize
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.resolution.set(w, h);
+    });
+
+    animate();
+  </script>
+</body>
+</html>

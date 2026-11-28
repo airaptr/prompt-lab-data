@@ -1,0 +1,957 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Last Shift — oil on linen (procedural)</title>
+<style>
+  html,body{margin:0;background:#141210;color:#cfc6b8;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:12px 18px;flex-wrap:wrap}
+  h1{font-size:14px;font-weight:600;margin:0;letter-spacing:.02em;color:#e8dfd0}
+  #status{min-width:260px;color:#a89e8e}
+  #prog{flex:1;min-width:200px;height:6px;background:#2a2622;border-radius:3px;overflow:hidden}
+  #fill{height:100%;width:0;background:linear-gradient(90deg,#8a5a2b,#d9a65b)}
+  #row{display:flex;gap:4px;justify-content:center;padding:0 18px 18px}
+  .pane{display:flex;flex-direction:column;align-items:center;gap:8px}
+  canvas{display:block;background:#3a2c20;width:var(--cw,200px);height:calc(var(--cw,200px)*16/9)}
+  button,a.btn{background:#2a2622;color:#e0d6c6;border:1px solid #4a4038;border-radius:4px;padding:6px 12px;font:inherit;cursor:pointer;text-decoration:none}
+  button:disabled{opacity:.4;cursor:default}
+  button:hover:not(:disabled),a.btn:hover{background:#3a332c}
+  footer{padding:0 18px 18px;color:#7d7468;max-width:1100px;margin:0 auto;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>Last Shift</h1>
+  <span id="status">preparing…</span>
+  <div id="prog"><div id="fill"></div></div>
+  <a class="btn" id="reseed" href="#">new seed</a>
+</header>
+<div id="row"></div>
+<footer>Oil on linen, four panels, 2160 × 3840 each. Every mark is a simulated bristle stroke on a lit height map; nothing here is an image.</footer>
+<script>
+'use strict';
+/* =====================================================================
+   LAST SHIFT — procedural oil painting on linen
+   World: one panorama 8640 x 3840, split into four 2160 x 3840 panels.
+
+   VALUE PLAN (left -> right, night -> dawn)
+     P1  low key. Darkest sky, dark facade; single high-value accent:
+         the diner window. FOCAL: the waitress silhouetted in the glow.
+     P2  low-mid key. Dark trailer & red cab; sodium lamp halo.
+         FOCAL: the driver's lit face & paper cup (warm against cool dark).
+     P3  middle key. Pale autonomous truck against a brightening sky.
+         FOCAL: the empty black side window + cyan sensor light.
+     P4  high key sky / dark foreground. Wet road a ribbon of light.
+         FOCAL: the sun breaking the horizon, convoy dissolving into it.
+   ===================================================================== */
+const QS = new URLSearchParams(typeof location!=='undefined'?location.search:'');
+const SEED = ((parseInt(QS.get('seed'))||1127)>>>0);
+const WW=8640, WH=3840, PW=2160, PH=3840, NP=4, PAD=24;
+const HZ=2246;                     // horizon line (world y)
+const SH=Math.imul(SEED|0,0x9E3779B1)|0;
+
+function rng(a){a=a>>>0;return function(){a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function hash2(x,y){let h=(Math.imul(x|0,374761393)+Math.imul(y|0,668265263)+SH)|0;h=Math.imul(h^(h>>>13),1274126177);h^=h>>>16;return (h>>>0)/4294967296;}
+function vnoise(x,y){const xi=Math.floor(x),yi=Math.floor(y);const xf=x-xi,yf=y-yi;const u=xf*xf*(3-2*xf),v=yf*yf*(3-2*yf);
+  const a=hash2(xi,yi),b=hash2(xi+1,yi),c=hash2(xi,yi+1),d=hash2(xi+1,yi+1);return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;}
+function fbm(x,y,o){let s=0,a=0.5,f=1,n=0;for(let i=0;i<o;i++){s+=a*vnoise(x*f+i*17.31,y*f-i*9.13);n+=a;a*=0.5;f*=2.03;}return s/n;}
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const sstep=(a,b,x)=>{let t=(x-a)/(b-a);t=t<0?0:(t>1?1:t);return t*t*(3-2*t);};
+const lerp=(a,b,t)=>a+(b-a)*t;
+const sq=x=>x*x;
+const lum=(r,g,b)=>0.3*r+0.59*g+0.11*b;
+
+/* ---- pigment mixing: single-constant Kubelka–Munk on reflectance ---- */
+function ks(R){R=R<0.004?0.004:(R>0.996?0.996:R);return (1-R)*(1-R)/(2*R);}
+function ksInv(k){return 1+k-Math.sqrt(k*k+2*k);}
+/* broken-colour tint: mostly physical mix, tempered so strong pigments don't swamp tints */
+const _TK=[0,0,0];
+function tint(a,b,t,o){o=o||[0,0,0];km(a,b,t*0.5,_TK);for(let i=0;i<3;i++)o[i]=lerp(a[i]+(b[i]-a[i])*t,_TK[i],0.4);return o;}
+function km(a,b,t,o){o=o||[0,0,0];
+  o[0]=ksInv(ks(a[0])*(1-t)+ks(b[0])*t);o[1]=ksInv(ks(a[1])*(1-t)+ks(b[1])*t);o[2]=ksInv(ks(a[2])*(1-t)+ks(b[2])*t);return o;}
+
+/* palette (sRGB reflectance) */
+const PG={
+  white:[.96,.95,.91], naples:[.98,.86,.60], cadY:[.98,.78,.14], ochre:[.77,.56,.24],
+  cadO:[.95,.47,.12], cadR:[.84,.17,.09], aliz:[.56,.09,.17], sienna:[.57,.25,.11],
+  umber:[.26,.17,.11], ultra:[.14,.17,.56], prussian:[.07,.17,.26], viridian:[.12,.42,.36],
+  black:[.06,.06,.07], payne:[.17,.21,.28], rose:[.86,.58,.56], lav:[.62,.60,.74], cerul:[.36,.62,.76]
+};
+const BROKEN=[PG.ultra,PG.aliz,PG.sienna,PG.ochre,PG.naples,PG.viridian,PG.cadO,PG.payne,PG.white,PG.rose,PG.lav,PG.umber];
+const BROKEN_DARK=[PG.ultra,PG.aliz,PG.sienna,PG.umber,PG.payne,PG.viridian,PG.prussian];
+/* =====================================================================
+   SCENE REFERENCE — what the painter is looking at. Returns colour in
+   (cr,cg,cb), preferred stroke angle RA with firmness RAW, depth RD,
+   and RUP (=1 for upward flicks such as grass).
+   ===================================================================== */
+let cr=0,cg=0,cb=0,RA=0,RAW=0,RD=0,RUP=0;
+function mix3(r,g,b,t){if(t<=0)return;if(t>1)t=1;cr+=(r-cr)*t;cg+=(g-cg)*t;cb+=(b-cb)*t;}
+function mixc(c,t){mix3(c[0],c[1],c[2],t);}
+function mulc(k){cr*=k;cg*=k;cb*=k;}
+
+const SUNX=7720, RX0=6150, RX1=7740;
+const LAMPX=3985, LAMPY=1545;
+function dawnAt(x){return sstep(0.28,1.0,x/WW);}
+function roadT(x){return clamp((x-RX0)/(RX1-RX0),0,1);}
+function roadY(x){const t=roadT(x);return 2515-(2515-(HZ+4))*Math.pow(sstep(0,1,t),0.75);}
+function roadHW(x){const t=roadT(x);return 72*Math.pow(1-t,1.8)+1.2;}
+
+/* SDF helpers */
+function sdCap(px,py,ax,ay,bx,by,r){const pax=px-ax,pay=py-ay,bax=bx-ax,bay=by-ay;
+  const h=clamp((pax*bax+pay*bay)/(bax*bax+bay*bay),0,1);const dx=pax-bax*h,dy=pay-bay*h;return Math.sqrt(dx*dx+dy*dy)-r;}
+function sdBox(px,py,cx,cy,hx,hy,rr){const dx=Math.abs(px-cx)-hx+rr,dy=Math.abs(py-cy)-hy+rr;
+  const ox=Math.max(dx,0),oy=Math.max(dy,0);return Math.sqrt(ox*ox+oy*oy)+Math.min(Math.max(dx,dy),0)-rr;}
+function smin(a,b,k){const h=clamp(0.5+0.5*(b-a)/k,0,1);return lerp(b,a,h)-k*h*(1-h);}
+
+/* ---------------- sky ---------------- */
+function sky(x,y){
+  const dawn=dawnAt(x), e=clamp((HZ-y)/HZ,0,1);
+  const t=Math.pow(e,0.45);
+  const nr=lerp(0.25,0.05,t), ng=lerp(0.18,0.06,t), nb=lerp(0.19,0.14,t);
+  let dr,dg,db;
+  if(e<0.28){const k=e/0.28;dr=lerp(0.99,0.72,k);dg=lerp(0.80,0.61,k);db=lerp(0.56,0.64,k);}
+  else{const k=Math.pow((e-0.28)/0.72,0.75);dr=lerp(0.72,0.27,k);dg=lerp(0.61,0.34,k);db=lerp(0.64,0.53,k);}
+  cr=lerp(nr,dr,dawn);cg=lerp(ng,dg,dawn);cb=lerp(nb,db,dawn);
+  // sodium light pollution over the truck stop
+  mix3(0.52,0.31,0.18,Math.exp(-sq((x-2500)/2600)-sq((y-HZ)/620))*(1-dawn)*0.55);
+  // long stratus bands
+  const cn=fbm(x/2100+3.3,y/185,5)+(fbm(x/520,y/70,3)-0.5)*0.14;
+  const band=sstep(0.07,0.18,e)*sstep(0.8,0.5,e);
+  const cl=sstep(0.50,0.66,cn)*band;
+  if(cl>0){
+    const sunw=Math.exp(-sq((x-SUNX)/2700)-sq((y-HZ)/1300));
+    const under=sstep(0.0,0.06,cn-fbm(x/2100+3.3,(y-45)/185,5));   // lit undersides
+    const qr=lerp(0.17,0.08,e),qg=lerp(0.125,0.075,e),qb=lerp(0.135,0.115,e);
+    const pr=lerp(0.50,0.99,sunw),pg=lerp(0.40,0.64,sunw),pb=lerp(0.54,0.50,sunw);
+    let r2=lerp(qr,pr,dawn),g2=lerp(qg,pg,dawn),b2=lerp(qb,pb,dawn);
+    const lift=0.82+0.3*under*dawn; r2*=lift;g2*=lift;b2*=lift*0.97;
+    mix3(Math.min(1,r2),Math.min(1,g2),Math.min(1,b2),cl*0.85);
+  }
+  // the sun
+  const gx=(x-SUNX)/1500,gy=(y-HZ)/560;mix3(1.0,0.80,0.52,Math.exp(-(gx*gx+gy*gy))*0.7);
+  const hx=(x-SUNX)/260,hy=(y-HZ)/120;mix3(1.0,0.90,0.66,Math.exp(-(hx*hx+hy*hy))*0.75);
+  RD=0;RA=(vnoise(x/1100,y/700)-0.5)*0.7;RAW=0.55;RUP=0;
+}
+
+/* ---------------- distant land ---------------- */
+function treeTop(x){
+  const sunk=1-0.8*Math.exp(-sq((x-SUNX)/900));
+  const n=fbm(x/240+11,1.7,4), clump=Math.pow(sstep(0.35,0.85,n),1.3);
+  const persp=lerp(1.0,0.5,sstep(4000,8200,x));
+  return HZ-(8+95*clump+16*vnoise(x/32,3.3))*sunk*persp;
+}
+function land(x,y,far){
+  const dawn=dawnAt(x);
+  const sunN=Math.exp(-sq((x-SUNX)/1300)-sq((y-HZ)/380));
+  if(y<HZ){
+    cr=lerp(0.06,0.34,dawn);cg=lerp(0.055,0.28,dawn);cb=lerp(0.075,0.37,dawn);
+    mix3(0.82,0.62,0.55,sunN*0.6);
+    mulc(0.9+0.2*vnoise(x/25,y/25));
+    RA=-1.5;RAW=0.25;RD=1;
+  }else{
+    const k=clamp((y-HZ)/Math.max(4,far-HZ),0,1);
+    cr=lerp(0.07,0.30,dawn);cg=lerp(0.065,0.26,dawn);cb=lerp(0.08,0.31,dawn);
+    mulc(lerp(1.05,0.8,k)*(0.88+0.24*fbm(x/700,y/14,3)));
+    mix3(0.9,0.68,0.5,sunN*0.5);
+    RA=0;RAW=0.85;RD=1.2;
+  }
+  RUP=0;
+}
+
+/* ---------------- highway ---------------- */
+function road(x,y,ry,hw){
+  const dawn=dawnAt(x), v=(y-(ry-hw))/(2*hw);
+  sky(x,HZ-(y-HZ)*0.55-30);                 // mirrored sky on wet asphalt
+  const sr=cr,sg=cg,sb=cb;
+  cr=0.085;cg=0.085;cb=0.095;
+  const nearSun=Math.exp(-sq((x-SUNX)/900));
+  const wet=clamp(0.22+0.5*dawn+0.35*nearSun,0,0.95)*(0.6+0.4*vnoise(x/110,y/5));
+  mix3(sr*0.85,sg*0.85,sb*0.85,wet);
+  const scale=hw/72;
+  if(Math.abs(y-ry)<Math.max(0.6,3*scale)&&((x/(190*Math.max(scale,0.08)))%1)<0.45) mix3(0.75,0.72,0.62,0.5+0.3*dawn);
+  // headlight sheen ahead of the autonomous truck
+  if(x>6060&&x<7400){mix3(0.85,0.9,0.95,Math.exp(-(x-6060)/380)*Math.exp(-sq((v-0.55)/0.35))*0.55);}
+  // near-edge shoulder line
+  if(v>0.9) mix3(0.55,0.52,0.45,0.35);
+  RA=Math.atan2(roadY(x+20)-roadY(x-20),40);RAW=0.85;RD=2;RUP=0;
+}
+
+/* ---------------- parking lot (wet asphalt) ---------------- */
+function lot(x,y){
+  cr=0.105;cg=0.10;cb=0.105;mulc(0.8+0.4*fbm(x/300,y/90,4));
+  const pud=sstep(0.50,0.62,fbm(x/650,y/150,4));
+  let refl=0;
+  // window reflection
+  const wx=sstep(410,480,x)*sstep(1750,1680,x);
+  if(wx>0&&y>2690){
+    const mull=(((x-430)/215)%1)<0.08?0.25:1;
+    const brk=0.45+0.55*vnoise(x/14,y/230);
+    const a=wx*mull*brk*Math.exp(-(y-2700)/520)*(0.35+0.65*pud);
+    mix3(0.95,0.74,0.42,a*0.9);refl=Math.max(refl,a);
+  }
+  // red sign reflection
+  if(x>1700&&x<2140&&y>2700){const a=0.35*Math.exp(-(y-2700)/600)*(0.3+0.7*pud)*vnoise(x/20,y/200);mix3(0.6,0.12,0.08,a);}
+  // sodium lamp: pool and streak
+  const pool=Math.exp(-sq((x-LAMPX)/650)-sq((y-3360)/260));
+  mix3(0.46,0.29,0.14,pool*0.75);
+  if(y>3000){const sw=30+(y-3000)*0.08;const a=Math.exp(-sq((x-LAMPX)/sw))*(0.3+0.7*pud)*(0.5+0.5*vnoise(x/10,y/160));
+    mix3(0.98,0.72,0.38,a*0.85);refl=Math.max(refl,a);}
+  // cab interior light streak
+  if(y>2760){const a=0.4*Math.exp(-sq((x-3430)/40))*Math.exp(-(y-2760)/350)*pud;mix3(0.7,0.48,0.25,a);}
+  // faded bay lines
+  for(let k=0;k<4;k++){const lx=2420+520*k+(y-2700)*0.55;if(Math.abs(x-lx)<5+(y-2700)*0.006&&y>2720&&x<4250) mix3(0.55,0.5,0.38,0.45*(1-pud*0.6));}
+  // driver's shadow on the ground
+  const shd=Math.exp(-sq((x-3765)/150)-sq((y-3285)/26));mulc(1-0.45*shd);
+  // sky sheen on far puddles, rising into dawn
+  mix3(0.3,0.28,0.32,pud*0.12*dawnAt(x));
+  RA=refl>0.18?Math.PI/2:(vnoise(x/600,y/600)-0.5)*0.3;RAW=refl>0.18?0.8:0.7;RD=2.8;RUP=0;
+}
+
+/* ---------------- grass verge / ditch ---------------- */
+function grass(x,y){
+  const dawn=dawnAt(x);
+  cr=lerp(0.07,0.15,dawn);cg=lerp(0.065,0.125,dawn);cb=lerp(0.055,0.10,dawn);
+  const n=fbm(x/16,y/110,3);
+  mulc(0.7+0.6*n);
+  mix3(0.42,0.32,0.17,sstep(0.58,0.82,fbm(x/320,y/260,3))*0.3);       // dead ochre grass
+  mix3(0.92,0.66,0.40,sstep(0.66,0.88,n)*dawn*dawn*0.3*Math.exp(-(y-2600)/450));
+  mulc(1-0.35*sstep(2700,3840,y));
+  RA=-Math.PI/2+(vnoise(x/90,y/90)-0.5)*0.9;RAW=0.6;RUP=1;RD=2.8+(y-2600)/3000;
+  // receding fields: the ground near the horizon is far away, hazy, laid in flat
+  const far=1-sstep(HZ+30,HZ+640,y);
+  if(far>0){
+    const sg=Math.exp(-sq((x-SUNX)/1100)-sq((y-HZ)/260));
+    const st=0.6+0.8*fbm(x/900,y/7,3);
+    const fr=lerp(0.13,0.27,dawn)*st, fg=lerp(0.11,0.21,dawn)*st, fb=lerp(0.11,0.24,dawn)*st;
+    mix3(fr,fg,fb,far);
+    // hedgerows, broken
+    for(const hy of [HZ+95,HZ+210,HZ+380]){const th=3+0.022*(hy-HZ);
+      if(Math.abs(y-hy-12*(vnoise(x/400,hy)-0.5))<th&&vnoise(x/260,hy*0.1)>0.3) mix3(0.07,0.065,0.08,far*0.85);}
+    // standing water in the furrows catches the sunrise
+    const wt=sstep(0.62,0.72,fbm(x/500,y/9,3));
+    mix3(1.0,0.86,0.62,wt*far*(0.25+0.75*sg));
+    mix3(0.98,0.80,0.56,sg*far*0.45);
+    if(far>0.4){RA=0;RAW=0.85;RUP=0;}
+  }
+  // puddle in the ditch, mirroring the sunrise
+  const px=(x-7600)/600+0.35*(fbm(x/150+4,y/50,3)-0.5), py=(y-3260)/115 + 0.6*(fbm(x/160,y/45,3)-0.5);
+  const pe=px*px+py*py;
+  if(pe<1.15){
+    sky(x,HZ-(y-3150)*3.2-60);mulc(0.72);
+    const edge=sstep(1.15,0.85,pe);
+    const sr=cr,sg=cg,sb=cb;
+    cr=lerp(0.1,0.24,dawn);cg=lerp(0.09,0.2,dawn);cb=lerp(0.07,0.15,dawn);
+    mix3(sr,sg,sb,edge);
+    RA=0;RAW=0.9;RUP=0;
+  }
+}
+/* ---------------- diner (panel 1) ---------------- */
+const PENDANTS=[600,900,1200,1500];
+function waitressSD(x,y){
+  const t=sdCap(x,y,1158,2248,1162,2400,33), h=Math.hypot(x-1166,y-2207)-21;
+  const bun=Math.hypot(x-1150,y-2196)-11;
+  const arm=sdCap(x,y,1176,2265,1232,2318,11), pot=Math.hypot(x-1243,y-2333)-17;
+  return Math.min(smin(smin(t,h,7),bun,4),arm,pot);
+}
+function customerSD(x,y){
+  const t=sdCap(x,y,748,2300,768,2395,43), h=Math.hypot(x-780,y-2262)-23;
+  const cap=sdBox(x,y,782,2242,26,9,6);
+  return Math.min(smin(t,h,9),cap);
+}
+function diner(x,y){
+  if(x<200||x>1960||y<1790||y>2702) return false;
+  cr=0.125;cg=0.095;cb=0.085;mulc(0.8+0.35*fbm(x/70,y/70,3));
+  if(y<1852){cr=0.16;cg=0.11;cb=0.10;mix3(0.55,0.12,0.08,0.3*sstep(1300,1960,x));}
+  mix3(0.42,0.27,0.15,sstep(1300,1960,x)*0.18);
+  RA=0;RAW=0.6;RD=3;RUP=0;
+  if(x>430&&x<1720&&y>2120&&y<2480){
+    const k=(y-2120)/360;
+    cr=lerp(0.98,0.88,k);cg=lerp(0.82,0.66,k);cb=lerp(0.52,0.36,k);
+    mulc(0.92+0.12*fbm(x/90,y/60,3));
+    for(let i=0;i<4;i++){const d2=sq(x-PENDANTS[i])+sq(y-2163);
+      mix3(1,0.97,0.88,Math.exp(-d2/(2*95*95))*0.5);mix3(1,1,0.96,Math.exp(-d2/(2*16*16)));}
+    if(x>1290&&x<1560&&y>2140&&y<2186) mix3(0.30,0.18,0.10,0.75);           // menu board
+    if(x>1390&&x<1490&&y>2290&&y<2372){mix3(0.25,0.2,0.18,0.85);if(x>1430&&x<1440)mix3(1,0.95,0.8,0.7);}  // coffee machine
+    const dw=waitressSD(x,y);
+    if(dw<0&&y<2374){cr=0.24;cg=0.15;cb=0.11;mix3(0.98,0.84,0.56,sstep(-7,0,dw)*0.55);
+      if(y>2290&&Math.abs(x-1162)<26) mix3(0.75,0.66,0.55,0.35);}            // apron
+    const dc=customerSD(x,y);
+    if(dc<0&&y<2440){cr=0.10;cg=0.09;cb=0.10;mix3(0.9,0.72,0.45,sstep(-6,0,dc)*0.4);}
+    if(y>2370&&y<2390){cr=0.99;cg=0.92;cb=0.78;}
+    else if(y>=2390){cr=0.42;cg=0.24;cb=0.12;mulc(((x-430)%160)<6?0.6:1);mulc(1-0.4*(y-2390)/90);}
+    for(let s=520;s<1680;s+=125){
+      if(Math.hypot((x-s)/30,(y-2428)/9)<1){cr=0.42;cg=0.09;cb=0.07;mix3(0.95,0.6,0.4,0.25*sstep(2428,2419,y));}
+      else if(Math.abs(x-s)<5&&y>2436){cr=0.3;cg=0.28;cb=0.27;}
+    }
+    if((((x-430)/215)%1)<0.065){cr=0.08;cg=0.065;cb=0.06;}
+    mix3(0.55,0.6,0.7,0.07*Math.exp(-sq(((x-430)-(y-2120)*1.6-300)/120)));
+    RA=Math.PI/2;RAW=0.35;RD=3.1;
+    return true;
+  }
+  if(x>1760&&x<1880&&y>2170){
+    if(x>1772&&x<1868&&y>2184&&y<2690){cr=0.46;cg=0.34;cb=0.21;mulc(0.75+0.35*vnoise(x/30,y/80));}
+    else{cr=0.08;cg=0.07;cb=0.07;}
+    RA=Math.PI/2;
+  }
+  // warm spill under and around the window
+  const ox=Math.max(430-x,0,x-1720), oy=Math.max(2120-y,0,y-2480);
+  mix3(0.85,0.6,0.32,0.35*Math.exp(-(ox*ox+oy*oy)/(2*45*45)));
+  if(y>2688){cr=0.22;cg=0.2;cb=0.19;mix3(0.8,0.6,0.35,0.4*sstep(400,500,x)*sstep(1760,1700,x));}
+  return true;
+}
+function sign(x,y){
+  if(x>1992&&x<2012&&y>1335&&y<1795){cr=0.09;cg=0.075;cb=0.07;mix3(0.45,0.3,0.18,0.25*sstep(1992,2012,x));RA=Math.PI/2;RAW=0.9;RD=3;return true;}
+  if(x>1700&&x<2130&&y>1050&&y<1340){
+    cr=0.07;cg=0.06;cb=0.065;
+    const g=Math.exp(-sq((x-1915)/170)-sq((y-1195)/90));mix3(0.62,0.12,0.08,g*0.55);
+    if(x<1712||x>2118||y<1062||y>1328) mix3(0.45,0.1,0.08,0.4);
+    RA=0;RAW=0.5;RD=3;return true;
+  }
+  return false;
+}
+
+/* ---------------- parked rig (panels 1–2) ---------------- */
+function wheel(x,y,cx,cy,r,lit){
+  const d=Math.hypot(x-cx,y-cy);if(d>r) return false;
+  cr=0.05;cg=0.05;cb=0.055;
+  if(d<r*0.42){cr=0.28;cg=0.26;cb=0.25;mix3(0.9,0.7,0.45,lit*sstep(r*0.42,r*0.1,d)*0.6);}
+  if(d>r*0.82) mix3(0.25,0.22,0.2,0.3*lit*sstep(cy,cy-r,y));
+  RA=Math.atan2(y-cy,x-cx)+Math.PI/2;RAW=0.6;RD=3.5;return true;
+}
+function trailer(x,y){
+  if(x<2020||x>3150||y<1930||y>2840) return false;
+  if(wheel(x,y,2190,2772,62,0.3)||wheel(x,y,2330,2772,62,0.35)) return true;
+  if(y>2740){
+    if(Math.abs(x-2890)<9&&y<2830){cr=0.12;cg=0.11;cb=0.1;RD=3.4;return true;}
+    return false;
+  }
+  RD=3.2;RA=Math.PI/2;RAW=0.45;RUP=0;
+  if(y>2705){cr=0.045;cg=0.045;cb=0.05;RA=0;return true;}
+  const lit=Math.pow(sstep(2150,3150,x),1.5);
+  cr=lerp(0.12,0.50,lit);cg=lerp(0.12,0.35,lit);cb=lerp(0.15,0.23,lit);
+  const k=(y-1930)/775;mulc(1.12-0.38*k);
+  mulc(0.82+0.3*fbm(x/120,y/40,3));
+  if((((x-2020)/58)%1)<0.09) mulc(0.72);
+  if(y<1946){mix3(0.7,0.55,0.4,0.4);}
+  if(x<2052) mulc(0.6);
+  return true;
+}
+function cabSD(x,y){
+  return Math.min(sdBox(x,y,3285,2348,135,372,18),sdBox(x,y,3455,2392,40,330,10),sdBox(x,y,3565,2477,82,186,32));
+}
+function cab(x,y){
+  if(x<3150||x>3665||y<1755||y>2840) return false;
+  if(wheel(x,y,3255,2772,64,0.5)||wheel(x,y,3385,2772,64,0.55)||wheel(x,y,3560,2772,64,0.7)) return true;
+  RD=3.3;RUP=0;
+  if(x>3492&&x<3512&&y>1760&&y<2300){ // exhaust stack
+    cr=0.32;cg=0.30;cb=0.30;mix3(1,0.86,0.62,sstep(3498,3505,x)*sstep(3509,3505,x));
+    mix3(0.65,0.45,0.3,0.4*sstep(3492,3512,x));RA=Math.PI/2;RAW=0.9;return true;}
+  if(x>3560&&x<3662&&y>2618&&y<2682){cr=0.55;cg=0.48;cb=0.42;mix3(1,0.9,0.7,sstep(2628,2636,y)*sstep(2644,2636,y));RA=0;RAW=0.8;return true;}
+  const d=cabSD(x,y);if(d>0) return false;
+  const lit=0.22+0.5*sstep(3150,3650,x)+0.28*(1-(y-1975)/750);
+  const l=clamp(Math.pow(lit,1.3),0,1);
+  cr=lerp(0.20,0.95,l);cg=lerp(0.035,0.40,l);cb=lerp(0.04,0.20,l);
+  mulc(0.88+0.22*fbm(x/60,y/60,3));
+  mix3(1,0.78,0.5,sstep(-6,0,d)*0.35*sstep(3300,3650,x)*sstep(2400,2100,y));
+  RA=(vnoise(x/200,y/200)-0.5)*3;RAW=0.15;
+  if(x>3428&&x<3482&&y>2110&&y<2250){cr=0.64;cg=0.44;cb=0.22;mulc(0.8+0.3*vnoise(x/20,y/20));RA=Math.PI/2;RAW=0.4;}
+  if(x>3200&&x<3262&&y>2045&&y<2110){cr=0.38;cg=0.26;cb=0.15;}
+  if(x>3190&&x<3400&&y>2560&&y<2655){cr=0.42;cg=0.38;cb=0.36;mix3(1,0.88,0.68,Math.exp(-sq((y-2580)/6)));
+    mix3(0.08,0.07,0.07,sstep(2620,2655,y)*0.7);RA=0;RAW=0.85;}
+  if(x>3626&&y>2300&&y<2600){cr=0.3;cg=0.27;cb=0.26;if(((y-2300)%22)<6)mix3(0.95,0.8,0.6,0.6);RA=0;RAW=0.7;}
+  if(Math.abs(y-2468)<4&&x<3640) mix3(0.9,0.75,0.6,0.55);
+  return true;
+}
+
+/* ---------------- the driver (panel 2 focal) ---------------- */
+const DX0=3830, DY0=3270, DS=1.25;   // driver origin (feet) and scale
+let DPART=0;
+function drvSD(lx,ly){
+  let d=sdCap(lx,ly,-24,12,-12,250,26),p=1,t;
+  t=sdCap(lx,ly,22,12,14,250,26);if(t<d)d=t;
+  t=Math.min(sdBox(lx,ly,-12,13,33,13,7),sdBox(lx,ly,34,13,33,13,7));if(t<d){d=t;p=2;}
+  const tor=smin(sdCap(lx,ly,0,250,8,372,46),sdCap(lx,ly,-4,245,0,285,48),10);
+  const arm=Math.min(sdCap(lx,ly,22,380,36,300,17),sdCap(lx,ly,36,300,74,346,15));
+  t=smin(tor,arm,8);if(t<d){d=t;p=3;}
+  t=Math.min(Math.hypot(lx-80,ly-350)-15,sdCap(lx,ly,10,398,16,428,15));if(t<d){d=t;p=4;}
+  t=sdBox(lx,ly,86,370,12,19,3);if(t<d){d=t;p=5;}
+  t=smin(Math.hypot(lx-18,ly-452)-31,Math.hypot(lx-48,ly-447)-7,6);
+  t=smin(t,sdCap(lx,ly,24,428,40,432,12),6);if(t<d){d=t;p=4;}
+  t=Math.min(Math.max(Math.hypot(lx-15,ly-458)-34,462-ly),sdCap(lx,ly,30,465,70,461,5));if(t<d){d=t;p=6;}
+  DPART=p;return d;
+}
+const DBASE=[null,[0.12,0.14,0.21],[0.08,0.06,0.05],[0.37,0.25,0.13],[0.74,0.50,0.37],[0.92,0.89,0.82],[0.36,0.12,0.09]];
+function driver(x,y){
+  const lx=(x-DX0)/DS, ly=(DY0-y)/DS;
+  if(lx<-75||lx>112||ly<-4||ly>500) return false;
+  const d=drvSD(lx,ly);if(d>0) return false;
+  const part=DPART;
+  const e=2.5;let nx=drvSD(lx+e,ly)-drvSD(lx-e,ly),ny=drvSD(lx,ly+e)-drvSD(lx,ly-e);
+  const nl=Math.hypot(nx,ny)||1;nx/=nl;ny/=nl;
+  const lvx=155-lx,lvy=(DY0-LAMPY)-ly,ll=Math.hypot(lvx,lvy);
+  let lit=Math.max(0,(nx*lvx+ny*lvy)/ll);
+  lit=lerp(lit,0.18+0.3*Math.max(0,lx-10)/60*(part===4?1:0.3),clamp(-d/16,0,1)*0.8);
+  if(part===4) lit=Math.max(lit,0.15+0.75*sstep(-14,42,lx));          // face turned into the lamp light
+  if(part===4&&lx>-5&&ly>446&&ly<464) lit*=0.45;                   // brim shadow over eyes
+  if(part===6) lit*=0.6;
+  if(part===3&&lx>-40&&lx<70&&ly>330&&ly<380&&!(lx>60)) lit*=0.7;   // arm shadow
+  const b=DBASE[part];
+  const gk=part===4?0.8:1;cr=b[0]*(0.26+lit*1.4*gk);cg=b[1]*(0.28+lit*0.98*gk);cb=b[2]*(0.38+lit*0.62*gk);
+  const rim=sstep(-6,0,d)*Math.max(0,nx);mix3(0.62,0.62,0.70,rim*0.42);
+  if(part===4&&Math.hypot(lx-36,ly-455)<3) {cr*=0.4;cg*=0.4;cb*=0.4;}
+  if(part===5&&ly>362&&ly<376){cr*=0.7;cg*=0.55;cb*=0.4;}          // cup sleeve
+  RA=Math.PI/2;RAW=0.4;RD=4;RUP=0;
+  return true;
+}
+
+/* ---------------- autonomous truck (panel 3 focal) ---------------- */
+function avTruck(x,y){
+  if(x<4755||x>6066||y<2160||y>2570) return false;
+  const ws=[[4890,40],[4985,40],[5615,40],[5805,42],[5960,42]];
+  for(const w of ws) if(wheel(x,y,w[0],2526,w[1],0.4)){RD=3;return true;}
+  RD=3;RUP=0;
+  if(y>2525) return false;
+  if(x<5700){
+    if(y<2170) return false;
+    RA=0;RAW=0.9;
+    if(y>2480){cr=0.09;cg=0.09;cb=0.11;return true;}
+    cr=0.72;cg=0.73;cb=0.77;mulc(1.1-0.28*(y-2170)/310);
+    mix3(0.96,0.82,0.68,sstep(4760,5700,x)*0.42);
+    mix3(0.55,0.6,0.75,0.15*(1-sstep(4760,5200,x)));
+    mulc(0.94+0.1*fbm(x/200,y/30,3));
+    if((((x-4760)/235)%1)<0.012) mulc(0.8);
+    if(y>2424&&y<2440) mix3(0.22,0.58,0.60,0.85);
+    if(y<2176) mix3(1,0.95,0.86,0.5);
+    return true;
+  }
+  if(x<5720){if(y>2210&&y<2500){cr=0.06;cg=0.06;cb=0.08;RA=Math.PI/2;RAW=0.5;return true;}return false;}
+  if(x>5880&&x<5992&&y>2166&&y<2198){cr=0.2;cg=0.21;cb=0.24;mix3(0.8,0.85,0.9,sstep(2176,2168,y)*0.5);RA=0;RAW=0.6;return true;}
+  if(y<2196) return false;
+  const xf=y<2332?5990+(y-2196)/136*72:6062;
+  if(x>xf) return false;
+  cr=0.84;cg=0.85;cb=0.87;mulc(1.06-0.25*(y-2196)/330);
+  mix3(1,0.86,0.70,sstep(xf-60,xf,x)*0.45);
+  RA=0;RAW=0.5;
+  if(x>5800&&y>2214&&y<2320&&x<5984+(y-2214)*0.5){
+    cr=0.04;cg=0.05;cb=0.08;
+    if(Math.hypot((x-5872)/16,(y-2268)/22)<1) {cr=0.085;cg=0.085;cb=0.11;}  // the empty headrest
+    mix3(0.86,0.56,0.46,0.32*Math.exp(-sq((x+(y-2214)*1.2-5915)/22)));
+    mix3(0.35,0.4,0.55,0.15*sstep(2300,2216,y));
+    RA=-0.2;RAW=0.3;return true;
+  }
+  if(Math.abs(x-5792)<2&&y>2214) mulc(0.75);
+  if(y>2440){mulc(0.8);}
+  return true;
+}
+const CONVOY=[0.22,0.38,0.50,0.60,0.69,0.77,0.84,0.90];
+function convoy(x,y){
+  if(x<RX0-400) return false;
+  for(let i=0;i<CONVOY.length;i++){
+    const t=CONVOY[i], x0=RX0+(RX1-RX0)*t, s=roadHW(x0)/72, ry=roadY(x0);
+    const len=1000*Math.pow(s,1.25), ht=300*s, bot=ry+16*s, top=bot-ht;
+    if(x<x0-len||x>x0||y<top||y>bot) continue;
+    const h=Math.pow(t,0.6);
+    sky(x,HZ-30);const sr=cr,sg=cg,sb=cb;
+    cr=0.13;cg=0.11;cb=0.14;mix3(sr*0.8,sg*0.72,sb*0.78,h*0.42);
+    if(y<top+3*s+1) mix3(1,0.88,0.66,0.55);
+    if(y>bot-ht*0.15) mulc(0.6);
+    RD=2.5+(1-t)*0.3;RA=0;RAW=0.7;RUP=0;return true;
+  }
+  return false;
+}
+
+/* ---------------- master reference ---------------- */
+function lotEdge(y){return 4350+260*(fbm(y/300,5.5,3)-0.5)+(y-2700)*0.22;}
+function ref(x,y){
+  RUP=0;
+  const ry=roadY(x),hw=roadHW(x),far=ry-hw,near=ry+hw;
+  if(y<treeTop(x)) sky(x,y);
+  else if(y<far) land(x,y,far);
+  else if(y<near) road(x,y,ry,hw);
+  else if(y<near+15*hw/72+1){
+    const dawn=dawnAt(x);cr=lerp(0.2,0.68,dawn);cg=lerp(0.19,0.58,dawn);cb=lerp(0.2,0.52,dawn);
+    mix3(0.9,0.7,0.45,Math.exp(-sq((x-LAMPX)/900))*0.4);
+    if(((x/(140*hw/72+1))%1)<0.12) mulc(0.55);
+    RA=Math.atan2(roadY(x+20)-roadY(x-20),40);RAW=0.9;RD=2.2;
+  } else {
+    const le=lotEdge(y);
+    if(x<le-90) lot(x,y);
+    else if(x>le+90) grass(x,y);
+    else{grass(x,y);const a=[cr,cg,cb,RA,RAW,RUP];lot(x,y);const k=sstep(le+90,le-90,x+80*(vnoise(x/25,y/25)-0.5));
+      cr=lerp(a[0],cr,k);cg=lerp(a[1],cg,k);cb=lerp(a[2],cb,k);if(k<0.5){RA=a[3];RAW=a[4];RUP=a[5];}}
+  }
+  if(!driver(x,y)) if(!cab(x,y)) if(!trailer(x,y)) if(!diner(x,y)) if(!sign(x,y)) if(!avTruck(x,y)) convoy(x,y);
+  // atmosphere: lamp halo, signage bloom, sensor glow
+  const ld=sq(x-LAMPX)+sq(y-LAMPY);
+  const halo=0.6*Math.exp(-ld/(2*80*80))+0.28*Math.exp(-ld/(2*380*380));
+  if(halo>0.01){mix3(0.99,0.76,0.42,halo);if(halo>0.12&&RD<3.5){RA=Math.atan2(y-LAMPY,x-LAMPX)+Math.PI/2;RAW=0.6;}}
+  if(x>1400&&x<2400&&y<1700) mix3(0.6,0.12,0.08,0.22*Math.exp(-(sq(x-1915)+sq(y-1195))/(2*260*260)));
+  if(x>5800&&x<6150&&y<2400){mix3(0.4,0.95,0.95,0.5*Math.exp(-(sq(x-5976)+sq(y-2182))/(2*24*24)));}
+  if(x>5950&&x<6300) mix3(0.95,0.97,1,0.6*Math.exp(-(sq(x-6056)+sq(y-2432))/(2*40*40)));
+}
+/* =====================================================================
+   STROKE PLANNING — every mark is decided once in world coordinates, so
+   all four panels rasterise the identical strokes and seams vanish.
+   ===================================================================== */
+const FOCI=[{x:1166,y:2240,s:300},{x:3855,y:2720,s:320},{x:5900,y:2265,s:320},{x:7720,y:2270,s:380}];
+function nearestFocus(x,y){let b=0,bd=1e18;for(let i=0;i<FOCI.length;i++){const d=sq(x-FOCI[i].x)+sq(y-FOCI[i].y);if(d<bd){bd=d;b=i;}}return b;}
+function focusW(x,y){let m=0;for(const f of FOCI){const v=Math.exp(-(sq(x-f.x)+sq(y-f.y))/(2*f.s*f.s));if(v>m)m=v;}return m;}
+
+const LAYERS=[
+ {name:'toned ground', sp:230,w0:190,w1:300,l0:500,l1:1100,op:0.55,imp:0.10,ld0:0.55,ld1:0.85,th:9,lost:0,mode:1,aj:0.9,pick:0,minL:0,dr0:0.4,dr1:0.8,eg:0,streak:0.25,vj:0.08,pj:0.25,sort:0},
+ {name:'underpainting',sp:118,w0:100,w1:160,l0:220,l1:520,op:0.72,imp:0.22,ld0:0.45,ld1:0.8,th:0.42,lost:170,mode:2,aj:0.5,pick:0.04,minL:80,dr0:0.4,dr1:0.9,eg:3,streak:0.15,vj:0.06,pj:0.15,sort:1},
+ {name:'block-in',     sp:58, w0:52, w1:90, l0:130,l1:320,op:0.9, imp:0.55,ld0:0.6, ld1:1.0,th:0.28,lost:85, mode:3,aj:0.35,pick:0.05,minL:40,dr0:0.3,dr1:0.8,eg:6,streak:0.2,vj:0.07,pj:0.14,sort:1},
+ {name:'development',  sp:29, w0:24, w1:44, l0:60, l1:170,op:0.95,imp:0.85,ld0:0.65,ld1:1.05,th:0.19,lost:36,mode:3,aj:0.3,pick:0.06,minL:20,dr0:0.3,dr1:0.9,eg:9,streak:0.25,vj:0.06,pj:0.10,sort:1},
+ {name:'detail',       sp:13, w0:9,  w1:18, l0:24, l1:70, op:1.0, imp:1.0, ld0:0.7, ld1:1.1,th:0.13,lost:12,mode:3,aj:0.25,pick:0.07,minL:8,dr0:0.3,dr1:1.0,eg:14,streak:0.2,vj:0.05,pj:0.08,sort:1,gate:1},
+ {name:'fine detail',  sp:6,  w0:3.5,w1:7,  l0:10, l1:32, op:1.0, imp:1.1, ld0:0.75,ld1:1.1,th:0.08,lost:3, mode:3,aj:0.2,pick:0.05,minL:4,dr0:0.3,dr1:1.0,eg:20,streak:0.05,vj:0.025,pj:0.04,sort:1,gate:2}
+];
+const STROKES=[];           // flat list in painting order
+const LAYER_END=[];         // index boundaries per layer (for previews)
+let STROKE_ID=0;
+const TMPC=[0,0,0],TMPB=[0,0,0],TMPD=[0,0,0];
+
+function colDiff(r,g,b,c){return Math.sqrt(sq(r-c[0])+sq(g-c[1])+sq(b-c[2]));}
+
+function pushStroke(pts,cols,c2,w,o){
+  const n=pts.length/2;
+  let minx=1e9,miny=1e9,maxx=-1e9,maxy=-1e9;
+  for(let i=0;i<n;i++){const x=pts[2*i],y=pts[2*i+1];if(x<minx)minx=x;if(x>maxx)maxx=x;if(y<miny)miny=y;if(y>maxy)maxy=y;}
+  const m=w*0.6+2;
+  STROKES.push({id:STROKE_ID++,n,pts:new Float32Array(pts),cols:new Float32Array(cols),c2:c2.slice(0,3),w,
+    load:o.load,imp:o.imp,op:o.op,dry:o.dry,streak:o.streak||0,wash:!!o.wash,seed:o.seed>>>0,
+    x0:minx-m,y0:miny-m,x1:maxx+m,y1:maxy+m});
+}
+
+function planStroke(L,x,y,R,foc){
+  const lost=L.lost*(1-0.85*foc);
+  ref(x,y);const r0=cr,g0=cg,b0=cb,aDef=RA,aw=RAW,up=RUP,dep=RD;
+  let r=r0,g=g0,b=b0;
+  if(lost>0){ref(x+(R()-0.5)*2*lost,y+(R()-0.5)*2*lost);r=cr;g=cg;b=cb;}
+  let ang=aDef;
+  if(L.eg>0){
+    const d=Math.max(3,L.w0*0.5);
+    const l0=lum(r0,g0,b0);ref(x+d,y);const lx=lum(cr,cg,cb);ref(x,y+d);const ly=lum(cr,cg,cb);
+    const gx=lx-l0,gy=ly-l0,gm=Math.hypot(gx,gy);
+    const we=clamp(gm*L.eg,0,1)*(1-aw*0.6);
+    const ea=Math.atan2(gy,gx)+Math.PI/2;
+    const ca=Math.cos(2*aDef)*(1-we)+Math.cos(2*ea)*we, sa=Math.sin(2*aDef)*(1-we)+Math.sin(2*ea)*we;
+    ang=0.5*Math.atan2(sa,ca);
+  }
+  ang+=(R()-0.5)*L.aj*(1-aw*0.5);
+  if(up){ if(Math.sin(ang)>0) ang+=Math.PI; } else if(R()<0.5) ang+=Math.PI;
+
+  // colour: mode 1 imprimatura, mode 2 umber/ground value study, mode 3 observed colour
+  let col=TMPC;
+  if(L.mode===1){col[0]=0.56;col[1]=0.39;col[2]=0.25;km(col,R()<0.5?PG.sienna:PG.umber,R()*0.35,col);km(col,PG.white,R()*0.15,col);}
+  else if(L.mode===2){const lv=Math.pow(lum(r,g,b),0.7);col[0]=lerp(0.16,0.66,lv);col[1]=lerp(0.105,0.5,lv);col[2]=lerp(0.08,0.36,lv);
+    col[0]=lerp(col[0],r,0.4);col[1]=lerp(col[1],g,0.4);col[2]=lerp(col[2],b,0.4);}
+  else{col[0]=r;col[1]=g;col[2]=b;}
+  const vj=1+(R()-0.5)*2*L.vj;col[0]=clamp(col[0]*vj,0,1);col[1]=clamp(col[1]*vj,0,1);col[2]=clamp(col[2]*vj,0,1);
+  const pal=lum(col[0],col[1],col[2])<0.25?BROKEN_DARK:BROKEN;
+  const calm=1-0.65*Math.min(1,lum(col[0],col[1],col[2])*1.4);   // high-key passages stay quieter
+  tint(col,pal[(R()*pal.length)|0],R()*L.pj*calm,col);
+  const c2=tint(col,pal[(R()*pal.length)|0],(0.1+0.2*R())*calm,TMPD);
+
+  const w=(L.w0+R()*(L.w1-L.w0))*(1-0.3*foc*(L.gate?1:0.5));
+  const len=(L.l0+R()*(L.l1-L.l0))*(1-0.35*foc);
+  const step=Math.max(1.5,w*0.4);
+  const curv=(R()-0.5)*(0.5/Math.max(4,w))*step;
+  const th=L.th*(1-0.45*foc);
+  const pts=[x,y],cols=[col[0],col[1],col[2]];
+  const bc=TMPB;bc[0]=col[0];bc[1]=col[1];bc[2]=col[2];
+  let px=x,py=y,a=ang;
+  const nmax=Math.max(1,Math.ceil(len/step));
+  for(let i=1;i<=nmax;i++){
+    a+=curv;px+=Math.cos(a)*step;py+=Math.sin(a)*step;
+    ref(px,py);
+    if(i*step>L.minL&&colDiff(cr,cg,cb,[r0,g0,b0])>th) break;
+    if(L.pick>0){TMPC[0]=cr;TMPC[1]=cg;TMPC[2]=cb;if(L.mode===3)tint(bc,TMPC,L.pick,bc);}
+    pts.push(px,py);cols.push(bc[0],bc[1],bc[2]);
+  }
+  if(pts.length<4){pts.push(x+Math.cos(ang)*step,y+Math.sin(ang)*step);cols.push(col[0],col[1],col[2]);}
+  const lm=lum(col[0],col[1],col[2]);
+  pushStroke(pts,cols,c2,w,{
+    load:(L.ld0+R()*(L.ld1-L.ld0))*lerp(0.62,1.05,Math.min(1,lm*1.6)),
+    imp:L.imp*(0.22+1.7*lm*lm),op:L.op*lerp(0.8,1,lm),dry:L.dr0+R()*(L.dr1-L.dr0),
+    streak:L.streak,wash:L.mode<3,seed:(R()*4294967296)>>>0});
+  return dep;
+}
+
+/* generator so planning can be chunked with a progress bar */
+function* planAll(){
+  const R=rng(SEED^0xA5A5);
+  for(let li=0;li<LAYERS.length;li++){
+    const L=LAYERS[li],sp=L.sp,start=STROKES.length,keys=[];
+    let rowI=0;
+    for(let gy=-sp*0.5;gy<WH+sp;gy+=sp*0.87,rowI++){
+      for(let gx=-sp*0.5+(rowI&1)*sp*0.5;gx<WW+sp;gx+=sp){
+        const x=gx+(R()-0.5)*sp*1.1,y=gy+(R()-0.5)*sp*1.1;
+        const foc=focusW(x,y);
+        if(L.gate===1||L.gate===2){
+          if(L.gate===2&&foc<0.22) continue;
+          const f2=nearestFocus(x,y);
+          ref(x,y);const l0=lum(cr,cg,cb);ref(x+6,y);const lx=lum(cr,cg,cb);ref(x,y+6);const ly=lum(cr,cg,cb);
+          const gm=Math.hypot(lx-l0,ly-l0);
+          let keep;
+          if(L.gate===1) keep=(gm>0.035&&R()<0.85)||R()<foc*0.9||R()<0.03;
+          else keep=(gm>0.025&&R()<foc*1.3)||R()<foc*0.55*(f2===3?0.4:1);
+          if(!keep) continue;
+        }
+        const dep=planStroke(L,x,y,R,foc);
+        keys.push(L.sort?dep+R()*0.7:R());
+      }
+      yield {layer:li,frac:clamp((gy+sp)/(WH+2*sp),0,1)};
+    }
+    // back to front within the layer
+    const seg=STROKES.slice(start),ord=seg.map((s,i)=>i).sort((a,b)=>keys[a]-keys[b]);
+    for(let i=0;i<ord.length;i++) STROKES[start+i]=seg[ord[i]];
+    LAYER_END.push(STROKES.length);
+  }
+  addDetails(rng(SEED^0x5EED));
+  LAYER_END.push(STROKES.length);
+}
+
+/* =====================================================================
+   RASTERISER — bristle-by-bristle deposit onto colour + height buffers
+   ===================================================================== */
+const BW=PW+2*PAD,BH=PH+2*PAD,NPIX=BW*BH;
+let BC=null,BHh=null,BWv=null,BSt=null;
+function allocBuffers(){BC=new Float32Array(NPIX*3);BHh=new Float32Array(NPIX);BWv=new Float32Array(NPIX);BSt=new Int32Array(NPIX);}
+const BLD=new Float32Array(256),BDR=new Float32Array(256),BHT=new Float32Array(256),BMX=new Float32Array(256),BVL=new Float32Array(256);
+const TX=new Float32Array(16384),TY=new Float32Array(16384),SL=new Float32Array(16384);
+
+function rasterStroke(st,ox,oy){
+  const P=st.pts,Cc=st.cols,n=st.n;
+  const R=rng(st.seed);
+  const nB=clamp(Math.round(st.w/1.8),2,250);
+  const cs=R()*100;
+  for(let b=0;b<nB;b++){
+    const clump=vnoise(b*0.33,cs);
+    BLD[b]=(0.72+0.38*clump+0.14*R())*(R()<0.1?0.45:1);
+    BDR[b]=0.5+1.1*R();
+    BHT[b]=0.55+0.6*vnoise(b*0.41,cs+7)+0.35*R();
+    BMX[b]=R()<st.streak?0.3+0.6*R():0;
+    BVL[b]=1+(R()-0.5)*0.07;
+  }
+  // tangents & cumulative length
+  let L=0;
+  for(let i=0;i<n;i++){
+    const a=i>0?i-1:0,b=i<n-1?i+1:n-1;
+    let tx=P[2*b]-P[2*a],ty=P[2*b+1]-P[2*a+1];const tl=Math.hypot(tx,ty)||1;TX[i]=tx/tl;TY[i]=ty/tl;
+    SL[i]=L;if(i<n-1)L+=Math.hypot(P[2*i+2]-P[2*i],P[2*i+3]-P[2*i+1]);
+  }
+  if(L<0.5) return;
+  const hw0=st.w*0.5,ds=0.6,id=st.id,c2r=st.c2[0],c2g=st.c2[1],c2b=st.c2[2];
+  const load=st.load,dry=st.dry,op=st.op,imp=st.imp,wash=st.wash;
+  let seg=0;
+  for(let s=0;s<=L;s+=ds){
+    while(seg<n-2&&s>SL[seg+1]) seg++;
+    const sl=SL[seg+1]-SL[seg],f=sl>0?clamp((s-SL[seg])/sl,0,1):0;
+    const px=P[2*seg]+(P[2*seg+2]-P[2*seg])*f, py=P[2*seg+1]+(P[2*seg+3]-P[2*seg+1])*f;
+    let tx=TX[seg]+(TX[seg+1]-TX[seg])*f, ty=TY[seg]+(TY[seg+1]-TY[seg])*f;const tl=Math.hypot(tx,ty)||1;tx/=tl;ty/=tl;
+    const nx=-ty,ny=tx;
+    const i3=seg*3;
+    const r=Cc[i3]+(Cc[i3+3]-Cc[i3])*f, g=Cc[i3+1]+(Cc[i3+4]-Cc[i3+1])*f, b=Cc[i3+2]+(Cc[i3+5]-Cc[i3+2])*f;
+    const fr=s/L;
+    let wm=1;
+    const sd=s/(hw0*0.8+0.5);if(sd<1) wm=Math.sqrt(1-(1-sd)*(1-sd));
+    const ed=(L-s)/(hw0*1.3+0.5);if(ed<1) wm*=0.3+0.7*Math.sqrt(ed);
+    const hw=hw0*wm*(1+0.05*Math.sin(s*0.07+cs));
+    if(hw<0.3) continue;
+    const Ls=load*(1-dry*Math.pow(fr,1.3));
+    const elA=1-0.17*vnoise(s*0.05,cs),elB=1-0.17*vnoise(s*0.05,cs+5.3);
+    const nU=Math.max(1,Math.ceil(hw*2/0.6));
+    for(let k=0;k<=nU;k++){
+      const u=-1+2*k/nU,ae=u<0?-u:u,el=u<0?elA:elB;
+      if(ae>el) continue;
+      const fx=px+nx*u*hw-ox, fy=py+ny*u*hw-oy;
+      if(fx<0||fy<0||fx>=BW||fy>=BH) continue;
+      const idx=(fy|0)*BW+(fx|0);
+      if(BSt[idx]===id) continue;
+      BSt[idx]=id;
+      const bf=(u+1)*0.5*(nB-1);let bi=bf|0;if(bi>nB-2)bi=nB-2;if(bi<0)bi=0;const bt=bf-bi;
+      const bl=BLD[bi]+(BLD[bi+1]-BLD[bi])*bt, bd=BDR[bi]+(BDR[bi+1]-BDR[bi])*bt, bh=BHT[bi]+(BHT[bi+1]-BHT[bi])*bt;
+      const groove=0.5+0.5*Math.cos(6.2832*bf);
+      const avail=Ls*bl*(1-bd*fr*dry*0.6);
+      const hh=BHh[idx],eh=Math.exp(-hh*0.7);
+      let tooth=BWv[idx]*eh+0.45*(1-eh)+0.12*(groove-0.5);
+      if(wash) tooth=1-0.55*tooth;   // thin washes pool into the weave
+      let cov=(avail*1.25-(1-tooth)*0.5)*3.0;
+      if(cov<=0) continue;if(cov>1)cov=1;
+      cov*=sstep(el,el-0.14,ae)*op;
+      if(cov<0.003) continue;
+      const m=BMX[bi>0&&bt>0.5?bi+1:bi], v=BVL[bi];
+      let pr=r,pg=g,pb=b;if(m>0){pr+=(c2r-pr)*m;pg+=(c2g-pg)*m;pb+=(c2b-pb)*m;}
+      const j=idx*3;
+      BC[j]+=(pr*v-BC[j])*cov;BC[j+1]+=(pg*v-BC[j+1])*cov;BC[j+2]+=(pb*v-BC[j+2])*cov;
+      const thick=imp*avail*bh*(0.5+0.5*groove);
+      let nh=hh*(1-cov*0.55)+cov*thick;
+      if(ae>0.75) nh+=cov*thick*0.7*(ae-0.75)*4;
+      BHh[idx]=nh;
+    }
+  }
+}
+
+/* ---------------- linen + priming ---------------- */
+function buildGroundRows(ox,oy,y0,y1){
+  const P=5.3;
+  for(let y=y0;y<y1;y++){
+    const wy=oy+y;
+    for(let x=0;x<BW;x++){
+      const wx=ox+x;
+      const gx=wx/P+0.8*(vnoise(wx/700,wy/90)-0.5)+0.25*(vnoise(wx/40,wy/300)-0.5), gy=wy/P+0.8*(vnoise(wx/90+40,wy/700)-0.5)+0.25*(vnoise(wx/300,wy/40+9)-0.5);
+      const ix=Math.floor(gx),iy=Math.floor(gy),fx=gx-ix,fy=gy-iy;
+      const tx=0.72+0.4*hash2(ix,77)+0.25*vnoise(ix*3.1,wy/45), ty=0.72+0.4*hash2(iy,99)+0.25*vnoise(wx/45,iy*2.7);
+      let d=Math.abs(fx-0.5)*2/Math.min(1,tx*0.92);const a=d<1?Math.sqrt(1-d*d):0;
+      d=Math.abs(fy-0.5)*2/Math.min(1,ty*0.92);const b=d<1?Math.sqrt(1-d*d):0;
+      const h=((ix+iy)&1)?Math.max(a*(0.7+0.3*b),b*0.45):Math.max(b*(0.7+0.3*a),a*0.45);
+      const i=y*BW+x;BWv[i]=h;BHh[i]=0;BSt[i]=-1;
+      const k=0.35+0.65*h, fl=0.94+0.1*hash2(ix*7+iy,iy*3-ix);
+      BC[i*3]=lerp(0.30,0.74,k)*fl;BC[i*3+1]=lerp(0.24,0.69,k)*fl;BC[i*3+2]=lerp(0.17,0.60,k)*fl;
+    }
+  }
+}
+
+/* ---------------- raking-light photograph ---------------- */
+const LV=(()=>{const l=[-0.80,-0.38,0.46],m=Math.hypot(...l);return l.map(v=>v/m);})();
+const LXY=Math.hypot(LV[0],LV[1]),SDX=LV[0]/LXY,SDY=LV[1]/LXY,TANE=LV[2]/LXY;
+const HV=(()=>{const h=[LV[0],LV[1],LV[2]+1],m=Math.hypot(...h);return h.map(v=>v/m);})();
+const TOLIN=new Float32Array(4097),TOSRGB=new Uint8ClampedArray(4097);
+for(let i=0;i<=4096;i++){const c=i/4096;TOLIN[i]=c<=0.04045?c/12.92:Math.pow((c+0.055)/1.055,2.4);
+  TOSRGB[i]=Math.round(255*(c<=0.0031308?c*12.92:1.055*Math.pow(c,1/2.4)-0.055));}
+function prepSurface(){ // weave buffer becomes the full surface height (paint + linen relief)
+  const S=BWv;for(let i=0;i<NPIX;i++){const h=BHh[i];S[i]=h+0.55*S[i]*Math.exp(-h*0.75);}
+}
+function shadeRows(out,ox,oy,y0,y1){
+  const S=BWv,HS=0.6,AMB=0.42;
+  for(let y=y0;y<y1;y++){
+    const by=y+PAD;
+    for(let x=0;x<PW;x++){
+      const bx=x+PAD,bi=by*BW+bx;
+      const dx=(S[bi+1]-S[bi-1])*0.5*HS,dy=(S[bi+BW]-S[bi-BW])*0.5*HS;
+      const nz=1/Math.sqrt(dx*dx+dy*dy+1),nx=-dx*nz,ny=-dy*nz;
+      const ndl=nx*LV[0]+ny*LV[1]+nz*LV[2];
+      let sh=AMB+(1-AMB)*Math.max(0,ndl)/LV[2];
+      const h0=S[bi];let occ=0;
+      for(let k=1;k<=8;k++){const t=k*1.7;const sx=(bx+SDX*t+0.5)|0,sy=(by+SDY*t+0.5)|0;
+        const e=S[sy*BW+sx]-h0-t*TANE*HS;if(e>occ)occ=e;}
+      sh*=1-0.5*Math.min(1,occ*0.8);
+      const hd=nx*HV[0]+ny*HV[1]+nz*HV[2];
+      const sp=Math.pow(Math.max(0,hd),28)*0.42*Math.min(1,BHh[bi]/0.7);
+      const wx=ox+bx,wy=oy+by;
+      const lf=1.02-0.035*(wx/WW)-0.03*(wy/WH);
+      const gr=(hash2(wx,wy)-0.5)*0.014;
+      const j=bi*3,o=(y*PW+x)*4,k2=sh*lf;
+      out[o]  =TOSRGB[clamp((TOLIN[clamp(BC[j]*4096,0,4096)|0]*k2+sp+gr)*4096,0,4096)|0];
+      out[o+1]=TOSRGB[clamp((TOLIN[clamp(BC[j+1]*4096,0,4096)|0]*k2+sp*0.97+gr)*4096,0,4096)|0];
+      out[o+2]=TOSRGB[clamp((TOLIN[clamp(BC[j+2]*4096,0,4096)|0]*k2+sp*0.9+gr)*4096,0,4096)|0];
+      out[o+3]=255;
+    }
+  }
+}
+function previewPanel(out){
+  for(let y=0;y<PH;y++){const by=y+PAD;for(let x=0;x<PW;x++){const j=(by*BW+x+PAD)*3,o=(y*PW+x)*4;
+    out[o]=BC[j]*255;out[o+1]=BC[j+1]*255;out[o+2]=BC[j+2]*255;out[o+3]=255;}}
+}
+/* =====================================================================
+   SMALLEST DETAILS LAST — stars, poles & wires, neon, lights, steam,
+   glints, grass flicks. All are ordinary bristle strokes.
+   ===================================================================== */
+function addDetails(R){
+  const line=(pts,col,w,o)=>{const cols=[];for(let i=0;i<pts.length/2;i++)cols.push(col[0],col[1],col[2]);
+    pushStroke(pts,cols,o.c2||col,w,{load:o.load??1,imp:o.imp??1,op:o.op??1,dry:o.dry??0.3,streak:o.streak||0,seed:(R()*4294967296)>>>0});};
+  const seg=(x0,y0,x1,y1,st)=>{const n=Math.max(2,Math.ceil(Math.hypot(x1-x0,y1-y0)/(st||3)));const p=[];
+    for(let i=0;i<=n;i++){const t=i/n;p.push(lerp(x0,x1,t),lerp(y0,y1,t));}return p;};
+  const occluded=(x,y,d)=>{ref(x,y);return RD>d;};
+
+  // stars, fading toward dawn
+  for(let i=0;i<170;i++){
+    const x=R()*4800,y=R()*1550,b=Math.pow(R(),3)*(1-dawnAt(x)*1.2);
+    if(b<0.03) continue;
+    if(sq(x-LAMPX)+sq(y-LAMPY)<500*500) continue;
+    if(x>1650&&x<2200&&y>1000&&y<1400) continue;
+    ref(x,y);const c=[lerp(cr,0.92,b),lerp(cg,0.92,b),lerp(cb,1.0,b)];
+    line(seg(x,y,x+1.5+R()*2,y+(R()-0.5)*2,1),c,2.2+3*b,{load:0.9,imp:1.2,dry:0.2});
+  }
+
+  // utility poles behind the highway and their wires
+  const poles=[{x:-1250,s:1},{x:600,s:1},{x:2450,s:1},{x:4500,s:1},{x:5550,s:1}];
+  for(const t of [0.16,0.36,0.54,0.68,0.79,0.88]){const x=RX0+(RX1-RX0)*t;poles.push({x,s:roadHW(x)/72});}
+  for(const p of poles){p.base=roadY(p.x)-roadHW(p.x)-4*p.s;p.top=p.base-1000*p.s;p.arm=p.top+36*p.s;}
+  for(const p of poles){
+    if(p.x<0) continue;
+    const d=dawnAt(p.x),c=[lerp(0.07,0.20,d),lerp(0.06,0.16,d),lerp(0.06,0.18,d)];
+    const pts=[];for(let y=p.top;y<=p.base;y+=3){if(occluded(p.x,y,2.3))break;pts.push(p.x+(y-p.top)*0.004,y);}
+    if(pts.length>=4) line(pts,c,13*p.s+1.6,{load:0.95,imp:0.5,dry:0.35});
+    line(seg(p.x-56*p.s,p.arm,p.x+56*p.s,p.arm,2),c,8*p.s+1.3,{load:0.95,imp:0.5});
+    for(const dx of [-48,48]) line(seg(p.x+dx*p.s,p.arm-1,p.x+dx*p.s,p.arm-9*p.s-1,1),[lerp(0.3,0.6,d),lerp(0.28,0.5,d),lerp(0.26,0.42,d)],5*p.s+1.2,{imp:1});
+  }
+  for(let i=0;i+1<poles.length;i++){
+    const a=poles[i],b=poles[i+1];
+    for(const dx of [-48,48]){
+      const x0=a.x+dx*a.s,y0=a.arm-8*a.s,x1=b.x+dx*b.s,y1=b.arm-8*b.s,span=Math.hypot(x1-x0,y1-y0),sag=0.055*span;
+      const n=Math.ceil(span/6),pts=[];
+      for(let k=0;k<=n;k++){const t=k/n;pts.push(lerp(x0,x1,t),lerp(y0,y1,t)+sag*4*t*(1-t));}
+      const d=dawnAt((x0+x1)/2);
+      line(pts,[lerp(0.05,0.17,d),lerp(0.05,0.14,d),lerp(0.06,0.17,d)],lerp(2.6,1.4,d*d),{load:0.85,imp:0.25,dry:0.25,op:0.95});
+    }
+  }
+
+  // the sodium lamp
+  line(seg(4049,1528,4049,3340,3),[0.075,0.065,0.06],17,{load:0.9,imp:0.6,dry:0.2});
+  line(seg(4042,1560,4042,2500,3),[0.62,0.42,0.22],3,{load:0.9,imp:1.2,dry:0.95});
+  line([4049,1600,4049,1526,4036,1512,4012,1514,3992,1530],[0.08,0.07,0.06],10,{imp:0.6});
+  line(seg(3952,1546,4022,1546,2),[1,0.95,0.80],22,{load:1.25,imp:3.2,dry:0.1});
+  line(seg(3966,1547,4008,1547,2),[1,1,0.96],9,{load:1.3,imp:3.6,dry:0.1});
+
+  // neon: E and A burning, the T gone dark
+  const tube=(pts,live)=>{
+    if(live){line(pts,[0.72,0.13,0.08],40,{load:0.7,imp:0.1,op:0.32,dry:0.2});
+      line(pts,[1,0.52,0.42],13,{load:1.1,imp:2.0,dry:0.15});line(pts,[1,0.9,0.84],5,{load:1.15,imp:2.4,dry:0.1});}
+    else line(pts,[0.27,0.07,0.06],12,{load:1,imp:0.9,dry:0.3});
+  };
+  tube(seg(1752,1110,1752,1280),1);tube(seg(1752,1112,1832,1112),1);tube(seg(1752,1195,1816,1195),1);tube(seg(1752,1278,1832,1278),1);
+  tube(seg(1870,1280,1915,1110).concat(seg(1915,1110,1960,1280)),1);tube(seg(1887,1215,1943,1215),1);
+  tube(seg(2000,1112,2090,1112),0);tube(seg(2045,1112,2045,1280),0);
+
+  // diner pendants & window
+  for(const px of PENDANTS){line(seg(px,2140,px,2156,1),[0.15,0.1,0.08],3,{imp:0.5});line(seg(px-6,2163,px+6,2163,1),[1,1,0.94],11,{load:1.2,imp:2.6});}
+  for(let x=440;x<1700;x+=60+R()*90){const l=30+R()*120;line(seg(x,2372+(R()-0.5)*3,Math.min(1716,x+l),2372+(R()-0.5)*3,3),[1,0.95,0.84],3+R()*2,{load:0.9,imp:1.8,dry:0.85});}
+
+  // reflections in the wet lot
+  for(let i=0;i<150;i++){
+    const x=450+R()*1260;if((((x-430)/215)%1)<0.08) continue;
+    const y=2715+Math.pow(R(),1.6)*700,a=Math.exp(-(y-2700)/480);
+    line(seg(x,y,x+(R()-0.5)*3,y+20+R()*70,2),[0.97,0.78,0.46],5+R()*8,{load:0.6+0.4*a,op:0.5+0.5*a,imp:0.9,dry:0.8});
+  }
+  for(let i=0;i<55;i++){
+    const y=3360+R()*460,x=LAMPX+(R()-0.5)*(26+(y-3360)*0.1);
+    line(seg(x,y,x,y+30+R()*110,2),[1,0.78,0.42],4+R()*7,{load:0.85,op:0.85,imp:1.3,dry:0.7});
+  }
+
+  // parked cab: marker lights and chrome
+  for(let x=3172;x<=3400;x+=57){line(seg(x-3,1983,x+3,1983,1),[1,0.62,0.2],22,{op:0.3,load:0.7,imp:0.1});line(seg(x-2,1983,x+2,1983,1),[1,0.8,0.35],9,{load:1.2,imp:2.4});}
+  line(seg(3503,1770,3503,2290,3),[1,0.9,0.7],3,{load:1,imp:1.6,dry:0.85});
+  line(seg(3195,2580,3395,2580,3),[1,0.9,0.72],4,{load:1,imp:1.8,dry:0.8});
+
+  // the driver: cup, face, steam
+  const W=(lx,ly)=>[DX0+lx*DS,DY0-ly*DS];
+  {const a=W(74,389),b=W(98,389);line(seg(a[0],a[1],b[0],b[1],1),[1,0.97,0.9],3.5,{imp:2.2});}
+  {const a=W(32,438),b=W(36,436);line(seg(a[0],a[1],b[0],b[1],1),[0.98,0.72,0.52],5,{imp:1.7,load:1});}
+  {const a=W(4,448),b=W(6,442);line(seg(a[0],a[1],b[0],b[1],1),[0.55,0.33,0.24],5,{imp:1.2});}
+  {const a=W(51,447),b=W(54,445);line(seg(a[0],a[1],b[0],b[1],1),[1,0.74,0.52],4,{imp:1.8});}
+  {const a=W(26,426),b=W(42,432);line(seg(a[0],a[1],b[0],b[1],1),[0.80,0.52,0.36],3,{imp:1.2,dry:0.8,op:0.7});}
+  {const a=W(34,466),b=W(66,462);line(seg(a[0],a[1],b[0],b[1],1),[0.55,0.26,0.18],2.5,{imp:1.2,op:0.8,dry:0.6});}
+  {const p=[];for(let t=0;t<=1;t+=0.05){const q=W(-40+t*85,412+Math.sin(t*Math.PI)*8);p.push(q[0],q[1]);}line(p,[0.62,0.42,0.25],5,{imp:1.2,dry:0.9,op:0.6,load:0.7});}
+  {const a=W(74,357),b=W(86,360);line(seg(a[0],a[1],b[0],b[1],1),[0.95,0.66,0.46],5,{imp:1.5});}
+  for(let i=0;i<5;i++){
+    const ph=R()*6,x0=DX0+(80+R()*16)*DS,y0=DY0-392*DS,h=130+R()*120,pts=[];
+    const drift=20+R()*60;for(let t=0;t<=1;t+=0.03) pts.push(x0+Math.sin(t*4+ph)*(4+22*t)+t*t*drift,y0-t*h);
+    line(pts,[0.80,0.70,0.60],8+R()*12,{load:0.4,op:0.15,imp:0.25,dry:0.95,wash:1});
+  }
+
+  // the autonomous truck: sensor, headlight, edges
+  line(seg(5960,2182,5992,2182,1),[0.3,0.9,0.9],26,{op:0.3,load:0.7,imp:0.1});
+  line(seg(5973,2182,5979,2182,1),[0.8,1,1],9,{load:1.25,imp:2.6});
+  line(seg(6046,2432,6061,2432,1),[1,1,0.97],10,{load:1.3,imp:3.2});
+  line(seg(6030,2432,6200,2433,2),[0.92,0.96,1],16,{op:0.35,load:0.6,imp:0.3,dry:0.9});
+  line(seg(4762,2172,5698,2172,3),[1,0.93,0.82],3,{load:0.95,imp:1.5,dry:0.85});
+  line(seg(5722,2198,5988,2198,3),[1,0.94,0.86],3,{load:1,imp:1.5,dry:0.6});
+  line(seg(5992,2200,6060,2330,2),[1,0.86,0.7],3,{load:1,imp:1.6,dry:0.5});
+  line(seg(6066,2252,6070,2252,1),[0.22,0.22,0.25],8,{imp:0.8});
+
+  // convoy taillights and roof glints
+  for(const t of CONVOY){
+    const x0=RX0+(RX1-RX0)*t,s=roadHW(x0)/72,ry=roadY(x0),len=1000*Math.pow(s,1.25),ht=300*s,bot=ry+16*s,top=bot-ht;
+    const xl=x0-len+2*s+1,yl=bot-0.2*ht;
+    if(occluded(xl,yl,2.9)) continue;
+    line(seg(xl,yl,xl+1,yl,1),[0.9,0.2,0.1],12*s+5,{op:0.35,load:0.7,imp:0.1});
+    line(seg(xl,yl,xl+1,yl,1),[1,0.3,0.18],4*s+2.4,{load:1.2,imp:1.8});
+    {const p=[];for(let x=x0-len;x<=x0;x+=2){if(occluded(x,top+1,2.9)){if(p.length>=4)line(p.slice(),[1,0.9,0.7],2*s+1.2,{load:0.9,imp:1.2,dry:0.7});p.length=0;}else p.push(x,top+1);}
+     if(p.length>=4)line(p,[1,0.9,0.7],2*s+1.2,{load:0.9,imp:1.2,dry:0.7});}
+  }
+
+  // the sun breaking the horizon
+  const scx=SUNX,scy=HZ+8,sr=46;
+  line(seg(scx-sr*1.6,HZ-sr*0.5,scx+sr*1.6,HZ-sr*0.5,2),[1,0.93,0.72],sr*1.3,{op:0.45,load:0.8,imp:0.4,dry:0.5});
+  for(let i=0;i<26;i++){const a=R()*Math.PI,rr=Math.sqrt(R())*sr*0.85,x=scx+Math.cos(a)*rr,y=scy-Math.sin(a)*rr;
+    if(y>HZ-4) continue;const b=(R()-0.5)*2.4,l=8+R()*16;
+    line(seg(x-Math.cos(b)*l,y-Math.sin(b)*l*0.4,x+Math.cos(b)*l,y+Math.sin(b)*l*0.4,1.5),[1,0.99,0.94],8+R()*8,{load:1.35,imp:3.8,dry:0.1});}
+  line(seg(scx-70,HZ-3,scx+70,HZ-3,2),[1,0.97,0.86],6,{load:1.2,imp:3,dry:0.3});
+  for(let i=0;i<10;i++){const y=HZ-4-R()*30,x=scx+(R()-0.5)*300;line(seg(x-60-R()*80,y,x+60+R()*80,y,3),[1,0.93,0.72],12+R()*10,{op:0.45,load:0.8,imp:0.8,dry:0.7});}
+  for(let i=0;i<40;i++){const x=7100+R()*620,y=roadY(x)+(R()-0.5)*roadHW(x)*1.2,l=10+R()*60;
+    line(seg(x,y,x+l,roadY(x+l)+(y-roadY(x)),2),[1,0.93,0.76],2+R()*3*roadHW(x)/30,{load:1,imp:1.8,dry:0.6});}
+  for(let i=0;i<60;i++){const x=7300+R()*760,y=3192+R()*60*Math.pow(R(),2),l=15+R()*70;
+    ref(x,y);if(RD>3) continue;line(seg(x,y,x+l,y+(R()-0.5)*3,2),[1,0.94,0.8],3+R()*4,{load:1,imp:2,dry:0.6});}
+
+  // lane dashes and the guardrail rail
+  for(let x=0;x<RX0;x+=190){if(occluded(x,2515,2.3)||occluded(x+42,2515,2.3)||occluded(x+85,2515,2.3)) continue;line(seg(x,2515,x+85,2515,3),[0.78,0.75,0.65],3,{op:0.7,load:0.85,imp:1,dry:0.8});}
+  {let pts=[];const flush=()=>{if(pts.length>=8){const xm=pts[0];const d=dawnAt(xm);line(pts,[lerp(0.45,0.85,d),lerp(0.43,0.75,d),lerp(0.42,0.62,d)],3,{load:0.9,imp:1.4,dry:0.6});}pts=[];};
+    for(let x=0;x<7600;x+=4){const y=roadY(x)+roadHW(x)+2;const oc=occluded(x,y-3,2.3)||occluded(x,y+3,2.3)||occluded(x,y,2.3);if(oc||pts.length>600){flush();if(oc)continue;}pts.push(x,y);}flush();}
+
+  // grass flicks along the verge, lit toward the sunrise
+  for(let i=0;i<5200;i++){
+    const y=2610+Math.pow(R(),0.8)*1230,x=4100+R()*4540;
+    if(x<lotEdge(y)+40) continue;
+    ref(x,y);if(RD>3||!RUP||y<HZ+420) continue;
+    const near=(y-2600)/1240,d=dawnAt(x),l=(25+R()*80)*(0.5+near),a=-Math.PI/2+(R()-0.5)*0.9;
+    const lit=R()<0.3*d;
+    const c=lit?[0.82,0.60,0.36]:[cr*(0.7+0.6*R()),cg*(0.7+0.6*R()),cb*(0.7+0.5*R())];
+    const pts=[];let px=x,py=y,aa=a,cv=(R()-0.5)*0.03;
+    for(let k=0;k<l;k+=3){pts.push(px,py);aa+=cv;px+=Math.cos(aa)*3;py+=Math.sin(aa)*3;}
+    line(pts,c,2+R()*3*(0.5+near),{load:0.95,imp:lit?1.6:0.6,dry:0.95,c2:[0.45,0.36,0.2],streak:0.3});
+  }
+}
+
+/* =====================================================================
+   MAIN — plan once, then paint each panel from shared world coordinates
+   ===================================================================== */
+const frame=()=>new Promise(r=>setTimeout(r,0));
+async function main(){
+  const row=document.getElementById('row'),statusEl=document.getElementById('status'),fill=document.getElementById('fill');
+  document.getElementById('reseed').href='?seed='+((Math.random()*1e6)|0);
+  const panes=[];
+  for(let p=0;p<NP;p++){
+    const d=document.createElement('div');d.className='pane';
+    const c=document.createElement('canvas');c.width=PW;c.height=PH;
+    const b=document.createElement('button');b.textContent='Download panel '+(p+1);b.disabled=true;
+    b.onclick=()=>c.toBlob(bl=>{const a=document.createElement('a');a.href=URL.createObjectURL(bl);a.download=`last-shift_seed${SEED}_panel${p+1}.png`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);},'image/png');
+    d.appendChild(c);d.appendChild(b);row.appendChild(d);panes.push({c,b,ctx:c.getContext('2d')});
+  }
+  const fit=()=>{const cw=Math.min((innerWidth-36-12)/4,(innerHeight-130)*9/16);document.documentElement.style.setProperty('--cw',Math.max(80,cw)+'px');};
+  fit();addEventListener('resize',fit);
+  const prog=(f,msg)=>{fill.style.width=(f*100).toFixed(1)+'%';if(msg)statusEl.textContent=msg;};
+  const t0=performance.now();
+  let tick=performance.now();
+  const gen=planAll();
+  for(;;){const r=gen.next();if(r.done)break;
+    if(performance.now()-tick>40){prog(0.18*(r.value.layer+r.value.frac)/LAYERS.length,`planning strokes — ${LAYERS[r.value.layer].name} (${STROKES.length.toLocaleString()})`);await frame();tick=performance.now();}}
+  allocBuffers();
+  const names=LAYERS.map(l=>l.name).concat(['details']);
+  for(let p=0;p<NP;p++){
+    const ox=p*PW-PAD,oy=-PAD,base=0.18+0.205*p;
+    const img=panes[p].ctx.createImageData(PW,PH);
+    prog(base,`panel ${p+1}: stretching linen`);await frame();
+    for(let y=0;y<BH;y+=256){buildGroundRows(ox,oy,y,Math.min(BH,y+256));await frame();}
+    const list=[];
+    for(let i=0;i<STROKES.length;i++){const s=STROKES[i];if(s.x1>=ox&&s.x0<=ox+BW&&s.y1>=oy&&s.y0<=oy+BH)list.push(i);}
+    let li=0;tick=performance.now();
+    for(let k=0;k<list.length;k++){
+      const si=list[k];
+      while(li<LAYER_END.length-1&&si>=LAYER_END[li]){previewPanel(img.data);panes[p].ctx.putImageData(img,0,0);li++;await frame();tick=performance.now();}
+      rasterStroke(STROKES[si],ox,oy);
+      if(performance.now()-tick>45){prog(base+0.005+0.17*k/list.length,`panel ${p+1}: ${names[li]} — ${k.toLocaleString()} / ${list.length.toLocaleString()} strokes`);await frame();tick=performance.now();}
+    }
+    prog(base+0.18,`panel ${p+1}: varnish & raking light`);await frame();
+    prepSurface();
+    for(let y=0;y<PH;y+=192){shadeRows(img.data,ox,oy,y,Math.min(PH,y+192));await frame();}
+    panes[p].ctx.putImageData(img,0,0);
+    panes[p].b.disabled=false;
+  }
+  prog(1,`done — seed ${SEED}, ${STROKES.length.toLocaleString()} strokes, ${((performance.now()-t0)/1000).toFixed(0)} s`);
+}
+if(typeof document!=='undefined') main();
+</script>
+</body>
+</html>

@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Eclipse Village</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#9ea9ac}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+/* ===================== SHADERS ===================== */
+const GLSL_COMMON = `
+uniform float uT;
+uniform vec3 uSun;
+float umbraAt(vec3 p){
+  vec2 q = p.xz - uSun.xz * (p.y / uSun.y);
+  vec2 c = vec2(-45.0 + (uT - 6.0) * 10.0, 38.0 + (uT - 10.5) * 0.6);
+  return 1.0 - smoothstep(0.6, 1.3, length((q - c) / vec2(10.0, 40.0)));
+}
+float lightLevel(vec2 L){
+  if (L.x < 0.0) return 0.0;
+  return clamp((uT - L.x) / 0.15, 0.0, 1.0) * (1.0 - clamp((uT - L.y) / 0.35, 0.0, 1.0));
+}
+`;
+
+const VS_INST_HEAD = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 iPos;
+layout(location=3) in vec3 iSize;
+layout(location=4) in vec2 iRot;
+layout(location=5) in vec3 iTop;
+layout(location=6) in vec3 iSide;
+layout(location=7) in vec4 iLight;
+mat3 rotM(vec2 r){
+  float cy = cos(r.x), sy = sin(r.x), cp = cos(r.y), sp = sin(r.y);
+  mat3 Ry = mat3(cy,0.0,-sy, 0.0,1.0,0.0, sy,0.0,cy);
+  mat3 Rx = mat3(1.0,0.0,0.0, 0.0,cp,sp, 0.0,-sp,cp);
+  return Ry * Rx;
+}
+`;
+
+const VS_MAIN = VS_INST_HEAD + GLSL_COMMON + `
+uniform mat4 uVP;
+out vec3 vW;
+out vec3 vN;
+out vec3 vCol;
+flat out float vKind;
+out float vLev;
+void main(){
+  mat3 R = rotM(iRot);
+  vec3 w = iPos + R * (aPos * iSize);
+  vW = w;
+  vN = R * aNor;
+  vCol = aNor.y > 0.5 ? iTop : iSide;
+  vKind = iLight.z;
+  vLev = lightLevel(iLight.xy);
+  gl_Position = uVP * vec4(w, 1.0);
+}`;
+
+const FS_MAIN = `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+` + GLSL_COMMON + `
+in vec3 vW;
+in vec3 vN;
+in vec3 vCol;
+flat in float vKind;
+in float vLev;
+uniform mat4 uLVP;
+uniform sampler2DShadow uShadow;
+uniform sampler2D uLightMap;
+uniform vec4 uLM;
+uniform vec3 uCam;
+uniform float uDim;
+uniform vec3 uFog;
+out vec4 o;
+float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float shadowAt(vec3 p, vec3 n){
+  vec4 lp = uLVP * vec4(p + n * 0.07, 1.0);
+  vec3 c = lp.xyz * 0.5 + 0.5;
+  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
+  vec2 tx = 1.0 / vec2(textureSize(uShadow, 0));
+  float s = 0.0;
+  for (int i = -1; i <= 1; i++)
+    for (int j = -1; j <= 1; j++)
+      s += texture(uShadow, vec3(c.xy + vec2(float(i), float(j)) * tx * 1.6, c.z - 0.0006));
+  return s / 9.0;
+}
+vec3 tone(vec3 c){ return 0.88 * pow(1.0 - exp(-1.25 * c), vec3(1.0 / 2.2)); }
+void main(){
+  vec3 n = normalize(vN);
+  vec3 alb = vCol;
+  int k = int(vKind + 0.5);
+  if (k == 3) {
+    vec2 g = vW.xz / vec2(14.0, 10.0);
+    vec2 cell = floor(g);
+    float r = h21(cell + 7.0);
+    vec3 a = vec3(0.42,0.53,0.25), b = vec3(0.56,0.55,0.30), c2 = vec3(0.34,0.46,0.22), d = vec3(0.50,0.45,0.28);
+    alb = r < 0.3 ? a : (r < 0.55 ? c2 : (r < 0.8 ? b : d));
+    float furrow = abs(fract(vW.x * 0.8 + r * 3.0) - 0.5);
+    alb *= 0.93 + 0.09 * smoothstep(0.1, 0.3, furrow);
+    vec2 f = fract(g);
+    float edge = min(min(f.x, 1.0 - f.x) * 14.0, min(f.y, 1.0 - f.y) * 10.0);
+    alb = mix(vec3(0.22,0.33,0.15), alb, smoothstep(0.3, 0.7, edge));
+  }
+  if (k == 3 || k == 4) alb *= 0.94 + 0.11 * h21(floor(vW.xz + 0.001) + floor(vW.y + 0.001) * 3.1);
+  vec3 lin = pow(alb, vec3(2.2));
+  float u = umbraAt(vW);
+  float sh = shadowAt(vW, n);
+  float ndl = max(dot(n, uSun), 0.0);
+  vec3 sunC = vec3(1.0, 0.93, 0.82) * 2.7 * uDim * (1.0 - 0.97 * u);
+  float hy = n.y * 0.5 + 0.5;
+  vec3 dayA = mix(vec3(0.42,0.36,0.28) * 0.30, vec3(0.55,0.66,0.85) * 0.55, hy) * uDim;
+  vec3 nightA = mix(vec3(0.020,0.024,0.036), vec3(0.040,0.055,0.095), hy);
+  vec3 amb = mix(dayA, nightA, u);
+  vec2 luv = (vW.xz - uLM.xy) * uLM.zw;
+  vec3 loc = texture(uLightMap, luv).rgb;
+  float row = clamp(floor(vW.z / 7.0), 0.0, 8.0);
+  float base = 2.0 * (row + 1.0);
+  loc *= exp(-max(0.0, vW.y - base - 1.5) * 1.1) * (0.55 + 0.45 * max(n.y, 0.0) + 0.35 * max(-n.z, 0.0));
+  vec3 c = lin * (sunC * ndl * sh + amb + loc * 1.6);
+  vec3 col = tone(c);
+  if (k == 1 || k == 2) {
+    float fl = 1.0 + 0.04 * sin(uT * 18.849556 + vW.x * 7.0 + vW.z * 3.0);
+    vec3 em = k == 1 ? vec3(1.0, 0.70, 0.34) : vec3(1.0, 0.86, 0.56);
+    float vis = mix(0.72, 1.0, smoothstep(0.1, 0.7, u)) * fl;
+    col = mix(col, min(em * vis, vec3(1.0)), vLev);
+  }
+  float dist = length(vW - uCam);
+  float f = 1.0 - exp(-max(0.0, dist - 240.0) * 0.005);
+  vec3 fogC = uFog * mix(1.0, 0.22, u);
+  col = mix(col, fogC, f * 0.75);
+  o = vec4(col, 1.0);
+}`;
+
+const VS_SHADOW = VS_INST_HEAD + `
+uniform mat4 uLVP;
+void main(){
+  mat3 R = rotM(iRot);
+  vec3 w = iPos + R * (aPos * iSize);
+  gl_Position = uLVP * vec4(w, 1.0);
+}`;
+
+const FS_SHADOW = `#version 300 es
+precision mediump float;
+void main(){}`;
+
+const VS_SPRITE = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aP;
+layout(location=1) in vec2 aL;
+layout(location=2) in float aS;
+` + GLSL_COMMON + `
+uniform mat4 uVP;
+uniform float uPx;
+uniform float uMode;
+uniform float uLMSize;
+uniform float uMinCore;
+out float vLev;
+out float vCore;
+out float vVis;
+void main(){
+  vLev = lightLevel(aL);
+  vec4 c = uVP * vec4(aP, 1.0);
+  if (uMode > 0.5) {
+    gl_PointSize = vLev > 0.001 ? uLMSize : 0.0;
+    vCore = 0.0;
+    vVis = 1.0;
+  } else {
+    float core = max(uMinCore, aS * uPx / c.w);
+    float size = core * 4.5;
+    vCore = core / size;
+    gl_PointSize = vLev > 0.001 ? size : 0.0;
+    c.z -= 0.0015 * c.w;
+    vVis = mix(0.3, 1.0, smoothstep(0.1, 0.7, umbraAt(aP)));
+  }
+  gl_Position = c;
+}`;
+
+const FS_SPRITE = `#version 300 es
+precision highp float;
+in float vLev;
+in float vCore;
+in float vVis;
+uniform float uMode;
+uniform float uT;
+out vec4 o;
+void main(){
+  vec2 d = gl_PointCoord * 2.0 - 1.0;
+  float r = length(d);
+  if (r > 1.0) discard;
+  if (uMode > 0.5) {
+    float g = exp(-r * r * 3.2) * 0.30 * vLev;
+    o = vec4(vec3(1.0, 0.62, 0.30) * g, 1.0);
+    return;
+  }
+  float core = 1.0 - smoothstep(vCore * 0.55, vCore, r);
+  float glow = exp(-pow(r / (vCore * 2.0), 2.0)) * 0.5;
+  vec3 c = vec3(1.0, 0.93, 0.78) * core + vec3(1.0, 0.55, 0.20) * glow * (1.0 - core);
+  o = vec4(c * vLev * vVis, 1.0);
+}`;
+/* ===================== MATH / RNG ===================== */
+const TAU = Math.PI * 2;
+function mulberry32(a){ return function(){ a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rnd = mulberry32(20261129);
+const R = (a, b) => a + (b - a) * rnd();
+const pick = arr => arr[Math.floor(rnd() * arr.length)];
+const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const fract = x => x - Math.floor(x);
+function norm3(v){ const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; }
+function cross3(a, b){ return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function dot3(a, b){ return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+const M4 = {
+  persp(fy, a, n, f){ const t = 1 / Math.tan(fy / 2), m = new Float32Array(16); m[0] = t / a; m[5] = t; m[10] = (f + n) / (n - f); m[11] = -1; m[14] = 2 * f * n / (n - f); return m; },
+  ortho(l, r, b, t, n, f){ const m = new Float32Array(16); m[0] = 2 / (r - l); m[5] = 2 / (t - b); m[10] = -2 / (f - n); m[12] = -(r + l) / (r - l); m[13] = -(t + b) / (t - b); m[14] = -(f + n) / (f - n); m[15] = 1; return m; },
+  look(e, c, up){
+    const z = norm3([e[0] - c[0], e[1] - c[1], e[2] - c[2]]), x = norm3(cross3(up, z)), y = cross3(z, x);
+    return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot3(x, e), -dot3(y, e), -dot3(z, e), 1]);
+  },
+  mul(a, b){ const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; },
+  xf(m, p){ const x = p[0], y = p[1], z = p[2]; return [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14], m[3] * x + m[7] * y + m[11] * z + m[15]]; }
+};
+
+/* ===================== ECLIPSE MODEL (mirrors GLSL) ===================== */
+const SUN = norm3([0.45, 1.0, -0.55]);
+function umbraJS(x, y, z, t){
+  const qx = x - SUN[0] * (y / SUN[1]), qz = z - SUN[2] * (y / SUN[1]);
+  const cx = -45 + (t - 6) * 10, cz = 38 + (t - 10.5) * 0.6;
+  const dx = (qx - cx) / 10, dz = (qz - cz) / 40;
+  return 1 - ss(0.6, 1.3, Math.sqrt(dx * dx + dz * dz));
+}
+function darkWindow(x, y, z, thr){
+  let a = -1, b = -1;
+  for (let i = 300; i <= 1800; i++) { const t = i * 0.01; if (umbraJS(x, y, z, t) > thr) { if (a < 0) a = t; b = t; } }
+  return a < 0 ? null : [a, b];
+}
+function lightTiming(x, y, z, dOn, dOff){
+  const w = darkWindow(x, y, z, 0.5);
+  return w ? [w[0] + dOn, w[1] + dOff] : null;
+}
+function dimAt(t){ return 1 - 0.3 * ss(5.5, 10.5, t) * (1 - ss(10.5, 15.5, t)); }
+
+/* ===================== TOWN LAYOUT ===================== */
+const ROWS = 9, ROWD = 7, STEP = 2.0, HW0 = 30, HWS = 1.8, ZBACK = 66;
+const rowHW = k => HW0 - HWS * k;
+const rowBase = k => STEP * (k + 1);
+const rowOf = z => Math.min(ROWS - 1, Math.floor(z / ROWD));
+function levelAt(x, z){
+  if (z < 0) return -1;
+  const kz = rowOf(z), ks = Math.floor((HW0 - Math.abs(x)) / HWS), kb = Math.floor((ZBACK + 8 * HWS - z) / HWS);
+  return Math.max(-1, Math.min(kz, ks, kb));
+}
+
+const NF = 18;
+const ST = [];           // static instances
+const LIGHTS = [];       // light sprites: x,y,z,tOn,tOff,size
+const FITPTS = [];       // points used to frame the camera
+let HOUSES = 0, LAMPS = 0;
+
+function Bc(a, x, y, z, sx, sy, sz, top, side, kind, tl, yaw, pitch){
+  a.push(x, y, z, sx, sy, sz, yaw || 0, pitch || 0, top[0], top[1], top[2], side[0], side[1], side[2], tl ? tl[0] : -1, tl ? tl[1] : -1, kind || 0, 0);
+}
+function Bb(a, x, y0, z, sx, sy, sz, top, side, kind, tl, yaw, pitch){ Bc(a, x, y0 + sy / 2, z, sx, sy, sz, top, side, kind, tl, yaw, pitch); }
+const shade = (c, f) => [c[0] * f, c[1] * f, c[2] * f];
+
+const C = {
+  street: [0.47, 0.44, 0.40], plaza: [0.58, 0.50, 0.41], lot: [0.40, 0.46, 0.25], grass: [0.36, 0.49, 0.23],
+  stone: [0.50, 0.45, 0.38], stoneTop: [0.55, 0.51, 0.45], field: [0.40, 0.52, 0.24], road: [0.55, 0.49, 0.40],
+  door: [0.30, 0.19, 0.12], glass: [0.20, 0.24, 0.30], lant: [0.28, 0.24, 0.18], iron: [0.16, 0.15, 0.15],
+  chim: [0.55, 0.42, 0.34], trunk: [0.36, 0.25, 0.16], wood: [0.48, 0.33, 0.20], bronze: [0.55, 0.42, 0.20],
+  water: [0.30, 0.45, 0.55], towerW: [0.76, 0.66, 0.52]
+};
+const WALLS = [[0.80, 0.72, 0.58], [0.78, 0.62, 0.40], [0.78, 0.63, 0.57], [0.82, 0.79, 0.72], [0.73, 0.65, 0.51], [0.76, 0.55, 0.42], [0.70, 0.70, 0.62]];
+const ROOFS = [[0.64, 0.28, 0.17], [0.54, 0.23, 0.15], [0.70, 0.38, 0.21], [0.45, 0.26, 0.18], [0.60, 0.33, 0.22]];
+const SLATE = [0.34, 0.35, 0.40];
+const LEAF = [[0.24, 0.40, 0.17], [0.30, 0.45, 0.19], [0.20, 0.35, 0.18]];
+
+// ---- terrain: voxel columns merged into runs along x ----
+function matAt(x, z, L){
+  const kz = rowOf(z);
+  if (L < kz || z >= ROWS * ROWD) return 'grass';
+  const s = z - ROWD * kz;
+  if (kz === 3 && Math.abs(x) < 8.5) return 'plaza';
+  return s < 3.5 ? 'street' : 'lot';
+}
+(function buildTerrain(){
+  const zMax = Math.ceil(ZBACK + 8 * HWS);
+  for (let zi = 0; zi < zMax; zi++) {
+    const zc = zi + 0.5;
+    let runStart = null, runKey = null, runL = 0, runM = null;
+    const flush = (xEnd) => {
+      if (runStart === null || runL < 0) return;
+      const top = rowBase(runL), x0 = runStart, w = xEnd - x0;
+      Bb(ST, x0 + w / 2, -1, zc, w, top + 1, 1, C[runM], C.stone, 4);
+    };
+    for (let xi = -31; xi <= 31; xi++) {
+      const xc = xi + 0.5;
+      const L = levelAt(xc, zc);
+      const m = L < 0 ? 'none' : matAt(xc, zc, L);
+      const key = L + ':' + m;
+      if (key !== runKey) { flush(xi); runStart = xi; runKey = key; runL = L; runM = m; }
+    }
+    flush(32);
+  }
+  // fields and road
+  Bb(ST, 0, -2, 60, 1000, 2, 1000, C.field, C.field, 3);
+  Bb(ST, 0, 0, -42, 3.2, 0.04, 80, C.road, C.road, 4);
+  FITPTS.push([-HW0, 0, 0], [HW0, 0, 0]);
+  for (let k = 0; k < ROWS; k++) FITPTS.push([-rowHW(k), rowBase(k), ROWD * k], [rowHW(k), rowBase(k), ROWD * k], [-rowHW(k), rowBase(k) + 3.5, ROWD * k + 7], [rowHW(k), rowBase(k) + 3.5, ROWD * k + 7]);
+})();
+
+function stairs(cx, zWall, baseY, w){
+  for (let i = 0; i < 4; i++) {
+    const z0 = zWall - 2 + 0.5 * i;
+    Bb(ST, cx, baseY, z0 + 0.25, w, 0.5 * (i + 1), 0.5, C.stoneTop, C.stone, 4);
+  }
+}
+
+function tree(x, y, z, s, cypress){
+  Bb(ST, x, y, z, 0.28 * s, 1.0 * s, 0.28 * s, C.trunk, C.trunk);
+  const g = pick(LEAF);
+  if (cypress) {
+    Bb(ST, x, y + 0.6 * s, z, 0.8 * s, 2.6 * s, 0.8 * s, shade(g, 1.05), g);
+    Bb(ST, x, y + 3.2 * s, z, 0.45 * s, 0.6 * s, 0.45 * s, shade(g, 1.1), g);
+  } else {
+    Bb(ST, x, y + 0.85 * s, z, 1.7 * s, 1.1 * s, 1.7 * s, shade(g, 1.1), g);
+    Bb(ST, x + 0.1 * s, y + 1.95 * s, z - 0.05 * s, 1.1 * s, 0.75 * s, 1.1 * s, shade(g, 1.2), shade(g, 1.05));
+  }
+}
+
+function addLight(x, y, z, tl, size){ if (tl) LIGHTS.push(x, y, z, tl[0], tl[1], size); }
+
+function house(k, cx, w){
+  const base = rowBase(k), back = ROWD * k + 6.9, d = pick([2.4, 2.7, 3.0, 3.3]);
+  const zf = back - d, cz = back - d / 2;
+  const hW = rnd() < 0.3 ? 2.6 : pick([1.75, 2.0, 2.1]);
+  const wall = pick(WALLS), roof = rnd() < 0.14 ? SLATE : pick(ROOFS), rs = shade(roof, 0.7);
+  Bb(ST, cx, base, cz, w, hW, d, shade(wall, 1.03), wall);
+  const top = base + hW;
+  if (rnd() < 0.72) {
+    for (let i = 0; i < 3; i++) Bb(ST, cx, top + 0.3 * i, cz, w + 0.3, 0.3, (d + 0.4) * (1 - 0.31 * i), roof, rs);
+    Bb(ST, cx, top + 0.9, cz, w + 0.34, 0.12, 0.22, rs, rs);
+  } else {
+    for (let i = 0; i < 3; i++) Bb(ST, cx, top + 0.3 * i, cz, (w + 0.4) * (1 - 0.31 * i), 0.3, d + 0.3, roof, rs);
+    Bb(ST, cx, top + 0.9, cz, 0.22, 0.12, d + 0.34, rs, rs);
+  }
+  if (rnd() < 0.3) Bb(ST, cx + (rnd() < 0.5 ? -1 : 1) * w * 0.25, top + 0.2, cz + d * 0.18, 0.3, 1.0, 0.3, C.chim, shade(C.chim, 0.8));
+  FITPTS.push([cx - w / 2, top + 1.0, zf], [cx + w / 2, top + 1.0, back]);
+  // door, lantern, windows
+  const narrow = w < 2.3;
+  const dx = narrow ? cx - w * 0.22 : cx;
+  const side = narrow ? 1 : (rnd() < 0.5 ? -1 : 1);
+  const lx = narrow ? cx + w * 0.04 : cx + side * 0.42;
+  const ly = base + 1.3, lz = zf - 0.12;
+  Bb(ST, dx, base, zf - 0.04, 0.52, 1.05, 0.1, C.door, C.door);
+  const tl = lightTiming(lx, ly, lz, R(0.2, 0.48), R(1.0, 1.7));
+  Bb(ST, lx, ly - 0.13, lz, 0.15, 0.22, 0.15, C.lant, C.lant, 2, tl);
+  Bb(ST, lx, ly + 0.09, zf - 0.08, 0.05, 0.05, 0.16, C.iron, C.iron);
+  addLight(lx, ly - 0.02, lz - 0.1, tl, 0.2);
+  const win = (x, y, z, sx, sz) => {
+    const wl = tl ? [tl[0] + R(0, 0.12), tl[1] + R(0, 0.3)] : null;
+    Bb(ST, x, y, z, sx, 0.46, sz, C.glass, C.glass, 1, wl);
+  };
+  const wxs = narrow ? [cx + w * 0.28] : [cx - w * 0.3, cx + w * 0.3];
+  for (const x of wxs) win(x, base + 0.95, zf - 0.03, 0.38, 0.08);
+  if (hW >= 2.5) {
+    const ux = w >= 2.6 ? [cx - w * 0.3, cx, cx + w * 0.3] : [cx - w * 0.26, cx + w * 0.26];
+    for (const x of ux) win(x, base + 1.85, zf - 0.03, 0.36, 0.08);
+  }
+  if (d >= 2.7) win(cx - w / 2 - 0.03, base + 0.95, cz, 0.08, 0.38);
+  HOUSES++;
+}
+
+function lamp(x, base, z){
+  Bb(ST, x, base, z, 0.13, 1.55, 0.13, C.iron, C.iron);
+  const ly = base + 1.55;
+  const tl = lightTiming(x, ly + 0.13, z, R(0.2, 0.6), R(1.0, 2.0));
+  Bb(ST, x, ly, z, 0.24, 0.26, 0.24, C.lant, C.lant, 2, tl);
+  Bb(ST, x, ly + 0.26, z, 0.32, 0.06, 0.32, C.iron, C.iron);
+  addLight(x, ly + 0.13, z - 0.16, tl, 0.26);
+  LAMPS++;
+}
+
+// stairs per row: [xs] climbing from row k to k+1
+const STAIRS = [];
+for (let k = 0; k < ROWS - 1; k++) {
+  const xs = [0];
+  if (k % 2 === 1) xs.push((k % 4 === 1 ? -1 : 1) * (rowHW(k + 1) - 4));
+  STAIRS.push(xs);
+  for (const x of xs) stairs(x, ROWD * (k + 1), rowBase(k), 2.2);
+}
+stairs(0, 0, 0, 2.6);
+STAIRS.push([]);
+
+const WASH = [];
+(function buildHouses(){
+  for (let k = 0; k < ROWS; k++) {
+    const hw = rowHW(k), base = rowBase(k);
+    const res = STAIRS[k].map(x => [x - 1.7, x + 1.7]);
+    if (k === 3) res.push([-8.6, 8.6]);
+    if (k === 8) res.push([-2.6, 2.6]);
+    let x = -hw + 0.8;
+    const xEnd = hw - 0.8;
+    while (x < xEnd) {
+      const w = pick([1.8, 2.1, 2.4, 2.7]);
+      const hit = res.find(r => x < r[1] && x + w > r[0]);
+      if (hit) { x = hit[1] + 0.3; continue; }
+      if (x + w > xEnd) break;
+      if (rnd() < 0.04) { tree(x + 1.1, base, ROWD * k + 5.4, 0.9, rnd() < 0.5); x += 2.4; continue; }
+      house(k, x + w / 2, w);
+      x += w + R(0.2, 0.5);
+    }
+    // street lamps along the front edge of each terrace
+    const below = k > 0 ? STAIRS[k - 1] : [0];
+    for (let lx = -hw + 2.5 + R(0, 2); lx < hw - 2; lx += R(6.5, 8.5)) {
+      if (below.some(s => Math.abs(s - lx) < 1.9)) continue;
+      if (k === 3 && Math.abs(lx) < 9) continue;
+      lamp(lx, base, ROWD * k + 0.45);
+    }
+    // trees on the stepped flanks
+    for (const sgn of [-1, 1]) {
+      if (rnd() < 0.55) {
+        const tx = sgn * (hw + 0.9), tz = ROWD * k + R(2, 5.5), L = levelAt(tx, tz);
+        if (L >= -1) tree(tx, rowBase(L), tz, R(0.7, 0.95), rnd() < 0.4);
+      }
+    }
+  }
+  // washing lines on a few streets
+  for (const k of [1, 2, 4, 5, 6, 7]) {
+    const hw = rowHW(k), base = rowBase(k), z = ROWD * k + 2.95;
+    let x0 = R(-hw + 3, hw - 6);
+    if (STAIRS[k - 1] && STAIRS[k - 1].some(s => Math.abs(s - x0 - 1.3) < 2.5)) x0 += 4;
+    Bb(ST, x0, base, z, 0.08, 1.7, 0.08, C.wood, C.wood);
+    Bb(ST, x0 + 2.6, base, z, 0.08, 1.7, 0.08, C.wood, C.wood);
+    Bb(ST, x0 + 1.3, base + 1.64, z, 2.6, 0.025, 0.025, C.iron, C.iron);
+    const cols = [[0.78, 0.76, 0.70], [0.35, 0.45, 0.66], [0.70, 0.30, 0.25], [0.76, 0.66, 0.36], [0.45, 0.60, 0.50], [0.80, 0.72, 0.68]];
+    for (let i = 0; i < 4; i++) WASH.push({ x: x0 + 0.38 + i * 0.62, y: base + 1.63, z, w: R(0.38, 0.52), h: R(0.4, 0.68), col: pick(cols), P: pick([2, 3, 4, 6]), ph: rnd() * TAU });
+  }
+})();
+
+// ---- market square (row 3) ----
+(function buildSquare(){
+  const base = rowBase(3);
+  const stripes = [[[0.70, 0.25, 0.20], [0.80, 0.75, 0.66]], [[0.25, 0.40, 0.62], [0.80, 0.75, 0.66]], [[0.30, 0.52, 0.32], [0.78, 0.70, 0.40]], [[0.74, 0.55, 0.20], [0.55, 0.22, 0.18]]];
+  const goods = [[0.75, 0.32, 0.15], [0.80, 0.62, 0.18], [0.40, 0.55, 0.20], [0.55, 0.20, 0.25]];
+  const stall = (x, z, yaw, si) => {
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const P = (lx, lz) => [x + cy * lx + sy * lz, z - sy * lx + cy * lz];
+    let p = P(0, 0);
+    Bb(ST, p[0], base, p[1], 1.7, 0.85, 0.8, shade(C.wood, 1.1), C.wood, 0, null, yaw);
+    for (const [ax, az] of [[-0.8, -0.45], [0.8, -0.45], [-0.8, 0.5], [0.8, 0.5]]) { p = P(ax, az); Bb(ST, p[0], base, p[1], 0.09, 1.75, 0.09, C.wood, C.wood, 0, null, yaw); }
+    for (let i = 0; i < 3; i++) { p = P(-0.62 + i * 0.62, 0); const c = stripes[si % 4][i % 2]; Bb(ST, p[0], base + 1.75, p[1], 0.62, 0.1, 1.3, c, shade(c, 0.8), 0, null, yaw); }
+    for (let i = 0; i < 3; i++) { p = P(-0.5 + i * 0.5, -0.1); const c = goods[(si + i) % 4]; Bb(ST, p[0], base + 0.85, p[1], 0.36, 0.2, 0.4, c, shade(c, 0.8), 0, null, yaw); }
+    p = P(0, -0.66);
+    const tl = lightTiming(p[0], base + 1.55, p[1], R(0.2, 0.6), R(1.0, 2.0));
+    Bb(ST, p[0], base + 1.45, p[1], 0.16, 0.2, 0.16, C.lant, C.lant, 2, tl, yaw);
+    addLight(p[0], base + 1.55, p[1] - 0.08, tl, 0.2);
+  };
+  stall(-6.6, 26.6, 0, 0); stall(-3.6, 26.6, 0, 1); stall(3.6, 26.6, 0, 2); stall(6.6, 26.6, 0, 3);
+  stall(-7.6, 24.0, -Math.PI / 2, 2); stall(7.6, 24.0, Math.PI / 2, 0);
+  // fountain
+  Bb(ST, 0, base, 24.3, 2.6, 0.5, 2.6, C.stoneTop, C.stone, 4);
+  Bb(ST, 0, base + 0.5, 24.3, 2.1, 0.03, 2.1, C.water, C.water);
+  Bb(ST, 0, base, 24.3, 0.4, 1.3, 0.4, C.stoneTop, C.stone);
+  Bb(ST, 0, base + 1.3, 24.3, 0.8, 0.15, 0.8, C.stoneTop, C.stone);
+  tree(-8.2, base, 22.0, 0.8, false); tree(8.2, base, 22.0, 0.8, false);
+})();
+
+// ---- bell tower (top terrace) ----
+(function buildTower(){
+  const b = rowBase(8), z = 61.1, x = 0, W = C.towerW, Ws = shade(W, 0.95);
+  Bb(ST, x, b, z, 3.6, 8, 3.6, W, Ws);
+  Bb(ST, x, b + 3.0, z - 1.83, 0.4, 1.0, 0.08, C.glass, C.glass, 1, lightTiming(x, b + 3.5, z - 1.9, 0.3, 1.2));
+  Bb(ST, x, b + 5.4, z - 1.83, 0.4, 1.0, 0.08, C.glass, C.glass, 1, lightTiming(x, b + 5.9, z - 1.9, 0.4, 1.4));
+  Bb(ST, x, b + 8, z, 4.0, 0.3, 4.0, shade(W, 1.03), shade(W, 0.85));
+  for (const [ax, az] of [[-1.5, -1.5], [1.5, -1.5], [-1.5, 1.5], [1.5, 1.5]]) Bb(ST, x + ax, b + 8.3, z + az, 0.7, 2.4, 0.7, W, Ws);
+  Bb(ST, x, b + 9.1, z, 1.0, 1.1, 1.0, C.bronze, shade(C.bronze, 0.8));
+  Bb(ST, x, b + 10.7, z, 4.1, 0.35, 4.1, shade(W, 1.03), shade(W, 0.85));
+  const rf = ROOFS[0], rfs = shade(rf, 0.7);
+  Bb(ST, x, b + 11.05, z, 3.5, 0.6, 3.5, rf, rfs);
+  Bb(ST, x, b + 11.65, z, 2.5, 0.6, 2.5, rf, rfs);
+  Bb(ST, x, b + 12.25, z, 1.5, 0.6, 1.5, rf, rfs);
+  Bb(ST, x, b + 12.85, z, 0.5, 0.9, 0.5, rfs, rfs);
+  const tl = lightTiming(x, b + 9.6, z - 1.2, 0.35, 1.5);
+  addLight(x, b + 9.4, z - 1.3, tl, 0.3);
+  FITPTS.push([x - 2, b + 13.8, z], [x + 2, b + 13.8, z]);
+})();
+
+// ---- countryside trees ----
+for (let i = 0; i < 70; i++) {
+  const x = R(-110, 110), z = R(-70, 160);
+  if (Math.abs(x) < 36 && z > -5 && z < 84) continue;
+  if (Math.abs(x) < 3.5 && z < 0) continue;
+  tree(x, 0, z, R(1.0, 1.6), rnd() < 0.35);
+}
+/* ===================== LIFE: PEOPLE, CART, WASHING ===================== */
+const YAW_SUN = Math.atan2(-SUN[0], -SUN[2]);   // facing the sun (front = local -z)
+function lerpAngle(a, b, f){ let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return a + d * f; }
+function makeMover(ax, ay, az){
+  const w = darkWindow(ax, ay, az, 0.55);
+  const a = w ? w[0] + R(0.1, 0.5) : -1, b = w ? w[1] + R(0.2, 0.8) : -1;
+  const stop = t => a < 0 ? 0 : ss(a, a + 0.6, t) * (1 - ss(b, b + 0.7, t));
+  const look = t => a < 0 ? 0 : ss(a + 0.2, a + 0.9, t) * (1 - ss(b - 0.1, b + 0.5, t));
+  const N = 1200, tab = new Float32Array(N + 1);
+  let acc = 0;
+  for (let i = 1; i <= N; i++) { acc += (1 - stop((i - 0.5) * 0.02)) * 0.02; tab[i] = acc; }
+  const s = 24 / acc;
+  for (let i = 0; i <= N; i++) tab[i] *= s;
+  const tau = t => { const f = t / 0.02, i = Math.floor(f); if (i >= N) return 24; if (i < 0) return 0; return tab[i] + (tab[i + 1] - tab[i]) * (f - i); };
+  return { stop, look, tau };
+}
+const SKIN = [[0.85, 0.68, 0.55], [0.72, 0.53, 0.40], [0.55, 0.40, 0.30]];
+const HAIR = [[0.18, 0.13, 0.09], [0.36, 0.25, 0.14], [0.60, 0.56, 0.50], [0.50, 0.32, 0.16]];
+const SHIRT = [[0.25, 0.35, 0.60], [0.66, 0.25, 0.20], [0.76, 0.64, 0.30], [0.30, 0.50, 0.35], [0.78, 0.76, 0.70], [0.50, 0.30, 0.50], [0.20, 0.45, 0.55]];
+const PANTS = [[0.25, 0.22, 0.20], [0.30, 0.30, 0.42], [0.40, 0.30, 0.22]];
+const PEOPLE = [];
+function newPerson(o){
+  o.skin = pick(SKIN); o.hair = pick(HAIR); o.shirt = pick(SHIRT); o.pants = pick(PANTS);
+  o.sc = o.sc || R(0.85, 0.95);
+  o.mv = makeMover(o.cx, o.base + 1, o.cz);
+  PEOPLE.push(o);
+  return o;
+}
+(function buildPeople(){
+  const rows = [0, 1, 1, 2, 2, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 0, 3];
+  for (const k of rows) {
+    const hw = rowHW(k), A = R(1.5, 4.0);
+    const cx = R(-hw + 2 + A, hw - 2 - A);
+    const target = R(0.55, 0.95);
+    let P = 24; for (const c of [6, 8, 12, 24]) if (Math.abs(4 * A / c - target) < Math.abs(4 * A / P - target)) P = c;
+    newPerson({ type: 'line', cx, cz: ROWD * k + R(1.2, 2.4), base: rowBase(k), A, P, ph: rnd(), sc: rnd() < 0.15 ? 0.68 : 0 });
+  }
+  const b3 = rowBase(3);
+  for (const x of [-6.6, -3.6, 3.6, 6.6]) newPerson({ type: 'stand', cx: x + R(-0.3, 0.3), cz: 27.25, base: b3, yaw0: 0 });
+  newPerson({ type: 'loop', cx: 0, cz: 24.3, base: b3, A: 2.9, B: 1.9, P: 24, ph: 0.1, dir: 1 });
+  newPerson({ type: 'loop', cx: 0, cz: 24.3, base: b3, A: 2.9, B: 1.9, P: 24, ph: 0.6, dir: 1, sc: 0.68 });
+  newPerson({ type: 'loop', cx: -3.5, cz: 24.0, base: b3, A: 1.6, B: 1.0, P: 12, ph: 0.3, dir: -1 });
+})();
+const CART = { cx: 0, cz: 21.8, base: rowBase(3), A: 5.5, mv: makeMover(0, rowBase(3) + 1, 21.8) };
+const CARTMAN = newPerson({ type: 'cart', cx: 0, cz: 21.8, base: rowBase(3), sc: 0.92 });
+CARTMAN.mv = CART.mv;
+
+const DY = new Float32Array(400 * NF);
+let dyN = 0;
+function D(x, y, z, sx, sy, sz, top, side, yaw, pitch){
+  const o = dyN * NF;
+  DY[o] = x; DY[o + 1] = y; DY[o + 2] = z; DY[o + 3] = sx; DY[o + 4] = sy; DY[o + 5] = sz; DY[o + 6] = yaw; DY[o + 7] = pitch;
+  DY[o + 8] = top[0]; DY[o + 9] = top[1]; DY[o + 10] = top[2]; DY[o + 11] = side[0]; DY[o + 12] = side[1]; DY[o + 13] = side[2];
+  DY[o + 14] = -1; DY[o + 15] = -1; DY[o + 16] = 0; DY[o + 17] = 0;
+  dyN++;
+}
+// local offset (lx,ly,lz) with pitch p about local x, then yaw about y
+function place(px, py, pz, yaw, lx, ly, lz){
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  return [px + cy * lx + sy * lz, py + ly, pz - sy * lx + cy * lz];
+}
+function drawPerson(p, x, y, z, yaw, walk, look, tau){
+  const s = p.sc;
+  const sw = Math.sin(TAU * tau) * 0.5 * walk;
+  const bob = Math.abs(Math.sin(TAU * tau)) * 0.035 * walk;
+  for (const side of [-1, 1]) {
+    const a = sw * side, hip = 0.42 * s;
+    const q = place(x, y, z, yaw, 0.08 * s * side, hip - 0.21 * s * Math.cos(a), -0.21 * s * Math.sin(a));
+    D(q[0], q[1], q[2], 0.12 * s, 0.42 * s, 0.14 * s, p.pants, p.pants, yaw, a);
+  }
+  const lean = 0.18 * look;
+  let q = place(x, y, z, yaw, 0, 0.42 * s + bob + 0.21 * s * Math.cos(lean), 0.21 * s * Math.sin(lean));
+  D(q[0], q[1], q[2], 0.34 * s, 0.42 * s, 0.22 * s, p.shirt, p.shirt, yaw, lean);
+  const hp = 0.75 * look, ny = 0.84 * s + bob, nz = 0.42 * s * Math.sin(lean);
+  q = place(x, y, z, yaw, 0, ny + 0.13 * s * Math.cos(hp), nz + 0.13 * s * Math.sin(hp));
+  D(q[0], q[1], q[2], 0.26 * s, 0.26 * s, 0.26 * s, p.hair, p.skin, yaw, hp);
+}
+function buildDynamic(t){
+  dyN = 0;
+  // cart
+  const ctau = CART.mv.tau(t), cq = fract(ctau / 24), ctri = cq < 0.5 ? cq * 2 : 2 - 2 * cq;
+  const cdir = cq < 0.5 ? 1 : -1, cxw = CART.cx - CART.A + 2 * CART.A * ctri;
+  const cyaw = cdir > 0 ? -Math.PI / 2 : Math.PI / 2, cb = CART.base, cz = CART.cz;
+  const cw = C.wood, cws = shade(C.wood, 0.8);
+  let q = place(cxw, cb, cz, cyaw, 0, 0.55, 0.25); D(q[0], q[1], q[2], 1.0, 0.28, 1.8, shade(cw, 1.1), cws, cyaw, 0);
+  for (const sx of [-1, 1]) {
+    q = place(cxw, cb, cz, cyaw, sx * 0.47, 0.82, 0.25); D(q[0], q[1], q[2], 0.06, 0.28, 1.8, cw, cws, cyaw, 0);
+    q = place(cxw, cb, cz, cyaw, sx * 0.6, 0.36, 0.45); D(q[0], q[1], q[2], 0.1, 0.68, 0.68, [0.22, 0.17, 0.12], [0.22, 0.17, 0.12], cyaw, -cdir * cxw / 0.34);
+    q = place(cxw, cb, cz, cyaw, sx * 0.32, 0.6, -1.15); D(q[0], q[1], q[2], 0.06, 0.06, 1.1, cw, cws, cyaw, 0);
+  }
+  q = place(cxw, cb, cz, cyaw, 0.05, 0.96, 0.55); D(q[0], q[1], q[2], 0.62, 0.5, 0.62, [0.62, 0.45, 0.26], [0.50, 0.36, 0.20], cyaw, 0);
+  q = place(cxw, cb, cz, cyaw, -0.18, 0.92, -0.25); D(q[0], q[1], q[2], 0.5, 0.42, 0.5, [0.76, 0.66, 0.32], [0.66, 0.56, 0.26], cyaw, 0);
+  q = place(cxw, cb, cz, cyaw, 0.22, 0.88, -0.3); D(q[0], q[1], q[2], 0.34, 0.34, 0.34, [0.72, 0.30, 0.18], [0.58, 0.24, 0.15], cyaw, 0);
+  // people
+  for (const p of PEOPLE) {
+    const tau = p.mv.tau(t), walk = 1 - p.mv.stop(t), look = p.mv.look(t);
+    let x = p.cx, z = p.cz, yw = 0, moving = 1;
+    if (p.type === 'line') {
+      const qq = fract(tau / p.P + p.ph), tri = qq < 0.5 ? qq * 2 : 2 - 2 * qq;
+      x = p.cx - p.A + 2 * p.A * tri; yw = qq < 0.5 ? -Math.PI / 2 : Math.PI / 2;
+    } else if (p.type === 'loop') {
+      const ang = TAU * (tau / p.P + p.ph) * p.dir;
+      x = p.cx + p.A * Math.cos(ang); z = p.cz + p.B * Math.sin(ang);
+      const vx = -p.A * Math.sin(ang) * p.dir, vz = p.B * Math.cos(ang) * p.dir;
+      yw = Math.atan2(-vx, -vz);
+    } else if (p.type === 'stand') {
+      yw = p.yaw0; moving = 0;
+    } else if (p.type === 'cart') {
+      const pq = place(cxw, cb, cz, cyaw, 0, 0, -2.0); x = pq[0]; z = pq[2]; yw = cyaw;
+    }
+    const yaw = lerpAngle(yw, YAW_SUN, look);
+    drawPerson(p, x, p.base, z, yaw, walk * moving, look, tau);
+  }
+  // washing
+  for (const w of WASH) {
+    const p = 0.32 * Math.sin(TAU * t / w.P + w.ph) + 0.08 * Math.sin(TAU * 2 * t / w.P + w.ph * 1.7) + 0.12;
+    const a = w.h / 2;
+    D(w.x, w.y - a * Math.cos(p), w.z - a * Math.sin(p), w.w, w.h, 0.03, w.col, shade(w.col, 0.92), 0, p);
+  }
+}
+/* ===================== WEBGL ===================== */
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true, alpha: false, powerPreference: 'high-performance' });
+if (!gl) throw new Error('WebGL2 not available');
+function compile(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src);
+  return s;
+}
+function program(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const cache = {};
+  p.u = n => (n in cache) ? cache[n] : (cache[n] = gl.getUniformLocation(p, n));
+  return p;
+}
+const pMain = program(VS_MAIN, FS_MAIN), pShadow = program(VS_SHADOW, FS_SHADOW), pSprite = program(VS_SPRITE, FS_SPRITE);
+
+// cube: 36 verts, position + normal
+const cubeData = (() => {
+  const f = [[[1, 0, 0], [0, 1, 0], [0, 0, 1]], [[-1, 0, 0], [0, 0, 1], [0, 1, 0]], [[0, 1, 0], [0, 0, 1], [1, 0, 0]], [[0, -1, 0], [1, 0, 0], [0, 0, 1]], [[0, 0, 1], [1, 0, 0], [0, 1, 0]], [[0, 0, -1], [0, 1, 0], [1, 0, 0]]];
+  const out = [];
+  for (const [n, a, b] of f) {
+    const P = (s, t) => [0, 1, 2].map(i => n[i] * 0.5 + a[i] * s * 0.5 + b[i] * t * 0.5);
+    const q = [P(-1, -1), P(1, -1), P(1, 1), P(-1, -1), P(1, 1), P(-1, 1)];
+    for (const v of q) out.push(v[0], v[1], v[2], n[0], n[1], n[2]);
+  }
+  return new Float32Array(out);
+})();
+const cubeBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuf); gl.bufferData(gl.ARRAY_BUFFER, cubeData, gl.STATIC_DRAW);
+
+function instVAO(buf){
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  const L = [[2, 3, 0], [3, 3, 3], [4, 2, 6], [5, 3, 8], [6, 3, 11], [7, 4, 14]];
+  for (const [loc, n, off] of L) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, NF * 4, off * 4); gl.vertexAttribDivisor(loc, 1); }
+  gl.bindVertexArray(null);
+  return vao;
+}
+const stData = new Float32Array(ST), stN = stData.length / NF;
+const stBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, stBuf); gl.bufferData(gl.ARRAY_BUFFER, stData, gl.STATIC_DRAW);
+const dyBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dyBuf); gl.bufferData(gl.ARRAY_BUFFER, DY.byteLength, gl.DYNAMIC_DRAW);
+const vaoSt = instVAO(stBuf), vaoDy = instVAO(dyBuf);
+
+const ltData = new Float32Array(LIGHTS), ltN = ltData.length / 6;
+const ltBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ltBuf); gl.bufferData(gl.ARRAY_BUFFER, ltData, gl.STATIC_DRAW);
+const vaoLt = gl.createVertexArray(); gl.bindVertexArray(vaoLt);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 20);
+gl.bindVertexArray(null);
+
+// shadow map
+const SH = 2048;
+const shTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, shTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SH, SH, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+const shFBO = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, shFBO);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shTex, 0);
+gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE);
+
+// lantern light map (top-down warm splats on the ground)
+const LMS = 256, LMX0 = -36, LMZ0 = -6, LMW = 72, LMH = 88;
+const lmTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lmTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, LMS, LMS, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+const lmFBO = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, lmFBO);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, lmTex, 0);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+const LMVP = new Float32Array(16);
+LMVP[0] = 2 / LMW; LMVP[9] = 2 / LMH; LMVP[12] = -1 - 2 * LMX0 / LMW; LMVP[13] = -1 - 2 * LMZ0 / LMH; LMVP[15] = 1;
+const LM_POINT = 6.4 * LMS / LMW;
+
+// light-space matrix (sun is fixed for the whole loop)
+const LVP = (() => {
+  const c = [0, 10, 40], e = [c[0] + SUN[0] * 120, c[1] + SUN[1] * 120, c[2] + SUN[2] * 120];
+  const V = M4.look(e, c, [0, 1, 0]);
+  let mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+  for (const x of [-36, 36]) for (const y of [-1, 34]) for (const z of [-6, 84]) {
+    const p = M4.xf(V, [x, y, z]);
+    for (let i = 0; i < 3; i++) { mn[i] = Math.min(mn[i], p[i]); mx[i] = Math.max(mx[i], p[i]); }
+  }
+  return M4.mul(M4.ortho(mn[0], mx[0], mn[1], mx[1], -mx[2] - 2, -mn[2] + 2), V);
+})();
+
+/* ===================== CAMERA (fixed; framed per aspect) ===================== */
+const CAM_EL = 46 * Math.PI / 180, CAM_AZ = 0.2, FOVY = 30 * Math.PI / 180, TARGET = [0, 9, 34];
+const CAM_DIR = [-Math.sin(CAM_AZ) * Math.cos(CAM_EL), Math.sin(CAM_EL), -Math.cos(CAM_AZ) * Math.cos(CAM_EL)];
+let VP = null, PROJ = null, EYE = null;
+function camAt(D, aspect){
+  const eye = [TARGET[0] + CAM_DIR[0] * D, TARGET[1] + CAM_DIR[1] * D, TARGET[2] + CAM_DIR[2] * D];
+  const P = M4.persp(FOVY, aspect, 4, 1400), V = M4.look(eye, TARGET, [0, 1, 0]);
+  return { eye, P, V };
+}
+function bounds(P, V){
+  const m = M4.mul(P, V);
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (const p of FITPTS) { const c = M4.xf(m, p); const x = c[0] / c[3], y = c[1] / c[3]; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  return { x0, x1, y0, y1 };
+}
+function frameCamera(aspect){
+  const solve = (fn, target) => { let lo = 10, hi = 2000; for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (fn(mid) > target) lo = mid; else hi = mid; } return (lo + hi) / 2; };
+  const H = D => { const c = camAt(D, aspect), b = bounds(c.P, c.V); return b.y1 - b.y0; };
+  const W = D => { const c = camAt(D, aspect), b = bounds(c.P, c.V); return b.x1 - b.x0; };
+  let D = solve(H, 1.40);                 // town spans 70% of frame height
+  if (W(D) > 2 / 0.72) D = solve(W, 2 / 0.72);   // portrait: never crop more than 28% of town width
+  const c = camAt(D, aspect), b = bounds(c.P, c.V);
+  c.P[8] -= -(b.x0 + b.x1) / 2;
+  c.P[9] -= -0.02 - (b.y0 + b.y1) / 2;
+  PROJ = c.P; EYE = c.eye; VP = M4.mul(c.P, c.V);
+}
+
+/* ===================== RENDER ===================== */
+const FOG = [0.63, 0.68, 0.70];
+function renderAt(tIn){
+  const t = ((tIn % 24) + 24) % 24;
+  buildDynamic(t);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dyBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, DY, 0, dyN * NF);
+
+  // 1) shadow map
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shFBO); gl.viewport(0, 0, SH, SH);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true); gl.disable(gl.BLEND);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 3.0);
+  gl.useProgram(pShadow); gl.uniformMatrix4fv(pShadow.u('uLVP'), false, LVP);
+  gl.bindVertexArray(vaoSt); gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stN);
+  gl.bindVertexArray(vaoDy); gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, dyN);
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+
+  // 2) lantern light map
+  gl.bindFramebuffer(gl.FRAMEBUFFER, lmFBO); gl.viewport(0, 0, LMS, LMS);
+  gl.disable(gl.DEPTH_TEST); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(pSprite);
+  gl.uniform1f(pSprite.u('uT'), t); gl.uniform3fv(pSprite.u('uSun'), SUN);
+  gl.uniform1f(pSprite.u('uMode'), 1); gl.uniform1f(pSprite.u('uLMSize'), LM_POINT);
+  gl.uniformMatrix4fv(pSprite.u('uVP'), false, LMVP);
+  gl.bindVertexArray(vaoLt); gl.drawArrays(gl.POINTS, 0, ltN);
+  gl.disable(gl.BLEND);
+
+  // 3) main scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(FOG[0] * dimAt(t), FOG[1] * dimAt(t), FOG[2] * dimAt(t), 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(pMain);
+  gl.uniformMatrix4fv(pMain.u('uVP'), false, VP);
+  gl.uniformMatrix4fv(pMain.u('uLVP'), false, LVP);
+  gl.uniform1f(pMain.u('uT'), t); gl.uniform3fv(pMain.u('uSun'), SUN);
+  gl.uniform3fv(pMain.u('uCam'), EYE); gl.uniform1f(pMain.u('uDim'), dimAt(t));
+  gl.uniform3f(pMain.u('uFog'), FOG[0] * dimAt(t), FOG[1] * dimAt(t), FOG[2] * dimAt(t));
+  gl.uniform4f(pMain.u('uLM'), LMX0, LMZ0, 1 / LMW, 1 / LMH);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, shTex); gl.uniform1i(pMain.u('uShadow'), 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, lmTex); gl.uniform1i(pMain.u('uLightMap'), 2);
+  gl.bindVertexArray(vaoSt); gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stN);
+  gl.bindVertexArray(vaoDy); gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, dyN);
+
+  // 4) lantern cores + tight glow
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false);
+  gl.useProgram(pSprite);
+  gl.uniform1f(pSprite.u('uT'), t); gl.uniform3fv(pSprite.u('uSun'), SUN);
+  gl.uniform1f(pSprite.u('uMode'), 0);
+  gl.uniform1f(pSprite.u('uPx'), canvas.height * PROJ[5] / 2);
+  gl.uniform1f(pSprite.u('uMinCore'), 2.6 * DPR);
+  gl.uniformMatrix4fv(pSprite.u('uVP'), false, VP);
+  gl.bindVertexArray(vaoLt); gl.drawArrays(gl.POINTS, 0, ltN);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+  gl.bindVertexArray(null);
+}
+
+/* ===================== BOOT ===================== */
+const params = new URLSearchParams(location.search);
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+let DPR = 1;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  DPR = dpr;
+  const w = Math.max(1, Math.round(window.innerWidth * dpr)), h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  frameCamera(w / h);
+}
+resize();
+window.renderAt = renderAt;
+window.__eclipseStats = { houses: HOUSES, lamps: LAMPS, lights: ltN, instances: stN, people: PEOPLE.length };
+if (FIXED_T !== null && isFinite(FIXED_T)) {
+  renderAt(FIXED_T);
+  window.addEventListener('resize', () => { resize(); renderAt(FIXED_T); });
+} else {
+  let t0 = null;
+  window.addEventListener('resize', resize);
+  const frame = ts => { if (t0 === null) t0 = ts; renderAt(((ts - t0) / 1000) % 24); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+}
+window.__renderReady = true;
+</script>
+</body>
+</html>

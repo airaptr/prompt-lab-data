@@ -1,0 +1,1403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Fractured Desert Reality</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #050408;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas.dragging {
+    cursor: grabbing;
+  }
+  #hint {
+    position: fixed;
+    bottom: 22px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(235, 224, 214, 0.55);
+    font-size: 11px;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    pointer-events: none;
+    transition: opacity 1.8s ease;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.85);
+    white-space: nowrap;
+  }
+  #hint.hidden {
+    opacity: 0;
+  }
+  #fallback {
+    display: none;
+    position: fixed;
+    inset: 0;
+    align-items: center;
+    justify-content: center;
+    color: #d8cfc8;
+    background: #07060a;
+    font-size: 14px;
+    letter-spacing: 0.08em;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hint">Drag to look 360° · Scroll or pinch to zoom</div>
+<div id="fallback">WebGL2 is required to view this scene.</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gl');
+  const hint = document.getElementById('hint');
+  const fallback = document.getElementById('fallback');
+
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: true
+  });
+
+  if (!gl) {
+    canvas.style.display = 'none';
+    fallback.style.display = 'flex';
+    return;
+  }
+
+  const extFloat = gl.getExtension('EXT_color_buffer_float');
+  const extLinear = gl.getExtension('OES_texture_float_linear');
+  const useFloat = Boolean(extFloat);
+
+  const FULLSCREEN_VS = `#version 300 es
+  out vec2 vUv;
+  void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+  }`;
+
+  // --- Core Raymarching Scene Shader ---
+  const SCENE_FS = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform vec2 uRes;
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform mat3 uCamMat;
+  uniform float uFovScale;
+
+  // Constants
+  const float PI = 3.14159265359;
+  const float MAX_DIST = 260.0;
+  const vec3 SUN_DIR = normalize(vec3(-0.58, 0.115, -0.806));
+
+  // --- Utility & Noise ---
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float hash13(vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float noise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash12(i + vec2(0.0, 0.0)), hash12(i + vec2(1.0, 0.0)), u.x),
+      mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  float fbm2(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 m = mat2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 4; i++) {
+      v += a * noise2D(p);
+      p = m * p * 2.03 + vec2(17.1, 31.7);
+      a *= 0.5;
+    }
+    return v;
+  }
+
+  // Interleaved gradient noise for clean volumetric dithering
+  float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+  }
+
+  mat2 rot2(float a) {
+    float s = sin(a), c = cos(a);
+    return mat2(c, -s, s, c);
+  }
+
+  // --- Endless Black Volcanic Desert Heightfield ---
+  float duneHeight(vec2 p) {
+    // Broad sweeping wind-sculpted desert dunes (smooth crests so grazing rays never overshoot)
+    vec2 q = p * 0.018;
+    float n1 = noise2D(q + vec2(1.3, 4.7));
+    float n2 = noise2D(q * 2.1 + vec2(n1 * 1.2, -n1 * 0.8) + vec2(8.2, 2.1));
+    float ridge1 = 1.0 - sqrt((n1 * 2.0 - 1.0) * (n1 * 2.0 - 1.0) + 0.025);
+    float ridge2 = 1.0 - sqrt((n2 * 2.0 - 1.0) * (n2 * 2.0 - 1.0) + 0.035);
+    float h = pow(max(ridge1, 0.0), 1.5) * 3.4 + pow(max(ridge2, 0.0), 1.8) * 1.15;
+
+    // Gentle flat-ish obsidian salt/sand basin directly beneath the megastructure for clean long shadows
+    float distCenter = length(p);
+    float basin = smoothstep(14.0, 58.0, distCenter);
+    h = mix(h * 0.22, h, basin);
+
+    // Subtle medium-scale undulations
+    h += (noise2D(p * 0.075) - 0.5) * 0.28;
+    return h - 1.2;
+  }
+
+  // Fine wind-blown sand ripples for shading normal
+  float sandRipple(vec2 p) {
+    vec2 rp = rot2(0.42) * p;
+    float warp = noise2D(rp * 0.28) * 2.6;
+    float r1 = sin(rp.x * 5.2 + warp) * 0.5 + 0.5;
+    float r2 = sin(rp.x * 11.4 + warp * 1.6 + rp.y * 0.45) * 0.5 + 0.5;
+    return (pow(r1, 1.8) * 0.024 + r2 * 0.007);
+  }
+
+  // --- SDF Primitives ---
+  float sdBox(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+  }
+
+  float sdRoundBox(vec3 p, vec3 b, float r) {
+    vec3 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+  }
+
+  // Architectural beveled mirror slab with smoothly chamfered recessed inner frame
+  float sdMirrorSlab(vec3 p, vec3 b, float bevel) {
+    float outer = sdRoundBox(p, b, bevel);
+    // Smoothly beveled architectural recess on front & back mirror faces
+    vec3 recessBox = vec3(b.x * 0.72, b.y * 0.80, b.z * 0.44);
+    float recess = sdRoundBox(vec3(p.x, p.y, abs(p.z) - b.z * 0.92), recessBox, bevel * 0.65);
+    float slab = max(outer, -recess);
+    // Nested inner floating mirror plate inside the recess
+    float innerPlate = sdRoundBox(p, vec3(b.x * 0.56, b.y * 0.66, b.z * 0.78), bevel * 0.75);
+    return min(slab, innerPlate);
+  }
+
+  // Hollow architectural frame (portal/chevron) with smooth inner & outer chamfers
+  float sdMirrorFrame(vec3 p, vec2 outerHalf, float thickness, float depth, float bevel) {
+    float outer = sdRoundBox(p, vec3(outerHalf.x, outerHalf.y, depth), bevel);
+    float hole = sdRoundBox(p, vec3(outerHalf.x - thickness, outerHalf.y - thickness, depth + 1.8), bevel * 0.6);
+    return max(outer, -hole);
+  }
+
+  float sdOctahedron(vec3 p, float s) {
+    p = abs(p);
+    float m = p.x + p.y + p.z - s;
+    vec3 q;
+    if (3.0 * p.x < m) q = p.xyz;
+    else if (3.0 * p.y < m) q = p.yzx;
+    else if (3.0 * p.z < m) q = p.zxy;
+    else return m * 0.57735027;
+    float k = clamp(0.5 * (q.z - q.y + s), 0.0, s);
+    return length(vec3(q.x, q.y - s + k, q.z - k));
+  }
+
+  // --- Monumental Floating Mirror Megastructure SDF ---
+  // Returns vec2(distance, materialId)
+  // matId: 1.0 = desert, 2.0 = primary obsidian mirror, 3.0 = silvered architectural frame, 4.0 = prism core / crystal edge
+  vec2 mapStructures(vec3 p, float t) {
+    // Fast bounding sphere early-out around main formation centered at (0, 26, 0)
+    vec3 center = vec3(0.0, 26.0, 0.0);
+    float dBound = length(p - center) - 56.0;
+    vec2 res = vec2(MAX_DIST, 0.0);
+
+    // Distant cleaved horizon monoliths (for immense desert scale)
+    {
+      vec3 sp1 = p - vec3(-105.0, 34.0 + sin(t * 0.08) * 1.0, -145.0);
+      sp1.xz = rot2(0.35 + t * 0.01) * sp1.xz;
+      sp1.xy = rot2(0.16) * sp1.xy;
+      float d1 = sdRoundBox(sp1, vec3(6.8, 36.0, 1.8), 0.25);
+      d1 = max(d1, dot(sp1, normalize(vec3(0.55, 1.0, 0.0))) - 28.0);
+      d1 = max(d1, dot(sp1, normalize(vec3(-0.4, -1.0, 0.0))) - 26.0);
+      if (d1 < res.x) res = vec2(d1, 2.0);
+
+      vec3 sp2 = p - vec3(115.0, 28.0 + cos(t * 0.065) * 0.9, -155.0);
+      sp2.xz = rot2(-0.52 - t * 0.009) * sp2.xz;
+      sp2.xy = rot2(-0.22) * sp2.xy;
+      float d2 = sdRoundBox(sp2, vec3(7.5, 30.0, 1.9), 0.25);
+      d2 = max(d2, dot(sp2, normalize(vec3(-0.6, 1.0, 0.1))) - 22.0);
+      d2 = max(d2, dot(sp2, normalize(vec3(0.35, -1.0, 0.0))) - 21.0);
+      // Companion cleaved shard drifting beside sp2
+      vec3 sp2b = sp2 - vec3(-11.0, 10.0, 4.0);
+      float d2b = sdRoundBox(sp2b, vec3(2.4, 13.0, 1.1), 0.18);
+      d2 = min(d2, d2b);
+      if (d2 < res.x) res = vec2(d2, 2.0);
+    }
+
+    if (dBound > 12.0) {
+      return vec2(min(res.x, dBound), res.y);
+    }
+
+    // --- TIER 1: Outer Colossal Leaning Mirror Monoliths (Fractured Cathedral) ---
+    for (int i = 0; i < 6; i++) {
+      float fi = float(i);
+      float baseAngle = fi * (PI * 2.0 / 6.0) + 0.36;
+      float orbit = baseAngle + sin(t * 0.032 + fi * 1.3) * 0.042 + t * 0.007;
+      float radius = 21.0 + mod(fi, 2.0) * 5.0;
+      float yBase = 23.0 + mod(fi, 3.0) * 4.2 + sin(t * 0.13 + fi * 2.1) * 0.95;
+
+      vec3 q = p - vec3(sin(orbit) * radius, yBase, cos(orbit) * radius);
+      q.xz = rot2(-orbit + 0.30 * ((mod(fi, 2.0) < 0.5) ? 1.0 : -1.0)) * q.xz;
+      // Dramatic architectural inward lean creating a folded sky canopy
+      float lean = 0.32 + 0.11 * sin(fi * 1.9) + sin(t * 0.075 + fi) * 0.032;
+      q.yz = rot2(lean) * q.yz;
+      q.xy = rot2(0.08 * cos(fi * 2.3 + t * 0.055)) * q.xy;
+
+      vec3 slabDim = vec3(
+        5.5 + mod(fi, 2.0) * 2.0,
+        14.8 + mod(fi + 1.0, 3.0) * 3.8,
+        0.95 + mod(fi, 2.0) * 0.32
+      );
+
+      float dSlab = sdMirrorSlab(q, slabDim, 0.20);
+      // Clean diagonal architectural cleave at both bottom and crown
+      float cleaveBot = dot(q, normalize(vec3(0.45, -1.0, 0.18))) - (slabDim.y * 0.82);
+      float cleaveTop = dot(q, normalize(vec3(-0.38, 1.0, -0.15))) - (slabDim.y * 0.88);
+      dSlab = max(dSlab, max(cleaveBot, cleaveTop));
+
+      if (dSlab < res.x) {
+        res = vec2(dSlab, 2.0);
+      }
+    }
+
+    // --- TIER 2: Counter-Rotating Fractured Architectural Frames (Folded Space Portals) ---
+    {
+      vec3 q = p - vec3(0.0, 23.5 + sin(t * 0.10) * 0.75, 0.0);
+      q.xz = rot2(t * 0.038 + 0.4) * q.xz;
+      q.yz = rot2(0.46 + sin(t * 0.055) * 0.05) * q.yz;
+      q.xy = rot2(0.20) * q.xy;
+      float fA = sdMirrorFrame(q, vec2(16.8, 16.8), 2.7, 1.1, 0.18);
+      float slit1 = 0.52 - abs(q.x + q.y * 0.35);
+      float slit2 = 0.42 - abs(q.y - q.x * 0.25 - 3.8);
+      fA = max(fA, max(slit1, slit2));
+      if (fA < res.x) res = vec2(fA, 3.0);
+    }
+
+    {
+      vec3 q = p - vec3(0.0, 26.5 + cos(t * 0.12) * 0.65, 0.0);
+      q.xz = rot2(-t * 0.050 + 1.1) * q.xz;
+      q.xy = rot2(-0.52 + cos(t * 0.065) * 0.06) * q.xy;
+      q.yz = rot2(-0.30) * q.yz;
+      float fB = sdMirrorFrame(q, vec2(11.8, 11.8), 2.0, 0.92, 0.16);
+      float slit = 0.40 - abs(q.x - q.y * 0.5);
+      fB = max(fB, slit);
+      if (fB < res.x) res = vec2(fB, 3.0);
+    }
+
+    // --- TIER 3: Central Fractured Prism Core (8 Cleaved Floating Octants) ---
+    {
+      vec3 q = p - vec3(0.0, 25.0 + sin(t * 0.16) * 0.6, 0.0);
+      q.xz = rot2(t * 0.078) * q.xz;
+      q.xy = rot2(t * 0.048 + 0.35) * q.xy;
+      q.yz = rot2(0.28) * q.yz;
+
+      float gap = 0.58 + 0.15 * sin(t * 0.26);
+      vec3 sq = abs(q) - vec3(gap);
+      float oct = sdOctahedron(sq, 5.8);
+      float cube = sdRoundBox(sq, vec3(3.2), 0.14);
+      float core = max(oct, cube) - 0.04;
+      if (core < res.x) res = vec2(core, 4.0);
+    }
+
+    // --- TIER 4: Hovering Lower Cantilevered Shards & Overhead Folded Mirror Canopy ---
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i);
+      float ang = fi * (PI * 0.5) + 0.78 - t * 0.020;
+      float rad = 11.2 + mod(fi, 2.0) * 5.8;
+      float yPos = 8.2 + mod(fi, 2.0) * 4.5 + sin(t * 0.20 + fi * 1.9) * 0.65;
+
+      vec3 q = p - vec3(sin(ang) * rad, yPos, cos(ang) * rad);
+      q.xz = rot2(-ang + 0.45) * q.xz;
+      q.yz = rot2(0.68 + sin(t * 0.11 + fi) * 0.07) * q.yz;
+      q.xy = rot2(0.32 * ((mod(fi, 2.0) < 0.5) ? 1.0 : -1.0)) * q.xy;
+
+      float dShard = sdRoundBox(q, vec3(4.0, 6.2, 0.42), 0.12);
+      float slice = dot(q, normalize(vec3(0.58, 0.81, 0.0))) - 4.1;
+      dShard = max(dShard, slice);
+      if (dShard < res.x) res = vec2(dShard, 4.0);
+    }
+
+    // Overhead folded mirror crown plates (reflect the black desert upside-down into the sky!)
+    for (int i = 0; i < 3; i++) {
+      float fi = float(i);
+      float ang = fi * (PI * 2.0 / 3.0) + t * 0.018 + 0.5;
+      vec3 q = p - vec3(sin(ang) * 9.5, 39.5 + sin(t * 0.14 + fi) * 0.7, cos(ang) * 9.5);
+      q.xz = rot2(-ang) * q.xz;
+      // Angled 38 deg downward toward the desert floor
+      q.yz = rot2(0.95) * q.yz;
+      float dCrown = sdRoundBox(q, vec3(7.2, 4.5, 0.55), 0.15);
+      if (dCrown < res.x) res = vec2(dCrown, 3.0);
+    }
+
+    return res;
+  }
+
+  // Full scene SDF: desert + floating structures
+  vec2 mapScene(vec3 p, float t) {
+    float dGround = (p.y - duneHeight(p.xz)) * 0.52;
+    vec2 res = vec2(dGround, 1.0);
+    vec2 s = mapStructures(p, t);
+    if (s.x < res.x) res = s;
+    return res;
+  }
+
+  // Structure normal via tetrahedron finite differences
+  vec3 calcStructureNormal(vec3 p, float t) {
+    vec2 e = vec2(0.0035, -0.0035);
+    return normalize(
+      e.xyy * mapStructures(p + e.xyy, t).x +
+      e.yyx * mapStructures(p + e.yyx, t).x +
+      e.yxy * mapStructures(p + e.yxy, t).x +
+      e.xxx * mapStructures(p + e.xxx, t).x
+    );
+  }
+
+  // Desert normal including fine wind-carved sand ripples
+  vec3 calcGroundNormal(vec3 p, float dist) {
+    float e = max(0.04, dist * 0.002);
+    float h0 = duneHeight(p.xz);
+    float hx = duneHeight(p.xz + vec2(e, 0.0));
+    float hz = duneHeight(p.xz + vec2(0.0, e));
+    vec3 n = normalize(vec3(h0 - hx, e, h0 - hz));
+
+    // Blend fine wind ripples in near/midground
+    float rippleFade = exp(-dist * 0.022);
+    if (rippleFade > 0.01) {
+      float er = 0.025;
+      float r0 = sandRipple(p.xz);
+      float rx = sandRipple(p.xz + vec2(er, 0.0));
+      float rz = sandRipple(p.xz + vec2(0.0, er));
+      vec3 rn = normalize(vec3((r0 - rx) / er, 1.0, (r0 - rz) / er));
+      n = normalize(mix(n, normalize(n + vec3(rn.x, 0.0, rn.z) * 0.65), rippleFade));
+    }
+    return n;
+  }
+
+  // Edge/bevel curvature detector for chromatic light splitting along glass edges
+  float calcEdgeFactor(vec3 p, vec3 n, float t) {
+    float eps = 0.085;
+    vec3 up = abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 u = normalize(cross(up, n));
+    vec3 v = cross(n, u);
+    vec3 n1 = calcStructureNormal(p + u * eps, t);
+    vec3 n2 = calcStructureNormal(p - u * eps, t);
+    vec3 n3 = calcStructureNormal(p + v * eps, t);
+    vec3 n4 = calcStructureNormal(p - v * eps, t);
+    float diff = (1.0 - dot(n, n1)) + (1.0 - dot(n, n2)) + (1.0 - dot(n, n3)) + (1.0 - dot(n, n4));
+    return smoothstep(0.08, 0.85, diff * 1.45);
+  }
+
+  // --- Twilight Sky, Atmospheric Scattering & Wispy Cirrus Clouds ---
+  vec3 evalSky(vec3 rd, float t) {
+    float y = clamp(rd.y, -0.25, 1.0);
+    float sunDot = max(dot(rd, SUN_DIR), 0.0);
+
+    // Deep, moody cinematic twilight: velvety midnight-navy zenith -> dusty twilight indigo -> rich copper-amber horizon
+    vec3 zenith = vec3(0.007, 0.012, 0.036);
+    vec3 midSky = vec3(0.036, 0.034, 0.082);
+    vec3 horizonCool = vec3(0.11, 0.085, 0.145);
+    vec3 horizonWarm = vec3(0.78, 0.28, 0.11);
+    vec3 horizonGlow = vec3(1.20, 0.56, 0.22);
+
+    vec3 col = mix(horizonCool, midSky, smoothstep(-0.02, 0.22, y));
+    col = mix(col, zenith, smoothstep(0.16, 0.68, y));
+
+    // Warm twilight belt concentrated toward the low sun azimuth (dramatic sunset afterglow)
+    float sunAzimuth = pow(max(dot(normalize(vec3(rd.x, 0.0, rd.z)), normalize(vec3(SUN_DIR.x, 0.0, SUN_DIR.z))), 0.0), 2.0);
+    float horizonBand = exp(-max(y, 0.0) * 7.2) * smoothstep(-0.14, 0.015, y);
+    col += horizonWarm * horizonBand * (0.22 + 0.85 * sunAzimuth);
+    col += horizonGlow * exp(-max(y, 0.0) * 16.0) * pow(sunAzimuth, 3.2) * 0.65;
+
+    // Low twilight sun disc + refined Mie halo (never blown-out white)
+    float sunHalo = pow(sunDot, 12.0) * 0.28 + pow(sunDot, 72.0) * 0.85;
+    float sunDisc = smoothstep(0.9992, 0.9998, sunDot) * 5.5;
+    col += vec3(1.10, 0.50, 0.22) * sunHalo;
+    col += vec3(2.0, 1.25, 0.72) * sunDisc * smoothstep(-0.01, 0.03, y);
+
+    // Subtle high-altitude twilight cirrus clouds
+    if (rd.y > 0.015) {
+      vec2 cloudUv = rd.xz / (rd.y + 0.16) * 1.1 + vec2(t * 0.006, -t * 0.003);
+      float c1 = fbm2(cloudUv * vec2(1.35, 2.3));
+      float c2 = fbm2(cloudUv * vec2(3.0, 4.6) + vec2(c1 * 1.5));
+      float cloud = smoothstep(0.47, 0.82, c1 * 0.65 + c2 * 0.45);
+      cloud *= smoothstep(0.015, 0.14, rd.y) * smoothstep(0.82, 0.20, rd.y);
+      vec3 cloudDark = vec3(0.022, 0.022, 0.052);
+      vec3 cloudLit = mix(vec3(0.48, 0.19, 0.16), vec3(1.12, 0.52, 0.24), pow(sunDot, 2.2));
+      float litFactor = smoothstep(0.38, 0.84, c2) * (0.20 + 0.80 * pow(sunDot, 1.4));
+      vec3 cloudCol = mix(cloudDark, cloudLit, litFactor);
+      col = mix(col, cloudCol, cloud * 0.55);
+    }
+
+    // Fine circular pinpoint twilight stars near deep zenith
+    if (rd.y > 0.24) {
+      vec2 suv = rd.xz / (rd.y + 0.15) * 110.0;
+      vec2 sid = floor(suv);
+      vec2 sf = fract(suv) - 0.5;
+      float st = hash12(sid);
+      if (st > 0.985) {
+        vec2 jitter = (vec2(hash12(sid + 11.3), hash12(sid + 27.9)) - 0.5) * 0.55;
+        float dStar = length(sf - jitter);
+        float starMask = smoothstep(0.085, 0.015, dStar);
+        float twinkle = 0.65 + 0.35 * sin(t * 2.2 + st * 400.0);
+        col += vec3(0.75, 0.85, 1.0) * starMask * smoothstep(0.24, 0.62, rd.y) * twinkle * 0.65;
+      }
+    }
+
+    return col;
+  }
+
+  // --- Soft Raymarched Shadows on Desert ---
+  float calcSoftShadow(vec3 ro, vec3 rd, float mint, float maxt, float k, float t) {
+    float res = 1.0;
+    float d = mint;
+    for (int i = 0; i < 42; i++) {
+      float h = mapStructures(ro + rd * d, t).x;
+      if (h < 0.008) return 0.0;
+      res = min(res, k * h / d);
+      d += clamp(h, 0.28, 4.0);
+      if (d > maxt) break;
+    }
+    return clamp(res, 0.0, 1.0);
+  }
+
+  // Ambient occlusion under the floating megastructure
+  float calcGroundAO(vec3 p, float t) {
+    float d = mapStructures(p + vec3(0.0, 2.5, 0.0), t).x;
+    return clamp(d / 18.0, 0.22, 1.0);
+  }
+
+  // --- Volumetric Twilight Haze & Crepuscular Light Shafts ---
+  vec3 evalVolumetrics(vec3 ro, vec3 rd, float maxDist, float t, vec2 fragCoord) {
+    float dist = min(maxDist, 140.0);
+    const int STEPS = 16;
+    float stepSize = dist / float(STEPS);
+    float dither = ign(fragCoord + fract(t * 17.3) * 100.0);
+    float cur = dither * stepSize;
+
+    float sunDot = max(dot(rd, SUN_DIR), 0.0);
+    float phase = 0.10 + 0.72 * pow(sunDot, 5.5) + 0.45 * pow(sunDot, 26.0);
+    vec3 shaftTint = mix(vec3(0.14, 0.11, 0.22), vec3(0.92, 0.42, 0.18), pow(sunDot, 1.7));
+
+    vec3 accum = vec3(0.0);
+    for (int i = 0; i < STEPS; i++) {
+      vec3 pos = ro + rd * cur;
+      float hAboveGround = max(pos.y + 1.0, 0.0);
+      float density = exp(-hAboveGround * 0.048) * 0.0085 + 0.0012;
+
+      // Shadow probe toward sun for crepuscular light shafts slicing between floating slabs
+      vec3 sp1 = pos + SUN_DIR * 11.0;
+      vec3 sp2 = pos + SUN_DIR * 26.0;
+      float d1 = mapStructures(sp1, t).x;
+      float d2 = mapStructures(sp2, t).x;
+      float sh = smoothstep(0.0, 2.8, min(d1, d2));
+
+      accum += shaftTint * (0.14 + 0.86 * sh * phase) * density * stepSize;
+      cur += stepSize;
+    }
+    return accum * 0.42;
+  }
+
+  // --- Shade Desert Surface ---
+  vec3 shadeDesert(vec3 p, vec3 rd, float dist, float t) {
+    vec3 n = calcGroundNormal(p, dist);
+    vec3 v = -rd;
+    float ndv = max(dot(n, v), 0.001);
+    float ndl = max(dot(n, SUN_DIR), 0.0);
+
+    // Long dramatic shadows from the suspended megastructure
+    float shadow = 1.0;
+    if (dist < 180.0) {
+      shadow = calcSoftShadow(p + n * 0.08, SUN_DIR, 0.5, 145.0, 8.5, t);
+    }
+    float ao = calcGroundAO(p, t);
+
+    // True black volcanic obsidian sand with subtle basalt mineral variation
+    float grain = noise2D(p.xz * 2.4);
+    vec3 albedo = mix(vec3(0.007, 0.007, 0.011), vec3(0.017, 0.016, 0.022), grain);
+
+    // Direct raking twilight sun diffuse across dune faces
+    vec3 sunCol = vec3(1.55, 0.66, 0.28);
+    vec3 diff = albedo * sunCol * ndl * shadow * 1.45;
+
+    // Deep indigo sky hemisphere ambient
+    vec3 skyAmb = mix(vec3(0.045, 0.038, 0.075), vec3(0.018, 0.026, 0.065), n.y * 0.5 + 0.5);
+    diff += albedo * skyAmb * ao * 1.25;
+
+    // Grazing specular sheen on wind-rippled black sand
+    vec3 h = normalize(SUN_DIR + v);
+    float ndh = max(dot(n, h), 0.0);
+    float specSun = pow(ndh, 54.0) * 0.55 * shadow * ndl;
+
+    // Fine microscopic volcanic glass glints (non-blocky high-frequency cells)
+    vec2 spGrid = p.xz * 120.0;
+    float spCell = hash12(floor(spGrid));
+    float spDot = smoothstep(0.35, 0.05, length(fract(spGrid) - 0.5));
+    float sparkle = pow(spCell, 20.0) * spDot * pow(ndh, 14.0) * exp(-dist * 0.055) * shadow * 1.6;
+
+    // Grazing twilight sky reflection on black obsidian sand
+    float fres = pow(1.0 - ndv, 4.5);
+    vec3 reflSky = evalSky(reflect(rd, n), t);
+    vec3 spec = sunCol * (specSun + sparkle) + reflSky * fres * (0.14 + 0.16 * shadow) * ao;
+
+    // Subtle cool/warm reflected caustic light pool beneath the floating mirror megastructure
+    float underGlow = exp(-dot(p.xz, p.xz) * 0.0009) * (0.25 + 0.75 * shadow);
+    vec3 mirrorBounce = vec3(0.24, 0.19, 0.30) * underGlow * 0.11;
+
+    vec3 col = diff + spec + mirrorBounce;
+
+    // Atmospheric twilight horizon haze (keeps near & mid desert rich black, fades far horizon smoothly)
+    float fogAmt = 1.0 - exp(-max(dist - 12.0, 0.0) * 0.0044);
+    vec3 fogCol = evalSky(normalize(vec3(rd.x, max(rd.y, 0.018), rd.z)), t) * 0.82;
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.94));
+    return col;
+  }
+
+  // --- Primary & Reflection Raymarching ---
+  // Returns vec2(dist, matId)
+  vec2 traceRay(vec3 ro, vec3 rd, float maxDist, int maxSteps, float t, bool applyWarp) {
+    float d = 0.0;
+    vec3 curRd = rd;
+    for (int i = 0; i < 164; i++) {
+      if (i >= maxSteps) break;
+      vec3 p = ro + curRd * d;
+
+      // Subtle spatial distortion / refractive reality-bend near the central fracture core
+      if (applyWarp && d > 2.0 && d < 105.0 && p.y > 4.0) {
+        vec3 toCore = vec3(0.0, 25.0, 0.0) - p;
+        float r2 = dot(toCore, toCore);
+        if (r2 < 850.0 && r2 > 14.0) {
+          float pull = 0.015 / (1.0 + r2 * 0.016);
+          curRd = normalize(curRd + normalize(toCore) * pull * 0.06);
+        }
+      }
+
+      vec2 h = mapScene(p, t);
+      float eps = max(0.0025, d * 0.0014);
+      if (h.x < eps) {
+        return vec2(d, h.y);
+      }
+      d += max(h.x, 0.015 + d * 0.0005);
+      if (d > maxDist) break;
+    }
+
+    // Analytical desert horizon catch: a downward ray NEVER falls through the desert into sky
+    if (curRd.y < -0.0005) {
+      float tPlane = (-0.25 - ro.y) / curRd.y;
+      if (tPlane > 0.0 && tPlane < maxDist * 1.4) {
+        // Quick 3-step height refinement so the desert horizon meets dunes seamlessly
+        float td = max(d, tPlane);
+        for (int j = 0; j < 3; j++) {
+          vec3 q = ro + curRd * td;
+          float dh = q.y - duneHeight(q.xz);
+          td += dh / max(-curRd.y, 0.02) * 0.6;
+        }
+        return vec2(clamp(td, 0.5, maxDist), 1.0);
+      }
+    }
+    return vec2(-1.0, 0.0);
+  }
+
+  void main() {
+    vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+    vec3 ro = uCamPos;
+    vec3 rd = normalize(uCamMat * normalize(vec3(uv, uFovScale)));
+
+    vec3 finalCol = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    float primaryDist = MAX_DIST;
+
+    // Multi-bounce raytracing (up to 4 bounces for genuine recursive mirror-dimension reflections!)
+    for (int bounce = 0; bounce < 4; bounce++) {
+      int steps = (bounce == 0) ? 160 : (bounce == 1 ? 82 : 52);
+      float maxD = (bounce == 0) ? MAX_DIST : 180.0;
+      vec2 hit = traceRay(ro, rd, maxD, steps, uTime, bounce == 0);
+
+      if (hit.x < 0.0) {
+        // Missed geometry -> twilight sky
+        finalCol += throughput * evalSky(rd, uTime);
+        break;
+      }
+
+      if (bounce == 0) primaryDist = hit.x;
+      vec3 p = ro + rd * hit.x;
+      float matId = hit.y;
+
+      if (matId < 1.5) {
+        // Hit endless black volcanic desert
+        vec3 desertCol = shadeDesert(p, rd, hit.x, uTime);
+        finalCol += throughput * desertCol;
+        break;
+      }
+
+      // Hit a floating mirror-like geometric structure!
+      vec3 n = calcStructureNormal(p, uTime);
+
+      // Subtle large-scale architectural glass flatness warble (photoreal imperfection)
+      vec3 microN = normalize(n + (vec3(
+        noise2D(p.xy * 0.24 + p.z * 0.08),
+        noise2D(p.yz * 0.24 - p.x * 0.08),
+        noise2D(p.zx * 0.24 + p.y * 0.08)
+      ) - 0.5) * 0.007);
+
+      float ndv = max(dot(microN, -rd), 0.001);
+      float edge = (bounce < 2) ? calcEdgeFactor(p, n, uTime) : 0.0;
+
+      // Physically inspired obsidian/silver architectural mirror Fresnel
+      vec3 F0 = vec3(0.76, 0.80, 0.88);
+      if (matId > 2.5 && matId < 3.5) F0 = vec3(0.86, 0.88, 0.94); // Silvered portal frame
+      if (matId > 3.5) F0 = vec3(0.82, 0.89, 0.97);                // Prism core / shards
+      vec3 fresnel = F0 + (1.0 - F0) * pow(1.0 - ndv, 4.5);
+
+      // Deep dark obsidian glass body absorption at facing angles (gives monumental mirror contrast!)
+      vec3 bodyCol = vec3(0.006, 0.009, 0.018) * (1.0 - fresnel);
+
+      // Direct twilight sun specular glint on mirror face
+      vec3 halfVec = normalize(SUN_DIR - rd);
+      float spec = pow(max(dot(microN, halfVec), 0.0), 220.0) * 4.5;
+      vec3 directGlint = vec3(1.5, 0.78, 0.38) * spec;
+
+      // --- Chromatic Light Splitting (Prismatic Dispersion) along beveled glass edges ---
+      vec3 edgeDispersion = vec3(0.0);
+      if (edge > 0.04) {
+        vec3 rDir = reflect(rd, microN);
+        vec3 shiftAxis = normalize(cross(microN, rd) + vec3(0.001, 0.002, 0.001));
+        float dispAmt = 0.055 * edge;
+        vec3 skyR = evalSky(normalize(rDir + shiftAxis * dispAmt), uTime);
+        vec3 skyG = evalSky(rDir, uTime);
+        vec3 skyB = evalSky(normalize(rDir - shiftAxis * dispAmt), uTime);
+        // Isolate the pure chromatic split difference rather than adding a white outline
+        vec3 prismDiff = vec3(skyR.r, skyG.g, skyB.b) - skyG * 0.35;
+
+        // Prismatic spectral caustic along chamfered glass edges catching twilight light
+        float edgeRim = pow(1.0 - ndv, 2.4) * edge;
+        float sunEdge = pow(max(dot(rDir, SUN_DIR), 0.0), 6.0);
+        float phaseAngle = ndv * 3.8 + dot(p, vec3(0.08, 0.11, 0.06));
+        vec3 spectral = vec3(
+          0.5 + 0.5 * cos(6.2831 * (phaseAngle + 0.00)),
+          0.5 + 0.5 * cos(6.2831 * (phaseAngle + 0.33)),
+          0.5 + 0.5 * cos(6.2831 * (phaseAngle + 0.67))
+        );
+        // Boost saturation of spectral edge fringe
+        spectral = pow(max(spectral, 0.0), vec3(1.6));
+        edgeDispersion = max(prismDiff, 0.0) * edge * 0.55 + spectral * (edgeRim * 0.42 + sunEdge * edge * 1.9);
+      }
+
+      // Subtle atmospheric perspective on distant monoliths (keeps foreground mirrors razor-sharp & glossy!)
+      float fogAmt = 1.0 - exp(-max(hit.x - 28.0, 0.0) * 0.0028);
+      vec3 fogCol = evalSky(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)), uTime) * 0.8;
+
+      finalCol += throughput * mix(bodyCol + directGlint + edgeDispersion, fogCol, fogAmt * 0.55);
+
+      // Prepare next recursive reflection ray
+      throughput *= fresnel * (1.0 - fogAmt * 0.45) * 0.93;
+      if (max(throughput.r, max(throughput.g, throughput.b)) < 0.035) break;
+
+      ro = p + n * 0.055;
+      rd = reflect(rd, microN);
+    }
+
+    // Add volumetric twilight haze & crepuscular light shafts
+    vec3 primaryRd = normalize(uCamMat * normalize(vec3(uv, uFovScale)));
+    finalCol += evalVolumetrics(uCamPos, primaryRd, primaryDist, uTime, gl_FragCoord.xy);
+
+    // Store linear depth in alpha for 3D drifting sand particle occlusion
+    fragColor = vec4(max(finalCol, vec3(0.0)), primaryDist);
+  }`;
+
+  // --- 3D Drifting Desert Sand & Twilight Dust Motes ---
+  const PARTICLE_VS = `#version 300 es
+  precision highp float;
+  uniform float uTime;
+  uniform vec3 uCamPos;
+  uniform mat3 uCamMat;
+  uniform float uFovScale;
+  uniform vec2 uRes;
+
+  out float vAlpha;
+  out float vDepth;
+  out vec3 vColor;
+
+  float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+  }
+
+  void main() {
+    float id = float(gl_VertexID);
+    vec3 seed = vec3(hash11(id * 1.13 + 0.1), hash11(id * 2.71 + 4.3), hash11(id * 4.19 + 9.7));
+    float isHighDust = step(0.58, seed.y);
+
+    // Wind-blown drifting field wrapped seamlessly around camera
+    vec3 boxSize = vec3(64.0, isHighDust > 0.5 ? 26.0 : 5.5, 64.0);
+    vec3 windVel = vec3(2.4 + seed.x * 1.8, 0.18 * sin(uTime * 0.6 + seed.z * 25.0), -1.1 - seed.z * 0.9);
+    vec3 rawPos = seed * boxSize + windVel * uTime;
+    vec3 rel = mod(rawPos - uCamPos + boxSize * 0.5, boxSize) - boxSize * 0.5;
+    vec3 worldPos = uCamPos + rel;
+    worldPos.y = max(-1.2, mix(uCamPos.y - 2.4, uCamPos.y + 18.0, fract(seed.y + uTime * (0.008 + seed.x * 0.01))));
+
+    // Transform into raymarcher camera basis
+    vec3 d = worldPos - uCamPos;
+    vec3 local = transpose(uCamMat) * d;
+    if (local.z <= 0.35) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vDepth = 999.0;
+      vColor = vec3(0.0);
+      return;
+    }
+
+    float aspect = uRes.x / uRes.y;
+    vec2 ndc = (local.xy / local.z) * uFovScale * 2.0;
+    ndc.x /= aspect;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+
+    float dist = length(d);
+    vDepth = dist;
+    float sizeBase = mix(1.8, 4.4, hash11(id * 7.31));
+    gl_PointSize = clamp((sizeBase * uRes.y * 0.015) / dist, 1.2, 8.0);
+
+    // Warm forward-scattered twilight rim light when looking toward the low sun
+    vec3 sunDir = normalize(vec3(-0.58, 0.115, -0.806));
+    float sunAlign = max(dot(normalize(d), sunDir), 0.0);
+    vec3 warmCol = vec3(1.85, 0.98, 0.52);
+    vec3 coolCol = vec3(0.55, 0.52, 0.72);
+    vColor = mix(coolCol, warmCol, pow(sunAlign, 1.8) * 0.85 + 0.15);
+
+    float edgeFade = smoothstep(32.0, 10.0, dist) * smoothstep(0.6, 2.8, dist);
+    float shimmer = 0.60 + 0.40 * sin(uTime * (2.5 + seed.x * 4.0) + id);
+    vAlpha = edgeFade * shimmer * mix(0.62, 0.36, isHighDust);
+  }`;
+
+  const PARTICLE_FS = `#version 300 es
+  precision highp float;
+  uniform sampler2D uScene;
+  uniform vec2 uRes;
+
+  in float vAlpha;
+  in float vDepth;
+  in vec3 vColor;
+  out vec4 fragColor;
+
+  void main() {
+    if (vAlpha <= 0.002) discard;
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(p, p);
+    if (r2 > 1.0) discard;
+
+    // Occlude against raymarched scene linear depth stored in uScene.a
+    vec2 screenUv = gl_FragCoord.xy / uRes;
+    float sceneDepth = texture(uScene, screenUv).a;
+    if (vDepth > sceneDepth) discard;
+
+    float soft = exp(-r2 * 3.8);
+    fragColor = vec4(vColor * soft * vAlpha, soft * vAlpha);
+  }`;
+
+  // --- Separable Anamorphic Bloom & Glare Pass ---
+  const BLOOM_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uTex;
+  uniform vec2 uTexel;
+  uniform vec2 uDir;
+  uniform float uThreshold;
+  out vec4 fragColor;
+
+  vec3 prefilter(vec3 c) {
+    if (uThreshold <= 0.0) return c;
+    float br = max(c.r, max(c.g, c.b));
+    float soft = clamp((br - uThreshold + 0.35) / 0.7, 0.0, 1.0);
+    float contrib = max(br - uThreshold, 0.0) + soft * soft * 0.25;
+    return c * (contrib / max(br, 0.0001));
+  }
+
+  void main() {
+    float weights[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    vec3 sum = prefilter(texture(uTex, vUv).rgb) * weights[0];
+    for (int i = 1; i < 5; i++) {
+      vec2 off = uDir * uTexel * (float(i) * 1.85);
+      sum += prefilter(texture(uTex, vUv + off).rgb) * weights[i];
+      sum += prefilter(texture(uTex, vUv - off).rgb) * weights[i];
+    }
+    fragColor = vec4(sum, 1.0);
+  }`;
+
+  // --- ACES Filmic Tone Mapping, Subtle Lens Chromatic Aberration & Film Grain ---
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uScene;
+  uniform sampler2D uBloom;
+  uniform sampler2D uParticles;
+  uniform float uTime;
+  uniform vec2 uRes;
+  out vec4 fragColor;
+
+  vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    vec2 centered = vUv - 0.5;
+    float r2 = dot(centered, centered);
+
+    // Subtle real-lens radial chromatic aberration toward the frame edges
+    vec2 caOff = centered * r2 * 0.0042;
+    vec3 sceneCol;
+    sceneCol.r = texture(uScene, vUv + caOff).r;
+    sceneCol.g = texture(uScene, vUv).g;
+    sceneCol.b = texture(uScene, vUv - caOff).b;
+
+    vec3 bloomCol = texture(uBloom, vUv).rgb;
+    vec3 partCol = texture(uParticles, vUv).rgb;
+    vec3 hdr = sceneCol + partCol + bloomCol * 0.44;
+
+    // Slight cinematic exposure & ACES filmic curve
+    hdr *= 1.15;
+    vec3 col = aces(hdr);
+
+    // Subtle cool-shadow / warm-highlight filmic split toning
+    col = mix(col, col * vec3(0.96, 0.98, 1.04), (1.0 - smoothstep(0.0, 0.35, dot(col, vec3(0.333)))) * 0.35);
+
+    // Gentle optical vignette
+    float vig = 1.0 - smoothstep(0.30, 1.15, r2 * 1.45);
+    col *= mix(0.68, 1.0, vig);
+
+    // Gamma encode
+    col = pow(col, vec3(1.0 / 2.2));
+
+    // Fine 35mm film grain
+    float grain = (hash12(gl_FragCoord.xy + fract(uTime * 13.7) * 500.0) - 0.5) * 0.016;
+    col = clamp(col + grain, 0.0, 1.0);
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      console.error('Shader compile error:', log);
+      throw new Error(log);
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const prog = gl.createProgram();
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      console.error('Program link error:', log);
+      throw new Error(log);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return prog;
+  }
+
+  function createFBO(w, h, floatTex) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const internalFmt = floatTex ? gl.RGBA16F : gl.RGBA8;
+    const type = floatTex ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, w, h, 0, gl.RGBA, type, null);
+    const filter = (!floatTex || extLinear) ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  function destroyFBO(target) {
+    if (!target) return;
+    gl.deleteFramebuffer(target.fbo);
+    gl.deleteTexture(target.tex);
+  }
+
+  // --- Interactive Camera & Auto-Drift State ---
+  const cam = {
+    yaw: 0.0,
+    pitch: 0.24,       // Looking upward at the monumental floating structures
+    fov: 54.0,         // Vertical FOV in degrees
+    targetYaw: 0.0,
+    targetPitch: 0.24,
+    targetFov: 54.0,
+    userYawOffset: 0.0,
+    userPitchOffset: 0.0,
+    autoBlend: 1.0,    // 1.0 = full auto drift, 0.0 = user control
+    lastInputTime: -999.0,
+    isDragging: false,
+    lastX: 0,
+    lastY: 0,
+    pinchDist: 0,
+    simTime: 0.0,
+    pos: [0, 2.2, 42.0]
+  };
+
+  // Expose debug/inspection hook for automated visual checks
+  window.__sceneDebug = {
+    cam,
+    setView(yaw, pitch, fov, simTime) {
+      cam.userYawOffset = yaw;
+      cam.userPitchOffset = pitch;
+      cam.targetYaw = yaw;
+      cam.yaw = yaw;
+      cam.targetPitch = pitch;
+      cam.pitch = pitch;
+      if (fov !== undefined) {
+        cam.targetFov = fov;
+        cam.fov = fov;
+      }
+      if (simTime !== undefined) {
+        cam.simTime = simTime;
+      }
+      cam.autoBlend = 0.0;
+      cam.lastInputTime = performance.now() * 0.001;
+    },
+    setTime(simTime) {
+      cam.simTime = simTime;
+    }
+  };
+
+  let hintHidden = false;
+  function markUserInput() {
+    cam.lastInputTime = performance.now() * 0.001;
+    if (!hintHidden) {
+      hintHidden = true;
+      hint.classList.add('hidden');
+    }
+  }
+  setTimeout(() => {
+    if (!hintHidden) {
+      hintHidden = true;
+      hint.classList.add('hidden');
+    }
+  }, 6500);
+
+  // Mouse controls
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') return;
+    cam.isDragging = true;
+    cam.lastX = e.clientX;
+    cam.lastY = e.clientY;
+    canvas.classList.add('dragging');
+    canvas.setPointerCapture(e.pointerId);
+    markUserInput();
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch' || !cam.isDragging) return;
+    const dx = e.clientX - cam.lastX;
+    const dy = e.clientY - cam.lastY;
+    cam.lastX = e.clientX;
+    cam.lastY = e.clientY;
+    const sens = 0.0038 * (cam.fov / 54.0);
+    cam.targetYaw -= dx * sens;
+    cam.targetPitch = Math.max(-0.55, Math.min(1.42, cam.targetPitch + dy * sens));
+    markUserInput();
+  });
+
+  function endPointer(e) {
+    if (e.pointerType === 'touch') return;
+    cam.isDragging = false;
+    canvas.classList.remove('dragging');
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = e.deltaY * 0.032;
+    cam.targetFov = Math.max(24.0, Math.min(92.0, cam.targetFov + delta));
+    markUserInput();
+  }, { passive: false });
+
+  // Touch controls (1-finger drag to look, 2-finger pinch to zoom)
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    markUserInput();
+    if (e.touches.length === 1) {
+      cam.isDragging = true;
+      cam.lastX = e.touches[0].clientX;
+      cam.lastY = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      cam.isDragging = false;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      cam.pinchDist = Math.hypot(dx, dy);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    markUserInput();
+    if (e.touches.length === 1 && cam.isDragging) {
+      const dx = e.touches[0].clientX - cam.lastX;
+      const dy = e.touches[0].clientY - cam.lastY;
+      cam.lastX = e.touches[0].clientX;
+      cam.lastY = e.touches[0].clientY;
+      const sens = 0.0044 * (cam.fov / 54.0);
+      cam.targetYaw -= dx * sens;
+      cam.targetPitch = Math.max(-0.55, Math.min(1.42, cam.targetPitch + dy * sens));
+    } else if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (cam.pinchDist > 0) {
+        const diff = cam.pinchDist - dist;
+        cam.targetFov = Math.max(24.0, Math.min(92.0, cam.targetFov + diff * 0.14));
+      }
+      cam.pinchDist = dist;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', (e) => {
+    if (e.touches.length === 0) {
+      cam.isDragging = false;
+      cam.pinchDist = 0;
+    } else if (e.touches.length === 1) {
+      cam.isDragging = true;
+      cam.lastX = e.touches[0].clientX;
+      cam.lastY = e.touches[0].clientY;
+      cam.pinchDist = 0;
+    }
+  }, { passive: false });
+
+  // --- Programs & Uniforms ---
+  const sceneProg = createProgram(FULLSCREEN_VS, SCENE_FS);
+  const particleProg = createProgram(PARTICLE_VS, PARTICLE_FS);
+  const bloomProg = createProgram(FULLSCREEN_VS, BLOOM_FS);
+  const compositeProg = createProgram(FULLSCREEN_VS, COMPOSITE_FS);
+  const emptyVao = gl.createVertexArray();
+
+  const uScene = {
+    res: gl.getUniformLocation(sceneProg, 'uRes'),
+    time: gl.getUniformLocation(sceneProg, 'uTime'),
+    camPos: gl.getUniformLocation(sceneProg, 'uCamPos'),
+    camMat: gl.getUniformLocation(sceneProg, 'uCamMat'),
+    fovScale: gl.getUniformLocation(sceneProg, 'uFovScale')
+  };
+  const uPart = {
+    time: gl.getUniformLocation(particleProg, 'uTime'),
+    camPos: gl.getUniformLocation(particleProg, 'uCamPos'),
+    camMat: gl.getUniformLocation(particleProg, 'uCamMat'),
+    fovScale: gl.getUniformLocation(particleProg, 'uFovScale'),
+    res: gl.getUniformLocation(particleProg, 'uRes'),
+    scene: gl.getUniformLocation(particleProg, 'uScene')
+  };
+  const uBloom = {
+    tex: gl.getUniformLocation(bloomProg, 'uTex'),
+    texel: gl.getUniformLocation(bloomProg, 'uTexel'),
+    dir: gl.getUniformLocation(bloomProg, 'uDir'),
+    threshold: gl.getUniformLocation(bloomProg, 'uThreshold')
+  };
+  const uComp = {
+    scene: gl.getUniformLocation(compositeProg, 'uScene'),
+    bloom: gl.getUniformLocation(compositeProg, 'uBloom'),
+    particles: gl.getUniformLocation(compositeProg, 'uParticles'),
+    time: gl.getUniformLocation(compositeProg, 'uTime'),
+    res: gl.getUniformLocation(compositeProg, 'uRes')
+  };
+
+  let sceneFBO = null;
+  let particleFBO = null;
+  let bloomA = null;
+  let bloomB = null;
+  let curW = 0, curH = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(2, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(2, Math.floor(window.innerHeight * dpr));
+    if (w === curW && h === curH) return;
+    curW = w;
+    curH = h;
+    canvas.width = w;
+    canvas.height = h;
+    destroyFBO(sceneFBO);
+    destroyFBO(particleFBO);
+    destroyFBO(bloomA);
+    destroyFBO(bloomB);
+    sceneFBO = createFBO(w, h, useFloat);
+    particleFBO = createFBO(w, h, useFloat);
+    const bw = Math.max(2, w >> 1);
+    const bh = Math.max(2, h >> 1);
+    bloomA = createFBO(bw, bh, useFloat);
+    bloomB = createFBO(bw, bh, useFloat);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Mirror of GLSL duneHeight so camera stays smoothly at ground eye-level
+  function fract(x) { return x - Math.floor(x); }
+  function hash12(px, py) {
+    let x = fract(px * 0.1031);
+    let y = fract(py * 0.1031);
+    let z = fract(px * 0.1031);
+    const d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
+    x += d; y += d; z += d;
+    return fract((x + y) * z);
+  }
+  function noise2D(px, py) {
+    const ix = Math.floor(px), iy = Math.floor(py);
+    const fx = px - ix, fy = py - iy;
+    const ux = fx * fx * (3.0 - 2.0 * fx);
+    const uy = fy * fy * (3.0 - 2.0 * fy);
+    const a = hash12(ix, iy), b = hash12(ix + 1, iy);
+    const c = hash12(ix, iy + 1), d = hash12(ix + 1, iy + 1);
+    return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+  }
+  function duneHeightJS(px, pz) {
+    const qx = px * 0.018, qz = pz * 0.018;
+    const n1 = noise2D(qx + 1.3, qz + 4.7);
+    const n2 = noise2D(qx * 2.1 + n1 * 1.2 + 8.2, qz * 2.1 - n1 * 0.8 + 2.1);
+    const r1 = 1.0 - Math.sqrt((n1 * 2.0 - 1.0) * (n1 * 2.0 - 1.0) + 0.025);
+    const r2 = 1.0 - Math.sqrt((n2 * 2.0 - 1.0) * (n2 * 2.0 - 1.0) + 0.035);
+    let h = Math.pow(Math.max(r1, 0.0), 1.5) * 3.4 + Math.pow(Math.max(r2, 0.0), 1.8) * 1.15;
+    const dist = Math.hypot(px, pz);
+    const t = Math.max(0.0, Math.min(1.0, (dist - 14.0) / 44.0));
+    const basin = t * t * (3.0 - 2.0 * t);
+    h = h * 0.22 + (h - h * 0.22) * basin;
+    h += (noise2D(px * 0.075, pz * 0.075) - 0.5) * 0.28;
+    return h - 1.2;
+  }
+
+  function buildCamMatrix(yaw, pitch) {
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    // Forward direction
+    const fx = -sy * cp;
+    const fy = sp;
+    const fz = -cy * cp;
+    // Right = normalize(cross(forward, worldUp))
+    let rx = -fz, ry = 0.0, rz = fx;
+    const rLen = Math.hypot(rx, ry, rz) || 1.0;
+    rx /= rLen; rz /= rLen;
+    // Up = cross(right, forward)
+    const ux = ry * fz - rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy - ry * fx;
+    // Column-major mat3 for WebGL: [right, up, forward]
+    return new Float32Array([rx, ry, rz, ux, uy, uz, fx, fy, fz]);
+  }
+
+  const PARTICLE_COUNT = 2400;
+  let lastFrameTime = performance.now() * 0.001;
+
+  function renderFrame() {
+    resize();
+    const now = performance.now() * 0.001;
+    const dt = Math.min(0.05, Math.max(0.001, now - lastFrameTime));
+    lastFrameTime = now;
+    cam.simTime += dt;
+    const t = cam.simTime;
+
+    // Slow monumental ground-level camera drift across the black desert
+    const driftAngle = t * 0.036 + 0.28;
+    const orbitR = 66.0 + Math.sin(t * 0.068) * 8.0;
+    const cx = Math.sin(driftAngle) * orbitR;
+    const cz = Math.cos(driftAngle) * orbitR;
+    const groundY = duneHeightJS(cx, cz);
+    const cy = groundY + 2.3 + Math.sin(t * 0.14) * 0.16;
+    cam.pos[0] = cx;
+    cam.pos[1] = cy;
+    cam.pos[2] = cz;
+
+    // Auto-look target: frame both the endless black desert floor + long shadows and the towering megastructure crown
+    const lookX = Math.sin(t * 0.08) * 2.5;
+    const lookY = 18.0 + Math.sin(t * 0.10) * 1.8;
+    const lookZ = Math.cos(t * 0.07) * 2.0;
+    const dx = lookX - cx, dy = lookY - cy, dz = lookZ - cz;
+    const autoYaw = Math.atan2(-dx, -dz);
+    const autoPitch = Math.atan2(dy, Math.hypot(dx, dz));
+    const autoFov = 58.0 + Math.sin(t * 0.055) * 2.5;
+
+    // Resume automatic drift smoothly after 4 seconds of no user input
+    const idleSec = now - cam.lastInputTime;
+    const wantAuto = (!cam.isDragging && idleSec > 4.0) ? 1.0 : 0.0;
+    cam.autoBlend += (wantAuto - cam.autoBlend) * Math.min(1.0, dt * (wantAuto > 0.5 ? 0.65 : 6.0));
+
+    if (wantAuto > 0.5) {
+      // Shortest-angle wrap for yaw so returning to auto drift never spins wildly
+      let yawDiff = autoYaw - cam.targetYaw;
+      yawDiff = Math.atan2(Math.sin(yawDiff), Math.cos(yawDiff));
+      cam.targetYaw += yawDiff * Math.min(1.0, dt * 0.9);
+      cam.targetPitch += (autoPitch - cam.targetPitch) * Math.min(1.0, dt * 0.9);
+      cam.targetFov += (autoFov - cam.targetFov) * Math.min(1.0, dt * 0.7);
+    }
+
+    const smooth = Math.min(1.0, dt * 7.5);
+    cam.yaw += (cam.targetYaw - cam.yaw) * smooth;
+    cam.pitch += (cam.targetPitch - cam.pitch) * smooth;
+    cam.fov += (cam.targetFov - cam.fov) * smooth;
+
+    const camMat = buildCamMatrix(cam.yaw, cam.pitch);
+    const fovScale = 0.5 / Math.tan((cam.fov * Math.PI / 180.0) * 0.5);
+
+    // --- PASS 1: Raymarched Desert, Reflections, Volumetrics ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO.fbo);
+    gl.viewport(0, 0, curW, curH);
+    gl.disable(gl.BLEND);
+    gl.useProgram(sceneProg);
+    gl.uniform2f(uScene.res, curW, curH);
+    gl.uniform1f(uScene.time, t);
+    gl.uniform3f(uScene.camPos, cam.pos[0], cam.pos[1], cam.pos[2]);
+    gl.uniformMatrix3fv(uScene.camMat, false, camMat);
+    gl.uniform1f(uScene.fovScale, fovScale);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // --- PASS 2: 3D Wind-Drifting Sand & Twilight Dust Particles ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, particleFBO.fbo);
+    gl.viewport(0, 0, curW, curH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(particleProg);
+    gl.uniform1f(uPart.time, t);
+    gl.uniform3f(uPart.camPos, cam.pos[0], cam.pos[1], cam.pos[2]);
+    gl.uniformMatrix3fv(uPart.camMat, false, camMat);
+    gl.uniform1f(uPart.fovScale, fovScale);
+    gl.uniform2f(uPart.res, curW, curH);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFBO.tex);
+    gl.uniform1i(uPart.scene, 0);
+    gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
+    gl.disable(gl.BLEND);
+
+    // --- PASS 3: Separable Anamorphic Bloom (Horizontal Prefilter + Vertical) ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+    gl.viewport(0, 0, bloomA.w, bloomA.h);
+    gl.useProgram(bloomProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFBO.tex);
+    gl.uniform1i(uBloom.tex, 0);
+    gl.uniform2f(uBloom.texel, 1.0 / bloomA.w, 1.0 / bloomA.h);
+    gl.uniform2f(uBloom.dir, 1.65, 0.0); // Slight horizontal anamorphic stretch
+    gl.uniform1f(uBloom.threshold, 1.05);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+    gl.viewport(0, 0, bloomB.w, bloomB.h);
+    gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+    gl.uniform2f(uBloom.dir, 0.0, 1.0);
+    gl.uniform1f(uBloom.threshold, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // --- PASS 4: ACES Filmic Tone Mapping & Lens Composite ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, curW, curH);
+    gl.useProgram(compositeProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFBO.tex);
+    gl.uniform1i(uComp.scene, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+    gl.uniform1i(uComp.bloom, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, particleFBO.tex);
+    gl.uniform1i(uComp.particles, 2);
+    gl.uniform1f(uComp.time, t);
+    gl.uniform2f(uComp.res, curW, curH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    requestAnimationFrame(renderFrame);
+  }
+
+  // Initialize camera to the exact auto-look direction on frame 0 so the hero view is framed immediately
+  const initCx = Math.sin(0.28) * 66.0;
+  const initCz = Math.cos(0.28) * 66.0;
+  const initCy = duneHeightJS(initCx, initCz) + 2.3;
+  cam.yaw = cam.targetYaw = Math.atan2(initCx, initCz);
+  cam.pitch = cam.targetPitch = Math.atan2(18.0 - initCy, Math.hypot(initCx, initCz));
+  cam.fov = cam.targetFov = 58.0;
+
+  window.__sceneDebug.setAutoTime = (simTime) => {
+    cam.simTime = simTime;
+    const driftAngle = simTime * 0.036 + 0.28;
+    const orbitR = 66.0 + Math.sin(simTime * 0.068) * 8.0;
+    const cx = Math.sin(driftAngle) * orbitR;
+    const cz = Math.cos(driftAngle) * orbitR;
+    const cy = duneHeightJS(cx, cz) + 2.3;
+    const lookX = Math.sin(simTime * 0.08) * 2.5;
+    const lookY = 18.0 + Math.sin(simTime * 0.10) * 1.8;
+    const lookZ = Math.cos(simTime * 0.07) * 2.0;
+    const dx = lookX - cx, dy = lookY - cy, dz = lookZ - cz;
+    cam.yaw = cam.targetYaw = Math.atan2(-dx, -dz);
+    cam.pitch = cam.targetPitch = Math.atan2(dy, Math.hypot(dx, dz));
+    cam.autoBlend = 1.0;
+    cam.lastInputTime = -999.0;
+  };
+  window.__sceneDebug.renderNow = () => { renderFrame(); };
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

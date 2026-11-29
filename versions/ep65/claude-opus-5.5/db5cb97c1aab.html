@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Horse Riding an Astronaut</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1f3f; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+// ---------- renderer / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b1f3f);
+
+const BASE_FOV = 34;
+const camera = new THREE.PerspectiveCamera(BASE_FOV, 1, 0.1, 500);
+const camTarget = new THREE.Vector3(0.1, 2.5, 0);
+const camBase = new THREE.Vector3(7.8, 4.3, 10.7);
+camera.position.copy(camBase);
+camera.lookAt(camTarget);
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  // Framed for a square: on portrait screens widen vertical FOV so the square stays in view.
+  camera.fov = camera.aspect < 1
+    ? THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(BASE_FOV / 2)) / camera.aspect))
+    : BASE_FOV;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- seeded random ----------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(1337);
+
+// ---------- procedural clay surface (fingerprints, dents, smudges) ----------
+function makeClayTexture() {
+  const S = 512;
+  const c = document.createElement('canvas');
+  c.width = c.height = S;
+  const g = c.getContext('2d');
+  g.fillStyle = '#808080';
+  g.fillRect(0, 0, S, S);
+  for (let i = 0; i < 2200; i++) {
+    const x = rnd() * S, y = rnd() * S, r = 2 + rnd() * 12;
+    const v = Math.floor(95 + rnd() * 70);
+    const grad = g.createRadialGradient(x, y, 0, x, y, r);
+    grad.addColorStop(0, `rgba(${v},${v},${v},0.55)`);
+    grad.addColorStop(1, `rgba(${v},${v},${v},0)`);
+    g.fillStyle = grad;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+  // fingerprint whorls
+  for (let i = 0; i < 26; i++) {
+    g.save();
+    g.translate(rnd() * S, rnd() * S);
+    g.rotate(rnd() * Math.PI);
+    g.scale(1, 0.65 + rnd() * 0.2);
+    for (let k = 1; k < 14; k++) {
+      g.strokeStyle = k % 2 ? 'rgba(60,60,60,0.22)' : 'rgba(190,190,190,0.22)';
+      g.lineWidth = 1.3;
+      const a0 = rnd() * 1.2;
+      g.beginPath(); g.arc(0, 0, k * 2.4, a0, a0 + Math.PI * (1.2 + rnd() * 0.7)); g.stroke();
+    }
+    g.restore();
+  }
+  // tool smudges
+  for (let i = 0; i < 120; i++) {
+    const x = rnd() * S, y = rnd() * S, a = rnd() * Math.PI, l = 8 + rnd() * 30;
+    g.strokeStyle = rnd() < 0.5 ? 'rgba(70,70,70,0.18)' : 'rgba(180,180,180,0.18)';
+    g.lineWidth = 1 + rnd() * 3;
+    g.lineCap = 'round';
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
+  return tex;
+}
+const clayTex = makeClayTexture();
+
+function clay(color, extra = {}) {
+  return new THREE.MeshStandardMaterial(Object.assign({
+    color, roughness: 0.82, metalness: 0.0, bumpMap: clayTex, bumpScale: 1.2,
+  }, extra));
+}
+
+// ---------- lumpy hand-pressed geometry ----------
+// Offset depends only on vertex position, so seams stay closed.
+const PH = Array.from({ length: 9 }, () => rnd() * Math.PI * 2);
+function lumpy(geo, amp = 0.025, f = 3.2) {
+  const p = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const x = v.x * f, y = v.y * f, z = v.z * f;
+    const dx = Math.sin(y * 1.7 + PH[0]) * 0.6 + Math.sin(z * 2.3 + PH[1]) * 0.5 + Math.sin(x * 3.1 + y * 1.3 + PH[2]) * 0.4;
+    const dy = Math.sin(z * 1.9 + PH[3]) * 0.6 + Math.sin(x * 2.1 + PH[4]) * 0.5 + Math.sin(y * 3.3 + z * 1.1 + PH[5]) * 0.4;
+    const dz = Math.sin(x * 1.5 + PH[6]) * 0.6 + Math.sin(y * 2.7 + PH[7]) * 0.5 + Math.sin(z * 2.9 + x * 1.2 + PH[8]) * 0.4;
+    p.setXYZ(i, v.x + dx * amp, v.y + dy * amp, v.z + dz * amp);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// mesh helper
+function M(geo, mat, parent, pos = [0, 0, 0], rot = [0, 0, 0], scl = [1, 1, 1]) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(...pos);
+  m.rotation.set(...rot);
+  m.scale.set(...scl);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+const sphere = (r, a) => lumpy(new THREE.SphereGeometry(r, 32, 24), a ?? r * 0.05);
+const capsule = (r, l, a) => lumpy(new THREE.CapsuleGeometry(r, l, 8, 20), a ?? r * 0.06);
+
+// limb: pivot at joint, segment hangs along -y, `end` is the next joint
+function limb(parent, pos, len, r, mat) {
+  const pivot = new THREE.Group();
+  pivot.position.set(...pos);
+  parent.add(pivot);
+  M(capsule(r, len), mat, pivot, [0, -len / 2, 0]);
+  const end = new THREE.Group();
+  end.position.y = -len;
+  pivot.add(end);
+  return { pivot, end };
+}
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xc4d4ff, 0x5a4a40, 1.0));
+const key = new THREE.DirectionalLight(0xfff0dc, 2.8);
+key.position.set(6, 11, 8);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 40 });
+key.shadow.camera.updateProjectionMatrix();
+key.shadow.bias = -0.0008;
+key.shadow.normalBias = 0.03;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x8fb0ff, 1.4);
+rim.position.set(-7, 5, -8);
+scene.add(rim);
+const fill = new THREE.PointLight(0xffb98a, 18, 30, 1.6);
+fill.position.set(3, 3, 6);
+scene.add(fill);
+
+// ---------- clay moon ----------
+const MOON_R = 40;
+const moonPivot = new THREE.Group();
+moonPivot.position.set(0, -MOON_R, 0);
+scene.add(moonPivot);
+const moonMat = clay(0xbab3a5);
+const moon = M(lumpy(new THREE.SphereGeometry(MOON_R, 160, 100), 0.12, 0.35), moonMat, moonPivot);
+moon.castShadow = false;
+const craterRim = clay(0xcfc8ba);
+const craterPit = clay(0x9a9385);
+const rockMat = clay(0x857e72);
+const up = new THREE.Vector3(0, 0, 1);
+function surfacePoint(theta, phi) {
+  return new THREE.Vector3(Math.sin(theta) * Math.cos(phi), Math.cos(theta) * Math.cos(phi), Math.sin(phi));
+}
+for (let i = 0; i < 90; i++) {
+  const n = surfacePoint(rnd() * Math.PI * 2, (rnd() - 0.5) * 0.7);
+  const r = 0.4 + rnd() * 1.4;
+  const g = new THREE.Group();
+  g.position.copy(n).multiplyScalar(MOON_R - 0.02);
+  g.quaternion.setFromUnitVectors(up, n);
+  moonPivot.add(g);
+  M(lumpy(new THREE.TorusGeometry(r, r * 0.2, 10, 28), r * 0.03), craterRim, g, [0, 0, 0], [0, 0, 0], [1, 1, 0.55]);
+  M(lumpy(new THREE.CircleGeometry(r * 0.95, 24), 0.01), craterPit, g, [0, 0, 0.02]);
+}
+for (let i = 0; i < 70; i++) {
+  const n = surfacePoint(rnd() * Math.PI * 2, (rnd() - 0.5) * 0.6);
+  const s = 0.12 + rnd() * 0.35;
+  const rock = M(lumpy(new THREE.IcosahedronGeometry(s, 2), s * 0.15, 4), rockMat, moonPivot);
+  rock.position.copy(n).multiplyScalar(MOON_R + s * 0.2);
+  rock.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+  rock.scale.set(1, 0.6 + rnd() * 0.4, 1);
+}
+
+// ---------- backdrop: clay stars + planets ----------
+const viewDir = camTarget.clone().sub(camBase).normalize();
+const camRight = new THREE.Vector3().crossVectors(viewDir, new THREE.Vector3(0, 1, 0)).normalize();
+const camUp = new THREE.Vector3().crossVectors(camRight, viewDir).normalize();
+function backdropPoint(dist, rightAmt, upAmt) {
+  return camBase.clone().addScaledVector(viewDir, dist).addScaledVector(camRight, rightAmt).addScaledVector(camUp, upAmt);
+}
+
+const starMat = new THREE.MeshBasicMaterial({ color: 0xfff1c2 });
+const dotGeo = new THREE.IcosahedronGeometry(1, 1);
+const STAR_N = 260;
+const stars = new THREE.InstancedMesh(dotGeo, starMat, STAR_N);
+const starData = [];
+const dm = new THREE.Object3D();
+for (let i = 0; i < STAR_N; i++) {
+  const p = backdropPoint(140, (rnd() - 0.5) * 220, (rnd() - 0.25) * 150);
+  const s = 0.25 + rnd() * 0.55;
+  starData.push({ p, s, ph: rnd() * 10 });
+  dm.position.copy(p); dm.scale.setScalar(s); dm.updateMatrix();
+  stars.setMatrixAt(i, dm.matrix);
+}
+scene.add(stars);
+
+// chunky five-point cartoon stars
+const starShape = new THREE.Shape();
+for (let i = 0; i < 10; i++) {
+  const a = Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 0.45 : 1;
+  i ? starShape.lineTo(Math.cos(a) * r, Math.sin(a) * r) : starShape.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+}
+const starGeo = lumpy(new THREE.ExtrudeGeometry(starShape, { depth: 0.35, bevelEnabled: true, bevelSize: 0.15, bevelThickness: 0.15, bevelSegments: 4 }), 0.04, 2);
+const bigStarMat = clay(0xffd75e, { emissive: 0x6b5212, emissiveIntensity: 0.8 });
+const bigStars = [];
+[[-16, 17, 1.6], [18, 21, 1.3], [-24, 6, 1.0], [26, 9, 1.8], [6, 26, 1.0], [-8, 25, 0.9]].forEach(([x, y, s]) => {
+  const st = M(starGeo, bigStarMat, scene);
+  st.position.copy(backdropPoint(70, x, y));
+  st.scale.setScalar(s);
+  st.lookAt(camBase);
+  st.castShadow = false;
+  bigStars.push({ m: st, s, ph: rnd() * 6 });
+});
+
+// clay Earth
+const earth = new THREE.Group();
+earth.position.copy(backdropPoint(75, -21, 13));
+scene.add(earth);
+M(sphere(6, 0.12), clay(0x3f7fd6), earth);
+const landMat = clay(0x5fae4a);
+const cloudMat = clay(0xf4f2ec);
+for (let i = 0; i < 9; i++) {
+  const n = new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalize();
+  const b = M(sphere(1.6 + rnd() * 1.4, 0.08), landMat, earth);
+  b.position.copy(n).multiplyScalar(5.35);
+  b.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+  b.scale.set(1.2, 0.35, 0.9);
+}
+for (let i = 0; i < 7; i++) {
+  const n = new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalize();
+  const b = M(sphere(0.9 + rnd() * 0.6, 0.05), cloudMat, earth);
+  b.position.copy(n).multiplyScalar(5.9);
+  b.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+  b.scale.set(1.8, 0.4, 0.7);
+}
+
+// ringed planet
+const ringed = new THREE.Group();
+ringed.position.copy(backdropPoint(80, 25, 20));
+ringed.rotation.set(0.5, 0, -0.35);
+scene.add(ringed);
+M(sphere(3.2, 0.08), clay(0xe59a52), ringed);
+M(lumpy(new THREE.TorusGeometry(3.2, 0.35, 12, 48), 0.05), clay(0xd7623f), ringed, [0, 0, 0], [0, 0, 0], [1, 1, 0.6]);
+M(lumpy(new THREE.TorusGeometry(5.2, 0.45, 12, 60), 0.06), clay(0xf2d29b), ringed, [0, 0, 0], [Math.PI / 2 - 0.2, 0, 0], [1, 1, 0.25]);
+
+// ---------- astronaut (on all fours) ----------
+const suit = clay(0xf1ede2);
+const suitShade = clay(0xcfc9bb);
+const gloveMat = clay(0x8b9cb8);
+const redMat = clay(0xd8412f);
+const blueMat = clay(0x2f5fb3);
+const yellowMat = clay(0xf2c04a);
+const blackMat = clay(0x1d1d22, { roughness: 0.6 });
+const whiteMat = clay(0xffffff, { roughness: 0.5 });
+const visorMat = new THREE.MeshStandardMaterial({ color: 0xffa835, metalness: 0.2, roughness: 0.28, bumpMap: clayTex, bumpScale: 0.4, envMapIntensity: 1 });
+
+const astro = new THREE.Group();
+scene.add(astro);
+const body = new THREE.Group();      // bobs with the crawl
+astro.add(body);
+
+// torso (horizontal)
+M(capsule(0.56, 1.25), suit, body, [0, 1.6, 0], [0, 0, Math.PI / 2], [1, 1, 0.95]);
+// suit rings and details
+const ringGeo = lumpy(new THREE.TorusGeometry(0.55, 0.085, 12, 32), 0.01);
+M(ringGeo, suitShade, body, [-0.45, 1.6, 0], [0, Math.PI / 2, 0], [1, 1, 1]);
+M(ringGeo, suitShade, body, [0.92, 1.66, 0], [0, Math.PI / 2, 0], [0.95, 0.95, 1.2]);
+// chest control box hanging below
+M(new RoundedBoxGeometry(0.5, 0.18, 0.45, 3, 0.07), suitShade, body, [0.45, 1.05, 0]);
+M(sphere(0.05), redMat, body, [0.55, 0.97, 0.12]);
+M(sphere(0.05), yellowMat, body, [0.55, 0.97, -0.02]);
+M(sphere(0.05), blueMat, body, [0.55, 0.97, -0.16]);
+// shoulder patch (+z side faces camera)
+const patch = new THREE.Group();
+patch.position.set(0.35, 1.78, 0.5);
+patch.rotation.set(-0.35, 0, 0);
+body.add(patch);
+M(new RoundedBoxGeometry(0.36, 0.24, 0.06, 2, 0.03), blueMat, patch);
+M(new RoundedBoxGeometry(0.16, 0.035, 0.03, 1, 0.01), redMat, patch, [0.06, 0.06, 0.035]);
+M(new RoundedBoxGeometry(0.16, 0.035, 0.03, 1, 0.01), redMat, patch, [0.06, -0.02, 0.035]);
+M(sphere(0.04), whiteMat, patch, [-0.1, 0.05, 0.04]);
+
+// saddle blanket on the back
+M(sphere(0.62, 0.02), redMat, body, [-0.12, 2.06, 0], [0, 0, 0], [0.95, 0.22, 1.02]);
+M(lumpy(new THREE.TorusGeometry(0.6, 0.045, 8, 40), 0.008), yellowMat, body, [-0.12, 2.07, 0], [Math.PI / 2, 0, 0], [0.95, 1.02, 1]);
+
+// helmet
+const helmet = new THREE.Group();
+helmet.position.set(1.32, 1.82, 0);
+body.add(helmet);
+M(sphere(0.62, 0.025), suit, helmet);
+M(sphere(0.5, 0.01), visorMat, helmet, [0.3, -0.04, 0], [0, 0, 0], [0.62, 0.82, 0.95]);
+M(lumpy(new THREE.TorusGeometry(0.47, 0.06, 10, 32), 0.01), suitShade, helmet, [0.3, -0.04, 0], [0, Math.PI / 2, 0], [0.82, 0.95, 1]);
+M(sphere(0.07), whiteMat, helmet, [0.58, 0.14, 0.2], [0, 0, 0], [0.6, 1, 1]);   // visor glint
+M(sphere(0.035), whiteMat, helmet, [0.6, 0.02, 0.27]);
+// antenna
+const antenna = new THREE.Group();
+antenna.position.set(-0.1, 0.58, -0.25);
+helmet.add(antenna);
+M(lumpy(new THREE.CylinderGeometry(0.025, 0.035, 0.5, 8), 0.004), suitShade, antenna, [0, 0.25, 0]);
+M(sphere(0.08), redMat, antenna, [0, 0.52, 0]);
+
+// arms
+function astroArm(side) {
+  const z = 0.48 * side;
+  const sh = limb(body, [0.62, 1.62, z], 0.68, 0.21, suit);
+  M(sphere(0.25), suitShade, sh.pivot);                         // shoulder joint
+  const el = limb(sh.end, [0, 0, 0], 0.66, 0.19, suit);
+  M(lumpy(new THREE.TorusGeometry(0.19, 0.05, 8, 20), 0.006), suitShade, el.pivot, [0, -0.55, 0], [Math.PI / 2, 0, 0]);
+  M(sphere(0.21), gloveMat, el.end, [0.05, 0.02, 0], [0, 0, 0], [1.25, 0.75, 1.05]);
+  return { sh: sh.pivot, el: el.pivot };
+}
+// legs: thigh down, knee on the ground, shin trailing behind
+function astroLeg(side) {
+  const z = 0.36 * side;
+  const th = limb(body, [-0.62, 1.48, z], 1.14, 0.27, suit);
+  const kn = limb(th.end, [0, 0, 0], 0.82, 0.24, suit);
+  M(sphere(0.27), suitShade, th.end, [0.05, 0, 0], [0, 0, 0], [1, 1, 1.1]);    // knee pad
+  const boot = M(sphere(0.25), gloveMat, kn.end, [0, -0.05, 0], [0, 0, 0], [1.1, 1.25, 1.1]);
+  M(lumpy(new THREE.CylinderGeometry(0.22, 0.24, 0.1, 16), 0.005), blackMat, kn.end, [0.17, -0.05, 0], [0, 0, Math.PI / 2]);
+  return { th: th.pivot, kn: kn.pivot };
+}
+const armL = astroArm(1), armR = astroArm(-1);
+const legL = astroLeg(1), legR = astroLeg(-1);
+
+// ---------- horse (riding on the astronaut's back) ----------
+const coat = clay(0x9a5a32);
+const coatLight = clay(0xd9a877);
+const maneMat = clay(0x3b2416);
+const hoofMat = clay(0x2c2622);
+const hatMat = clay(0x7a4a26);
+
+const horse = new THREE.Group();
+horse.position.set(-0.12, 2.2, 0);
+body.add(horse);
+const torsoH = new THREE.Group();        // upper body, leans and sways
+horse.add(torsoH);
+
+M(capsule(0.48, 0.75), coat, torsoH, [0, 0.85, 0], [0, 0, 0], [1, 1, 0.9]);
+M(sphere(0.36, 0.01), coatLight, torsoH, [0.24, 0.8, 0], [0, 0, -0.1], [0.55, 1.15, 0.85]);   // belly
+// neck
+M(capsule(0.26, 0.5), coat, torsoH, [0.26, 1.76, 0], [0, 0, -0.57]);
+// mane down the back of the neck
+for (let i = 0; i < 8; i++) {
+  const s = -0.5 + i / 7;
+  const ax = new THREE.Vector2(0.54, 0.84), nb = new THREE.Vector2(-0.84, 0.54);
+  M(sphere(0.12 + 0.03 * Math.sin(i * 2.1)), maneMat, torsoH,
+    [0.26 + ax.x * s * 0.8 + nb.x * 0.22, 1.76 + ax.y * s * 0.8 + nb.y * 0.22, (i % 2 ? 0.05 : -0.05)]);
+}
+
+// head
+const head = new THREE.Group();
+head.position.set(0.5, 2.12, 0);
+torsoH.add(head);
+M(capsule(0.3, 0.55), coat, head, [0.3, -0.15, 0], [0, 0, Math.PI / 2 - 0.5], [1, 1, 0.92]);
+M(sphere(0.28), coatLight, head, [0.74, -0.4, 0], [0, 0, -0.4], [1.05, 0.9, 1]);   // muzzle
+M(sphere(0.045), blackMat, head, [0.95, -0.33, 0.1]);   // nostrils
+M(sphere(0.045), blackMat, head, [0.95, -0.33, -0.1]);
+M(lumpy(new THREE.TorusGeometry(0.11, 0.022, 8, 16, Math.PI), 0.003), blackMat, head, [0.96, -0.47, 0], [0, Math.PI / 2, Math.PI]);  // smile
+// eyes
+for (const s of [1, -1]) {
+  M(sphere(0.1), whiteMat, head, [0.18, 0.04, 0.23 * s], [0, 0, 0], [1, 1.15, 0.8]);
+  M(sphere(0.05), blackMat, head, [0.25, 0.05, 0.29 * s]);
+  M(sphere(0.016), whiteMat, head, [0.28, 0.08, 0.32 * s]);
+  // ears
+  M(lumpy(new THREE.ConeGeometry(0.09, 0.3, 12), 0.006), coat, head, [-0.08, 0.32, 0.17 * s], [0.25 * s, 0, 0.15]);
+  M(lumpy(new THREE.ConeGeometry(0.05, 0.2, 10), 0.004), coatLight, head, [-0.06, 0.31, 0.19 * s], [0.25 * s, 0, 0.15]);
+}
+M(sphere(0.13), maneMat, head, [0.06, 0.3, 0], [0, 0, 0.6], [1.2, 0.7, 0.9]);   // forelock
+// cowboy hat
+const hat = new THREE.Group();
+hat.position.set(-0.04, 0.4, 0);
+hat.rotation.set(0.12, 0, 0.18);
+head.add(hat);
+M(lumpy(new THREE.CylinderGeometry(0.46, 0.48, 0.05, 32), 0.01, 3), hatMat, hat, [0, 0, 0], [0, 0, 0], [1, 1, 0.85]);
+M(lumpy(new THREE.CylinderGeometry(0.2, 0.25, 0.3, 24), 0.008), hatMat, hat, [0, 0.16, 0]);
+M(lumpy(new THREE.CylinderGeometry(0.255, 0.255, 0.07, 24), 0.004), redMat, hat, [0, 0.06, 0]);
+M(sphere(0.2, 0.004), hatMat, hat, [0, 0.3, 0], [0, 0, 0], [1, 0.35, 1]);
+
+// front legs
+function hoof(parent) {
+  M(lumpy(new THREE.CylinderGeometry(0.12, 0.15, 0.16, 16), 0.004), hoofMat, parent, [0, -0.02, 0]);
+}
+// rein hoof (far side)
+const reinUp = limb(torsoH, [0.18, 1.35, -0.4], 0.42, 0.14, coat);
+const reinLo = limb(reinUp.end, [0, 0, 0], 0.36, 0.12, coat);
+hoof(reinLo.end);
+reinUp.pivot.rotation.set(0.25, 0, 1.25);
+reinLo.pivot.rotation.set(0, 0, 0.35);
+// waving hoof (camera side)
+const waveUp = limb(torsoH, [0.12, 1.4, 0.42], 0.42, 0.14, coat);
+const waveLo = limb(waveUp.end, [0, 0, 0], 0.38, 0.12, coat);
+hoof(waveLo.end);
+
+// hind legs straddling the astronaut
+function hindLeg(side) {
+  const th = limb(horse, [0.05, 0.18, 0.6 * side], 0.55, 0.21, coat);
+  th.pivot.rotation.set(-0.2 * side, 0, Math.PI / 2 - 0.2);
+  const sh = limb(th.end, [0, 0, 0], 0.5, 0.15, coat);
+  sh.pivot.rotation.set(0, 0, -(Math.PI / 2 - 0.2) - 0.12);
+  hoof(sh.end);
+  return { th: th.pivot, sh: sh.pivot };
+}
+const hindL = hindLeg(1), hindR = hindLeg(-1);
+
+// tail
+const tail = new THREE.Group();
+tail.position.set(-0.42, 0.3, 0);
+horse.add(tail);
+const tailBits = [];
+for (let i = 0; i < 7; i++) {
+  const b = M(sphere(0.15 - i * 0.012), maneMat, tail, [-0.1 - i * 0.13, -i * i * 0.012 + 0.05, 0]);
+  tailBits.push(b);
+}
+
+// reins: rebuilt every stop-motion frame from the hoof to both sides of the helmet
+const reinMat = clay(0x5b3418);
+const reins = new THREE.Mesh(new THREE.BufferGeometry(), reinMat);
+reins.castShadow = true;
+body.add(reins);
+const tmpV = new THREE.Vector3();
+function updateReins() {
+  body.updateMatrixWorld(true);
+  const h = body.worldToLocal(reinLo.end.getWorldPosition(tmpV).clone());
+  const a = new THREE.Vector3(1.42, 1.72, 0.6), b = new THREE.Vector3(1.42, 1.72, -0.6);
+  const curve = new THREE.CatmullRomCurve3([
+    a, new THREE.Vector3(1.25, 2.3, 0.45), h,
+    new THREE.Vector3(1.25, 2.2, -0.5), b,
+  ]);
+  reins.geometry.dispose();
+  reins.geometry = new THREE.TubeGeometry(curve, 48, 0.028, 6, false);
+}
+// rein buckles on helmet
+M(sphere(0.06), yellowMat, body, [1.42, 1.72, 0.6]);
+M(sphere(0.06), yellowMat, body, [1.42, 1.72, -0.6]);
+
+// ---------- stop-motion animation (12 fps, with clay "boil") ----------
+const FPS = 12;
+const PERIOD = 1.6;                          // seconds per crawl cycle
+const GROUND_SPEED = 0.55;                   // units / second
+const stepRnd = (n, k) => { const r = mulberry32(n * 7919 + k * 104729); return r() - 0.5; };
+
+function update(t, step) {
+  const ph = (t / PERIOD) * Math.PI * 2;
+  const s = Math.sin(ph), c = Math.cos(ph);
+
+  // crawl: diagonal pairs move together
+  armL.sh.rotation.z = 0.32 * s;
+  armL.el.rotation.z = -0.55 * Math.max(0, c);
+  legR.th.rotation.z = 0.12 + 0.22 * s;
+  legR.kn.rotation.z = -Math.PI / 2 - legR.th.rotation.z + 0.25 * Math.max(0, c);
+  armR.sh.rotation.z = -0.32 * s;
+  armR.el.rotation.z = -0.55 * Math.max(0, -c);
+  legL.th.rotation.z = 0.12 - 0.22 * s;
+  legL.kn.rotation.z = -Math.PI / 2 - legL.th.rotation.z + 0.25 * Math.max(0, -c);
+
+  body.position.y = 0.06 * Math.abs(Math.sin(ph));
+  body.rotation.x = 0.05 * s;
+  body.rotation.z = 0.025 * Math.sin(ph * 2);
+  helmet.rotation.set(0.06 * s, 0.08 * Math.sin(ph * 0.5), 0.05 * Math.sin(ph * 2 + 0.6));
+  antenna.rotation.set(0.25 * Math.sin(ph * 2 - 1.2), 0, -0.3 * Math.sin(ph * 2 - 1.0));
+
+  // rider: bounces a beat behind, rodeo style
+  const lag = ph * 2 - 1.1;
+  horse.position.y = 2.2 + 0.08 * Math.abs(Math.sin(ph - 0.55));
+  torsoH.rotation.z = -0.18 + 0.08 * Math.sin(lag);
+  torsoH.rotation.x = 0.06 * Math.sin(ph - 0.5);
+  head.rotation.z = 0.12 * Math.sin(lag - 0.8);
+  head.rotation.y = 0.1 * Math.sin(ph * 0.5);
+  hat.rotation.z = 0.18 + 0.12 * Math.sin(lag - 1.6);
+  waveUp.pivot.rotation.set(-0.35, 0, 2.6 + 0.15 * Math.sin(ph * 2));
+  waveLo.pivot.rotation.set(0, 0, 0.6 * Math.sin(ph * 2.5));
+  reinUp.pivot.rotation.z = 1.25 + 0.1 * Math.sin(lag);
+  hindL.sh.rotation.z = -(Math.PI / 2 - 0.2) - 0.12 + 0.18 * Math.sin(lag);
+  hindR.sh.rotation.z = -(Math.PI / 2 - 0.2) - 0.12 + 0.18 * Math.sin(lag + 0.4);
+  tail.rotation.y = 0.45 * Math.sin(ph * 2);
+  tail.rotation.z = 0.15 * Math.sin(ph * 2 - 0.8);
+  tailBits.forEach((b, i) => { b.position.z = 0.04 * i * Math.sin(ph * 2 - i * 0.5); });
+
+  // world drifts under the crawling astronaut
+  moonPivot.rotation.z = (t * GROUND_SPEED) / MOON_R;
+  earth.rotation.y = t * 0.08;
+  ringed.rotation.y = t * 0.05;
+
+  // twinkle
+  for (let i = 0; i < STAR_N; i++) {
+    const d = starData[i];
+    dm.position.copy(d.p);
+    dm.scale.setScalar(d.s * (0.75 + 0.35 * Math.abs(Math.sin(t * 1.3 + d.ph))));
+    dm.updateMatrix();
+    stars.setMatrixAt(i, dm.matrix);
+  }
+  stars.instanceMatrix.needsUpdate = true;
+  bigStars.forEach(b => {
+    b.m.scale.setScalar(b.s * (0.9 + 0.12 * Math.sin(t * 2 + b.ph)));
+    b.m.rotation.z = 0.1 * Math.sin(t * 0.7 + b.ph);
+  });
+
+  // boil: hand-made jitter that changes every frame, like re-posed clay
+  clayTex.offset.set(stepRnd(step, 1) * 0.006, stepRnd(step, 2) * 0.006);
+  astro.position.set(stepRnd(step, 3) * 0.012, stepRnd(step, 4) * 0.008, stepRnd(step, 5) * 0.012);
+  horse.rotation.y = stepRnd(step, 6) * 0.025;
+  camera.position.set(camBase.x + stepRnd(step, 7) * 0.02, camBase.y + stepRnd(step, 8) * 0.02, camBase.z);
+  camera.lookAt(camTarget);
+
+  updateReins();
+}
+
+const clock = new THREE.Clock();
+let lastStep = -1;
+function frame() {
+  requestAnimationFrame(frame);
+  const step = Math.floor(clock.getElapsedTime() * FPS);
+  if (step !== lastStep) {
+    lastStep = step;
+    update(step / FPS, step);
+    renderer.render(scene, camera);
+  }
+}
+update(0, 0);
+renderer.render(scene, camera);
+frame();
+window.addEventListener('resize', () => renderer.render(scene, camera));
+</script>
+</body>
+</html>

@@ -1,0 +1,1561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ODORE // 124 BPM Psychedelic Dance Piece</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #07070b;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", system-ui, -apple-system, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: pointer;
+  }
+  #stage-wrap {
+    position: relative;
+    width: 100vw;
+    height: 56.25vw;
+    max-height: 100vh;
+    max-width: 177.7778vh;
+    background: #000;
+    overflow: hidden;
+    box-shadow: 0 0 60px rgba(0, 0, 0, 0.85);
+  }
+  canvas#stage {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  #audio-pill {
+    position: absolute;
+    bottom: 20px;
+    right: 24px;
+    padding: 10px 18px;
+    border-radius: 999px;
+    background: rgba(12, 12, 20, 0.78);
+    color: #fff;
+    border: 2.5px solid #fff;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    pointer-events: none;
+    transition: opacity 0.35s ease, transform 0.35s ease;
+    backdrop-filter: blur(6px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  }
+  #audio-pill.hidden {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+</style>
+</head>
+<body>
+<div id="stage-wrap">
+  <canvas id="stage" width="1280" height="720"></canvas>
+  <div id="audio-pill">Click Anywhere &bull; Start 124 BPM Audio</div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. CONSTANTS & 32-BAR ARRANGEMENT (124 BPM, 4/4)
+  // =========================================================================
+  const W = 1280;
+  const H = 720;
+  const BPM = 124;
+  const BEAT_SEC = 60 / BPM;            // ~0.48387097s
+  const BAR_SEC = BEAT_SEC * 4;         // ~1.93548387s
+  const TOTAL_BARS = 32;
+  const LOOP_SEC = BAR_SEC * TOTAL_BARS; // ~61.93548387s
+
+  // Arrangement:
+  // Bars  0- 3: Dancer 0 (Two-Step)    solo (4 bars), push full -> half
+  // Bars  4- 7: Dancer 1 (Arm Waves)   solo (4 bars), push half -> full
+  // Bars  8-11: Dancer 2 (Spin)        solo (4 bars), push full -> half
+  // Bars 12-15: Chorus 1 (All 5 side-by-side, 5-in-a-row color shift, bar 15 kaleidoscope)
+  // Bars 16-19: Dancer 3 (Robot)       solo (4 bars), push half -> full
+  // Bars 20-23: Dancer 4 (Jump Kick)   solo (4 bars), push full -> half
+  // Bars 24-31: Chorus 2 (All 5 side-by-side, 5-in-a-row color shift, bar 31 kaleidoscope)
+  const SECTIONS = [
+    { startBar: 0,  len: 4, type: 'solo',   dancer: 0, pushDir: 1 },
+    { startBar: 4,  len: 4, type: 'solo',   dancer: 1, pushDir: -1 },
+    { startBar: 8,  len: 4, type: 'solo',   dancer: 2, pushDir: 1 },
+    { startBar: 12, len: 4, type: 'chorus', dancer: -1, pushDir: 1, chorusIndex: 0 },
+    { startBar: 16, len: 4, type: 'solo',   dancer: 3, pushDir: -1 },
+    { startBar: 20, len: 4, type: 'solo',   dancer: 4, pushDir: 1 },
+    { startBar: 24, len: 8, type: 'chorus', dancer: -1, pushDir: -1, chorusIndex: 1 },
+  ];
+
+  const SWITCH_BARS = new Set(SECTIONS.map(s => s.startBar)); // 0, 4, 8, 12, 16, 20, 24
+  const KALEIDOSCOPE_BARS = new Set([15, 31]); // Last bar of each chorus
+
+  const JP_WORDS = [
+    { jp: '踊れ', romaji: 'ODORE',  color: '#ff2e97' },
+    { jp: '光',   romaji: 'HIKARI', color: '#00f0ff' },
+    { jp: '虹',   romaji: 'NIJI',   color: '#ffe600' },
+    { jp: '夢',   romaji: 'YUME',   color: '#b4ff00' },
+  ];
+
+  function getSectionForBar(bar) {
+    const b = ((bar % TOTAL_BARS) + TOTAL_BARS) % TOTAL_BARS;
+    for (let i = SECTIONS.length - 1; i >= 0; i--) {
+      if (b >= SECTIONS[i].startBar) return SECTIONS[i];
+    }
+    return SECTIONS[0];
+  }
+
+  function getPrevSectionForBar(bar) {
+    const b = ((bar - 1 + TOTAL_BARS) % TOTAL_BARS);
+    return getSectionForBar(b);
+  }
+
+  // Math helpers
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeInOutSine = t => -(Math.cos(Math.PI * clamp(t, 0, 1)) - 1) / 2;
+  const easeOutCubic = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeOutExpo = t => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t, 0, 1)));
+
+  // =========================================================================
+  // 2. CANVASES & BUFFERS
+  // =========================================================================
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const audioPill = document.getElementById('audio-pill');
+
+  // Offscreen buffers for backgrounds, kaleidoscope, and switch RGB/tear post-process
+  const bgCanvas = document.createElement('canvas');
+  bgCanvas.width = W;
+  bgCanvas.height = H;
+  const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+
+  const compCanvas = document.createElement('canvas');
+  compCanvas.width = W;
+  compCanvas.height = H;
+  const compCtx = compCanvas.getContext('2d', { alpha: false });
+
+  const rgbCanvas = document.createElement('canvas');
+  rgbCanvas.width = W;
+  rgbCanvas.height = H;
+  const rgbCtx = rgbCanvas.getContext('2d');
+
+  // =========================================================================
+  // 3. CLOCK ENGINE (Silent internal clock -> Web Audio clock on first click)
+  // =========================================================================
+  let silentStartPerf = performance.now();
+  let audioActive = false;
+  let audioCtx = null;
+  let audioStartTime = 0;
+
+  // Diagnostic state exposed for automated verification
+  const debugState = {
+    flashEvents: [],
+    lastBarSeen: -1,
+    framesRendered: 0,
+  };
+  window.__DANCE_DEBUG__ = debugState;
+
+  function getSongTimeSeconds(nowPerf) {
+    if (audioActive && audioCtx) {
+      const t = audioCtx.currentTime - audioStartTime;
+      return t < 0 ? 0 : t;
+    }
+    return Math.max(0, (nowPerf - silentStartPerf) / 1000);
+  }
+
+  function getMusicalTime(songSec) {
+    const totalBeats = songSec / BEAT_SEC;
+    const totalBars = totalBeats / 4;
+    const absBar = Math.floor(totalBars);
+    const bar = ((absBar % TOTAL_BARS) + TOTAL_BARS) % TOTAL_BARS;
+    const barFrac = totalBars - Math.floor(totalBars); // 0..1 within bar
+    const beatInBar = barFrac * 4;                     // 0..4 within bar
+    const beatFrac = beatInBar - Math.floor(beatInBar);// 0..1 within beat
+    const barTimeSec = barFrac * BAR_SEC;
+    return { songSec, totalBeats, totalBars, absBar, bar, barFrac, beatInBar, beatFrac, barTimeSec };
+  }
+
+  // =========================================================================
+  // 4. WEB AUDIO API: SYNTHESIZED 124 BPM 32-BAR HOUSE LOOP
+  // =========================================================================
+  let masterGain = null;
+  let noiseBuffer = null;
+  let nextStepIndex = 0;
+  let schedulerTimer = null;
+  let isMuted = false;
+
+  const STEP_SEC = BEAT_SEC / 4; // 16th note (~0.1209677s)
+  const STEPS_PER_BAR = 16;
+  const TOTAL_STEPS = TOTAL_BARS * STEPS_PER_BAR; // 512 steps = 32 bars
+
+  function midiToFreq(m) {
+    return 440 * Math.pow(2, (m - 69) / 12);
+  }
+
+  function createNoiseBuffer(ac) {
+    const len = ac.sampleRate * 2;
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  // Chord progression over 4-bar phrases (F minor / psychedelic disco-house)
+  const CHORD_PROG = [
+    [53, 56, 60, 63, 67], // Fm9
+    [49, 53, 56, 60, 63], // DbMaj9
+    [51, 55, 58, 62, 65], // Eb9
+    [48, 51, 55, 58, 62], // Cm9
+  ];
+
+  // Bass patterns per chord root (MIDI notes, -1 = rest)
+  const BASS_ROOTS = [41, 37, 39, 36]; // F2, Db2, Eb2, C2
+  const BASS_PATTERN_VERSE = [
+    0, -1, 0, 12, -1, 0, -1, 7,
+    0, -1, 12, -1, 10, -1, 7, 5,
+  ];
+  const BASS_PATTERN_CHORUS = [
+    0, -1, 12, 0, -1, 12, 0, 7,
+    0, 12, -1, 10, 0, 7, 5, 3,
+  ];
+  const ARP_NOTES_CHORUS = [
+    0, 1, 2, 3, 4, 3, 2, 1,
+    0, 2, 4, 3, 2, 4, 3, 2,
+  ];
+  const STAB_STEPS = new Set([0, 3, 6, 10, 14]);
+
+  function trigKick(ac, t, accent = 1.0) {
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(150, t);
+    osc.frequency.exponentialRampToValueAtTime(44, t + 0.085);
+    osc.frequency.exponentialRampToValueAtTime(36, t + 0.28);
+
+    gain.gain.setValueAtTime(0.001, t);
+    gain.gain.linearRampToValueAtTime(0.95 * accent, t + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+
+    // Punch click
+    const click = ac.createOscillator();
+    const cGain = ac.createGain();
+    click.type = 'triangle';
+    click.frequency.setValueAtTime(1200, t);
+    click.frequency.exponentialRampToValueAtTime(180, t + 0.018);
+    cGain.gain.setValueAtTime(0.28 * accent, t);
+    cGain.gain.exponentialRampToValueAtTime(0.001, t + 0.02);
+
+    osc.connect(gain);
+    gain.connect(masterGain);
+    click.connect(cGain);
+    cGain.connect(masterGain);
+
+    osc.start(t);
+    osc.stop(t + 0.34);
+    click.start(t);
+    click.stop(t + 0.025);
+  }
+
+  function trigClap(ac, t, gainAmt = 0.42) {
+    for (let i = 0; i < 3; i++) {
+      const src = ac.createBufferSource();
+      src.buffer = noiseBuffer;
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1250 + i * 180, t);
+      bp.Q.setValueAtTime(1.4, t);
+
+      const g = ac.createGain();
+      const offset = i * 0.011;
+      g.gain.setValueAtTime(0.001, t + offset);
+      g.gain.linearRampToValueAtTime(gainAmt * (i === 2 ? 1 : 0.65), t + offset + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.001, t + offset + (i === 2 ? 0.16 : 0.04));
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(masterGain);
+      src.start(t + offset);
+      src.stop(t + offset + 0.18);
+    }
+  }
+
+  function trigHat(ac, t, open = false, vol = 0.2) {
+    const src = ac.createBufferSource();
+    src.buffer = noiseBuffer;
+    const hp = ac.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(open ? 6800 : 8800, t);
+    const g = ac.createGain();
+    const dur = open ? 0.22 : 0.045;
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(masterGain);
+    src.start(t);
+    src.stop(t + dur + 0.02);
+  }
+
+  function trigBass(ac, t, midi, dur, chorus) {
+    const freq = midiToFreq(midi);
+    const osc1 = ac.createOscillator();
+    const osc2 = ac.createOscillator();
+    osc1.type = 'sawtooth';
+    osc2.type = 'square';
+    osc1.frequency.setValueAtTime(freq, t);
+    osc2.frequency.setValueAtTime(freq * 0.5, t);
+
+    const filt = ac.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.Q.setValueAtTime(chorus ? 5.2 : 3.6, t);
+    filt.frequency.setValueAtTime(chorus ? 1500 : 1050, t);
+    filt.frequency.exponentialRampToValueAtTime(220, t + dur * 0.9);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(chorus ? 0.34 : 0.28, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+    const subGain = ac.createGain();
+    subGain.gain.value = 0.45;
+
+    osc1.connect(filt);
+    osc2.connect(subGain);
+    subGain.connect(filt);
+    filt.connect(g);
+    g.connect(masterGain);
+
+    osc1.start(t);
+    osc2.start(t);
+    osc1.stop(t + dur + 0.02);
+    osc2.stop(t + dur + 0.02);
+  }
+
+  function trigChordStab(ac, t, chord, bar, chorus) {
+    const dur = chorus ? STEP_SEC * 2.4 : STEP_SEC * 1.9;
+    const filt = ac.createBiquadFilter();
+    filt.type = 'lowpass';
+    const sweep = 1100 + Math.sin(bar * 0.7) * 550 + (chorus ? 900 : 0);
+    filt.frequency.setValueAtTime(sweep, t);
+    filt.frequency.exponentialRampToValueAtTime(420, t + dur);
+    filt.Q.setValueAtTime(2.8, t);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(chorus ? 0.16 : 0.11, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+    filt.connect(g);
+    g.connect(masterGain);
+
+    for (let i = 0; i < chord.length; i++) {
+      const osc = ac.createOscillator();
+      osc.type = i % 2 === 0 ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(midiToFreq(chord[i] + (chorus ? 12 : 0)), t);
+      osc.detune.setValueAtTime((i - 2) * 7, t);
+      osc.connect(filt);
+      osc.start(t);
+      osc.stop(t + dur + 0.03);
+    }
+  }
+
+  function trigArp(ac, t, midi, isKaleidBar) {
+    const osc = ac.createOscillator();
+    osc.type = isKaleidBar ? 'sawtooth' : 'square';
+    osc.frequency.setValueAtTime(midiToFreq(midi + 12), t);
+
+    const filt = ac.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.setValueAtTime(isKaleidBar ? 2600 : 1850, t);
+    filt.Q.setValueAtTime(2.2, t);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(isKaleidBar ? 0.14 : 0.095, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.001, t + STEP_SEC * 0.9);
+
+    osc.connect(filt);
+    filt.connect(g);
+    g.connect(masterGain);
+    osc.start(t);
+    osc.stop(t + STEP_SEC);
+  }
+
+  function trigRiser(ac, t, dur) {
+    const src = ac.createBufferSource();
+    src.buffer = noiseBuffer;
+    const bp = ac.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.setValueAtTime(3.2, t);
+    bp.frequency.setValueAtTime(320, t);
+    bp.frequency.exponentialRampToValueAtTime(4800, t + dur);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.22, t + dur * 0.92);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(masterGain);
+    src.start(t);
+    src.stop(t + dur + 0.03);
+  }
+
+  function trigCrash(ac, t) {
+    const src = ac.createBufferSource();
+    src.buffer = noiseBuffer;
+    const hp = ac.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(4500, t);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.26, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.95);
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(masterGain);
+    src.start(t);
+    src.stop(t + 1.0);
+  }
+
+  function scheduleStep(ac, absStep, t) {
+    const stepInLoop = absStep % TOTAL_STEPS;
+    const bar = Math.floor(stepInLoop / STEPS_PER_BAR);
+    const step = stepInLoop % STEPS_PER_BAR;
+    const section = getSectionForBar(bar);
+    const isChorus = section.type === 'chorus';
+    const isKaleidBar = KALEIDOSCOPE_BARS.has(bar);
+    const chordIdx = bar % CHORD_PROG.length;
+    const chord = CHORD_PROG[chordIdx];
+    const root = BASS_ROOTS[chordIdx];
+
+    // 4-on-the-floor kick (with brief dropout on last 2 beats before Chorus 2 for lift)
+    const preChorusDrop = (bar === 23 && step >= 12);
+    if (!preChorusDrop && step % 4 === 0) {
+      trigKick(ac, t, step === 0 ? 1.05 : 0.96);
+    }
+
+    // Clap on 2 and 4 (+ fill on bar 15 / 31)
+    if (step === 4 || step === 12) {
+      trigClap(ac, t, isChorus ? 0.46 : 0.38);
+    } else if (isKaleidBar && (step === 14 || step === 15)) {
+      trigClap(ac, t, 0.30);
+    }
+
+    // Offbeat open hats & 16th closed hats
+    if (step % 4 === 2) {
+      trigHat(ac, t, true, isChorus ? 0.22 : 0.17);
+    } else if (step % 2 === 1 || isChorus) {
+      trigHat(ac, t, false, step % 4 === 0 ? 0.08 : 0.13);
+    }
+
+    // Bassline
+    const bPat = isChorus ? BASS_PATTERN_CHORUS : BASS_PATTERN_VERSE;
+    const bOff = bPat[step];
+    if (bOff >= 0 && !preChorusDrop) {
+      trigBass(ac, t, root + bOff, STEP_SEC * 1.45, isChorus);
+    }
+
+    // Psychedelic chord stabs
+    if (STAB_STEPS.has(step) && (!preChorusDrop || step < 12)) {
+      trigChordStab(ac, t, chord, bar, isChorus);
+    }
+
+    // Chorus sparkle arpeggio
+    if (isChorus) {
+      const note = chord[ARP_NOTES_CHORUS[step] % chord.length];
+      trigArp(ac, t, note, isKaleidBar);
+    }
+
+    // Riser leading into switch bars (bar 11, 23, 31)
+    if ((bar === 11 || bar === 23 || bar === 15 || bar === 31) && step === 0) {
+      trigRiser(ac, t, BAR_SEC);
+    }
+
+    // Crash on Chorus starts & loop start
+    if (step === 0 && (bar === 0 || bar === 12 || bar === 24)) {
+      trigCrash(ac, t);
+    }
+  }
+
+  function runAudioScheduler() {
+    if (!audioActive || !audioCtx) return;
+    const lookAhead = 0.14;
+    while (audioStartTime + nextStepIndex * STEP_SEC < audioCtx.currentTime + lookAhead) {
+      const t = audioStartTime + nextStepIndex * STEP_SEC;
+      scheduleStep(audioCtx, nextStepIndex, t);
+      nextStepIndex++;
+    }
+  }
+
+  function startAudioOnClick() {
+    if (!audioActive) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AudioCtx();
+      noiseBuffer = createNoiseBuffer(audioCtx);
+
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 18;
+      comp.ratio.value = 4;
+      comp.attack.value = 0.004;
+      comp.release.value = 0.14;
+
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.78;
+      masterGain.connect(comp);
+      comp.connect(audioCtx.destination);
+
+      audioStartTime = audioCtx.currentTime + 0.04;
+      nextStepIndex = 0;
+      audioActive = true;
+      debugState.lastBarSeen = -1; // ensure clean bar-0 flash trigger on audio start
+
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+      runAudioScheduler();
+      schedulerTimer = setInterval(runAudioScheduler, 25);
+      audioPill.classList.add('hidden');
+    } else if (audioCtx && masterGain) {
+      isMuted = !isMuted;
+      masterGain.gain.setTargetAtTime(isMuted ? 0.0 : 0.78, audioCtx.currentTime, 0.02);
+    }
+  }
+
+  window.addEventListener('pointerdown', startAudioOnClick);
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      startAudioOnClick();
+    }
+  });
+
+  // =========================================================================
+  // 5. PROCEDURAL BACKGROUNDS, KALEIDOSCOPE & JAPANESE TYPOGRAPHY
+  // =========================================================================
+  // Deterministic non-repeating order of the 5 background styles, new one every bar
+  // 0: Rainbow Rings, 1: Spinning Color Wheels, 2: Melting Rainbows, 3: Stripes, 4: B&W Checkerboard
+  const BG_SEQUENCE = [
+    0, 4, 1, 2,  // Bars 0-3
+    3, 0, 4, 2,  // Bars 4-7
+    1, 3, 0, 4,  // Bars 8-11
+    2, 1, 3, 0,  // Bars 12-15 (Chorus 1; bar 15 kaleidoscope!)
+    4, 2, 1, 3,  // Bars 16-19
+    0, 4, 2, 1,  // Bars 20-23
+    3, 0, 1, 4,  // Bars 24-27 (Chorus 2)
+    2, 3, 4, 1,  // Bars 28-31 (Chorus 2; bar 31 kaleidoscope!)
+  ];
+
+  function drawRainbowRings(c, mt, hueBase) {
+    const cx = W * 0.5 + Math.sin(mt.totalBeats * 0.5) * 28;
+    const cy = H * 0.5 + Math.cos(mt.totalBeats * 0.5) * 18;
+    const maxR = Math.hypot(W, H) * 0.65;
+    const ringCount = 14;
+    const beatPulse = Math.exp(-mt.beatFrac * 4.5);
+    const shift = (mt.totalBeats * 0.55) % 1;
+
+    c.fillStyle = `hsl(${(hueBase + 180) % 360}, 85%, 14%)`;
+    c.fillRect(0, 0, W, H);
+
+    for (let i = ringCount; i >= 0; i--) {
+      const rNorm = (i + shift) / ringCount;
+      const baseR = rNorm * maxR;
+      const hue = (hueBase + i * 32) % 360;
+      const light = i % 2 === 0 ? 54 : 44;
+      c.fillStyle = `hsl(${hue}, 96%, ${light}%)`;
+
+      c.beginPath();
+      const segs = 72;
+      const warpAmp = (10 + beatPulse * 14) * rNorm;
+      for (let s = 0; s <= segs; s++) {
+        const a = (s / segs) * Math.PI * 2;
+        const wobble = Math.sin(a * 6 + mt.totalBeats * 1.6 + i * 0.5) * warpAmp
+                     + Math.cos(a * 3 - mt.totalBeats * 1.1) * (warpAmp * 0.5);
+        const r = Math.max(4, baseR + wobble);
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+        if (s === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      }
+      c.closePath();
+      c.fill();
+    }
+  }
+
+  function drawColorWheel(c, mt, hueBase) {
+    const cx = W * 0.5;
+    const cy = H * 0.5;
+    const maxR = Math.hypot(W, H) * 0.62;
+    const wedges = 16;
+    const spin = mt.totalBeats * 0.42;
+    const beatPulse = Math.exp(-mt.beatFrac * 5);
+
+    c.fillStyle = '#120824';
+    c.fillRect(0, 0, W, H);
+
+    for (let i = 0; i < wedges; i++) {
+      const a0 = spin + (i / wedges) * Math.PI * 2;
+      const a1 = spin + ((i + 1) / wedges) * Math.PI * 2;
+      const hue = (hueBase + i * (360 / wedges)) % 360;
+      c.fillStyle = `hsl(${hue}, 95%, ${i % 2 === 0 ? 54 : 45}%)`;
+
+      // Slight spiral curve on each wedge for subtle psychedelic warp
+      const steps = 10;
+      c.beginPath();
+      c.moveTo(cx, cy);
+      for (let s = 1; s <= steps; s++) {
+        const frac = s / steps;
+        const r = frac * maxR;
+        const twist = Math.sin(frac * 3.5 + mt.totalBeats * 1.2) * (0.14 + beatPulse * 0.05);
+        c.lineTo(cx + Math.cos(a0 + twist) * r, cy + Math.sin(a0 + twist) * r);
+      }
+      for (let s = steps; s >= 1; s--) {
+        const frac = s / steps;
+        const r = frac * maxR;
+        const twist = Math.sin(frac * 3.5 + mt.totalBeats * 1.2) * (0.14 + beatPulse * 0.05);
+        c.lineTo(cx + Math.cos(a1 + twist) * r, cy + Math.sin(a1 + twist) * r);
+      }
+      c.closePath();
+      c.fill();
+    }
+
+    // Center graphic hub
+    c.beginPath();
+    c.arc(cx, cy, 46 + beatPulse * 18, 0, Math.PI * 2);
+    c.fillStyle = `hsl(${(hueBase + 180) % 360}, 100%, 62%)`;
+    c.fill();
+  }
+
+  function drawMeltingRainbows(c, mt, hueBase) {
+    const bands = 10;
+    const bandH = H / (bands - 2);
+    const t = mt.totalBeats * 1.3;
+    const beatPulse = Math.exp(-mt.beatFrac * 4.5);
+
+    c.fillStyle = `hsl(${hueBase % 360}, 90%, 48%)`;
+    c.fillRect(0, 0, W, H);
+
+    for (let i = 0; i < bands + 2; i++) {
+      const baseY = (i - 1) * bandH + ((mt.totalBeats * 42) % bandH);
+      const hue = (hueBase + i * 38) % 360;
+      c.fillStyle = `hsl(${hue}, 96%, ${i % 2 === 0 ? 55 : 46}%)`;
+
+      c.beginPath();
+      c.moveTo(0, H + 40);
+      c.lineTo(0, baseY);
+      const cols = 48;
+      for (let j = 0; j <= cols; j++) {
+        const x = (j / cols) * W;
+        const nx = x / W;
+        const drip = Math.sin(nx * Math.PI * 4 + t + i * 0.7) * (28 + beatPulse * 14)
+                   + Math.sin(nx * Math.PI * 9 - t * 1.3 + i * 1.4) * 18
+                   + Math.cos(nx * Math.PI * 2 + t * 0.6) * 14;
+        c.lineTo(x, baseY + drip);
+      }
+      c.lineTo(W, H + 40);
+      c.closePath();
+      c.fill();
+    }
+  }
+
+  function drawWarpedStripes(c, mt, hueBase) {
+    const stripeCount = 14;
+    const stripeW = (W + H) / stripeCount;
+    const scroll = (mt.totalBeats * 68) % (stripeW * 2);
+    const t = mt.totalBeats * 1.5;
+    const beatPulse = Math.exp(-mt.beatFrac * 4.5);
+
+    c.fillStyle = '#111';
+    c.fillRect(0, 0, W, H);
+
+    c.save();
+    c.translate(W * 0.5, H * 0.5);
+    c.rotate(-0.32 + Math.sin(mt.totalBeats * 0.25) * 0.08);
+    c.translate(-W * 0.75, -H * 0.85);
+
+    const totalW = W * 1.6;
+    const totalH = H * 1.8;
+    const cols = Math.ceil(totalW / stripeW) + 4;
+
+    for (let i = -2; i < cols; i++) {
+      const x0 = i * stripeW + scroll - stripeW * 2;
+      const hue = (hueBase + i * 34) % 360;
+      c.fillStyle = i % 2 === 0
+        ? `hsl(${hue}, 98%, 54%)`
+        : `hsl(${(hue + 22) % 360}, 92%, 38%)`;
+
+      c.beginPath();
+      const segs = 24;
+      for (let s = 0; s <= segs; s++) {
+        const y = (s / segs) * totalH;
+        const wave = Math.sin((y / totalH) * Math.PI * 4 + t + i * 0.4) * (22 + beatPulse * 12);
+        if (s === 0) c.moveTo(x0 + wave, y);
+        else c.lineTo(x0 + wave, y);
+      }
+      for (let s = segs; s >= 0; s--) {
+        const y = (s / segs) * totalH;
+        const wave = Math.sin((y / totalH) * Math.PI * 4 + t + (i + 1) * 0.4) * (22 + beatPulse * 12);
+        c.lineTo(x0 + stripeW + wave, y);
+      }
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawBWCheckerboard(c, mt) {
+    const cols = 14;
+    const rows = 8;
+    const cellW = W / cols;
+    const cellH = H / rows;
+    const t = mt.totalBeats * 1.25;
+    const beatPulse = Math.exp(-mt.beatFrac * 5);
+
+    c.fillStyle = '#0e0e12';
+    c.fillRect(0, 0, W, H);
+
+    // Precompute warped grid vertices for seamless op-art B&W checkerboard
+    const pts = [];
+    for (let r = 0; r <= rows; r++) {
+      const rowPts = [];
+      for (let col = 0; col <= cols; col++) {
+        const bx = col * cellW;
+        const by = r * cellH;
+        const dx = (bx - W * 0.5) / (W * 0.5);
+        const dy = (by - H * 0.5) / (H * 0.5);
+        const dist = Math.hypot(dx, dy);
+        const ripple = Math.sin(dist * 5.2 - t * 2.1) * (10 + beatPulse * 9);
+        const wx = bx + dx * ripple + Math.sin(by * 0.012 + t) * 14;
+        const wy = by + dy * ripple + Math.cos(bx * 0.010 - t) * 12;
+        rowPts.push([wx, wy]);
+      }
+      pts.push(rowPts);
+    }
+
+    const phaseShift = Math.floor(mt.totalBeats) % 2;
+    for (let r = 0; r < rows; r++) {
+      for (let col = 0; col < cols; col++) {
+        const isWhite = ((r + col + phaseShift) & 1) === 0;
+        c.fillStyle = isWhite ? '#f7f7fb' : '#101018';
+        c.beginPath();
+        c.moveTo(pts[r][col][0], pts[r][col][1]);
+        c.lineTo(pts[r][col + 1][0], pts[r][col + 1][1]);
+        c.lineTo(pts[r + 1][col + 1][0], pts[r + 1][col + 1][1]);
+        c.lineTo(pts[r + 1][col][0], pts[r + 1][col][1]);
+        c.closePath();
+        c.fill();
+      }
+    }
+  }
+
+  function renderBackground(targetCtx, mt) {
+    const bgType = BG_SEQUENCE[mt.bar % BG_SEQUENCE.length];
+    const hueBase = (mt.songSec * 36 + mt.bar * 47) % 360;
+    const isKaleid = KALEIDOSCOPE_BARS.has(mt.bar);
+
+    // Draw procedural background onto bgCanvas
+    switch (bgType) {
+      case 0: drawRainbowRings(bgCtx, mt, hueBase); break;
+      case 1: drawColorWheel(bgCtx, mt, hueBase); break;
+      case 2: drawMeltingRainbows(bgCtx, mt, hueBase); break;
+      case 3: drawWarpedStripes(bgCtx, mt, hueBase); break;
+      default: drawBWCheckerboard(bgCtx, mt); break;
+    }
+
+    if (!isKaleid) {
+      // Subtle global breathing scale warp on the background
+      const beatPulse = Math.exp(-mt.beatFrac * 5);
+      const scale = 1.02 + beatPulse * 0.025;
+      targetCtx.save();
+      targetCtx.translate(W * 0.5, H * 0.5);
+      targetCtx.scale(scale, scale);
+      targetCtx.drawImage(bgCanvas, -W * 0.5, -H * 0.5);
+      targetCtx.restore();
+    } else {
+      // Kaleidoscope on the last bar of each chorus (bars 15 & 31)
+      // Dancers will be drawn completely sharp on top afterward!
+      const slices = 12;
+      const sliceAngle = (Math.PI * 2) / slices;
+      const cx = W * 0.5;
+      const cy = H * 0.5;
+      const radius = Math.hypot(W, H) * 0.62;
+      const spin = mt.barFrac * Math.PI * 1.5;
+
+      targetCtx.fillStyle = '#090612';
+      targetCtx.fillRect(0, 0, W, H);
+
+      for (let i = 0; i < slices; i++) {
+        targetCtx.save();
+        targetCtx.translate(cx, cy);
+        targetCtx.rotate(spin + i * sliceAngle);
+        if (i % 2 === 1) {
+          targetCtx.scale(1, -1);
+        }
+        targetCtx.beginPath();
+        targetCtx.moveTo(0, 0);
+        targetCtx.arc(0, 0, radius, -sliceAngle * 0.52, sliceAngle * 0.52);
+        targetCtx.closePath();
+        targetCtx.clip();
+
+        // Sample offset source region from bgCanvas for rich symmetry
+        const srcZoom = 1.15 + Math.sin(mt.totalBeats * Math.PI) * 0.08;
+        targetCtx.scale(srcZoom, srcZoom);
+        targetCtx.rotate(-spin * 0.65);
+        targetCtx.drawImage(bgCanvas, -W * 0.5, -H * 0.5);
+        targetCtx.restore();
+      }
+    }
+
+    // Subtle vignette for depth and dancer legibility
+    const vig = targetCtx.createRadialGradient(W * 0.5, H * 0.5, H * 0.35, W * 0.5, H * 0.5, W * 0.68);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.28)');
+    targetCtx.fillStyle = vig;
+    targetCtx.fillRect(0, 0, W, H);
+  }
+
+  function renderJapaneseWords(targetCtx, mt) {
+    // Big Japanese words behind the dancers every 2 bars: odore, hikari, niji, yume
+    const wordIdx = Math.floor(mt.bar / 2) % JP_WORDS.length;
+    const word = JP_WORDS[wordIdx];
+    const barInPair = mt.bar % 2; // 0 or 1
+    const pairProgress = (barInPair + mt.barFrac) / 2; // 0..1 across 2 bars
+
+    // Smooth pop-in on the even bar line, breathe, gentle fade-out at end of 2nd bar
+    let alpha = 1;
+    if (pairProgress < 0.08) alpha = easeOutCubic(pairProgress / 0.08);
+    else if (pairProgress > 0.86) alpha = 1 - easeInOutSine((pairProgress - 0.86) / 0.14);
+
+    const beatBounce = Math.exp(-mt.beatFrac * 5.5);
+    const popScale = pairProgress < 0.10
+      ? lerp(0.76, 1.0, easeOutCubic(pairProgress / 0.10))
+      : 1.0 + beatBounce * 0.045;
+
+    const floatY = Math.sin(mt.totalBeats * 0.9) * 10;
+
+    targetCtx.save();
+    targetCtx.globalAlpha = alpha * 0.92;
+    targetCtx.translate(W * 0.5, H * 0.44 + floatY);
+    targetCtx.scale(popScale, popScale);
+    targetCtx.textAlign = 'center';
+    targetCtx.textBaseline = 'middle';
+
+    // Huge Japanese Kanji
+    const fontSize = word.jp.length === 1 ? 350 : 285;
+    targetCtx.font = `900 ${fontSize}px "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif`;
+    targetCtx.lineJoin = 'round';
+    targetCtx.lineWidth = 22;
+    targetCtx.strokeStyle = 'rgba(10, 10, 20, 0.85)';
+    targetCtx.strokeText(word.jp, 0, 0);
+
+    targetCtx.lineWidth = 10;
+    targetCtx.strokeStyle = '#ffffff';
+    targetCtx.strokeText(word.jp, 0, 0);
+
+    targetCtx.fillStyle = word.color;
+    targetCtx.fillText(word.jp, 0, 0);
+
+    // Clean bold romaji echo underneath
+    targetCtx.font = '900 44px system-ui, -apple-system, sans-serif';
+    targetCtx.lineWidth = 10;
+    targetCtx.strokeStyle = 'rgba(10, 10, 20, 0.88)';
+    targetCtx.strokeText(word.romaji, 0, fontSize * 0.52);
+    targetCtx.fillStyle = '#ffffff';
+    targetCtx.fillText(word.romaji, 0, fontSize * 0.52);
+
+    targetCtx.restore();
+  }
+
+  // =========================================================================
+  // 6. FIVE FLAT-COLOR CARTOON DANCERS WITH THICK WHITE STICKER OUTLINES
+  // =========================================================================
+  const DANCER_PALETTES = [
+    { main: '#ff2e88', accent: '#00e5ff', trim: '#ffe600', skin: '#ffd4b8', dark: '#171326' }, // 0: Two-Step
+    { main: '#00d4ff', accent: '#ff5a36', trim: '#6a00ff', skin: '#ffe0c8', dark: '#121528' }, // 1: Arm Waves
+    { main: '#ffd900', accent: '#8c2eff', trim: '#ff2e97', skin: '#f6c7a8', dark: '#1c122b' }, // 2: Spin
+    { main: '#9dff00', accent: '#1b3bff', trim: '#ff2975', skin: '#e8f7ff', dark: '#101824' }, // 3: Robot
+    { main: '#ff6a00', accent: '#0066ff', trim: '#f4ff00', skin: '#f1be99', dark: '#1a1218' }, // 4: Jump Kick
+  ];
+
+  // Shift palette index for the Chorus five-in-a-row color wave
+  function getDancerPalette(dancerId, colorShiftSteps) {
+    if (!colorShiftSteps) return DANCER_PALETTES[dancerId];
+    const idx = ((dancerId + colorShiftSteps) % 5 + 5) % 5;
+    return DANCER_PALETTES[idx];
+  }
+
+  // Compute articulated 2D pose in local dancer coordinates (origin = floor center, height ~340px)
+  function computeDancerPose(id, mt) {
+    const b = mt.totalBeats;
+    const bf = mt.beatFrac;
+    const beatBounce = Math.sin(bf * Math.PI); // 0 -> 1 -> 0 per beat
+
+    // Default neutral pose
+    const pose = {
+      x: 0, y: 0,
+      hipX: 0, hipY: -145,
+      torsoTilt: 0,
+      headX: 0, headY: -268, headTilt: 0,
+      scaleX: 1,
+      facingBack: false,
+      // Arms: shoulder -> elbow -> hand (relative to torso/local)
+      lShoulder: [-38, -222], lElbow: [-78, -175], lHand: [-98, -135],
+      rShoulder: [38, -222],  rElbow: [78, -175],  rHand: [98, -135],
+      // Legs: hip -> knee -> foot
+      lHip: [-24, -135], lKnee: [-34, -72], lFoot: [-40, -10],
+      rHip: [24, -135],  rKnee: [34, -72],  rFoot: [40, -10],
+    };
+
+    if (id === 0) {
+      // DANCER 0: BOUNCY TWO-STEP
+      const stepPhase = Math.sin(b * Math.PI * 0.5); // alternates left/right every 2 beats
+      const bounce = Math.abs(Math.sin(b * Math.PI)) * 22;
+      pose.x = stepPhase * 42;
+      pose.y = -bounce;
+      pose.torsoTilt = stepPhase * 0.14;
+      pose.headTilt = -stepPhase * 0.12 + Math.sin(b * Math.PI * 2) * 0.06;
+      pose.hipY = -142 + bounce * 0.35;
+      pose.headY = -268 + bounce * 0.25;
+
+      const armSwing = Math.sin(b * Math.PI);
+      pose.lElbow = [-76 - armSwing * 16, -182 + armSwing * 18];
+      pose.lHand  = [-106 - armSwing * 18, -218 - armSwing * 28];
+      pose.rElbow = [76 - armSwing * 16, -182 - armSwing * 18];
+      pose.rHand  = [106 - armSwing * 18, -218 + armSwing * 28];
+
+      const lLift = Math.max(0, Math.sin(b * Math.PI)) * 34;
+      const rLift = Math.max(0, -Math.sin(b * Math.PI)) * 34;
+      pose.lKnee = [-38 - stepPhase * 12, -74 - lLift * 0.6];
+      pose.lFoot = [-48 - stepPhase * 18, -10 - lLift];
+      pose.rKnee = [38 - stepPhase * 12, -74 - rLift * 0.6];
+      pose.rFoot = [48 - stepPhase * 18, -10 - rLift];
+    } else if (id === 1) {
+      // DANCER 1: ARM WAVES (continuous travelling sine wave across both arms)
+      const w = b * Math.PI * 1.5;
+      const sway = Math.sin(b * Math.PI * 0.5) * 20;
+      const dip = beatBounce * 12;
+      pose.x = sway;
+      pose.y = dip * 0.5;
+      pose.torsoTilt = Math.sin(w - 1.2) * 0.09;
+      pose.headTilt = Math.sin(w - 1.4) * 0.10;
+      pose.hipY = -144 + dip * 0.4;
+      pose.headY = -268 + dip * 0.35;
+
+      // Travelling wave from left hand (phase 0) -> lElbow -> lShoulder -> rShoulder -> rElbow -> rHand
+      const amp = 44;
+      pose.lShoulder = [-40, -222 + Math.sin(w - 1.4) * 14];
+      pose.lElbow    = [-96, -218 + Math.sin(w - 0.7) * amp];
+      pose.lHand     = [-154, -214 + Math.sin(w) * (amp * 1.15)];
+
+      pose.rShoulder = [40, -222 + Math.sin(w - 2.1) * 14];
+      pose.rElbow    = [96, -218 + Math.sin(w - 2.8) * amp];
+      pose.rHand     = [154, -214 + Math.sin(w - 3.5) * (amp * 1.15)];
+
+      pose.lKnee = [-34 + sway * 0.3, -72 + dip * 0.5];
+      pose.lFoot = [-44, -10];
+      pose.rKnee = [34 + sway * 0.3, -72 + dip * 0.5];
+      pose.rFoot = [44, -10];
+    } else if (id === 2) {
+      // DANCER 2: SPIN (360-degree pirouette every 2 beats, landing with flair)
+      const twoBeat = (b * 0.5) % 1; // 0..1 over 2 beats
+      const spinT = twoBeat < 0.72 ? easeInOutSine(twoBeat / 0.72) : 1.0;
+      const angle = spinT * Math.PI * 2;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      pose.scaleX = Math.sign(cosA || 1) * Math.max(0.18, Math.abs(cosA));
+      pose.facingBack = cosA < 0;
+
+      const hop = Math.sin(twoBeat * Math.PI) * 24;
+      pose.y = -hop;
+      pose.torsoTilt = sinA * 0.14;
+      pose.headTilt = -sinA * 0.10;
+
+      // Arms flare wide during spin, snap high on pose landing
+      const flare = Math.abs(sinA);
+      const poseSnap = twoBeat >= 0.72 ? easeOutCubic((twoBeat - 0.72) / 0.28) : 0;
+      pose.lElbow = [-74 - flare * 28, -210 - poseSnap * 24];
+      pose.lHand  = [-118 - flare * 36, -242 - poseSnap * 44];
+      pose.rElbow = [74 + flare * 28, -196 + poseSnap * 14];
+      pose.rHand  = [116 + flare * 36, -182 + poseSnap * 30];
+
+      // One foot tucked in passé during spin, both planted on landing
+      const tuck = Math.sin(spinT * Math.PI);
+      pose.lKnee = [-26, -74];
+      pose.lFoot = [-14, -10];
+      pose.rKnee = [36 + tuck * 24, -76 - tuck * 36];
+      pose.rFoot = [24 - tuck * 16, -12 - tuck * 64];
+    } else if (id === 3) {
+      // DANCER 3: ROBOT (quantized 8th-note mechanical ticks with snappy freeze holds)
+      const stepFloat = b * 2; // 8th notes
+      const stepIdx = Math.floor(stepFloat);
+      const stepFrac = stepFloat - stepIdx;
+      const snap = easeOutExpo(Math.min(1, stepFrac / 0.28));
+
+      const poses = [
+        { tx: -14, tilt: -0.10, ht: 0.18, le: [-86, -220], lh: [-86, -285], re: [86, -220], rh: [86, -155], lk: [-34, -74], rk: [34, -74] },
+        { tx: 0,   tilt: 0.0,   ht: -0.18, le: [-86, -220], lh: [-142, -220], re: [86, -220], rh: [86, -285], lk: [-30, -82], rk: [38, -68] },
+        { tx: 14,  tilt: 0.10,  ht: 0.0,  le: [-86, -165], lh: [-140, -165], re: [86, -220], rh: [142, -220], lk: [-38, -68], rk: [30, -82] },
+        { tx: 0,   tilt: -0.06, ht: 0.16, le: [-86, -220], lh: [-86, -155], re: [86, -165], rh: [140, -165], lk: [-34, -74], rk: [34, -74] },
+      ];
+      const p0 = poses[(stepIdx - 1 + poses.length * 4) % poses.length];
+      const p1 = poses[stepIdx % poses.length];
+
+      pose.x = lerp(p0.tx, p1.tx, snap);
+      pose.torsoTilt = lerp(p0.tilt, p1.tilt, snap);
+      pose.headTilt = lerp(p0.ht, p1.ht, snap);
+      pose.lElbow = [lerp(p0.le[0], p1.le[0], snap), lerp(p0.le[1], p1.le[1], snap)];
+      pose.lHand  = [lerp(p0.lh[0], p1.lh[0], snap), lerp(p0.lh[1], p1.lh[1], snap)];
+      pose.rElbow = [lerp(p0.re[0], p1.re[0], snap), lerp(p0.re[1], p1.re[1], snap)];
+      pose.rHand  = [lerp(p0.rh[0], p1.rh[0], snap), lerp(p0.rh[1], p1.rh[1], snap)];
+      pose.lKnee  = [lerp(p0.lk[0], p1.lk[0], snap), lerp(p0.lk[1], p1.lk[1], snap)];
+      pose.rKnee  = [lerp(p0.rk[0], p1.rk[0], snap), lerp(p0.rk[1], p1.rk[1], snap)];
+      pose.lFoot  = [-42, -10];
+      pose.rFoot  = [42, -10];
+    } else if (id === 4) {
+      // DANCER 4: JUMP KICK (crouch on 1/3, explosive airborne high kick on 2/4)
+      const twoBeat = b % 2; // 0..2
+      const dir = (Math.floor(b / 2) % 2 === 0) ? 1 : -1;
+      let jumpY = 0;
+      let crouch = 0;
+      let kickAmt = 0;
+
+      if (twoBeat < 0.7) {
+        // Anticipation crouch
+        crouch = Math.sin((twoBeat / 0.7) * Math.PI) * 28;
+      } else if (twoBeat < 1.72) {
+        // Airborne jump kick peaking at beat 2 / beat 4
+        const airT = (twoBeat - 0.7) / 1.02;
+        const arc = Math.sin(airT * Math.PI);
+        jumpY = arc * 96;
+        kickAmt = Math.pow(arc, 0.75);
+      } else {
+        // Snappy landing cushion
+        const landT = (twoBeat - 1.72) / 0.28;
+        crouch = Math.sin(landT * Math.PI) * 18;
+      }
+
+      pose.y = -jumpY + crouch;
+      pose.x = dir * kickAmt * 22;
+      pose.torsoTilt = -dir * kickAmt * 0.28;
+      pose.headTilt = -dir * kickAmt * 0.14;
+      pose.hipY = -145 + crouch * 0.4;
+
+      // Arms thrown wide for balance
+      pose.lElbow = [-84 - kickAmt * 26, -218 - kickAmt * 28];
+      pose.lHand  = [-128 - kickAmt * 38, -242 - kickAmt * 46];
+      pose.rElbow = [84 + kickAmt * 26, -218 - kickAmt * 28];
+      pose.rHand  = [128 + kickAmt * 38, -242 - kickAmt * 46];
+
+      if (dir > 0) {
+        // Right leg kicks high to the right, left leg tucks
+        pose.rKnee = [36 + kickAmt * 66, -78 - kickAmt * 68];
+        pose.rFoot = [44 + kickAmt * 124, -12 - kickAmt * 136];
+        pose.lKnee = [-38 - kickAmt * 24, -74 - kickAmt * 20];
+        pose.lFoot = [-44 + kickAmt * 6, -10 - kickAmt * 46];
+      } else {
+        // Left leg kicks high to the left, right leg tucks
+        pose.lKnee = [-36 - kickAmt * 66, -78 - kickAmt * 68];
+        pose.lFoot = [-44 - kickAmt * 124, -12 - kickAmt * 136];
+        pose.rKnee = [38 + kickAmt * 24, -74 - kickAmt * 20];
+        pose.rFoot = [44 - kickAmt * 6, -10 - kickAmt * 46];
+      }
+    }
+
+    return pose;
+  }
+
+  // Draw a single flat-color cartoon dancer with thick white sticker outline
+  function drawDancer(c, id, mt, cx, cy, scale, alpha, colorShiftSteps) {
+    if (alpha <= 0.005) return;
+    const pal = getDancerPalette(id, colorShiftSteps);
+    const p = computeDancerPose(id, mt);
+
+    c.save();
+    c.globalAlpha *= alpha;
+    c.translate(cx + p.x * scale, cy + p.y * scale);
+    c.scale(scale * p.scaleX, scale);
+
+    // Helper: draw the full silhouette geometry in either 'sticker' (thick white) or 'fill' (flat color) pass
+    const drawBodyPass = (isSticker) => {
+      const sw = isSticker ? 28 : 0; // thick white sticker outline width
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+
+      const strokeOrFillLimb = (a, b, ptC, thickness, color) => {
+        c.beginPath();
+        c.moveTo(a[0], a[1]);
+        c.lineTo(b[0], b[1]);
+        c.lineTo(ptC[0], ptC[1]);
+        if (isSticker) {
+          c.strokeStyle = '#ffffff';
+          c.lineWidth = thickness + sw;
+          c.stroke();
+        } else {
+          c.strokeStyle = color;
+          c.lineWidth = thickness;
+          c.stroke();
+        }
+      };
+
+      const drawShoe = (foot, dir) => {
+        c.beginPath();
+        c.ellipse(foot[0] + dir * 10, foot[1] + 2, 24, 13, 0, 0, Math.PI * 2);
+        if (isSticker) {
+          c.strokeStyle = '#ffffff';
+          c.lineWidth = sw;
+          c.stroke();
+          c.fillStyle = '#ffffff';
+          c.fill();
+        } else {
+          c.fillStyle = pal.accent;
+          c.fill();
+          // Crisp flat sole stripe
+          c.fillStyle = '#ffffff';
+          c.fillRect(foot[0] + dir * 10 - 18, foot[1] + 5, 36, 5);
+        }
+      };
+
+      const drawHand = (hand) => {
+        c.beginPath();
+        c.arc(hand[0], hand[1], 14, 0, Math.PI * 2);
+        if (isSticker) {
+          c.strokeStyle = '#ffffff';
+          c.lineWidth = sw;
+          c.stroke();
+          c.fillStyle = '#ffffff';
+          c.fill();
+        } else {
+          c.fillStyle = pal.skin;
+          c.fill();
+        }
+      };
+
+      // 1. Legs & Shoes
+      strokeOrFillLimb(p.lHip, p.lKnee, p.lFoot, 24, pal.dark);
+      strokeOrFillLimb(p.rHip, p.rKnee, p.rFoot, 24, pal.dark);
+      drawShoe(p.lFoot, -1);
+      drawShoe(p.rFoot, 1);
+
+      // 2. Arms & Hands
+      strokeOrFillLimb(p.lShoulder, p.lElbow, p.lHand, 22, pal.main);
+      strokeOrFillLimb(p.rShoulder, p.rElbow, p.rHand, 22, pal.main);
+      drawHand(p.lHand);
+      drawHand(p.rHand);
+
+      // 3. Torso (distinct simple shape per dancer)
+      c.save();
+      c.translate(0, p.hipY);
+      c.rotate(p.torsoTilt);
+
+      c.beginPath();
+      if (id === 0) {
+        // Rounded pill hoodie
+        c.roundRect(-42, -92, 84, 102, 28);
+      } else if (id === 1) {
+        // Sleek geometric trapezoid top
+        c.moveTo(-44, -92);
+        c.lineTo(44, -92);
+        c.lineTo(32, 10);
+        c.lineTo(-32, 10);
+        c.closePath();
+      } else if (id === 2) {
+        // Flared A-line dance dress
+        c.moveTo(-34, -92);
+        c.lineTo(34, -92);
+        c.lineTo(58, 22);
+        c.lineTo(-58, 22);
+        c.closePath();
+      } else if (id === 3) {
+        // Boxy retro-bot chassis
+        c.roundRect(-48, -94, 96, 100, 12);
+      } else {
+        // Athletic V-jacket
+        c.moveTo(-48, -94);
+        c.lineTo(48, -94);
+        c.lineTo(36, 10);
+        c.lineTo(-36, 10);
+        c.closePath();
+      }
+
+      if (isSticker) {
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = sw;
+        c.stroke();
+        c.fillStyle = '#ffffff';
+        c.fill();
+      } else {
+        c.fillStyle = pal.main;
+        c.fill();
+        // Flat graphic chest detail
+        if (id === 0) {
+          c.fillStyle = pal.trim;
+          c.beginPath();
+          c.arc(0, -44, 18, 0, Math.PI * 2);
+          c.fill();
+        } else if (id === 1) {
+          c.fillStyle = pal.accent;
+          c.fillRect(-34, -62, 68, 16);
+          c.fillStyle = pal.trim;
+          c.fillRect(-30, -38, 60, 10);
+        } else if (id === 2) {
+          c.fillStyle = pal.accent;
+          c.fillRect(-36, -34, 72, 14);
+          c.fillStyle = pal.trim;
+          c.beginPath();
+          c.arc(0, -64, 12, 0, Math.PI * 2);
+          c.fill();
+        } else if (id === 3) {
+          // Robot chest meter bars
+          c.beginPath();
+          c.fillStyle = pal.dark;
+          c.roundRect(-32, -74, 64, 42, 6);
+          c.fill();
+          c.fillStyle = pal.trim;
+          const barH = 12 + Math.abs(Math.sin(mt.totalBeats * Math.PI)) * 18;
+          c.fillRect(-22, -40 - barH, 10, barH);
+          c.fillStyle = pal.accent;
+          c.fillRect(-5, -40 - (30 - barH * 0.5), 10, 30 - barH * 0.5);
+          c.fillStyle = '#ffffff';
+          c.fillRect(12, -40 - barH * 0.8, 10, barH * 0.8);
+        } else {
+          // Lightning bolt / chevron stripe
+          c.fillStyle = pal.trim;
+          c.beginPath();
+          c.moveTo(-38, -68);
+          c.lineTo(0, -44);
+          c.lineTo(38, -68);
+          c.lineTo(38, -50);
+          c.lineTo(0, -26);
+          c.lineTo(-38, -50);
+          c.closePath();
+          c.fill();
+        }
+      }
+      c.restore();
+
+      // 4. Head & Signature Accessory
+      c.save();
+      c.translate(p.headX, p.headY);
+      c.rotate(p.headTilt);
+
+      // Accessory behind/above head
+      if (id === 0) {
+        // Bucket hat
+        c.beginPath();
+        c.arc(0, -14, 42, Math.PI, 0);
+        c.lineTo(54, -8);
+        c.lineTo(-54, -8);
+        c.closePath();
+        if (isSticker) { c.strokeStyle = '#ffffff'; c.lineWidth = sw; c.stroke(); c.fillStyle = '#ffffff'; c.fill(); }
+      } else if (id === 2) {
+        // Twin star buns
+        for (const sx of [-42, 42]) {
+          c.beginPath();
+          c.arc(sx, -24, 18, 0, Math.PI * 2);
+          if (isSticker) { c.strokeStyle = '#ffffff'; c.lineWidth = sw; c.stroke(); c.fillStyle = '#ffffff'; c.fill(); }
+          else { c.fillStyle = pal.accent; c.fill(); }
+        }
+      } else if (id === 3) {
+        // Robot antenna
+        c.beginPath();
+        c.moveTo(0, -38);
+        c.lineTo(0, -64);
+        if (isSticker) { c.strokeStyle = '#ffffff'; c.lineWidth = 10 + sw; c.stroke(); }
+        else { c.strokeStyle = pal.dark; c.lineWidth = 8; c.stroke(); }
+        c.beginPath();
+        c.arc(0, -70, 12, 0, Math.PI * 2);
+        if (isSticker) { c.strokeStyle = '#ffffff'; c.lineWidth = sw; c.stroke(); c.fillStyle = '#ffffff'; c.fill(); }
+        else { c.fillStyle = pal.trim; c.fill(); }
+      } else if (id === 4) {
+        // Spiky hair
+        c.beginPath();
+        c.moveTo(-34, -18);
+        c.lineTo(-46, -46);
+        c.lineTo(-16, -34);
+        c.lineTo(0, -58);
+        c.lineTo(18, -34);
+        c.lineTo(46, -46);
+        c.lineTo(34, -18);
+        c.closePath();
+        if (isSticker) { c.strokeStyle = '#ffffff'; c.lineWidth = sw; c.stroke(); c.fillStyle = '#ffffff'; c.fill(); }
+        else { c.fillStyle = pal.dark; c.fill(); }
+      }
+
+      // Head shape
+      c.beginPath();
+      if (id === 3) {
+        c.roundRect(-38, -38, 76, 72, 16);
+      } else {
+        c.arc(0, 0, 38, 0, Math.PI * 2);
+      }
+      if (isSticker) {
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = sw;
+        c.stroke();
+        c.fillStyle = '#ffffff';
+        c.fill();
+      } else {
+        c.fillStyle = id === 3 ? pal.accent : pal.skin;
+        c.fill();
+
+        // Draw hat crown on top of head for Dancer 0
+        if (id === 0) {
+          c.fillStyle = pal.trim;
+          c.beginPath();
+          c.arc(0, -14, 40, Math.PI, 0);
+          c.lineTo(52, -8);
+          c.lineTo(-52, -8);
+          c.closePath();
+          c.fill();
+        }
+        // Headband for Dancer 4
+        if (id === 4) {
+          c.fillStyle = pal.trim;
+          c.fillRect(-37, -22, 74, 12);
+        }
+
+        // Face details (hidden when Dancer 2 is facing away during 360 spin)
+        if (!p.facingBack) {
+          if (id === 1) {
+            // Retro cyber visor
+            c.beginPath();
+            c.fillStyle = pal.trim;
+            c.roundRect(-32, -14, 64, 20, 8);
+            c.fill();
+            c.fillStyle = '#ffffff';
+            c.fillRect(-24, -10, 18, 5);
+          } else if (id === 3) {
+            // Glowing LED robot eyes
+            c.beginPath();
+            c.fillStyle = pal.dark;
+            c.roundRect(-28, -16, 56, 22, 6);
+            c.fill();
+            c.fillStyle = pal.main;
+            c.fillRect(-18, -10, 12, 10);
+            c.fillRect(6, -10, 12, 10);
+          } else {
+            // Crisp cartoon eyes
+            c.fillStyle = pal.dark;
+            c.beginPath();
+            c.arc(-13, -4, 5.5, 0, Math.PI * 2);
+            c.arc(13, -4, 5.5, 0, Math.PI * 2);
+            c.fill();
+          }
+
+          // Cheerful cartoon smile
+          c.strokeStyle = id === 3 ? '#ffffff' : pal.dark;
+          c.lineWidth = 4.5;
+          c.beginPath();
+          if (id === 3) {
+            c.moveTo(-14, 18);
+            c.lineTo(14, 18);
+          } else {
+            c.arc(0, 8, 12, 0.15 * Math.PI, 0.85 * Math.PI);
+          }
+          c.stroke();
+        }
+      }
+      c.restore();
+    };
+
+    // Pass 1: Thick unbroken white vinyl sticker outline
+    drawBodyPass(true);
+    // Pass 2: Flat-color fills & crisp cartoon features
+    drawBodyPass(false);
+
+    c.restore();
+  }
+
+  // Render an entire section (either 1 solo dancer with smooth full<->half framing push,
+  // or all 5 dancers side by side in the chorus with 5-in-a-row color shift)
+  function renderSectionDancers(targetCtx, section, mt, slideOffsetX, alpha) {
+    if (alpha <= 0.005) return;
+
+    // Progress within this section (0..1)
+    let barsIntoSec = mt.bar - section.startBar + mt.barFrac;
+    if (barsIntoSec < 0) barsIntoSec += TOTAL_BARS;
+    const secFrac = clamp(barsIntoSec / section.len, 0, 1);
+
+    if (section.type === 'solo') {
+      // One framing change per dancer: smooth push between full body and half body
+      const pushRaw = clamp((secFrac - 0.08) / 0.84, 0, 1);
+      const pushT = easeInOutSine(pushRaw);
+      const framing = section.pushDir > 0 ? pushT : (1 - pushT); // 0 = full body, 1 = half body
+
+      const scale = lerp(1.48, 2.38, framing);
+      const baseY = lerp(H * 0.88, H * 1.16, framing);
+      const baseX = W * 0.5 + slideOffsetX;
+
+      drawDancer(targetCtx, section.dancer, mt, baseX, baseY, scale, alpha, 0);
+    } else {
+      // CHORUS: All five side by side, with a five-in-a-row color shift
+      // Gentle chorus framing breathe so all 5 stay cleanly visible side-by-side
+      const chorusZoom = 1.0 + Math.sin(secFrac * Math.PI) * 0.10;
+      const scale = 1.06 * chorusZoom;
+      const baseY = H * 0.86 + (chorusZoom - 1) * 45;
+
+      // Five-in-a-row color shift wave: steps across the 5 dancers sequentially on every half-beat
+      const waveTick = Math.floor(mt.totalBeats * 2);
+      const spacing = 224;
+      const startX = W * 0.5 - spacing * 2 + slideOffsetX;
+
+      for (let i = 0; i < 5; i++) {
+        // Sequential wave offset so colors ripple 1 -> 2 -> 3 -> 4 -> 5 across the row
+        const shift = ((waveTick - i) % 5 + 5) % 5;
+        const dx = startX + i * spacing;
+        drawDancer(targetCtx, i, mt, dx, baseY, scale, alpha, shift);
+      }
+    }
+  }
+
+  function renderDancersWithTransitions(targetCtx, mt) {
+    const curSec = getSectionForBar(mt.bar);
+    const isSwitchBar = SWITCH_BARS.has(mt.bar);
+    const transitionBeats = 0.62; // Smooth slide + crossfade duration (~0.30s)
+
+    if (isSwitchBar && mt.beatInBar < transitionBeats && mt.absBar > 0) {
+      const prevSec = getPrevSectionForBar(mt.bar);
+      const t = clamp(mt.beatInBar / transitionBeats, 0, 1);
+      const eased = easeOutCubic(t);
+      const slideDist = W * 0.28;
+
+      // Outgoing slides left & fades out; incoming slides in from right & fades in (no hard cut!)
+      renderSectionDancers(targetCtx, prevSec, mt, -slideDist * eased, 1 - eased);
+      renderSectionDancers(targetCtx, curSec, mt, slideDist * (1 - eased), eased);
+    } else {
+      renderSectionDancers(targetCtx, curSec, mt, 0, 1);
+    }
+  }
+
+  // =========================================================================
+  // 7. EFFECTS (BAR-LINE FLASH, SWITCH-ONLY SCREEN TEAR & RGB SPLIT) & 60FPS LOOP
+  // =========================================================================
+  function renderSwitchGlitch(dstCtx, srcCanvas, mt) {
+    const isSwitchBar = SWITCH_BARS.has(mt.bar);
+    const glitchWindowSec = 0.28;
+
+    if (!isSwitchBar || mt.barTimeSec >= glitchWindowSec || mt.absBar === 0) {
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      return;
+    }
+
+    const strength = Math.pow(1 - mt.barTimeSec / glitchWindowSec, 1.8);
+    const rgbShift = strength * 12;
+
+    // Base sharp image
+    dstCtx.drawImage(srcCanvas, 0, 0);
+
+    // Light RGB split (true channel-multiplied red & cyan edge separation)
+    dstCtx.save();
+    dstCtx.globalCompositeOperation = 'screen';
+    dstCtx.globalAlpha = 0.34 * strength;
+
+    rgbCtx.globalCompositeOperation = 'source-over';
+    rgbCtx.drawImage(srcCanvas, 0, 0);
+    rgbCtx.globalCompositeOperation = 'multiply';
+    rgbCtx.fillStyle = '#ff0033';
+    rgbCtx.fillRect(0, 0, W, H);
+    dstCtx.drawImage(rgbCanvas, -rgbShift, 0);
+
+    rgbCtx.globalCompositeOperation = 'source-over';
+    rgbCtx.drawImage(srcCanvas, 0, 0);
+    rgbCtx.globalCompositeOperation = 'multiply';
+    rgbCtx.fillStyle = '#00ffff';
+    rgbCtx.fillRect(0, 0, W, H);
+    dstCtx.drawImage(rgbCanvas, rgbShift, 0);
+    rgbCtx.globalCompositeOperation = 'source-over';
+    dstCtx.restore();
+
+    // Light horizontal screen tear (6 crisp displaced scan bands)
+    const bandCount = 6;
+    const seed = Math.floor(mt.songSec * 60);
+    for (let i = 0; i < bandCount; i++) {
+      const hFrac = ((Math.sin(seed * 12.9898 + i * 78.233) * 43758.5453) % 1 + 1) % 1;
+      const sy = Math.floor(hFrac * (H - 48));
+      const sh = 14 + (i % 3) * 14;
+      const dir = (i % 2 === 0 ? 1 : -1);
+      const dx = Math.round(dir * strength * (10 + (i % 4) * 5));
+      dstCtx.drawImage(srcCanvas, 0, sy, W, sh, dx, sy, W, sh);
+    }
+  }
+
+  function renderBarLineFlash(dstCtx, mt) {
+    const isSwitch = SWITCH_BARS.has(mt.bar);
+    const flashDur = isSwitch ? 0.22 : 0.14;
+
+    // Track bar-line crossing for verification
+    if (mt.absBar !== debugState.lastBarSeen) {
+      debugState.lastBarSeen = mt.absBar;
+      debugState.flashEvents.push({
+        absBar: mt.absBar,
+        bar: mt.bar,
+        barFrac: Number(mt.barFrac.toFixed(4)),
+        beatInBar: Number(mt.beatInBar.toFixed(4)),
+        isSwitch,
+        peakAlpha: isSwitch ? 0.68 : 0.24,
+      });
+      if (debugState.flashEvents.length > 64) debugState.flashEvents.shift();
+    }
+
+    // White flash ONLY on bar lines, stronger on switches
+    if (mt.barTimeSec < flashDur) {
+      const peak = isSwitch ? 0.68 : 0.24;
+      const decayRate = isSwitch ? 14 : 22;
+      const alpha = peak * Math.exp(-mt.barTimeSec * decayRate);
+      if (alpha > 0.008) {
+        dstCtx.save();
+        dstCtx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(4)})`;
+        dstCtx.fillRect(0, 0, W, H);
+        dstCtx.restore();
+      }
+    }
+  }
+
+  function renderFrame(nowPerf) {
+    const songSec = getSongTimeSeconds(nowPerf);
+    const mt = getMusicalTime(songSec);
+
+    // 1. Procedural background (new every bar; kaleidoscope on last bar of each chorus)
+    renderBackground(compCtx, mt);
+
+    // 2. Big Japanese words behind the dancers every 2 bars (odore, hikari, niji, yume)
+    renderJapaneseWords(compCtx, mt);
+
+    // 3. Sharp cartoon dancers on top (with thick white sticker outlines, smooth transitions & framing)
+    renderDancersWithTransitions(compCtx, mt);
+
+    // 4. Blit to main stage with light screen tear & RGB split ONLY on switches
+    renderSwitchGlitch(ctx, compCanvas, mt);
+
+    // 5. White flash ONLY on bar lines, stronger on switches
+    renderBarLineFlash(ctx, mt);
+
+    debugState.framesRendered++;
+    requestAnimationFrame(renderFrame);
+  }
+
+  // Start visuals immediately on the silent internal clock (motion begins on frame 1)
+  requestAnimationFrame(renderFrame);
+
+})();
+</script>
+</body>
+</html>

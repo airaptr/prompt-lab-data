@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>踊れ ODORE — psychedelic beat-synced dance</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:pointer}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hint{position:fixed;left:50%;bottom:4vh;transform:translateX(-50%);font:700 14px/1 system-ui,sans-serif;color:#fff;letter-spacing:.25em;text-transform:uppercase;padding:12px 22px;border:3px solid #fff;border-radius:999px;background:rgba(20,0,40,.45);transition:opacity .8s;pointer-events:none;white-space:nowrap}
+#dbg{position:fixed;left:10px;top:10px;margin:0;font:12px/1.45 ui-monospace,Menlo,monospace;color:#7fff7f;background:rgba(0,0,0,.7);padding:8px 10px;display:none;pointer-events:none;z-index:2}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hint">♪ click for sound</div>
+<pre id="dbg"></pre>
+<script>
+"use strict";
+/* ================= TIMELINE ================= */
+const BPM = 124, BEAT = 60 / BPM, BAR = 4 * BEAT, BARS = 32, SONG = BARS * BAR;
+const TR = BEAT;            // dancer slide/crossfade length (starts exactly on the bar line)
+const W = 1920, H = 1080;   // 16:9 stage
+
+// d = solo dancer, g = all five side by side. Choruses: bars 8-15 and 24-31.
+const SEGS = [
+  { s: 0,  l: 4, d: 0 },
+  { s: 4,  l: 4, d: 1 },
+  { s: 8,  l: 2, g: 1 },
+  { s: 10, l: 4, d: 2 },
+  { s: 14, l: 2, g: 1 },
+  { s: 16, l: 4, d: 3 },
+  { s: 20, l: 4, d: 4 },
+  { s: 24, l: 2, g: 1 },
+  { s: 26, l: 4, d: 1 },
+  { s: 30, l: 2, g: 1 },
+];
+const SEG_OF_BAR = [], SWITCH = [];
+SEGS.forEach((s, i) => { s.i = i; for (let b = s.s; b < s.s + s.l; b++) SEG_OF_BAR[b] = s; SWITCH[s.s] = true; });
+for (let b = 0; b < BARS; b++) SWITCH[b] = !!SWITCH[b];
+const KAL_BAR = b => b === 15 || b === 31;            // last bar of each chorus
+const isChorus = b => (b >= 8 && b < 16) || b >= 24;
+const BG_MODE = b => b % 5;                           // rings, wheel, melt, stripes, checker
+const WORDS = [["踊れ", "ODORE"], ["光", "HIKARI"], ["虹", "NIJI"], ["夢", "YUME"]];
+const FRAME_DIR = [0, 1, 0, 1, 1];                    // 0: full→half push, 1: half→full pull
+
+const mod = (a, n) => ((a % n) + n) % n;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const easeIO = x => { x = clamp(x); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const barOf = t => mod(Math.floor(t / BAR + 1e-9), BARS);
+const barPh = t => mod(t, BAR);
+
+// Flash is a pure function of the clock: it peaks exactly at a bar line and decays.
+function flashAt(t) {
+  const ph = barPh(t);
+  return SWITCH[barOf(t)] ? 0.6 * Math.exp(-ph / 0.06) : 0.2 * Math.exp(-ph / 0.05);
+}
+// Tear + RGB split only right after a switch bar line.
+function glitchAt(t) {
+  const ph = barPh(t);
+  return SWITCH[barOf(t)] && ph < 0.5 ? Math.exp(-ph / 0.14) * (1 - ph / 0.5) : 0;
+}
+function kalAt(t) {
+  const bar = barOf(t), ph = barPh(t), f = 0.5 * BEAT;
+  if (KAL_BAR(bar)) return ease(ph / f);
+  if (KAL_BAR(mod(bar - 1, BARS))) return 1 - ease(ph / f);
+  return 0;
+}
+
+/* ================= AUDIO: synthesized 124 BPM house, 32 bars ================= */
+let AC = null, master, musicBus, kickBus, revSend, delSend, noiseBuf;
+let songStart = 0, schedN = 0, schedTimer = null;
+const m2f = m => 440 * Math.pow(2, (m - 69) / 12);
+const CHORDS = [[57, 60, 64, 69], [57, 60, 65, 69], [55, 60, 64, 67], [55, 59, 62, 67]]; // Am F C G
+const ROOTS = [33, 29, 36, 31];
+const BASS = { 2: 0, 3: 12, 6: 0, 10: 0, 11: 12, 14: 0, 15: 7 };
+const STAB = [3, 6, 11, 14];
+const ARP = [0, 1, 2, 3, 2, 1, 3, 2];
+
+function initAudio(ctx) {
+  AC = ctx;
+  const comp = AC.createDynamicsCompressor();
+  comp.threshold.value = -12; comp.knee.value = 6; comp.ratio.value = 4;
+  comp.attack.value = 0.003; comp.release.value = 0.15;
+  master = AC.createGain(); master.gain.value = 0.8;
+  master.connect(comp); comp.connect(AC.destination);
+  kickBus = AC.createGain(); kickBus.connect(master);
+  musicBus = AC.createGain(); musicBus.connect(master);
+  const sr = AC.sampleRate;
+  noiseBuf = AC.createBuffer(1, sr * 4, sr);
+  const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  // reverb
+  const len = Math.floor(sr * 1.8), ir = AC.createBuffer(2, len, sr);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3); }
+  const conv = AC.createConvolver(); conv.buffer = ir;
+  revSend = AC.createGain(); revSend.gain.value = 0.3;
+  const revOut = AC.createGain(); revOut.gain.value = 0.45;
+  revSend.connect(conv); conv.connect(revOut); revOut.connect(musicBus);
+  // dotted-8th delay
+  const dl = AC.createDelay(1); dl.delayTime.value = BEAT * 0.75;
+  const fb = AC.createGain(); fb.gain.value = 0.35;
+  const dlf = AC.createBiquadFilter(); dlf.type = 'lowpass'; dlf.frequency.value = 2600;
+  const dlOut = AC.createGain(); dlOut.gain.value = 0.5;
+  delSend = AC.createGain();
+  delSend.connect(dl); dl.connect(dlf); dlf.connect(fb); fb.connect(dl); dlf.connect(dlOut); dlOut.connect(musicBus);
+}
+function noise(t, dur) {
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  s.start(t, Math.random() * 1.5); s.stop(t + dur); return s;
+}
+function env(g, t, a, peak, dec) {
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(peak, t + a);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + a + dec);
+}
+function kick(t, v) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(170, t);
+  o.frequency.exponentialRampToValueAtTime(52, t + 0.09);
+  o.frequency.exponentialRampToValueAtTime(42, t + 0.35);
+  env(g, t, 0.002, v, 0.42);
+  o.connect(g); g.connect(kickBus); o.start(t); o.stop(t + 0.46);
+  const n = noise(t, 0.03), f = AC.createBiquadFilter(), ng = AC.createGain();
+  f.type = 'highpass'; f.frequency.value = 2500; env(ng, t, 0.001, 0.25 * v, 0.015);
+  n.connect(f); f.connect(ng); ng.connect(kickBus);
+}
+function pump(t) { // sidechain duck of everything but the kick
+  musicBus.gain.setValueAtTime(0.35, t);
+  musicBus.gain.linearRampToValueAtTime(1, t + BEAT * 0.5);
+}
+function clap(t, v) {
+  for (let i = 0; i < 3; i++) {
+    const tt = t + i * 0.011, n = noise(tt, 0.25), f = AC.createBiquadFilter(), g = AC.createGain();
+    f.type = 'bandpass'; f.frequency.value = 1400; f.Q.value = 1.1;
+    env(g, tt, 0.001, v * (i === 2 ? 0.9 : 0.5), i === 2 ? 0.18 : 0.012);
+    n.connect(f); f.connect(g); g.connect(musicBus); if (i === 2) g.connect(revSend);
+  }
+}
+function hat(t, open, v) {
+  const n = noise(t, open ? 0.3 : 0.06), f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = 'highpass'; f.frequency.value = open ? 7000 : 8500;
+  env(g, t, 0.001, v * 0.35, open ? 0.2 : 0.035);
+  n.connect(f); f.connect(g); g.connect(musicBus);
+}
+function bass(t, m, dur) {
+  const o = AC.createOscillator(), o2 = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain(), g2 = AC.createGain();
+  o.type = 'sawtooth'; o.frequency.value = m2f(m + 12);
+  o2.type = 'square'; o2.frequency.value = m2f(m); g2.gain.value = 0.5;
+  f.type = 'lowpass'; f.Q.value = 6;
+  f.frequency.setValueAtTime(1500, t); f.frequency.exponentialRampToValueAtTime(220, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.3, t + 0.005);
+  g.gain.setValueAtTime(0.3, t + dur * 0.6); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(f); o2.connect(g2); g2.connect(f); f.connect(g); g.connect(musicBus);
+  o.start(t); o2.start(t); o.stop(t + dur + 0.02); o2.stop(t + dur + 0.02);
+}
+function stab(t, notes, dur, bright) {
+  const f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = 'lowpass'; f.Q.value = 3;
+  f.frequency.setValueAtTime(bright ? 4200 : 2600, t); f.frequency.exponentialRampToValueAtTime(500, t + dur);
+  env(g, t, 0.004, 0.06, dur);
+  f.connect(g); g.connect(musicBus); g.connect(revSend); g.connect(delSend);
+  for (const m of notes) for (const det of [-9, 9]) {
+    const o = AC.createOscillator(); o.type = 'sawtooth'; o.frequency.value = m2f(m); o.detune.value = det;
+    o.connect(f); o.start(t); o.stop(t + dur + 0.05);
+  }
+}
+function arp(t, m) {
+  const o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+  o.type = 'square'; o.frequency.value = m2f(m);
+  f.type = 'lowpass'; f.frequency.value = 2800;
+  env(g, t, 0.003, 0.045, 0.11);
+  o.connect(f); f.connect(g); g.connect(musicBus); g.connect(delSend);
+  o.start(t); o.stop(t + 0.16);
+}
+function crash(t) {
+  const n = noise(t, 1.7), f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = 'highpass'; f.frequency.value = 5000; env(g, t, 0.002, 0.22, 1.5);
+  n.connect(f); f.connect(g); g.connect(musicBus); g.connect(revSend);
+}
+function riser(t, dur) {
+  const n = noise(t, dur), f = AC.createBiquadFilter(), g = AC.createGain();
+  f.type = 'bandpass'; f.Q.value = 3;
+  f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(7000, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + dur * 0.96);
+  g.gain.linearRampToValueAtTime(0, t + dur);
+  n.connect(f); f.connect(g); g.connect(musicBus); g.connect(revSend);
+}
+// n = absolute 16th-note index since song start; t = its exact AudioContext time.
+function scheduleStep(n, t) {
+  const bar = Math.floor(n / 16) % BARS, st = n % 16, ci = bar % 4, ch = isChorus(bar);
+  const fill = bar % 8 === 7, intro = bar < 2;
+  if (st % 4 === 0) { kick(t, 1); pump(t); }
+  if (st === 0 && bar % 8 === 0) crash(t);
+  if (!intro && (st === 4 || st === 12)) clap(t, 0.8);
+  if (fill && st >= 8 && (st >= 12 || st % 2 === 0)) clap(t, 0.15 + 0.06 * (st - 8));
+  if (st % 4 === 2) hat(t, true, ch ? 0.55 : 0.45);
+  else if (!intro || st % 2 === 0) hat(t, false, st % 2 ? 0.2 : 0.3);
+  const bn = BASS[st]; if (bn !== undefined) bass(t, ROOTS[ci] + bn, 0.11);
+  if (bar >= 4 && STAB.includes(st)) stab(t, CHORDS[ci], ch ? 0.22 : 0.15, ch);
+  if (ch) arp(t, CHORDS[ci][ARP[st % 8]] + 12 + (st >= 8 ? 12 : 0));
+  if (fill && st === 0) riser(t, BAR);
+}
+const STEP = BEAT / 4;
+function tick() {
+  const ahead = AC.currentTime + 0.2;
+  for (;;) {
+    const t = songStart + schedN * STEP;
+    if (t > ahead) break;
+    if (t >= AC.currentTime - 0.005) scheduleStep(schedN, t);
+    schedN++;
+  }
+}
+// Context time currently reaching the speakers (latency-compensated, smoothed for 60 fps).
+let ofsSmooth = null;
+function audioNow() {
+  const pn = performance.now() / 1000;
+  if (AC.getOutputTimestamp) {
+    const ts = AC.getOutputTimestamp();
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+      const off = ts.contextTime - ts.performanceTime / 1000;
+      ofsSmooth = ofsSmooth == null ? off : ofsSmooth + (off - ofsSmooth) * 0.1;
+      return pn + ofsSmooth;
+    }
+  }
+  const off = AC.currentTime - (AC.outputLatency || AC.baseLatency || 0) - pn;
+  ofsSmooth = ofsSmooth == null ? off : ofsSmooth + (off - ofsSmooth) * 0.05;
+  return pn + ofsSmooth;
+}
+
+/* ================= WEBGL: procedural backgrounds + final composite ================= */
+const cv = document.getElementById('gl');
+const fg = document.createElement('canvas');      // words + dancers (2D, transparent)
+const layer = document.createElement('canvas');   // temp layer for crossfading a whole scene
+const fgc = fg.getContext('2d'), lyc = layer.getContext('2d');
+const gl = cv.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false });
+
+const VS = `attribute vec2 a;varying vec2 vUv;void main(){vUv=a*0.5+0.5;gl_Position=vec4(a,0.,1.);}`;
+const FS = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2 uRes; uniform float uScale;
+uniform float uTime,uBeat,uHueA,uHueB,uMix,uKal,uGlitch,uFlash,uPulse,uModeA,uModeB;
+uniform sampler2D uFg;
+const float TAU=6.2831853;
+vec3 hsv(float h,float s,float v){vec3 k=clamp(abs(mod(h*6.+vec3(0.,4.,2.),6.)-3.)-1.,0.,1.);return v*mix(vec3(1.),k,s);}
+float hash(float n){return fract(sin(n*91.3458)*47453.5453);}
+vec2 rot(vec2 p,float a){float c=cos(a),s=sin(a);return vec2(c*p.x-s*p.y,s*p.x+c*p.y);}
+vec3 pattern(float m,vec2 p,float hue){
+  float t=uTime;
+  p+=0.04*vec2(sin(p.y*3.3+t*0.9),cos(p.x*2.9-t*0.75));       // slight warp
+  vec3 c;
+  if(m<0.5){                                                     // rainbow rings
+    float v=length(p)*8.-uBeat*0.5;
+    c=hsv(fract(floor(v)*0.13+hue),0.82,0.96);
+    c*=0.9+0.1*smoothstep(0.,0.06,fract(v));
+  }else if(m<1.5){                                               // spinning color wheels
+    float r=length(p);
+    float ring=floor(r*3.);
+    float dir=mod(ring,2.)<0.5?1.:-1.;
+    float a=atan(p.y,p.x)/TAU+dir*uBeat*0.0625;
+    c=hsv(fract(floor(fract(a)*12.)/12.+hue+ring*0.08),0.85,0.95);
+  }else if(m<2.5){                                               // melting rainbow
+    float drip=0.10*sin(p.x*6.+t*0.7)+0.16*pow(0.5+0.5*sin(p.x*11.+1.3),5.)*(0.6+0.4*sin(t*1.1+p.x*2.));
+    float v=(p.y+drip)*5.+t*0.35;
+    c=hsv(fract(floor(v)/7.+hue),0.8,0.95);
+  }else if(m<3.5){                                               // stripes
+    vec2 q=rot(p,0.5);
+    float s=mod(floor(q.x*6.+sin(q.y*4.+t)*0.25-uBeat*0.25),3.);
+    c=s<0.5?hsv(fract(hue),0.85,0.95):(s<1.5?vec3(0.97):hsv(fract(hue+0.5),0.85,0.9));
+  }else{                                                         // black & white checkerboard
+    vec2 q=rot(p,0.25*sin(t*0.3))*5.5+vec2(uBeat*0.25,0.);
+    q+=0.25*vec2(sin(q.y*0.7+t),cos(q.x*0.6-t*0.8));
+    c=mix(vec3(0.05),vec3(0.96),mod(floor(q.x)+floor(q.y),2.));
+  }
+  return c;
+}
+vec3 bgAt(vec2 p){
+  vec3 c=pattern(uModeB,p,uHueB);
+  if(uMix<0.999) c=mix(pattern(uModeA,p,uHueA),c,uMix);
+  return c;
+}
+vec2 kaleido(vec2 p){
+  float r=length(p);float a=atan(p.y,p.x)+uTime*0.6;float s=TAU/6.;
+  a=mod(a,s);a=abs(a-s*0.5);
+  return vec2(cos(a),sin(a))*r;
+}
+void main(){
+  vec2 uv=vUv;
+  float g=uGlitch;
+  if(g>0.001){                                                   // light screen tear
+    float band=floor(uv.y*16.)+floor(uTime*24.)*17.;
+    if(hash(band)>0.7) uv.x+=(hash(band+3.1)-0.5)*0.06*g;
+  }
+  vec2 p=(uv*uRes-0.5*uRes)/uScale;
+  p*=1.0-0.03*uPulse;
+  vec3 bg=bgAt(p);
+  if(uKal>0.001){vec2 kq=rot(kaleido(p),0.3+length(p)*1.4)*1.9+vec2(0.7,0.35);bg=mix(bg,pattern(3.,kq,uHueB),uKal);}
+  bg*=0.92;
+  vec2 fuv=vec2(uv.x,1.-uv.y);
+  float off=0.008*g;                                             // RGB split
+  vec4 fr=texture2D(uFg,fuv+vec2(off,0.)),fc=texture2D(uFg,fuv),fb=texture2D(uFg,fuv-vec2(off,0.));
+  vec3 col=vec3(bg.r*(1.-fr.a)+fr.r,bg.g*(1.-fc.a)+fc.g,bg.b*(1.-fb.a)+fb.b);
+  vec2 q=vUv-0.5; col*=1.-0.45*dot(q,q);
+  col=mix(col,vec3(1.),uFlash);
+  gl_FragColor=vec4(col,1.);
+}`;
+let prog, U = {}, tex;
+function initGL() {
+  if (!gl) return false;
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'a'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const n of ['uRes','uScale','uTime','uBeat','uHueA','uHueB','uMix','uKal','uGlitch','uFlash','uPulse','uModeA','uModeB','uFg'])
+    U[n] = gl.getUniformLocation(prog, n);
+  tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.uniform1i(U.uFg, 0);
+  return true;
+}
+let PW = 0, PH = 0, ST = { s: 1, ox: 0, oy: 0 };
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  let w = innerWidth * dpr, h = innerHeight * dpr;
+  const maxPx = 2560 * 1440;
+  if (w * h > maxPx) { const k = Math.sqrt(maxPx / (w * h)); w *= k; h *= k; }
+  PW = Math.max(2, Math.round(w)); PH = Math.max(2, Math.round(h));
+  for (const c of [cv, fg, layer]) { c.width = PW; c.height = PH; }
+  const s = Math.min(PW / W, PH / H);      // 16:9 stage, backgrounds fill the rest of the window
+  ST = { s, ox: (PW - W * s) / 2, oy: (PH - H * s) / 2 };
+  if (gl) gl.viewport(0, 0, PW, PH);
+}
+const toStage = c => c.setTransform(ST.s, 0, 0, ST.s, ST.ox, ST.oy);
+
+/* ================= DANCERS: flat shapes, thick white sticker outlines ================= */
+const PAL = [
+  { b: '#ff3d8b', a: '#ffe14d', p: '#3b1f7a' },  // 0 bouncy two-step
+  { b: '#19c8ff', a: '#ff4fd1', p: '#2a2a72' },  // 1 arm waves
+  { b: '#ffcf1a', a: '#ff3d3d', p: '#5a1f8c' },  // 2 spin
+  { b: '#4ee66a', a: '#ff7a1a', p: '#1f3d7a' },  // 3 robot
+  { b: '#a55bff', a: '#2ff0d0', p: '#2b1846' },  // 4 jump kick
+];
+const SKIN = '#ffd9b8', HAIR = '#2a1640', INK = '#1b1030', RIM = '#1a0b2e';
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
+const rgbStr = c => `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})`;
+const PALRGB = PAL.map(p => ({ b: hex2rgb(p.b), a: hex2rgb(p.a), p: hex2rgb(p.p) }));
+const mixC = (x, y, t) => [lerp(x[0], y[0], t), lerp(x[1], y[1], t), lerp(x[2], y[2], t)];
+function mkPal(r) { return { b: rgbStr(r.b), a: rgbStr(r.a), p: rgbStr(r.p), bd: rgbStr(mixC(r.b, [27, 16, 48], 0.3)), pd: rgbStr(mixC(r.p, [0, 0, 0], 0.35)) }; }
+const PALS = PALRGB.map(mkPal);
+const mixPal = (x, y, t) => mkPal({ b: mixC(x.b, y.b, t), a: mixC(x.a, y.a, t), p: mixC(x.p, y.p, t) });
+
+const L1 = 82, L2 = 82, UA = 62, FA = 58, TORSO = 118, HR = 50, OL = 9;
+let PASS = 0, CX = null; // 0 dark rim, 1 white sticker outline, 2 flat fill
+
+function shape(build, color) {
+  CX.beginPath(); build(CX);
+  if (PASS === 2) { CX.fillStyle = color; CX.fill(); return; }
+  CX.fillStyle = CX.strokeStyle = PASS === 1 ? '#fff' : RIM;
+  CX.lineWidth = PASS === 1 ? OL * 2 : OL * 2 + 7; CX.lineJoin = 'round'; CX.fill(); CX.stroke();
+}
+function limb(pts, w, color, edge) {
+  CX.beginPath(); CX.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) CX.lineTo(pts[i][0], pts[i][1]);
+  CX.lineCap = CX.lineJoin = 'round';
+  if (PASS === 2) {
+    if (edge) { CX.strokeStyle = edge; CX.lineWidth = w; CX.stroke(); CX.lineWidth = w - 6; } else CX.lineWidth = w;
+    CX.strokeStyle = color; CX.stroke();
+  } else { CX.strokeStyle = PASS === 1 ? '#fff' : RIM; CX.lineWidth = w + (PASS === 1 ? OL * 2 : OL * 2 + 7); CX.stroke(); }
+}
+const detail = fn => { if (PASS === 2) fn(CX); };
+const circ = (x, y, r) => c => c.arc(x, y, r, 0, Math.PI * 2);
+const rrect = (x, y, w, h, r) => c => c.roundRect ? c.roundRect(x, y, w, h, r) : c.rect(x, y, w, h);
+
+function ik(hx, hy, fx, fy, side) {
+  let dx = fx - hx, dy = fy - hy, d = Math.hypot(dx, dy);
+  const max = L1 + L2 - 0.5;
+  if (d > max) { const s = max / d; dx *= s; dy *= s; d = max; }
+  d = Math.max(d, 1);
+  const a = Math.atan2(dy, dx), off = Math.acos(clamp((L1 * L1 + d * d - L2 * L2) / (2 * L1 * d), -1, 1));
+  const ka = a - side * off, mx = hx + dx * 0.5;
+  // knees bend mostly "toward camera": keep only 40% of the sideways splay
+  return { k: [mx + (hx + L1 * Math.cos(ka) - mx) * 0.4, hy + L1 * Math.sin(ka)], f: [hx + dx, hy + dy] };
+}
+function arm(sx, sy, A, E) {
+  const e = [sx + UA * Math.sin(A), sy + UA * Math.cos(A)];
+  return [[sx, sy], e, [e[0] + FA * Math.sin(A + E), e[1] + FA * Math.cos(A + E)]];
+}
+
+/* ---- poses: b = beats (float). Angles: 0 = down, +π/2 = screen right, ±π = up ---- */
+const ROBOT = [ // la, le, ra, re, tilt, hx
+  [-1.57, -1.57, 1.57, 1.57, 0, 0],
+  [-1.57, 0, 1.57, 1.57, 0.2, 0],
+  [-1.57, -1.57, 1.57, 0, -0.2, 0],
+  [0, 1.57, 0, -1.57, 0, 0],
+  [-3.14, 0, 0, 0, 0.25, -18],
+  [0, 0, 3.14, 0, -0.25, 18],
+  [-1.57, 1.57, 1.57, -1.57, 0, 0],
+  [-0.8, -2.35, 0.8, 0.8, 0.15, 0],
+];
+function pose(id, b) {
+  const P = { hx: 0, hy: -158, lean: 0, tilt: 0, sx: 1, face: 0, back: false, skirt: 0,
+    lf: [-46, 0], rf: [46, 0], la: -0.35, le: -0.3, ra: 0.35, re: 0.3 };
+  const d = 0.5 + 0.5 * Math.cos(2 * Math.PI * b);   // 1 on every beat (the "down")
+  if (id === 0) {          // bouncy two-step: step-touch right, step-touch left, landing on beats
+    const v = b + 0.45, j = mod(Math.floor(v), 4), p = ease(mod(v, 1) / 0.45), lift = Math.sin(Math.PI * p) * 30;
+    let R, L;
+    if (j === 1) { R = p; L = 0; } else if (j === 2) { R = 1; L = p; } else if (j === 3) { R = 1; L = 1 - p; } else { R = 1 - p; L = 0; }
+    P.lf = [-42 + 70 * L - 35, (j === 2 || j === 3) ? -lift : 0];
+    P.rf = [42 + 70 * R - 35, (j === 1 || j === 0) ? -lift : 0];
+    P.hx = (P.lf[0] + P.rf[0]) / 2; P.hy = -150 + 20 * d;
+    const s = Math.sin(Math.PI * b);
+    P.lean = -0.08 * Math.sin(Math.PI * b / 2); P.tilt = 0.14 * s; P.face = 0.2 * s;
+    P.la = -0.5 + 0.3 * s; P.le = -2.0 + 0.7 * d; P.ra = 0.5 + 0.3 * s; P.re = 2.0 - 0.7 * d;
+  } else if (id === 1) {   // arm waves: overhead sway <-> ripple wave through both arms
+    const w = Math.cos(Math.PI * b), q = mod(b, 16), m = q < 8 ? ease(q - 7) : 1 - ease(q - 15);
+    const s = o => Math.sin(Math.PI * b - o);
+    P.lf = [-50, 0]; P.rf = [50, 0]; P.hy = -152 + 14 * d;
+    const A = [-2.55 + 0.45 * w, -0.35 * Math.cos(Math.PI * b - 0.8), 2.55 + 0.45 * w, 0.35 * Math.cos(Math.PI * b - 0.8)];
+    const B = [-1.57 + 0.4 * s(0.7), 0.9 * s(0), 1.57 - 0.4 * s(1.4), -0.9 * s(2.1)];
+    P.la = lerp(A[0], B[0], m); P.le = lerp(A[1], B[1], m); P.ra = lerp(A[2], B[2], m); P.re = lerp(A[3], B[3], m);
+    P.hx = 14 * w * (1 - m); P.lean = 0.12 * w * (1 - m) + 0.06 * s(1) * m; P.tilt = -0.12 * w * (1 - m) + 0.1 * s(1.4) * m;
+  } else if (id === 2) {   // spin: hold the pose on the beat, full turn landing on the next even beat
+    const c = mod(b, 2), sp = easeIO((c - 0.55) / 1.45), th = 2 * Math.PI * sp, spin = Math.sin(Math.PI * sp);
+    let sx = Math.cos(th); if (Math.abs(sx) < 0.1) sx = sx < 0 ? -0.1 : 0.1;
+    P.sx = sx; P.back = Math.cos(th) < 0; P.face = Math.sin(th) * 0.6; P.skirt = spin;
+    const k = Math.min(1, spin * 2);
+    P.la = lerp(-2.4, -1.45, k); P.le = lerp(-0.25, -0.35, k); P.ra = lerp(2.4, 1.45, k); P.re = lerp(0.25, 0.35, k);
+    P.lf = [-24, 0]; P.rf = [24, 0]; P.hy = -160 + 14 * Math.exp(-c * 5) - 8 * spin;
+    P.tilt = 0.15 * Math.sin(Math.PI * b);
+  } else if (id === 3) {   // robot: hard snaps on every 8th note
+    const i = mod(Math.floor(b * 2), 8), k = ease(mod(b * 2, 1) / 0.22);
+    const A = ROBOT[mod(i - 1, 8)], B = ROBOT[i], v = j => lerp(A[j], B[j], k);
+    P.la = v(0); P.le = v(1); P.ra = v(2); P.re = v(3); P.tilt = v(4); P.hx = v(5);
+    P.lf = [-48, 0]; P.rf = [48, 0]; P.hy = -156 + 14 * ease(1 - mod(b, 1) / 0.25);
+  } else {                 // jump kick: land + crouch on the beat, kick extended on the off beat
+    const c = mod(b, 2), side = mod(Math.floor(b / 2), 2) ? 1 : -1;
+    const air = clamp((c - 0.2) / 1.8), h = Math.sin(Math.PI * air) * 150;
+    const crouch = c < 0.25 ? Math.cos(c / 0.25 * Math.PI / 2) : 0;
+    const e = Math.exp(-Math.pow((c - 1) / 0.28, 2)), g = clamp(h / 25);
+    P.hy = -158 - h + 36 * crouch;
+    const tl = [-38, P.hy + 125], tr = [38, P.hy + 125];
+    const kf = [side * 178, P.hy - 15];
+    const al = side < 0 ? [lerp(tl[0], kf[0], e), lerp(tl[1], kf[1], e)] : tl;
+    const ar = side > 0 ? [lerp(tr[0], kf[0], e), lerp(tr[1], kf[1], e)] : tr;
+    P.lf = [lerp(-46, al[0], g), lerp(0, al[1], g)]; P.rf = [lerp(46, ar[0], g), lerp(0, ar[1], g)];
+    const base = [-0.5, -2.1, 0.5, 2.1], up = [-2.2, -0.3, 2.2, 0.3];
+    const kp = side > 0 ? [-2.7, 0, 0.9, 0.6] : [-0.9, -0.6, 2.7, 0];
+    const a = [0, 1, 2, 3].map(j => lerp(lerp(base[j], up[j], g * 0.7), kp[j], e));
+    P.la = a[0]; P.le = a[1]; P.ra = a[2]; P.re = a[3];
+    P.lean = -side * 0.22 * e; P.tilt = side * 0.12 * e;
+  }
+  return P;
+}
+
+function figure(id, P, pal) {
+  const hx = P.hx, hy = P.hy;
+  // legs + shoes (feet stay planted via IK)
+  const L = ik(hx - 22, hy, P.lf[0], P.lf[1], -1), R = ik(hx + 22, hy, P.rf[0], P.rf[1], 1);
+  limb([[hx - 22, hy], L.k, L.f], 30, pal.p, pal.pd);
+  limb([[hx + 22, hy], R.k, R.f], 30, pal.p, pal.pd);
+  shape(c => c.ellipse(L.f[0] - 10, L.f[1] + 2, 27, 15, 0, 0, 7), pal.a);
+  shape(c => c.ellipse(R.f[0] + 10, R.f[1] + 2, 27, 15, 0, 0, 7), pal.a);
+  CX.save(); CX.translate(hx, hy); CX.rotate(P.lean);
+  shape(rrect(-36, -16, 72, 30, 12), pal.p);
+  // torso, one silhouette per character
+  if (id === 0) shape(c => c.ellipse(0, -58, 58, 70, 0, 0, 7), pal.b);
+  else if (id === 1) shape(rrect(-40, -TORSO - 4, 80, TORSO + 8, 24), pal.b);
+  else if (id === 2) {
+    const f = 70 + 36 * P.skirt;
+    shape(c => { c.moveTo(-34, -40); c.lineTo(34, -40); c.lineTo(f, 42); c.lineTo(-f, 42); c.closePath(); }, pal.a);
+    shape(rrect(-36, -TORSO - 2, 72, 84, 20), pal.b);
+  } else if (id === 3) shape(rrect(-52, -TORSO - 2, 104, TORSO + 6, 8), pal.b);
+  else shape(c => { c.moveTo(-52, -TORSO - 2); c.lineTo(52, -TORSO - 2); c.lineTo(36, 4); c.lineTo(-36, 4); c.closePath(); }, pal.b);
+  detail(c => {
+    c.fillStyle = pal.a;
+    if (id === 0) { c.beginPath(); c.arc(0, -60, 20, 0, 7); c.fill(); }
+    else if (id === 1) c.fillRect(-40, -70, 80, 16);
+    else if (id === 3) { c.fillStyle = INK; c.fillRect(-30, -96, 60, 40); c.fillStyle = pal.a;
+      for (let i = 0; i < 3; i++) c.fillRect(-22 + i * 17, -88, 10, 24 * (0.4 + 0.6 * Math.abs(Math.sin(i + P.tilt * 9)))); }
+    else if (id === 4) { c.font = '900 52px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('5', 0, -62); }
+  });
+  // head
+  CX.save(); CX.translate(0, -TORSO - HR + 8); CX.rotate(P.tilt);
+  if (id === 1) shape(circ(0, -12, 70), HAIR);
+  if (id === 2) shape(rrect(-HR - 10, -HR - 8, 2 * HR + 20, HR + 36, 30), HAIR);
+  if (id === 3) { limb([[0, -HR], [0, -HR - 30]], 7, INK); shape(circ(0, -HR - 34, 10), pal.a);
+    shape(rrect(-HR - 6, -HR, 2 * HR + 12, 2 * HR - 4, 18), '#d9e2ec'); }
+  else shape(circ(0, 0, HR), SKIN);
+  if (id === 0) shape(circ(0, -HR - 10, 24), HAIR);
+  if (id === 4) shape(c => { for (let i = 0; i < 5; i++) { const x = -40 + i * 20; c.moveTo(x - 14, -30); c.lineTo(x, -HR - 26 + (i % 2) * 10); c.lineTo(x + 14, -30); } }, HAIR);
+  detail(c => {
+    const fx = P.face * 20;
+    if (P.back) { c.fillStyle = HAIR; c.beginPath(); c.arc(0, 0, HR + 1, 0, 7); c.fill(); return; }
+    if (id === 3) {
+      c.fillStyle = INK; c.beginPath(); rrect(-36 + fx * 0.5, -24, 72, 46, 10)(c); c.fill();
+      c.fillStyle = pal.a; c.fillRect(-24 + fx * 0.5, -12, 14, 10); c.fillRect(10 + fx * 0.5, -12, 14, 10);
+      c.strokeStyle = pal.a; c.lineWidth = 4; c.beginPath(); c.moveTo(-16 + fx * 0.5, 10);
+      for (let i = 1; i <= 4; i++) c.lineTo(-16 + i * 8 + fx * 0.5, i % 2 ? 4 : 10); c.stroke(); return;
+    }
+    if (id !== 1 && id !== 4) { // hair caps over the forehead
+      c.fillStyle = HAIR; c.beginPath(); c.arc(0, 0, HR + 1, Math.PI * 1.02, Math.PI * 1.98);
+      c.quadraticCurveTo(0, -HR * 0.3, -HR, -6); c.fill();
+    }
+    if (id === 1) { c.fillStyle = HAIR; c.beginPath(); c.arc(0, -8, HR + 1, Math.PI * 1.08, Math.PI * 1.92); c.closePath(); c.fill(); }
+    if (id === 4) { c.strokeStyle = pal.a; c.lineWidth = 13; c.lineCap = 'round'; c.beginPath(); c.moveTo(-HR + 4, -20); c.lineTo(HR - 4, -20); c.stroke(); }
+    c.fillStyle = INK;
+    c.beginPath(); c.ellipse(fx - 17, 4, 6.5, 9.5, 0, 0, 7); c.ellipse(fx + 17, 4, 6.5, 9.5, 0, 0, 7); c.fill();
+    c.fillStyle = '#fff'; c.beginPath(); c.arc(fx - 15, 0, 2.6, 0, 7); c.arc(fx + 19, 0, 2.6, 0, 7); c.fill();
+    c.fillStyle = 'rgba(255,90,140,.55)'; c.beginPath(); c.ellipse(fx - 31, 20, 9, 5, 0, 0, 7); c.ellipse(fx + 31, 20, 9, 5, 0, 0, 7); c.fill();
+    c.strokeStyle = INK; c.lineWidth = 5; c.lineCap = 'round'; c.beginPath(); c.arc(fx, 16, 13, 0.15 * Math.PI, 0.85 * Math.PI); c.stroke();
+  });
+  CX.restore();
+  // arms on top
+  const sy = -TORSO + 14, armW = id === 3 ? 26 : 22;
+  const la = arm(-44, sy, P.la, P.le), ra = arm(44, sy, P.ra, P.re);
+  limb(la, armW, pal.b, pal.bd); limb(ra, armW, pal.b, pal.bd);
+  const hand = id === 3 ? '#d9e2ec' : SKIN;
+  shape(circ(la[2][0], la[2][1], 15), hand); shape(circ(ra[2][0], ra[2][1], 15), hand);
+  CX.restore();
+}
+function drawDancer(c, id, P, pal, gx, gy, sc) {
+  CX = c; c.save(); c.translate(gx, gy); c.scale(sc, sc);
+  const lift = clamp(-(P.hy + 158) / 200, 0, 0.6);
+  c.fillStyle = 'rgba(20,0,40,0.3)'; c.beginPath(); c.ellipse(P.hx, 6, 100 * (1 - lift), 16 * (1 - lift), 0, 0, 7); c.fill();
+  c.translate(P.hx, 0); c.scale(P.sx, 1); c.translate(-P.hx, 0);
+  for (PASS = 0; PASS < 3; PASS++) figure(id, P, pal);
+  c.restore();
+}
+
+/* ================= SCENES ================= */
+const SLIDE = W * 0.42;
+function soloCam(seg, lb, P, d) {
+  const p = easeIO((lb - 1.5) / 1.25);                 // one smooth push per dancer, mid-hold
+  const z = FRAME_DIR[seg.d] ? 1 - p : p;              // 0 = full body, 1 = half body
+  const sc = lerp(1.95, 3.3, z) * (1 + 0.012 * d);
+  const fy = lerp(-205, -292, z) + (P.hy + 158) * z * 0.85, fx = P.hx * z * 0.7;
+  return { sc, gx: W / 2 - fx * sc, gy: H / 2 - fy * sc };
+}
+function groupPal(i, b) {                              // five-in-a-row color shift, rippling L→R each beat
+  const t = b - i * 0.12, s = Math.floor(t), f = ease((t - s) / 0.2);
+  return { pal: mixPal(PALRGB[mod(i + s - 1, 5)], PALRGB[mod(i + s, 5)], f), pop: 1 + 0.05 * Math.exp(-(t - s) * 6) };
+}
+function drawSeg(seg, T, lb, alpha, dx) {
+  if (alpha <= 0.002) return;
+  const direct = alpha >= 0.998, c = direct ? fgc : lyc;
+  if (!direct) { lyc.setTransform(1, 0, 0, 1, 0, 0); lyc.clearRect(0, 0, PW, PH); }
+  toStage(c); c.translate(dx, 0);
+  const b = T / BEAT, d = 0.5 + 0.5 * Math.cos(2 * Math.PI * b);
+  if (seg.g) {
+    const sc = 1.02 * (1 + 0.01 * d);
+    for (let i = 0; i < 5; i++) {
+      const gp = groupPal(i, b);
+      drawDancer(c, i, pose(i, b), gp.pal, W / 2 + (i - 2) * 352, 548 + 205 * sc, sc * gp.pop);
+    }
+  } else {
+    const P = pose(seg.d, b), cam = soloCam(seg, lb, P, d);
+    drawDancer(c, seg.d, P, PALS[seg.d], cam.gx, cam.gy, cam.sc);
+  }
+  if (!direct) { fgc.setTransform(1, 0, 0, 1, 0, 0); fgc.globalAlpha = alpha; fgc.drawImage(layer, 0, 0); fgc.globalAlpha = 1; }
+}
+const JP_FONT = '"Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic","YuGothic","Noto Sans JP","Meiryo",sans-serif';
+function drawWord(wi, alpha, T) {
+  if (alpha <= 0.002) return;
+  const [jp, ro] = WORDS[wi], hit = Math.exp(-mod(T, BEAT) / 0.12);
+  const fs = jp.length > 1 ? 470 : 640, x = W / 2 + (wi % 2 ? -1 : 1) * 380;
+  const c = fgc; toStage(c);
+  c.translate(x, 470); c.rotate(-0.05); c.scale(1 + 0.025 * hit, 1 + 0.025 * hit);
+  c.globalAlpha = 0.9 * alpha;
+  c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+  c.font = `900 ${fs}px ${JP_FONT}`;
+  c.fillStyle = 'rgba(27,16,48,0.55)'; c.fillText(jp, 16, 18);
+  c.lineWidth = 26; c.strokeStyle = INK; c.strokeText(jp, 0, 0);
+  c.fillStyle = '#fff'; c.fillText(jp, 0, 0);
+  c.font = `900 76px system-ui,sans-serif`;
+  const rs = ro.split('').join(' ');
+  c.lineWidth = 14; c.strokeText(rs, 0, fs * 0.5 + 70); c.fillText(rs, 0, fs * 0.5 + 70);
+  c.globalAlpha = 1;
+}
+function segLocal(T) { const bar = barOf(T), seg = SEG_OF_BAR[bar]; return { bar, seg, lb: bar - seg.s + barPh(T) / BAR }; }
+
+// T = clock for this frame (song time, or silent internal clock before the click).
+// prevT = only during the click handoff: the old internal clock, so the pre-roll slides out smoothly.
+function render(T, prevT, wall) {
+  const { bar, seg, lb } = segLocal(T), ph = barPh(T);
+  fgc.setTransform(1, 0, 0, 1, 0, 0); fgc.clearRect(0, 0, PW, PH);
+  // words every 2 bars
+  const wi = Math.floor(bar / 2) % 4, wph = (bar % 2) * BAR + ph, wf = 0.5 * BEAT;
+  if (wph < wf || prevT != null) {
+    const pwi = prevT != null ? Math.floor(barOf(prevT) / 2) % 4 : mod(wi - 1, 4);
+    if (pwi !== wi) drawWord(pwi, 1 - ease(wph / wf), T);
+  }
+  drawWord(wi, (wph < wf && (bar % 2 === 0 || prevT != null)) ? ease(wph / wf) : 1, T);
+  // dancers: switches only on bar lines, slide + crossfade starting on the line
+  const k = bar === seg.s ? ph / TR : 1;
+  if (k < 1) {
+    const e = easeIO(k), dir = seg.i % 2 ? -1 : 1;
+    let ps, pT, plb;
+    if (prevT != null) { const pl = segLocal(prevT); ps = pl.seg; pT = prevT; plb = pl.lb; }
+    else { ps = SEG_OF_BAR[mod(seg.s - 1, BARS)]; pT = T; plb = ps.l + ph / BAR; }
+    drawSeg(ps, pT, plb, 1 - e, -e * SLIDE * dir);
+    drawSeg(seg, T, lb, e, (1 - e) * SLIDE * dir);
+  } else drawSeg(seg, T, lb, 1, 0);
+
+  if (!gl) { const c = cv.getContext('2d'); c.fillStyle = `hsl(${wall * 20 % 360},80%,55%)`; c.fillRect(0, 0, PW, PH); c.drawImage(fg, 0, 0); return; }
+  const pbar = prevT != null ? barOf(prevT) : mod(bar - 1, BARS);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fg);
+  gl.uniform2f(U.uRes, PW, PH); gl.uniform1f(U.uScale, H * ST.s);
+  gl.uniform1f(U.uTime, wall); gl.uniform1f(U.uBeat, T / BEAT);
+  gl.uniform1f(U.uHueA, wall * 0.03 + pbar * 0.137); gl.uniform1f(U.uHueB, wall * 0.03 + bar * 0.137);
+  gl.uniform1f(U.uModeA, BG_MODE(pbar)); gl.uniform1f(U.uModeB, BG_MODE(bar));
+  gl.uniform1f(U.uMix, ease(ph / (0.3 * BEAT)));
+  gl.uniform1f(U.uKal, prevT != null ? 0 : kalAt(T));
+  gl.uniform1f(U.uGlitch, glitchAt(T) * 0.85);
+  gl.uniform1f(U.uFlash, flashAt(T));
+  gl.uniform1f(U.uPulse, Math.exp(-mod(T, BEAT) / 0.09));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ================= CLOCKS, LOOP, INPUT ================= */
+const AT = parseFloat((location.search.match(/[?&]at=([\d.]+)/) || [])[1] || 0); // debug seek for the silent clock
+const t0 = performance.now() / 1000 - AT;
+const FREEZE = /[?&]freeze/.test(location.search);
+const OUT_LAG = 0.006; // DynamicsCompressor look-ahead delay (measured by ?test)
+let started = false, lastSongT = 0, lastBar = -1, showDbg = false;
+const flashLog = [];  // runtime check: how far after each bar line the frame showing its flash landed
+window.__flashLog = flashLog;
+const hint = document.getElementById('hint'), dbg = document.getElementById('dbg');
+
+function start() {
+  if (started) return;
+  started = true;
+  initAudio(new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' }));
+  AC.resume();
+  songStart = AC.currentTime + 0.12; schedN = 0;
+  tick(); schedTimer = setInterval(tick, 25);
+  hint.style.opacity = 0;
+}
+addEventListener('pointerdown', start);
+addEventListener('keydown', e => { if (e.key === 'd' || e.key === 'D') { showDbg = !showDbg; dbg.style.display = showDbg ? 'block' : 'none'; } else start(); });
+addEventListener('resize', resize);
+
+function frame() {
+  requestAnimationFrame(frame);
+  const wall = performance.now() / 1000, preT = FREEZE ? AT : wall - t0;
+  let T = preT, prevT = null;
+  if (started) {
+    const st = audioNow() - songStart - OUT_LAG;
+    if (st >= 0) {
+      T = Math.max(st, lastSongT); lastSongT = T;
+      if (T < TR) prevT = preT;
+    }
+  }
+  const bar = barOf(T);
+  if (bar !== lastBar) {
+    flashLog.push({ bar, lateMs: +(barPh(T) * 1000).toFixed(2), flash: +flashAt(T).toFixed(3), switch: SWITCH[bar], audio: started && T === lastSongT });
+    if (flashLog.length > 64) flashLog.shift();
+    lastBar = bar;
+  }
+  render(T, prevT, wall);
+  if (showDbg) {
+    const seg = SEG_OF_BAR[bar], late = flashLog.filter(f => f.audio).map(f => f.lateMs);
+    dbg.textContent = `clock ${started ? 'AUDIO' : 'internal (silent)'}  t=${T.toFixed(3)}s\n` +
+      `bar ${bar + 1}/32  beat ${Math.floor(barPh(T) / BEAT) + 1}  ${seg.g ? 'ALL FIVE' : 'dancer ' + (seg.d + 1)}${isChorus(bar) ? '  chorus' : ''}\n` +
+      `flash ${flashAt(T).toFixed(2)}  glitch ${glitchAt(T).toFixed(2)}  kal ${kalAt(T).toFixed(2)}\n` +
+      `flash frame after bar line: last ${late.length ? late[late.length - 1] : '-'} ms, max ${late.length ? Math.max(...late) : '-'} ms\n` +
+      `self-test: ${SELFTEST.ok ? 'PASS' : 'FAIL'}  ${SELFTEST.onsets} flash onsets, max err ${SELFTEST.maxErrMs} ms`;
+  }
+}
+
+/* ================= SELF-TEST: flashes land on bar lines ================= */
+function selfTest() {
+  const dt = 0.0005, onsets = [];
+  let prev = flashAt(SONG - dt);
+  for (let t = 0; t < SONG; t += dt) {
+    const f = flashAt(t);
+    if (f > prev + 0.05) onsets.push(t);
+    prev = f;
+  }
+  let maxErr = 0, switchesOk = true;
+  onsets.forEach(t => {
+    const nb = Math.round(t / BAR); maxErr = Math.max(maxErr, Math.abs(t - nb * BAR));
+    if ((flashAt(nb * BAR + 1e-6) > 0.4) !== SWITCH[mod(nb, BARS)]) switchesOk = false;
+  });
+  // no flash energy away from bar lines (breathing room): mid-bar flash must be ~0
+  let midMax = 0; for (let b = 0; b < BARS; b++) midMax = Math.max(midMax, flashAt(b * BAR + BEAT * 0.5));
+  // glitch only on switch bars, kaleidoscope only around bars 16 & 32
+  let glitchOk = true; for (let b = 0; b < BARS; b++) if (!SWITCH[b] && glitchAt(b * BAR + 0.01) > 0) glitchOk = false;
+  const ok = onsets.length === BARS && maxErr <= dt && switchesOk && midMax < 0.02 && glitchOk;
+  return { ok, onsets: onsets.length, maxErrMs: +(maxErr * 1000).toFixed(2), switchesOk, midBeatFlash: +midMax.toFixed(4), glitchOk };
+}
+const SELFTEST = selfTest();
+console.log('[ODORE] flash/bar-line self-test', SELFTEST);
+
+// ?test : also render 4 bars of the real synth offline and measure kick onsets vs. the beat grid.
+async function audioTest() {
+  const sr = 44100, ctx = new OfflineAudioContext(1, Math.ceil(sr * (BAR * 4 + 1)), sr);
+  initAudio(ctx); songStart = 0.05;
+  for (let n = 0; n < 64; n++) scheduleStep(n, songStart + n * STEP);
+  const buf = await ctx.startRendering(), x = buf.getChannelData(0);
+  let peak = 0; for (let i = 0; i < x.length; i++) peak = Math.max(peak, Math.abs(x[i]));
+  const errs = [];
+  for (let k = 0; k < 16; k++) {
+    const line = songStart + OUT_LAG + k * BEAT, i0 = Math.floor((line - 0.03) * sr), i1 = Math.floor((line + 0.05) * sr);
+    for (let i = i0; i < i1; i++) if (Math.abs(x[i]) > peak * 0.15) { errs.push(+((i / sr - line) * 1000).toFixed(2)); break; }
+  }
+  AC = null; songStart = 0;
+  return { kicksFound: errs.length, kickOnsetErrMs: errs, maxAbsMs: Math.max(...errs.map(Math.abs)) };
+}
+
+resize();
+try { initGL(); } catch (e) { console.error(e); }
+requestAnimationFrame(frame);
+if (/[?&]test/.test(location.search)) {
+  audioTest().then(a => {
+    const out = { visual: SELFTEST, audio: a };
+    const pre = document.createElement('pre'); pre.id = 'testout'; pre.textContent = JSON.stringify(out);
+    document.body.appendChild(pre); console.log('[ODORE] test', out);
+  });
+}
+</script>
+</body>
+</html>

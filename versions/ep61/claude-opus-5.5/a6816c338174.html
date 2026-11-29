@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#06080d">
+<title>Last Light — an ocean, left open</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070b;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%;cursor:grab}
+  canvas:active{cursor:grabbing}
+  .serif{font-family:"Cormorant Garamond","Cormorant","Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif}
+  #vig{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse 120% 95% at 50% 46%,transparent 58%,rgba(0,0,0,.34) 100%)}
+  #fade{position:fixed;inset:0;background:#000;pointer-events:none;transition:opacity 4.5s cubic-bezier(.3,0,.2,1)}
+  #intro{position:fixed;left:0;right:0;top:30%;text-align:center;color:#fff8ee;pointer-events:none;opacity:0;transition:opacity 3.5s ease;text-shadow:0 0 30px rgba(0,0,0,.25)}
+  #intro h1{margin:0;font-weight:300;font-size:clamp(28px,6.2vw,64px);letter-spacing:.55em;text-indent:.55em;text-transform:uppercase}
+  #intro p{margin:1.1em 0 0;font-style:italic;font-weight:300;font-size:clamp(14px,2.2vw,20px);letter-spacing:.12em;opacity:.8}
+  #caption{position:fixed;left:0;right:0;bottom:calc(92px + env(safe-area-inset-bottom));text-align:center;color:#fffaf2;font-style:italic;font-weight:300;font-size:clamp(15px,2.3vw,21px);letter-spacing:.14em;pointer-events:none;opacity:0;transition:opacity 3s ease;text-shadow:0 1px 18px rgba(0,0,0,.45)}
+  #ui{position:fixed;left:50%;bottom:calc(26px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:16px;padding:10px 18px;border-radius:999px;background:rgba(12,16,24,.22);backdrop-filter:blur(14px) saturate(1.2);-webkit-backdrop-filter:blur(14px) saturate(1.2);border:1px solid rgba(255,255,255,.09);color:rgba(255,250,240,.86);font:300 12px/1 ui-sans-serif,-apple-system,"Helvetica Neue",Helvetica,Arial,sans-serif;letter-spacing:.16em;text-transform:uppercase;transition:opacity 1.6s ease;opacity:0}
+  #ui.show{opacity:1}
+  #ui button{all:unset;cursor:pointer;padding:6px 4px;white-space:nowrap}
+  #ui button:focus-visible{outline:1px solid rgba(255,255,255,.5);outline-offset:4px;border-radius:4px}
+  #clock{min-width:3.4em;text-align:right;font-variant-numeric:tabular-nums}
+  #tod{-webkit-appearance:none;appearance:none;width:min(38vw,260px);height:18px;background:transparent;cursor:pointer;margin:0}
+  #tod::-webkit-slider-runnable-track{height:1px;background:linear-gradient(90deg,rgba(255,200,140,.7),rgba(140,170,255,.55) 50%,rgba(255,200,140,.7))}
+  #tod::-moz-range-track{height:1px;background:linear-gradient(90deg,rgba(255,200,140,.7),rgba(140,170,255,.55) 50%,rgba(255,200,140,.7))}
+  #tod::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;border-radius:50%;background:#fff6ea;margin-top:-5px;box-shadow:0 0 12px rgba(255,230,200,.9)}
+  #tod::-moz-range-thumb{width:11px;height:11px;border:0;border-radius:50%;background:#fff6ea;box-shadow:0 0 12px rgba(255,230,200,.9)}
+  #hint{position:fixed;top:calc(20px + env(safe-area-inset-top));left:0;right:0;text-align:center;color:rgba(255,250,240,.55);font:300 11px/1 ui-sans-serif,-apple-system,"Helvetica Neue",Arial,sans-serif;letter-spacing:.24em;text-transform:uppercase;pointer-events:none;opacity:0;transition:opacity 2s ease}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#ddd;font:15px Georgia,serif;text-align:center;padding:2em}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.170.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="vig"></div>
+<div id="intro" class="serif"><h1>Last Light</h1><p>an ocean, left open</p></div>
+<div id="caption" class="serif"></div>
+<div id="hint">drag to look &nbsp;·&nbsp; scrub the light below</div>
+<div id="ui">
+  <button id="snd" aria-pressed="false">Sound off</button>
+  <input id="tod" type="range" min="0" max="1000" value="150" aria-label="time of day">
+  <span id="clock">20:00</span>
+</div>
+<div id="fade"></div>
+<div id="err">This piece needs WebGL2. Try a recent browser.</div>
+<script type="module">
+import * as THREE from 'three';
+
+/* ================================================================
+   LAST LIGHT — a real-time ocean at the edge of day.
+   Physically based sky (Preetham/Rayleigh+Mie), Gerstner swell,
+   a live GPU ripple spectrum with LEAN-style slope variance so the
+   sun's glitter path widens correctly with distance, backlit
+   subsurface glow, moon, stars and a little bioluminescence.
+   ================================================================ */
+
+// ---------------------------------------------------------------- GLSL: shared sky
+const COMMON = /* glsl */`
+uniform vec3 uSunDir;   // true sun
+uniform vec3 uSkySun;   // sun used for scattering (clamped just above horizon)
+uniform vec3 uBR;       // betaR * rayleighZenithLength
+uniform vec3 uBM;       // betaM * mieZenithLength
+uniform vec3 uBRn;      // betaR normalised (ratio only)
+uniform vec3 uBMn;
+uniform float uSunE, uMieG, uTwi, uNight, uMoonVis;
+uniform vec3 uMoonDir, uMoonCol, uCloudSun, uZenith, uSunLight;
+uniform vec3 uMW, uMWu, uMWv;
+uniform float uTime, uCover, uPix;
+uniform vec2 uWind;
+uniform sampler2D uNoise;
+
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+vec3 hash33(vec3 p3){ p3 = fract(p3*vec3(.1031,.1030,.0973)); p3 += dot(p3, p3.yxz+33.33); return fract((p3.xxy+p3.yxx)*p3.zyx); }
+
+vec3 scatter(vec3 rd){
+  float zen = acos(clamp(rd.y, 0.0, 1.0));
+  float inv = 1.0/(cos(zen) + 0.15*pow(max(93.885 - zen*57.2957795, 1e-3), -1.253));
+  vec3 Fex = exp(-(uBR + uBM)*inv);
+  float ct = dot(rd, uSkySun);
+  float rP = 0.0596831*(1.0 + pow(ct*0.5+0.5, 2.0));
+  float g2 = uMieG*uMieG;
+  float mP = 0.0795775*(1.0-g2)/pow(max(1.0 - 2.0*uMieG*ct + g2, 1e-4), 1.5);
+  vec3 bt = (uBRn*rP + uBMn*mP)/(uBRn+uBMn);
+  vec3 Lin = pow(uSunE*bt*(1.0-Fex), vec3(1.5));
+  Lin *= mix(vec3(1.0), pow(uSunE*bt*Fex, vec3(0.5)), clamp(pow(1.0-uSkySun.y, 5.0), 0.0, 1.0));
+  vec3 c = (Lin + 0.1*Fex)*0.04 + vec3(0.0, 0.0003, 0.00075);
+  return pow(c, vec3(1.0/2.4)) * uTwi;
+}
+
+vec3 grade(vec3 c){
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = max(mix(vec3(l), c, 1.22), 0.0);
+  return c*vec3(1.03, 1.0, 0.97);
+}
+
+vec3 nightBase(vec3 rd){
+  float y = clamp(rd.y, 0.0, 1.0);
+  return mix(vec3(0.030,0.045,0.080), vec3(0.006,0.011,0.026), sqrt(y)) * uNight;
+}
+
+float fbm(vec2 p, int oct){
+  float a = 0.5, s = 0.0;
+  for(int i=0;i<6;i++){
+    if(i>=oct) break;
+    s += a*texture2D(uNoise, p).r;
+    p = mat2(1.6,1.2,-1.2,1.6)*p + 0.137;
+    a *= 0.5;
+  }
+  return s;
+}
+
+vec3 stars(vec3 rd){
+  vec3 q = rd*380.0; vec3 id = floor(q); vec3 f = fract(q);
+  vec3 h = hash33(id); vec3 h2 = hash33(id+17.7);
+  vec3 c = 0.2 + 0.6*h2;
+  float d = length(f-c);
+  float r = max(uPix*380.0*0.6, 0.012);
+  float b = step(0.93, h.y) * (0.15 + pow(h.z, 6.0)*2.2);
+  float tw = 0.6 + 0.4*sin(uTime*(1.5+h.x*5.0) + h.y*40.0);
+  vec3 col = mix(vec3(1.0,0.78,0.6), vec3(0.72,0.82,1.0), h.x);
+  return col*b*tw*exp(-d*d/(r*r))*smoothstep(0.0, 0.25, rd.y);
+}
+
+vec3 nightSky(vec3 rd, float starAmt){
+  vec3 col = nightBase(rd);
+  if(uNight > 0.001){
+    float m = dot(rd, uMW);
+    float band = exp(-m*m*22.0);
+    vec3 an = abs(rd); an /= (an.x + an.y + an.z);
+    float dust = fbm(rd.xy*0.3 + 0.31, 4)*an.z + fbm(rd.yz*0.3 + 0.17, 4)*an.x + fbm(rd.zx*0.3 + 0.71, 4)*an.y;
+    float core = texture2D(uNoise, rd.xy*1.3).g*an.z + texture2D(uNoise, rd.yz*1.3).g*an.x + texture2D(uNoise, rd.zx*1.3).g*an.y;
+    col += band*(smoothstep(0.4,0.8,core)*0.9 + 0.4)*smoothstep(0.6,0.4,dust)*vec3(0.026,0.027,0.036)*uNight*starAmt*smoothstep(0.0,0.3,rd.y);
+    col += stars(rd)*uNight*starAmt;
+  }
+  float cm = max(dot(rd, uMoonDir), 0.0);
+  col += uMoonCol*uMoonVis*(pow(cm, 900.0)*0.35 + pow(cm, 60.0)*0.05 + pow(cm,6.0)*0.012);
+  return col;
+}
+
+vec4 clouds(vec3 rd, int oct){
+  float hz = smoothstep(0.0, 0.16, rd.y);
+  if(hz <= 0.0) return vec4(0.0);
+  vec2 p = rd.xz/(rd.y + 0.07);
+  p = p*0.032 + uWind;
+  p.x *= 0.55;
+  float n = fbm(p, oct);
+  float d = smoothstep(uCover, uCover + 0.16, n);
+  if(d <= 0.002) return vec4(0.0);
+  vec2 sd = normalize(uSunDir.xz + 1e-5)*0.008;
+  float n2 = fbm(p + sd, max(oct-1, 2));
+  float lit = clamp(1.0 - (n2 - n)*7.0, 0.12, 1.25);
+  float cs = max(dot(rd, uSunDir), 0.0);
+  float ph = 0.5 + 1.4*pow(cs, 5.0) + 3.0*pow(cs, 60.0)*(1.0 - d);
+  vec3 amb = uZenith*0.85 + nightBase(vec3(0.0,1.0,0.0))*0.9;
+  float cmn = max(dot(rd, uMoonDir), 0.0);
+  vec3 col = uCloudSun*lit*ph + amb*(0.55 + 0.45*(1.0-d))
+           + uMoonCol*uMoonVis*lit*(0.012 + 0.45*pow(cmn, 14.0)*(1.0-d));
+  return vec4(col, d*hz*(0.96 - 0.3*uNight));
+}
+`;
+// ---------------------------------------------------------------- GLSL: sky dome (fullscreen, drawn behind the sea)
+const SKY_VS = /* glsl */`
+varying vec2 vNdc;
+void main(){ vNdc = position.xy; gl_Position = vec4(position.xy, 1.0, 1.0); }`;
+
+const SKY_FS = /* glsl */`
+${COMMON}
+uniform mat4 uInvVP;
+uniform vec3 uSunDisk;
+varying vec2 vNdc;
+void main(){
+  vec4 w = uInvVP*vec4(vNdc, 1.0, 1.0);
+  vec3 rd = normalize(w.xyz/w.w - cameraPosition);
+  vec3 col = scatter(rd) + nightSky(rd, 1.0);
+
+  // sun disk with limb darkening
+  float cs = dot(rd, uSunDir);
+  const float SR = 0.0085;
+  float ang = acos(clamp(cs, -1.0, 1.0));
+  if(ang < SR*1.3){
+    float r = ang/SR;
+    float limb = 1.0 - 0.55*(1.0 - sqrt(max(1.0 - r*r, 0.0)));
+    col += uSunDisk*limb*smoothstep(1.0, 0.94, r);
+  }
+  // moon disk
+  float cm = dot(rd, uMoonDir);
+  const float MR = 0.0105;
+  if(cm > cos(MR*1.4) && uMoonVis > 0.0){
+    vec3 t1 = normalize(cross(uMoonDir, vec3(0.0,1.0,0.0)));
+    vec3 t2 = cross(t1, uMoonDir);
+    vec2 q = vec2(dot(rd,t1), dot(rd,t2))/MR;
+    float r2 = dot(q,q);
+    if(r2 < 1.1){
+      vec3 n = vec3(q, sqrt(max(1.0 - r2, 0.0)));
+      float lit = smoothstep(-0.05, 0.25, dot(n, normalize(vec3(-0.62, 0.22, 0.75))));
+      float mar = texture2D(uNoise, q*0.09 + 0.31).r*0.6 + texture2D(uNoise, q*0.21 + 0.7).g*0.4;
+      float alb = 0.62 + 0.38*smoothstep(0.62, 0.42, mar);
+      vec3 mc = vec3(1.0,0.97,0.92)*(lit*alb*2.6 + 0.02);
+      col = mix(col, col*0.1 + mc*uMoonVis, smoothstep(1.0, 0.92, sqrt(r2))*uMoonVis);
+    }
+  }
+  // glare around the sun (what a lens and an eye both do)
+  float sg = max(cs, 0.0);
+  col += uSunDisk*0.014*(pow(sg, 4000.0)*2.0 + pow(sg, 400.0)*0.35 + pow(sg, 40.0)*0.07);
+  vec4 cl = clouds(rd, 5);
+  col = mix(col, cl.rgb, cl.a);
+  // haze sitting on the horizon
+  col = mix(col, scatter(normalize(vec3(rd.x, 0.02, rd.z))) + nightBase(vec3(rd.x,0.0,rd.z)), exp(-max(rd.y,0.0)*55.0)*0.5);
+
+  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor.rgb = grade(gl_FragColor.rgb);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+  gl_FragColor.rgb += (hash12(gl_FragCoord.xy + fract(uTime)*91.7) - 0.5)/200.0;
+}`;
+
+// ---------------------------------------------------------------- GLSL: live ripple spectrum (tileable, mip-mapped)
+const ND = 40;
+const DET_VS = /* glsl */`
+varying vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const DET_FS = /* glsl */`
+uniform vec4 uD[${ND}];   // m, n (cycles per tile), amplitude (m), phase
+uniform float uTile, uHNorm;
+varying vec2 vUv;
+void main(){
+  float h = 0.0; vec2 s = vec2(0.0);
+  for(int i=0;i<${ND};i++){
+    vec4 d = uD[i];
+    float f = 6.2831853*(d.x*vUv.x + d.y*vUv.y) - d.w;
+    h += d.z*sin(f);
+    s += d.z*cos(f)*6.2831853*d.xy/uTile;
+  }
+  // R,G: slope  B: mean squared slope (for LEAN-style variance after mipmapping)  A: height
+  gl_FragColor = vec4(s*0.4 + 0.5, min(dot(s,s)*4.0, 1.0), clamp(h*uHNorm + 0.5, 0.0, 1.0));
+}`;
+
+// ---------------------------------------------------------------- GLSL: the sea
+const NW = 8;
+const OCEAN_VS = /* glsl */`
+${COMMON}
+uniform vec4 uW[${NW}];
+uniform float uWP[${NW}];
+uniform float uQ, uDrA, uDrB, uFog;
+varying vec3 vWorld;
+varying vec2 vXZ;
+varying vec3 vHaze;
+varying float vFog;
+void main(){
+  vec3 p = (modelMatrix*vec4(position,1.0)).xyz;
+  float r = length(p.xz);
+  float dr = uDrB*(r + uDrA);
+  vec3 d = vec3(0.0);
+  for(int i=0;i<${NW};i++){
+    vec4 w = uW[i];
+    float L = 6.2831853/w.z;
+    float fade = clamp((L/dr - 5.0)/5.0, 0.0, 1.0);
+    float f = w.z*dot(w.xy, p.xz) - uWP[i];
+    float a = w.w*fade;
+    float c = cos(f);
+    d += vec3(uQ*a*w.x*c, a*sin(f), uQ*a*w.y*c);
+  }
+  vXZ = p.xz;
+  vWorld = p + d;
+  vec3 toP = vWorld - cameraPosition;
+  vec3 hd = normalize(vec3(toP.x, 0.0, toP.z) + vec3(0.0, 0.012*length(toP.xz), 0.0)/max(length(toP.xz),1e-3));
+  vHaze = scatter(hd) + nightBase(hd);
+  vFog = 1.0 - exp(-length(toP)*uFog);
+  gl_Position = projectionMatrix*viewMatrix*vec4(vWorld, 1.0);
+}`;
+
+const OCEAN_FS = /* glsl */`
+${COMMON}
+uniform vec4 uW[${NW}];
+uniform float uWP[${NW}];
+uniform float uQ, uTile, uBio;
+uniform sampler2D uDetail;
+uniform vec3 uMoonLight, uAmb;
+varying vec3 vWorld;
+varying vec2 vXZ;
+varying vec3 vHaze;
+varying float vFog;
+
+float specGGX(vec3 N, vec3 V, vec3 L, float var){
+  float NL = dot(N, L);
+  if(NL <= 0.0) return 0.0;
+  vec3 H = normalize(L + V);
+  float NH = max(dot(N, H), 0.0);
+  float a2 = clamp(2.0*var, 1.5e-4, 1.0);
+  float dd = NH*NH*(a2 - 1.0) + 1.0;
+  float D = a2/(3.14159*dd*dd);
+  float NV = max(dot(N, V), 1e-3);
+  float k = sqrt(a2)*0.5;
+  float G = NL/(NL*(1.0-k)+k) * NV/(NV*(1.0-k)+k);
+  float F = 0.02 + 0.98*pow(1.0 - max(dot(H, V), 0.0), 5.0);
+  return D*G*F/(4.0*NV);
+}
+
+void main(){
+  vec2 p = vXZ;
+  vec3 V = cameraPosition - vWorld; float dist = length(V); V /= dist;
+  float fp = max(length(fwidth(p)), 1e-4);
+
+  // swell: analytic Gerstner normal, each wave fades out once it is smaller than a pixel,
+  // and its slope energy is handed over to the roughness instead of aliasing.
+  vec3 Ng = vec3(0.0, 1.0, 0.0);
+  float var = 0.0006, hh = 0.0;
+  for(int i=0;i<${NW};i++){
+    vec4 w = uW[i];
+    float L = 6.2831853/w.z;
+    float fade = 1.0 - smoothstep(L*0.05, L*0.28, fp);
+    float f = w.z*dot(w.xy, p) - uWP[i];
+    float s = sin(f), c = cos(f);
+    float wa = w.z*w.w;
+    Ng.x -= w.x*wa*c*fade; Ng.z -= w.y*wa*c*fade; Ng.y -= uQ*wa*s*fade;
+    var += 0.5*wa*wa*(1.0 - fade);
+    hh += w.w*s*fade;
+  }
+  float jac = Ng.y;
+  Ng.y = max(Ng.y, 0.12);
+
+  // ripples: two scales of the live spectrum
+  const mat2 R2 = mat2(0.8, 0.6, -0.6, 0.8);
+  vec4 t1 = texture2D(uDetail, p/uTile);
+  vec4 t2 = texture2D(uDetail, R2*p/(uTile*0.27) + 0.37);
+  vec2 s1 = (t1.rg - 0.5)*2.5;
+  vec2 s2r = (t2.rg - 0.5)*2.5;
+  var += max(t1.b*0.25 - dot(s1,s1), 0.0) + 0.3*max(t2.b*0.25 - dot(s2r,s2r), 0.0);
+  vec2 sd = s1 + (s2r*R2)*0.55;
+  vec3 N = normalize(vec3(Ng.x - sd.x*Ng.y, Ng.y, Ng.z - sd.y*Ng.y));
+
+  float NV = max(dot(N, V), 1e-3);
+  vec3 Nr = normalize(mix(N, normalize(Ng), 0.45));
+  vec3 Rf = reflect(-V, Nr);
+  Rf.y = abs(Rf.y) + 0.002; Rf = normalize(Rf);
+  float F = 0.02 + 0.98*pow(1.0 - NV, 5.0);
+  F = mix(F, 0.02 + 0.98*pow(1.0 - max(V.y,0.0), 5.0), clamp(var*3.0, 0.0, 0.6));
+
+  vec3 sky = scatter(Rf) + nightSky(Rf, 0.45);
+  vec4 cl = clouds(Rf, 2);
+  sky = mix(sky, cl.rgb, cl.a);
+
+  // light that went into the water and came back out
+  float sunNL = max(dot(N, uSunDir), 0.0);
+  vec3 deep = vec3(0.008, 0.045, 0.062);
+  vec3 body = deep*(uAmb*1.2 + uSunLight*(0.25 + 0.75*sunNL)*0.5 + uMoonLight*0.15);
+  vec2 Lh = normalize(uSunDir.xz + 1e-5), Vh = normalize(V.xz + 1e-5);
+  float back = pow(max(dot(Vh, -Lh), 0.0), 2.5);
+  float crest = clamp(hh*0.55 + 0.45 + (t1.a - 0.5)*0.35, 0.0, 1.4);
+  float face = 0.35 + 2.2*max(dot(N.xz, Vh), 0.0);
+  body += vec3(0.035, 0.20, 0.16)*uSunLight*back*crest*crest*face*0.55*exp(-dist*0.004);
+
+  vec3 col = mix(body, sky, F);
+  col += specGGX(N, V, uSunDir, var)*uSunLight*6.0;
+  col += specGGX(N, V, uMoonDir, var)*uMoonLight;
+
+  // whitecaps where the swell folds over
+  float fn = texture2D(uNoise, p*0.11 + vec2(uTime*0.004, 0.0)).r*0.6 + texture2D(uNoise, p*0.43 - uTime*0.006).g*0.4;
+  float foam = clamp((0.56 - jac)*3.2, 0.0, 1.0)*smoothstep(0.38, 0.68, fn);
+  foam *= 1.0 - smoothstep(80.0, 500.0, dist);
+  vec3 foamCol = uAmb*1.3 + uSunLight*(0.35 + 0.65*sunNL)*0.85 + uMoonLight*0.25;
+  col = mix(col, foamCol, foam*0.8);
+
+  // bioluminescence: only after dark, only where the sea is disturbed
+  if(uBio > 0.001){
+    float near = exp(-dist*0.012);
+    float spark = pow(texture2D(uNoise, p*0.9 + vec2(uTime*0.03, -uTime*0.02)).b, 14.0)*24.0;
+    float agit = clamp((0.72 - jac)*2.2, 0.0, 1.0);
+    float pulse = 0.65 + 0.35*sin(uTime*0.7 + p.x*0.05 + p.y*0.07);
+    col += vec3(0.04, 0.55, 0.85)*(foam*1.2 + spark*agit + agit*agit*0.18)*uBio*near*pulse;
+  }
+
+  col = mix(col, vHaze, vFog);
+  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor.rgb = grade(gl_FragColor.rgb);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+  gl_FragColor.rgb += (hash12(gl_FragCoord.xy + fract(uTime)*57.3) - 0.5)/200.0;
+}`;
+// ---------------------------------------------------------------- renderer
+const isMobile = matchMedia('(pointer:coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias:false, powerPreference:'high-performance', stencil:false, depth:true, alpha:false });
+  if (!renderer.capabilities.isWebGL2) throw 0;
+} catch (e) { document.getElementById('err').style.display = 'flex'; throw e; }
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.5;
+renderer.autoClear = true;
+document.body.prepend(renderer.domElement);
+
+const maxScale = Math.min(window.devicePixelRatio || 1, 2);
+let scale = Math.min(maxScale, isMobile ? 1.5 : 1.75);
+let scaleCeil = maxScale;
+
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 30000);
+camera.rotation.order = 'YXZ';
+const scene = new THREE.Scene();
+
+// ---------------------------------------------------------------- deterministic randomness
+function mulberry32(a){ return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rnd = mulberry32(20261128);
+const gauss = () => { let u = 0, v = 0; while (!u) u = rnd(); while (!v) v = rnd(); return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v); };
+
+// ---------------------------------------------------------------- noise texture (value noise source for clouds / foam / moon)
+const noiseTex = (() => {
+  const N = 256, raw = new Float32Array(N*N*4), out = new Uint8Array(N*N*4);
+  for (let i = 0; i < raw.length; i++) raw[i] = rnd();
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) for (let c = 0; c < 4; c++) {
+    let s = 0, w = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const k = (dx === 0 && dy === 0) ? 4 : (dx === 0 || dy === 0) ? 2 : 1;
+      s += raw[((((y+dy)&255)*N + ((x+dx)&255))*4) + c]*k; w += k;
+    }
+    const v = (s/w - 0.5)*2.2 + 0.5;
+    out[(y*N + x)*4 + c] = Math.max(0, Math.min(255, v*255));
+  }
+  const t = new THREE.DataTexture(out, N, N, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.needsUpdate = true;
+  return t;
+})();
+
+// ---------------------------------------------------------------- shared uniforms
+const V3 = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+const U = {
+  uSunDir:{value:V3(0,0.1,-1)}, uSkySun:{value:V3(0,0.1,-1)},
+  uBR:{value:V3()}, uBM:{value:V3()}, uBRn:{value:V3()}, uBMn:{value:V3()},
+  uSunE:{value:100}, uMieG:{value:0.8}, uTwi:{value:1}, uNight:{value:0}, uMoonVis:{value:0},
+  uMoonDir:{value:V3(0,0.2,-1)}, uMoonCol:{value:V3(0.75,0.82,1.0)}, uCloudSun:{value:V3()},
+  uZenith:{value:V3()}, uSunLight:{value:V3()},
+  uMW:{value:V3()}, uMWu:{value:V3()}, uMWv:{value:V3()},
+  uTime:{value:0}, uCover:{value:0.5}, uPix:{value:0.001}, uWind:{value:new THREE.Vector2()},
+  uNoise:{value:noiseTex},
+};
+
+// Milky Way: a great circle leaning up out of the sea ahead of you
+{
+  const f = V3(Math.sin(0.25), 0, -Math.cos(0.25));
+  const up = V3(0.42, 1, 0.1).normalize();
+  const n = V3().crossVectors(f, up).normalize();
+  U.uMW.value.copy(n); U.uMWu.value.copy(f); U.uMWv.value.crossVectors(n, f).normalize();
+}
+
+// ---------------------------------------------------------------- swell: 8 Gerstner trains rolling toward you
+const BETA = Math.PI/2 + 0.22;               // direction of travel (towards +z, the viewer)
+const SWELL = [ [92,0.030,0.00],[61,0.060,0.32],[39,0.080,-0.28],[26,0.085,0.55],
+                [17,0.085,-0.62],[11.3,0.080,0.18],[7.4,0.075,-0.95],[4.9,0.070,0.85] ];
+const waves = SWELL.map(([L, s, da]) => {
+  const k = 2*Math.PI/L, a = s/k, ang = BETA + da;
+  return { dx:Math.cos(ang), dz:Math.sin(ang), k, a, w:Math.sqrt(9.81*k)*0.92, ph0:rnd()*Math.PI*2, phase:0 };
+});
+const Q = 1.0;
+const uW = waves.map(w => new THREE.Vector4(w.dx, w.dz, w.k, w.a));
+const uWP = waves.map(() => 0);
+
+// ---------------------------------------------------------------- ripples: tileable spectrum on the GPU
+const TILE = 12, DET = 256;
+const ripples = [];
+{
+  let sumA = 0;
+  for (let i = 0; i < ND; i++) {
+    const c = 3*Math.pow(105/3, i/(ND-1)) * (0.92 + 0.16*rnd());
+    const ang = BETA + gauss()*(0.45 + 0.5*i/ND);
+    let m = Math.round(c*Math.cos(ang)), n = Math.round(c*Math.sin(ang));
+    if (!m && !n) m = 1;
+    const k = 2*Math.PI*Math.hypot(m, n)/TILE;
+    const s = 0.031*(1 - 0.35*i/ND);
+    const a = s/k; sumA += a;
+    ripples.push({ m, n, a, w:Math.sqrt(9.81*k + 7.4e-5*k*k*k), ph0:rnd()*Math.PI*2 });
+  }
+  ripples.hnorm = 0.5/(sumA*0.35);
+}
+const uD = ripples.map(r => new THREE.Vector4(r.m, r.n, r.a, 0));
+const detRT = new THREE.WebGLRenderTarget(DET, DET, {
+  type:THREE.UnsignedByteType, format:THREE.RGBAFormat, depthBuffer:false, stencilBuffer:false,
+  wrapS:THREE.RepeatWrapping, wrapT:THREE.RepeatWrapping,
+  magFilter:THREE.LinearFilter, minFilter:THREE.LinearMipmapLinearFilter, generateMipmaps:true,
+});
+detRT.texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+const detScene = new THREE.Scene();
+const detCam = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+const detMat = new THREE.ShaderMaterial({
+  vertexShader:DET_VS, fragmentShader:DET_FS, toneMapped:false, depthTest:false, depthWrite:false,
+  uniforms:{ uD:{value:uD}, uTile:{value:TILE}, uHNorm:{value:ripples.hnorm} },
+});
+const detQuad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), detMat);
+detQuad.frustumCulled = false; detScene.add(detQuad);
+
+// ---------------------------------------------------------------- the sea: a radial grid, dense at your feet, 14 km to the horizon
+const RINGS = isMobile ? 150 : 190, SEG = isMobile ? 176 : 256;
+const DR_B = 8/RINGS, DR_A = 14500/(Math.exp(8) - 1);
+{
+  const pos = new Float32Array((1 + RINGS*SEG)*3);
+  for (let i = 1; i <= RINGS; i++) {
+    const r = DR_A*(Math.exp(DR_B*i) - 1);
+    for (let j = 0; j < SEG; j++) {
+      const a = (j + (i&1)*0.5)/SEG*Math.PI*2, o = (1 + (i-1)*SEG + j)*3;
+      pos[o] = Math.cos(a)*r; pos[o+2] = Math.sin(a)*r;
+    }
+  }
+  const idx = [];
+  for (let j = 0; j < SEG; j++) idx.push(0, 1 + (j+1)%SEG, 1 + j);
+  for (let i = 1; i < RINGS; i++) {
+    const a0 = 1 + (i-1)*SEG, b0 = 1 + i*SEG;
+    for (let j = 0; j < SEG; j++) {
+      const j1 = (j+1)%SEG;
+      idx.push(a0+j, a0+j1, b0+j, a0+j1, b0+j1, b0+j);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  var oceanGeo = g;
+}
+const oceanMat = new THREE.ShaderMaterial({
+  vertexShader:OCEAN_VS, fragmentShader:OCEAN_FS, side:THREE.DoubleSide,
+  uniforms:{ ...U, uW:{value:uW}, uWP:{value:uWP}, uQ:{value:Q}, uDrA:{value:DR_A}, uDrB:{value:DR_B},
+    uFog:{value:0.000045}, uTile:{value:TILE}, uBio:{value:0}, uDetail:{value:detRT.texture},
+    uMoonLight:{value:V3()}, uAmb:{value:V3()} },
+});
+const ocean = new THREE.Mesh(oceanGeo, oceanMat);
+ocean.frustumCulled = false; ocean.renderOrder = 0;
+scene.add(ocean);
+
+const skyGeo = new THREE.BufferGeometry();
+skyGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1,-1,0, 3,-1,0, -1,3,0]), 3));
+const skyMat = new THREE.ShaderMaterial({
+  vertexShader:SKY_VS, fragmentShader:SKY_FS, depthWrite:false, depthTest:true,
+  uniforms:{ ...U, uInvVP:{value:new THREE.Matrix4()}, uSunDisk:{value:V3()} },
+});
+const sky = new THREE.Mesh(skyGeo, skyMat);
+sky.frustumCulled = false; sky.renderOrder = 1;
+scene.add(sky);
+
+// ---------------------------------------------------------------- atmosphere (Preetham, as in three's Sky, evaluated on the CPU for lighting)
+const DEG = Math.PI/180;
+const TURBIDITY = 4.2, RAYLEIGH = 3.0, MIE_C = 0.0062, MIE_G = 0.86;
+const totalRayleigh = [5.804542996261093e-6, 1.3562911419845635e-5, 3.0265902468824876e-5];
+const MieConst = [1.8399918514433978e14, 2.7798023919660528e14, 4.0790479543861094e14];
+const betaR = totalRayleigh.map(v => v*RAYLEIGH);
+const betaM = MieConst.map(v => 0.434*(0.2*TURBIDITY*1e-17)*v*MIE_C);
+U.uBR.value.set(...betaR.map(v => v*8400)); U.uBM.value.set(...betaM.map(v => v*1250));
+U.uBRn.value.set(...betaR.map(v => v*1e5)); U.uBMn.value.set(...betaM.map(v => v*1e5));
+U.uMieG.value = MIE_G;
+const sunIntensity = cz => 1000*Math.max(0, 1 - Math.exp(-((1.6110731556870734 - Math.acos(Math.max(-1, Math.min(1, cz))))/1.5)));
+function opticalInv(y){ const zen = Math.acos(Math.max(0, Math.min(1, y))); return 1/(Math.cos(zen) + 0.15*Math.pow(Math.max(93.885 - zen/DEG, 1e-3), -1.253)); }
+function transmittance(y){ const inv = opticalInv(y); return [0,1,2].map(c => Math.exp(-(betaR[c]*8400 + betaM[c]*1250)*inv)); }
+function scatterCPU(rd, sun, sunE, twi){
+  const inv = opticalInv(rd.y), ct = rd.dot(sun);
+  const rP = 0.0596831*(1 + (ct*0.5 + 0.5)**2), g2 = MIE_G*MIE_G;
+  const mP = 0.0795775*(1 - g2)/Math.pow(Math.max(1 - 2*MIE_G*ct + g2, 1e-4), 1.5);
+  const mixK = Math.min(1, Math.max(0, Math.pow(1 - sun.y, 5)));
+  return [0,1,2].map(c => {
+    const Fex = Math.exp(-(betaR[c]*8400 + betaM[c]*1250)*inv);
+    const bt = (betaR[c]*rP + betaM[c]*mP)/(betaR[c] + betaM[c]);
+    let Lin = Math.pow(sunE*bt*(1 - Fex), 1.5);
+    Lin *= 1 + (Math.pow(sunE*bt*Fex, 0.5) - 1)*mixK;
+    const v = (Lin + 0.1*Fex)*0.04 + [0, 0.0003, 0.00075][c];
+    return Math.pow(v, 1/2.4)*twi;
+  });
+}
+const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a)/(b - a))); return t*t*(3 - 2*t); };
+const dirFrom = (az, el, out = V3()) => out.set(Math.sin(az)*Math.cos(el), Math.sin(el), -Math.cos(az)*Math.cos(el));
+// ---------------------------------------------------------------- time of day
+// One cycle: golden hour → sunset → blue hour → night → dawn → sunrise. Slows down near the horizon.
+let phi = 0.2, sunElev = 0;
+const QS = new URLSearchParams(location.search);
+const FROZEN = QS.has('t');
+if (FROZEN) phi = ((parseFloat(QS.get('t')) || 0) % 1 + 1) % 1;
+const MOON_COL = [0.70, 0.79, 1.0];
+function updateSky(t){
+  const e = (10*Math.cos(2*Math.PI*phi) - 1)*DEG; sunElev = e;
+  const az = 0.55*Math.sin(2*Math.PI*phi);
+  dirFrom(az, e, U.uSunDir.value);
+  const es = Math.max(e, 0.6*DEG);
+  dirFrom(az, es, U.uSkySun.value);
+  const sunE = sunIntensity(Math.sin(es));
+  U.uSunE.value = sunE;
+  const twi = e >= 0.6*DEG ? 1 : Math.pow(smooth(-12*DEG, 0.6*DEG, e), 1.8);
+  U.uTwi.value = twi;
+  const night = 1 - smooth(-10*DEG, -3.5*DEG, e);
+  U.uNight.value = night;
+
+  const vis = smooth(-0.9*DEG, 0.7*DEG, e);
+  const T = transmittance(Math.sin(Math.max(e, 0.2*DEG)));
+  const str = 1.5*Math.min(1, sunE/60 + 0.35)*vis;
+  U.uSunLight.value.set(...T.map(v => Math.pow(v, 0.5)*str));
+  skyMat.uniforms.uSunDisk.value.set(...T.map(v => Math.pow(v, 0.55)*170*vis));
+
+  const ec = Math.max(e, -7*DEG) + 5*DEG;
+  const Tc = transmittance(Math.sin(ec));
+  const cv = smooth(-9*DEG, -0.5*DEG, e)*1.3;
+  U.uCloudSun.value.set(...Tc.map(v => Math.pow(v, 0.5)*cv));
+
+  const z = scatterCPU(V3(0,1,0), U.uSkySun.value, sunE, twi);
+  U.uZenith.value.set(...z);
+  oceanMat.uniforms.uAmb.value.set(z[0]*0.8 + 0.018*night, z[1]*0.8 + 0.028*night, z[2]*0.8 + 0.05*night);
+
+  // the moon rises ahead of you through the night
+  let em = -10*DEG, azm = 0.38;
+  if (phi > 0.26 && phi < 0.74) { const u = (phi - 0.26)/0.48; em = (-3 + 20*Math.sin(Math.PI*u))*DEG; azm = 0.38 - 0.62*u; }
+  dirFrom(azm, em, U.uMoonDir.value);
+  const mv = smooth(-1*DEG, 1.5*DEG, em)*(0.3 + 0.7*(1 - smooth(-6*DEG, 2*DEG, e)));
+  U.uMoonVis.value = mv;
+  oceanMat.uniforms.uMoonLight.value.set(...MOON_COL.map(v => v*mv*0.5));
+  oceanMat.uniforms.uBio.value = night;
+
+  U.uCover.value = 0.52 + 0.05*Math.sin(t*0.013) + 0.03*Math.sin(t*0.031 + 1.0);
+  renderer.toneMappingExposure = 0.5 + 1.25*(1 - smooth(-10*DEG, 3*DEG, e));
+  return { e, az };
+}
+
+// ---------------------------------------------------------------- the sea surface on the CPU (to ride the swell)
+function waveAt(px, pz){
+  let dx = 0, dy = 0, dz = 0;
+  for (const w of waves) {
+    const f = w.k*(w.dx*px + w.dz*pz) - w.phase, c = Math.cos(f);
+    dx += Q*w.a*w.dx*c; dz += Q*w.a*w.dz*c; dy += w.a*Math.sin(f);
+  }
+  return [dx, dy, dz];
+}
+function surfaceHeight(x, z){
+  let px = x, pz = z;
+  for (let i = 0; i < 4; i++) { const d = waveAt(px, pz); px = x - d[0]; pz = z - d[2]; }
+  return waveAt(px, pz)[1];
+}
+
+// ---------------------------------------------------------------- input
+const canvas = renderer.domElement;
+const ui = document.getElementById('ui'), tod = document.getElementById('tod'), clock = document.getElementById('clock');
+const cap = document.getElementById('caption'), intro = document.getElementById('intro'), hint = document.getElementById('hint');
+let drag = null, yawOff = 0, pitchOff = 0, scrubbing = false, uiTimer = 0, introDone = false;
+function pokeUI(){ if (!introDone) return; ui.classList.add('show'); clearTimeout(uiTimer); uiTimer = setTimeout(() => { if (!scrubbing) ui.classList.remove('show'); }, 3800); }
+canvas.addEventListener('pointerdown', e => { drag = { x:e.clientX, y:e.clientY }; canvas.setPointerCapture(e.pointerId); pokeUI(); });
+canvas.addEventListener('pointermove', e => {
+  pokeUI();
+  if (!drag) return;
+  const k = 0.0032*camera.fov/50;
+  yawOff -= (e.clientX - drag.x)*k; pitchOff += (e.clientY - drag.y)*k;
+  yawOff = Math.max(-2.6, Math.min(2.6, yawOff)); pitchOff = Math.max(-0.28, Math.min(0.75, pitchOff));
+  drag = { x:e.clientX, y:e.clientY };
+});
+const endDrag = () => { drag = null; };
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+addEventListener('wheel', e => { phi = (phi + e.deltaY*0.00012 + 1) % 1; pokeUI(); }, { passive:true });
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') phi = (phi + 0.006) % 1;
+  if (e.key === 'ArrowLeft') phi = (phi - 0.006 + 1) % 1;
+  pokeUI();
+});
+tod.addEventListener('input', () => { phi = tod.value/1000; scrubbing = true; pokeUI(); });
+tod.addEventListener('change', () => { scrubbing = false; pokeUI(); });
+tod.addEventListener('pointerup', () => { scrubbing = false; });
+
+// ---------------------------------------------------------------- sound: surf, a slow pad, a big soft room
+let audio = null;
+const sndBtn = document.getElementById('snd');
+function makeAudio(){
+  const AC = window.AudioContext || window.webkitAudioContext; const ac = new AC();
+  const master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
+  const len = ac.sampleRate*6;
+  const brown = ac.createBuffer(2, len, ac.sampleRate), white = ac.createBuffer(2, len, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const b = brown.getChannelData(ch), w = white.getChannelData(ch); let l = 0;
+    for (let i = 0; i < len; i++) { const r = Math.random()*2 - 1; l = (l + 0.02*r)/1.02; b[i] = l*3.5; w[i] = r*0.5; }
+    for (let i = 0; i < 2000; i++) { const f = i/2000; b[i] *= f; b[len-1-i] *= f; w[i] *= f; w[len-1-i] *= f; }
+  }
+  const src = (buf) => { const s = ac.createBufferSource(); s.buffer = buf; s.loop = true; s.start(0, Math.random()*5); return s; };
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 500; lp.Q.value = 0.4;
+  const surf = ac.createGain(); surf.gain.value = 0.4;
+  src(brown).connect(lp).connect(surf).connect(master);
+  const hp = ac.createBiquadFilter(); hp.type = 'bandpass'; hp.frequency.value = 3200; hp.Q.value = 0.5;
+  const hiss = ac.createGain(); hiss.gain.value = 0.02;
+  src(white).connect(hp).connect(hiss).connect(master);
+
+  // reverb from a synthesised impulse
+  const ir = ac.createBuffer(2, ac.sampleRate*4.5, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < d.length; i++) d[i] = (Math.random()*2 - 1)*Math.pow(1 - i/d.length, 3.2); }
+  const verb = ac.createConvolver(); verb.buffer = ir;
+  const wet = ac.createGain(); wet.gain.value = 0.9; verb.connect(wet).connect(master);
+
+  const padLP = ac.createBiquadFilter(); padLP.type = 'lowpass'; padLP.frequency.value = 1100;
+  const pad = ac.createGain(); pad.gain.value = 0.0;
+  padLP.connect(pad); pad.connect(verb); pad.connect(master);
+  const voices = [];
+  for (let i = 0; i < 4; i++) for (const det of [-5, 5]) {
+    const o = ac.createOscillator(); o.type = i === 0 ? 'sine' : 'triangle'; o.detune.value = det;
+    const g = ac.createGain(); g.gain.value = 0.0;
+    const lfo = ac.createOscillator(); lfo.frequency.value = 0.03 + Math.random()*0.05;
+    const lg = ac.createGain(); lg.gain.value = 0.018; lfo.connect(lg).connect(g.gain);
+    g.gain.value = 0.022;
+    o.connect(g).connect(padLP); o.start(); lfo.start();
+    voices.push({ o, i });
+  }
+  master.gain.setTargetAtTime(0.85, ac.currentTime, 2.5);
+  pad.gain.setTargetAtTime(0.55, ac.currentTime + 2, 6);
+  return { ac, master, lp, surf, hiss, voices, chord:-1 };
+}
+const CHORDS = [ [146.83, 220.00, 329.63, 369.99],   // D add9 — evening
+                 [123.47, 185.00, 277.18, 293.66],   // B m(add9) — night
+                 [130.81, 196.00, 293.66, 329.63] ]; // C 6/9 — dawn
+sndBtn.addEventListener('click', () => {
+  if (!audio) { audio = makeAudio(); sndBtn.textContent = 'Sound on'; sndBtn.setAttribute('aria-pressed', 'true'); return; }
+  if (audio.ac.state === 'running') { audio.ac.suspend(); sndBtn.textContent = 'Sound off'; sndBtn.setAttribute('aria-pressed', 'false'); }
+  else { audio.ac.resume(); sndBtn.textContent = 'Sound on'; sndBtn.setAttribute('aria-pressed', 'true'); }
+});
+function updateAudio(swell, agitation){
+  if (!audio || audio.ac.state !== 'running') return;
+  const now = audio.ac.currentTime;
+  audio.lp.frequency.setTargetAtTime(260 + 700*swell, now, 0.3);
+  audio.surf.gain.setTargetAtTime(0.22 + 0.32*swell, now, 0.3);
+  audio.hiss.gain.setTargetAtTime(0.006 + 0.05*agitation, now, 0.15);
+  const c = sunElev < -5*DEG ? 1 : (phi < 0.5 ? 0 : 2);
+  if (c !== audio.chord) {
+    const tau = audio.chord < 0 ? 0.01 : 7;
+    audio.chord = c;
+    for (const v of audio.voices) v.o.frequency.setTargetAtTime(CHORDS[c][v.i]*(v.i === 0 ? 0.5 : 1), now, tau);
+  }
+}
+
+// ---------------------------------------------------------------- words
+const STAGES = [
+  [e => e > 2.5, true,  'the light grows long'],
+  [e => e > -0.5, true, 'the sun lets go'],
+  [e => e > -7, true,   'blue hour'],
+  [e => true, null,     'the sea keeps the stars'],
+  [e => e > 2.5, false, 'and again'],
+  [e => e > -0.5, false,'first light'],
+  [e => e > -7, false,  'the quiet before'],
+];
+let stage = '', capTimer = 0;
+function updateCaption(eDeg){
+  const desc = phi < 0.5;
+  let s = 'the sea keeps the stars';
+  if (eDeg > -7) for (const [f, d, txt] of STAGES) if (d === desc && f(eDeg)) { s = txt; break; }
+  if (s !== stage) {
+    stage = s;
+    if (!introDone) return;
+    cap.style.opacity = 0;
+    clearTimeout(capTimer);
+    capTimer = setTimeout(() => { cap.textContent = s; cap.style.opacity = 1; capTimer = setTimeout(() => cap.style.opacity = 0, 7000); }, 1600);
+  }
+}
+
+// ---------------------------------------------------------------- resize / adaptive resolution
+function resize(){
+  const w = innerWidth, h = innerHeight, asp = w/h;
+  renderer.setPixelRatio(scale);
+  renderer.setSize(w, h, false);
+  camera.aspect = asp;
+  camera.fov = asp < 1 ? Math.min(76, 62 + (1 - asp)*22) : 48;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+let perfAcc = 0, perfN = 0, perfT = 0, lastDrop = -1e9;
+function adapt(dt, t){
+  perfAcc += dt; perfN++; perfT += dt;
+  if (perfT < 1.0) return;
+  const avg = perfAcc/perfN; perfAcc = perfN = perfT = 0;
+  if (t < 2) return;
+  if (avg > 1/54 && scale > 0.5) { scaleCeil = Math.max(0.5, scale*0.97); scale = Math.max(0.5, scale*0.85); lastDrop = t; resize(); }
+  else if (avg < 1/58.5 && scale < scaleCeil && t - lastDrop > 4) { scale = Math.min(scaleCeil, scale*1.06); resize(); }
+}
+
+// ---------------------------------------------------------------- loop
+let last = performance.now(), t = 0, camY = 2.3, roll = 0, tilt = 0, yawBase = 0, prevH = 0, first = true;
+const invVP = skyMat.uniforms.uInvVP.value;
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, Math.max(0, (now - last)/1000)); last = now; t += dt;
+
+  if (!scrubbing && !FROZEN) {
+    const eDeg = sunElev/DEG;
+    const spd = (0.42 + 0.78*Math.min(1, Math.abs(eDeg + 1)/9))/250;
+    phi = (phi + dt*spd) % 1;
+    if (!drag && document.activeElement !== tod) tod.value = Math.round(phi*1000);
+  }
+  const { e, az } = updateSky(t);
+  updateCaption(e/DEG);
+  const pn = (phi - 0.234 + 1) % 1, hrs = (pn < 0.532 ? 20.2 + pn/0.532*10.2 : 6.4 + (pn - 0.532)/0.468*13.8) % 24, hh = Math.floor(hrs), mm = Math.floor((hrs - hh)*60);
+  clock.textContent = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+
+  for (let i = 0; i < waves.length; i++) { const w = waves[i]; w.phase = (w.w*t + w.ph0) % (Math.PI*2); uWP[i] = w.phase; }
+  for (let i = 0; i < ND; i++) { const r = ripples[i]; uD[i].w = (r.w*t + r.ph0) % (Math.PI*2); }
+  U.uTime.value = t;
+  U.uWind.value.x += dt*0.0011; U.uWind.value.y += dt*0.00045;
+
+  // ride the swell
+  if (!drag) { yawOff *= Math.exp(-dt*0.035); pitchOff *= Math.exp(-dt*0.05); }
+  yawBase += (az*0.82 - yawBase)*(1 - Math.exp(-dt*0.5));
+  const yaw = yawBase + yawOff;
+  const fx = Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = Math.sin(yaw);
+  const h0 = surfaceHeight(0, 0);
+  const hR = surfaceHeight(rx*1.6, rz*1.6), hL = surfaceHeight(-rx*1.6, -rz*1.6);
+  const hF = surfaceHeight(fx*2, fz*2), hB = surfaceHeight(-fx*2, -fz*2);
+  const k = first ? 1 : 1 - Math.exp(-dt*2.6); first = false;
+  camY += (2.15 + 0.8*h0 - camY)*k;
+  roll += (-(hR - hL)/3.2*0.32 - roll)*k;
+  tilt += ((hF - hB)/4*0.22 - tilt)*k;
+  camera.position.set(0, camY, 0);
+  camera.rotation.set((camera.aspect < 1 ? 0.15 : 0.07) + pitchOff + tilt, -yaw, roll);
+  camera.updateMatrixWorld();
+  invVP.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse);
+  U.uPix.value = 2*Math.tan(camera.fov*DEG/2)/(innerHeight*scale);
+
+  const swell = Math.max(0, Math.min(1, (h0 + 1.0)/2));
+  const agitation = Math.min(1, Math.abs(h0 - prevH)/Math.max(dt, 1e-3)*0.6); prevH = h0;
+  updateAudio(swell, agitation);
+
+  renderer.setRenderTarget(detRT);
+  renderer.render(detScene, detCam);
+  renderer.setRenderTarget(null);
+  renderer.render(scene, camera);
+  adapt(dt, t);
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- opening
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  document.getElementById('fade').style.opacity = 0;
+  if (FROZEN) { document.getElementById('fade').style.transition = 'none'; introDone = true; return; }
+  setTimeout(() => intro.style.opacity = 1, 1400);
+  setTimeout(() => intro.style.opacity = 0, 8200);
+  setTimeout(() => { hint.style.opacity = 1; introDone = true; stage = ''; pokeUI(); }, 10500);
+  setTimeout(() => hint.style.opacity = 0, 16500);
+}));
+</script>
+</body>
+</html>

@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pip</title>
+<style>
+  html,body{margin:0;height:100%;background:#03050c;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+  #play{position:fixed;left:50%;bottom:9vh;width:58px;height:58px;margin-left:-29px;border-radius:50%;
+    border:1.5px solid rgba(255,230,180,.75);background:rgba(8,14,32,.42);backdrop-filter:blur(4px);
+    -webkit-backdrop-filter:blur(4px);cursor:pointer;display:flex;align-items:center;justify-content:center;
+    padding:0;transition:transform .25s ease,opacity .5s ease;box-shadow:0 0 24px rgba(255,200,110,.18)}
+  #play:hover{transform:scale(1.08)}
+  #play svg{width:20px;height:20px;margin-left:4px}
+  #play.gone{opacity:0;pointer-events:none}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<button id="play" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M6 3.5v17l14-8.5z" fill="#ffe7b0"/></svg></button>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* =====================================================================
+   EVENT-TIME TABLE — the single source of truth for music, cuts & acting.
+   Everything is expressed in (bar, beat) at 90 BPM 4/4. Retime = one edit.
+   ===================================================================== */
+const BPM = 90, BEAT = 60 / BPM, BAR = BEAT * 4;
+const at = (bar, beat = 0) => (bar * 4 + beat) * BEAT;
+const EV = {
+  // sections (music) — also shot cuts
+  verse: at(0), verseWide: at(2), chorus: at(4), chorusClose: at(7),
+  bridge: at(10), pour: at(13), finale: at(14), sea: at(16), keeper: at(19),
+  outro: at(20), end: at(24),
+  // performance beats
+  turn: at(0, 2), roll: at(0, 3.25), swarmIn: at(2, 0), swirl: at(3, 1), arrive: at(3, 3),
+  catchA: at(4, 3), catchB: at(9, 2),
+  sadLook: at(11, 2), jarLook: at(12, 0), bridgeBlink: at(12, 2.5),
+  faceLamp: at(13, 0.5), pourStart: at(13, 1.5), pourEnd: at(13, 3.75),
+  boatsHome: at(14, 3),
+  release: at(21, 0), releaseEnd: at(22, 1), blink: at(22, 2.5), lookLens: at(23, 0), lookDone: at(23, 2),
+};
+const LOOP = EV.end;
+// song sections in order (start keys into EV)
+const SECTIONS = ['verse', 'chorus', 'bridge', 'finale', 'outro'];
+const sectionAt = (t) => { let s = SECTIONS[0]; for (const k of SECTIONS) if (t >= EV[k] - 1e-6) s = k; return s; };
+
+/* ---------- helpers (all pure) ---------- */
+const TAU = Math.PI * 2;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const ease = (k) => { k = clamp(k); return k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2; };
+const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const loopSin = (n, t, ph = 0) => Math.sin(TAU * n * t / LOOP + ph);        // periodic over the whole loop
+const beatPulse = (t) => Math.exp(-((((t % BEAT) + BEAT) % BEAT) / BEAT) * 6.5);
+const angLerp = (a, b, k) => { let d = ((b - a + Math.PI) % TAU + TAU) % TAU - Math.PI; return a + d * k; };
+const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+const v3lerp = (a, b, k) => V3(lerp(a.x, b.x, k), lerp(a.y, b.y, k), lerp(a.z, b.z, k));
+const C = (h) => new THREE.Color(h);
+
+/* ---------- renderer ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0b1633, 0.013);
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.05, 1200);
+
+/* ---------- palette: cool night -> warm gold ---------- */
+const PAL = {
+  cool: { fog: C(0x0a1430), hemiSky: C(0x5a7cd0), hemiGnd: C(0x0a0d18), zen: C(0x010309), hor: C(0x0e1d46) },
+  warm: { fog: C(0x2c1c12), hemiSky: C(0xffb468), hemiGnd: C(0x24160b), zen: C(0x0b0507), hor: C(0x6a3a14) },
+};
+const tmpC = new THREE.Color();
+const mixC = (a, b, k, out = new THREE.Color()) => out.copy(a).lerp(b, k);
+
+/* ---------- geography ---------- */
+const GAL_Y = 6.075;                    // top of lighthouse gallery floor
+const LAMP = V3(0, 6.9, 0);             // lamp centre
+const S0 = V3(5, 0, 2);                 // Pip's home mark (first & last frame)
+const M0 = V3(17, 0, 2.5);              // firefly meadow
+const G0 = V3(0.95, GAL_Y, -0.95);      // Pip at the top of the stairs
+const edgeZ = (x) => -3.2 + 0.9 * Math.sin(x * 0.21) + 0.5 * Math.sin(x * 0.53 + 1.3);
+function landTop(x, z) {
+  let y = 0.12 * Math.sin(x * 0.7) * Math.sin(z * 0.6) + 0.06 * Math.sin(x * 1.9 + z * 1.3);
+  y += Math.min(8, Math.max(0, z - 7) * 0.22 + Math.max(0, z - 14) * 0.35);
+  const r = Math.hypot(x, z); y *= sstep(1.8, 3.5, r);
+  return y;
+}
+function landH(x, z) {
+  const d = z - edgeZ(x), top = landTop(x, z);
+  if (d >= 0) return top;
+  const n = 0.35 * Math.sin(x * 2.3) + 0.25 * Math.sin(x * 5.1 + 1.0);
+  return lerp(top, -9.5, sstep(0, 2.4 + n, -d));
+}
+const SEA_Y = -6;
+const WAVES = [[0.8, 0.6, 0.35, 0.16, 7], [-0.5, 0.86, 0.55, 0.09, 11], [0.2, -0.98, 0.9, 0.045, 17], [-0.9, -0.4, 1.4, 0.025, 23]];
+function waveH(x, z, t) { let h = 0; for (const [dx, dz, k, a, n] of WAVES) h += a * Math.sin((dx * x + dz * z) * k + TAU * n * t / LOOP); return h; }
+
+/* =====================================================================
+   WORLD
+   ===================================================================== */
+const MOON_DIR = V3(-0.42, 0.36, -0.83).normalize();
+
+function glowTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.18, 'rgba(255,240,210,.55)');
+  gr.addColorStop(0.5, 'rgba(255,200,140,.12)'); gr.addColorStop(1, 'rgba(255,180,120,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; return tx;
+}
+const GLOW = glowTexture();
+
+/* sky dome */
+const skyU = { uWarm: { value: 0 }, uMoon: { value: MOON_DIR }, uZen: { value: C(0) }, uHor: { value: C(0) } };
+const sky = new THREE.Mesh(new THREE.SphereGeometry(900, 48, 24), new THREE.ShaderMaterial({
+  uniforms: skyU, side: THREE.BackSide, depthWrite: false, fog: false,
+  vertexShader: `varying vec3 vD; void main(){ vD = position; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform vec3 uMoon,uZen,uHor; uniform float uWarm; varying vec3 vD;
+    void main(){ vec3 d = normalize(vD); float h = d.y;
+      vec3 col = mix(uHor, uZen, smoothstep(-0.02, 0.55, h));
+      float m = max(dot(d, uMoon), 0.);
+      col += vec3(.30,.40,.65)*pow(m,40.)*.55 + vec3(.12,.18,.32)*pow(m,6.)*.22;
+      col += vec3(.9,.55,.2)*uWarm*.10*exp(-abs(h)*9.);
+      if (h < 0.) col = mix(uHor*.55, col, exp(h*30.));
+      gl_FragColor = vec4(col, 1.); }`
+}));
+scene.add(sky);
+
+/* stars */
+{
+  const n = 1800, pos = new Float32Array(n * 3), ph = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const u = hash(i * 3.1), v = hash(i * 7.7 + 2);
+    const th = u * TAU, y = 0.04 + Math.pow(v, 0.8) * 0.96, r = Math.sqrt(1 - y * y);
+    pos.set([Math.cos(th) * r * 850, y * 850, Math.sin(th) * r * 850], i * 3); ph[i] = hash(i + 99);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('aPh', new THREE.BufferAttribute(ph, 1));
+  var starU = { uT: { value: 0 }, uWarm: { value: 0 }, uLoop: { value: LOOP }, uPR: { value: renderer.getPixelRatio() } };
+  scene.add(new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: starU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    vertexShader: `attribute float aPh; uniform float uT,uLoop,uPR; varying float vA;
+      void main(){ vA = (0.45+0.55*aPh) * (0.75+0.25*sin(6.2831853*(8.+floor(aPh*20.))*uT/uLoop + aPh*40.));
+        gl_PointSize = (1.0 + aPh*1.6) * uPR; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+    fragmentShader: `uniform float uWarm; varying float vA;
+      void main(){ float d = length(gl_PointCoord-.5); if(d>.5) discard;
+        gl_FragColor = vec4(vec3(.75,.85,1.)*vA*(1.-uWarm*.55)*smoothstep(.5,.0,d)*1.4, 1.); }`
+  })));
+}
+
+/* moon (the cool key light's motivation) */
+const moon = new THREE.Mesh(new THREE.SphereGeometry(13, 32, 16), new THREE.MeshBasicMaterial({ color: 0xdfe9ff, fog: false }));
+moon.position.copy(MOON_DIR).multiplyScalar(800); scene.add(moon);
+const moonHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0x7f9cff, transparent: true, opacity: .35, depthWrite: false, fog: false, blending: THREE.AdditiveBlending }));
+moonHalo.position.copy(moon.position); moonHalo.scale.setScalar(160); scene.add(moonHalo);
+
+/* lights */
+const hemi = new THREE.HemisphereLight(0x5a7cd0, 0x0a0d18, 0.55); scene.add(hemi);
+const moonLight = new THREE.DirectionalLight(0x9db8ff, 0.75); moonLight.position.copy(MOON_DIR).multiplyScalar(50); scene.add(moonLight);
+
+/* sea */
+const seaU = {
+  uT: { value: 0 }, uLoop: { value: LOOP }, uLamp: { value: 0 }, uWarm: { value: 0 }, uBeam: { value: 0 },
+  uLampPos: { value: LAMP }, uMoon: { value: MOON_DIR }, uFog: { value: C(0) }, uFogD: { value: 0.013 },
+  uW: { value: WAVES.map(w => new THREE.Vector4(w[0], w[1], w[2], w[3])) }, uN: { value: WAVES.map(w => w[4]) },
+};
+const sea = new THREE.Mesh(new THREE.PlaneGeometry(1600, 1600, 320, 320).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+  uniforms: seaU,
+  vertexShader: `uniform float uT,uLoop; uniform vec4 uW[4]; uniform float uN[4]; varying vec3 vW; varying vec3 vN;
+    void main(){ vec4 w = modelMatrix*vec4(position,1.); float h=0.; vec2 g=vec2(0.);
+      for(int i=0;i<4;i++){ vec4 q=uW[i]; float ph=dot(q.xy,w.xz)*q.z + 6.2831853*uN[i]*uT/uLoop;
+        h += q.w*sin(ph); g += q.w*q.z*cos(ph)*q.xy; }
+      w.y += h; vW = w.xyz; vN = normalize(vec3(-g.x, 1., -g.y));
+      gl_Position = projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `uniform float uLamp,uWarm,uBeam,uFogD; uniform vec3 uLampPos,uMoon,uFog; varying vec3 vW; varying vec3 vN;
+    void main(){ vec3 N=normalize(vN); vec3 V=normalize(cameraPosition-vW); float d=length(cameraPosition-vW);
+      float fr = pow(1.-max(dot(N,V),0.),5.);
+      vec3 deep = mix(vec3(.004,.012,.035), vec3(.03,.016,.008), uWarm);
+      vec3 skyc = mix(vec3(.05,.10,.24), vec3(.40,.22,.09), uWarm);
+      vec3 col = mix(deep, skyc, .04 + fr*.85);
+      vec3 R = reflect(-V,N); float m = max(dot(R,uMoon),0.);
+      col += vec3(.55,.68,1.)*(pow(m,350.)*2.2 + pow(m,30.)*.12);
+      vec2 dl = vW.xz-uLampPos.xz; float dist = length(dl); vec2 bd = vec2(sin(uBeam),cos(uBeam));
+      float c = dot(dl/max(dist,.001), bd);
+      float beam = smoothstep(.975,.998,abs(c)) * smoothstep(3.,9.,dist) / (1.+dist*.035);
+      vec3 L = normalize(uLampPos - vW); vec3 H = normalize(L+V);
+      float glint = pow(max(dot(N,H),0.),60.);
+      col += vec3(1.,.72,.38)*uLamp*(beam*(.35+glint*4.) + .5*glint/(1.+dist*.08) + .10/(1.+dist*.15));
+      float f = 1.-exp(-uFogD*uFogD*d*d); col = mix(col, uFog, f);
+      gl_FragColor = vec4(col,1.); }`
+}));
+sea.position.set(0, SEA_Y, -400); scene.add(sea);
+
+/* land & cliffs */
+{
+  const W = 280, D = 130, g = new THREE.PlaneGeometry(W, D, 420, 200).rotateX(-Math.PI / 2);
+  g.translate(10, 0, 45);
+  const p = g.attributes.position, col = new Float32Array(p.count * 3);
+  const grass = C(0x3f5c3c), grass2 = C(0x5a6e3a), rock = C(0x5b5852), rock2 = C(0x3b3a39);
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i), y = landH(x, z); p.setY(i, y);
+    const n = hash(Math.floor(x * 3) * 13.1 + Math.floor(z * 3) * 7.3);
+    const k = sstep(-0.05, -0.9, y);
+    const c = mixC(grass, grass2, n * 0.6).lerp(mixC(rock, rock2, n), k);
+    col.set([c.r, c.g, c.b], i * 3);
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.computeVertexNormals();
+  scene.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 })));
+
+  // grass tufts
+  const tuft = new THREE.ConeGeometry(0.035, 0.28, 4); tuft.translate(0, 0.12, 0);
+  const n = 2600, im = new THREE.InstancedMesh(tuft, new THREE.MeshStandardMaterial({ roughness: 1 }), n);
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  for (let i = 0; i < n; i++) {
+    const x = -18 + hash(i * 1.3) * 52, z = -3 + hash(i * 2.9 + 4) * 26;
+    if (z < edgeZ(x) + 0.4 || Math.hypot(x, z) < 2.2) { m4.makeScale(0, 0, 0); im.setMatrixAt(i, m4); continue; }
+    e.set((hash(i + 5) - .5) * .5, hash(i + 6) * 6, (hash(i + 8) - .5) * .5); q.setFromEuler(e);
+    const s = 0.6 + hash(i + 9) * 1.2;
+    m4.compose(V3(x, landH(x, z), z), q, V3(s, s * (0.7 + hash(i + 3)), s)); im.setMatrixAt(i, m4);
+    im.setColorAt(i, mixC(C(0x355c33), C(0x6f8a45), hash(i + 11)));
+  }
+  scene.add(im);
+
+  // rocks on land and in the surf
+  const rg = new THREE.DodecahedronGeometry(1, 0), rm = new THREE.MeshStandardMaterial({ color: 0x55524d, roughness: 1, flatShading: true });
+  for (let i = 0; i < 46; i++) {
+    const sea = i < 16, x = sea ? -24 + hash(i + 40) * 50 : -10 + hash(i + 40) * 40;
+    const z = sea ? edgeZ(x) - 3 - hash(i + 41) * 4 : edgeZ(x) + 0.3 + hash(i + 42) * 14;
+    if (!sea && Math.hypot(x, z) < 2.4) continue;
+    const r = new THREE.Mesh(rg, rm), s = sea ? 0.5 + hash(i + 43) * 1.4 : 0.12 + hash(i + 43) * 0.4;
+    r.scale.set(s, s * 0.7, s * 1.1); r.rotation.set(hash(i) * 3, hash(i + 1) * 3, 0);
+    r.position.set(x, sea ? SEA_Y - 0.2 : landH(x, z), z); scene.add(r);
+  }
+  // distant headlands
+  const hm = new THREE.MeshStandardMaterial({ color: 0x1a2230, roughness: 1 });
+  [[-260, -330, 140, 26], [-90, -420, 90, 16], [210, -380, 120, 20]].forEach(([x, z, s, h]) => {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 12), hm); m.scale.set(s, h, s * .45); m.position.set(x, SEA_Y - 2, z); scene.add(m);
+  });
+}
+
+/* lighthouse */
+const towerR = (y) => 1.4 - 0.4 * (y / 6);
+const lampMat = new THREE.MeshStandardMaterial({ color: 0x3a3630, emissive: 0xffc070, emissiveIntensity: 0, roughness: .3 });
+const lensMat = new THREE.MeshStandardMaterial({ color: 0x8a6a3a, emissive: 0xffb050, emissiveIntensity: 0, transparent: true, opacity: .45, roughness: .1 });
+const lampGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffcf88, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
+const lampLight = new THREE.PointLight(0xffc27a, 0, 70, 1.15);
+const beamSpot = new THREE.SpotLight(0xffd49a, 0, 160, 0.11, 0.55, 1);
+const beamGroup = new THREE.Group();
+const beamU = { uI: { value: 0 } };
+{
+  const LH = new THREE.Group(); scene.add(LH);
+  const white = new THREE.MeshStandardMaterial({ color: 0xe6e1d6, roughness: .7 });
+  const red = new THREE.MeshStandardMaterial({ color: 0xa8322b, roughness: .7 });
+  const iron = new THREE.MeshStandardMaterial({ color: 0x23262c, roughness: .5, metalness: .5 });
+  const stone = new THREE.MeshStandardMaterial({ color: 0x6c6860, roughness: 1 });
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(1.65, 1.8, 0.3, 40), stone); plinth.position.y = .1; LH.add(plinth);
+  for (let i = 0; i < 6; i++) {
+    const s = new THREE.Mesh(new THREE.CylinderGeometry(towerR(i + 1), towerR(i), 1, 48), i % 2 ? red : white);
+    s.position.y = i + .5; LH.add(s);
+  }
+  const door = new THREE.Mesh(new THREE.BoxGeometry(.55, .95, .12), new THREE.MeshStandardMaterial({ color: 0x2b1d14, roughness: .8 }));
+  door.position.set(0, .72, 1.33); door.rotation.x = -0.066; LH.add(door);
+  [[2.4, 0.4], [4.1, 2.2], [3.2, -1.6]].forEach(([y, a]) => {
+    const w = new THREE.Mesh(new THREE.BoxGeometry(.26, .4, .1), iron), r = towerR(y) - .02;
+    w.position.set(Math.sin(a) * r, y, Math.cos(a) * r); w.rotation.y = a; LH.add(w);
+  });
+  const gal = new THREE.Mesh(new THREE.CylinderGeometry(1.85, 1.7, .15, 48), iron); gal.position.y = 6; LH.add(gal);
+  const rail = new THREE.Mesh(new THREE.TorusGeometry(1.8, .025, 8, 64), iron); rail.rotation.x = Math.PI / 2; rail.position.y = 6.6; LH.add(rail);
+  const rail2 = rail.clone(); rail2.position.y = 6.32; LH.add(rail2);
+  for (let i = 0; i < 22; i++) {
+    const a = i / 22 * TAU, p = new THREE.Mesh(new THREE.CylinderGeometry(.02, .02, .55, 6), iron);
+    p.position.set(Math.sin(a) * 1.8, 6.35, Math.cos(a) * 1.8); LH.add(p);
+  }
+  const wall = new THREE.Mesh(new THREE.CylinderGeometry(.86, .86, .38, 32), red); wall.position.y = 6.26; LH.add(wall);
+  const glass = new THREE.Mesh(new THREE.CylinderGeometry(.8, .8, 1.0, 32, 1, true), new THREE.MeshStandardMaterial({
+    color: 0xbcd6ff, transparent: true, opacity: .14, roughness: .05, metalness: .2, side: THREE.DoubleSide, depthWrite: false }));
+  glass.position.y = 6.95; LH.add(glass);
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * TAU, m = new THREE.Mesh(new THREE.BoxGeometry(.04, 1.0, .04), iron);
+    m.position.set(Math.sin(a) * .8, 6.95, Math.cos(a) * .8); LH.add(m);
+  }
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(1.0, .75, 32), iron); roof.position.y = 7.82; LH.add(roof);
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(.1, 16, 8), iron); knob.position.y = 8.25; LH.add(knob);
+  const core = new THREE.Mesh(new THREE.SphereGeometry(.26, 32, 16), lampMat); core.position.copy(LAMP); LH.add(core);
+  const lens = new THREE.Mesh(new THREE.CylinderGeometry(.42, .42, .7, 12, 3, true), lensMat); lens.position.copy(LAMP); LH.add(lens);
+  lampGlow.position.copy(LAMP); LH.add(lampGlow);
+  lampLight.position.copy(LAMP).add(V3(0, .3, 0)); LH.add(lampLight);
+  beamSpot.position.copy(LAMP); LH.add(beamSpot); LH.add(beamSpot.target);
+
+  // spiral stairs up the tower
+  const stepG = new THREE.BoxGeometry(.5, .09, .42);
+  for (let k = 0; k < 36; k++) {
+    const y = 0.22 + k * (5.65 / 35), a = 2.3 + k * (TAU * 1.25 / 35), r = towerR(y) + .26;
+    const s = new THREE.Mesh(stepG, stone); s.position.set(Math.sin(a) * r, y, Math.cos(a) * r); s.rotation.y = a; LH.add(s);
+  }
+
+  // the beams: two opposed soft cones
+  const len = 90, bg = new THREE.CylinderGeometry(.22, 7, len, 40, 1, true);
+  bg.translate(0, -len / 2, 0).rotateX(-Math.PI / 2);
+  const bm = new THREE.ShaderMaterial({
+    uniforms: beamU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+    vertexShader: `varying float vL; varying vec3 vN; varying vec3 vV;
+      void main(){ vL = uv.y; vec4 w = modelMatrix*vec4(position,1.); vN = normalize(mat3(modelMatrix)*normal);
+        vV = normalize(cameraPosition - w.xyz); gl_Position = projectionMatrix*viewMatrix*w; }`,
+    fragmentShader: `uniform float uI; varying float vL; varying vec3 vN; varying vec3 vV;
+      void main(){ float e = pow(abs(dot(normalize(vN), normalize(vV))), 1.6);
+        float a = pow(vL, 2.2) * e * uI * .55;
+        gl_FragColor = vec4(vec3(1.,.80,.50)*a, 1.); }`
+  });
+  for (const s of [0, Math.PI]) { const b = new THREE.Mesh(bg, bm); b.rotation.set(0.075, s, 0, 'YXZ'); beamGroup.add(b); }
+  beamGroup.position.copy(LAMP); LH.add(beamGroup);
+}
+
+/* dock at the cliff foot (home for the boats) */
+const DOCK = V3(-11, SEA_Y, -8.2);
+{
+  const wood = new THREE.MeshStandardMaterial({ color: 0x4a3626, roughness: 1 });
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(11, .14, 1.1), wood); deck.position.set(DOCK.x, SEA_Y + .55, DOCK.z + 1.5); scene.add(deck);
+  for (let i = 0; i < 8; i++) { const p = new THREE.Mesh(new THREE.CylinderGeometry(.08, .08, 1.6, 6), wood); p.position.set(DOCK.x - 5.2 + i * 1.5, SEA_Y, DOCK.z + 1.0 + (i % 2)); scene.add(p); }
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(.04, .04, 1.4, 6), wood); post.position.set(DOCK.x + 5.2, SEA_Y + 1.3, DOCK.z + 1.5); scene.add(post);
+  const lan = new THREE.Mesh(new THREE.SphereGeometry(.09, 12, 8), new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffb860, emissiveIntensity: 5 }));
+  lan.position.set(DOCK.x + 5.2, SEA_Y + 2.05, DOCK.z + 1.5); scene.add(lan);
+}
+
+/* boats: lost at sea, then guided home by the beam */
+const BOATS = [];
+{
+  const hulls = [0x7b3b2a, 0x2d4e6c, 0x6b5a2a, 0x3c5b3f, 0x6c2f45, 0x355a68, 0x7a5030, 0x40406a, 0x5d3b2b];
+  const cream = new THREE.MeshStandardMaterial({ color: 0xd8cdb8, roughness: .8 });
+  const sail = new THREE.MeshStandardMaterial({ color: 0xcfc7b4, roughness: .9, side: THREE.DoubleSide });
+  const sailG = new THREE.ShapeGeometry(new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(0, 1.0), new THREE.Vector2(.55, 0)]));
+  for (let i = 0; i < hulls.length; i++) {
+    const g = new THREE.Group();
+    const hull = new THREE.Mesh(new THREE.CylinderGeometry(.34, .2, 1.5, 6, 1).rotateX(Math.PI / 2).scale(1, .55, 1), new THREE.MeshStandardMaterial({ color: hulls[i], roughness: .8 }));
+    hull.position.y = .1; g.add(hull);
+    const cab = new THREE.Mesh(new THREE.BoxGeometry(.32, .22, .4), cream); cab.position.set(0, .32, -.15); g.add(cab);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(.02, .02, 1.2, 5), cream); mast.position.set(0, .8, .2); g.add(mast);
+    const s = new THREE.Mesh(sailG, sail); s.position.set(0, .35, .22); s.rotation.y = Math.PI / 2; g.add(s);
+    const lm = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffbe6a, emissiveIntensity: 1.5 });
+    const lan = new THREE.Mesh(new THREE.SphereGeometry(.06, 10, 6), lm); lan.position.set(0, 1.42, .2); g.add(lan);
+    g.scale.setScalar(1.15); scene.add(g);
+    const a = hash(i + 60) * TAU;
+    BOATS.push({
+      g, lm,
+      lost: V3(-34 + i * 7.2 + hash(i + 61) * 3, SEA_Y, -15 - hash(i + 62) * 20),
+      dock: V3(DOCK.x - 4.5 + i * 1.15, SEA_Y, DOCK.z - .1 - (i % 2) * .9),
+      ph: a, n: 1 + (i % 3), start: EV.boatsHome + i * 0.95,
+    });
+  }
+}
+function boatPos(b, t) {
+  const lost = V3(b.lost.x + 2.2 * loopSin(b.n, t, b.ph), 0, b.lost.z + 1.6 * loopSin(b.n + 1, t, b.ph * 1.7));
+  const k = t < EV.boatsHome ? 0 : ease(clamp((t - b.start) / 9));
+  const p = v3lerp(lost, b.dock, k); p.y = SEA_Y + waveH(p.x, p.z, t);
+  return { p, k };
+}
+function updateWorld(t, L) {
+  for (const b of BOATS) {
+    const { p, k } = boatPos(b, t), p2 = boatPos(b, t + .2).p;
+    b.g.position.copy(p);
+    const dx = p2.x - p.x, dz = p2.z - p.z, moving = Math.hypot(dx, dz) > .004;
+    const hLost = b.ph + 0.4 * loopSin(b.n, t, b.ph), hHome = Math.PI * .5;
+    b.g.rotation.set(0, 0, 0);
+    b.g.rotation.y = k >= 1 || !moving ? lerp(hLost, hHome, k) : (k > 0 ? Math.atan2(dx, dz) : hLost);
+    const sx = waveH(p.x + .5, p.z, t) - waveH(p.x - .5, p.z, t), sz = waveH(p.x, p.z + .5, t) - waveH(p.x, p.z - .5, t);
+    b.g.rotation.x = -sz * .9; b.g.rotation.z = sx * .9;
+    b.lm.emissiveIntensity = lerp(1.2 + .5 * loopSin(30 + b.n, t, b.ph), 5, sstep(0, .25, k)) * (0.6 + 0.4 * Math.max(sstep(0, .25, k), 1 - L));
+  }
+}
+
+/* =====================================================================
+   PIP — lighthouse-keeper robot, 1.2 units tall
+   ===================================================================== */
+const pip = (() => {
+  const root = new THREE.Group(); scene.add(root);
+  const yellow = new THREE.MeshStandardMaterial({ color: 0xF2C14E, roughness: .4, metalness: .06 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x1e2027, roughness: .85 });
+  const brass = new THREE.MeshStandardMaterial({ color: 0xa8792c, roughness: .35, metalness: .65 });
+  const teal = new THREE.MeshStandardMaterial({ color: 0x1b6f69, roughness: .5, metalness: .2 });
+  const wheel = new THREE.Group(); wheel.position.y = .2; root.add(wheel);
+  const tire = new THREE.Mesh(new THREE.TorusGeometry(.15, .05, 16, 40), dark); tire.rotation.y = Math.PI / 2; wheel.add(tire);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(.085, .085, .09, 24), yellow); hub.rotation.z = Math.PI / 2; wheel.add(hub);
+  for (let k = 0; k < 3; k++) { const s = new THREE.Mesh(new THREE.BoxGeometry(.1, .26, .025), brass); s.rotation.x = k * Math.PI / 3; wheel.add(s); }
+  const upper = new THREE.Group(); upper.position.y = .2; root.add(upper);
+  for (const s of [-1, 1]) { const f = new THREE.Mesh(new THREE.BoxGeometry(.03, .24, .07), brass); f.position.set(s * .08, .1, 0); upper.add(f); }
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(.1, .07, .1, 20), brass); neck.position.y = .19; upper.add(neck);
+  const bodyPivot = new THREE.Group(); bodyPivot.position.y = .2; upper.add(bodyPivot);
+  const body = new THREE.Mesh(new THREE.SphereGeometry(.4, 48, 32), yellow); body.position.y = .4; bodyPivot.add(body);
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(.388, .022, 10, 64), teal); belt.rotation.x = Math.PI / 2; belt.position.y = .3; bodyPivot.add(belt);
+  const cap = new THREE.Mesh(new THREE.TorusGeometry(.12, .02, 8, 32), brass); cap.rotation.x = Math.PI / 2; cap.position.y = .785; bodyPivot.add(cap);
+  // eye
+  const eye = new THREE.Group(); eye.position.set(0, .5, .37); eye.rotation.x = -0.27; bodyPivot.add(eye);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(.155, .03, 12, 40), brass); eye.add(rim);
+  const eyeShape = new THREE.Group(); eye.add(eyeShape);
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x2EC4B6, emissive: 0x2EC4B6, emissiveIntensity: .55, roughness: .08, metalness: .1 });
+  const glass = new THREE.Mesh(new THREE.SphereGeometry(.15, 32, 16), eyeMat); glass.scale.z = .5; eyeShape.add(glass);
+  const pupil = new THREE.Group(); eyeShape.add(pupil);
+  const pd = new THREE.Mesh(new THREE.SphereGeometry(.055, 20, 12), new THREE.MeshStandardMaterial({ color: 0x06211f, roughness: .3 })); pd.scale.z = .35; pd.position.z = .07; pupil.add(pd);
+  const hl = new THREE.Mesh(new THREE.SphereGeometry(.017, 10, 6), new THREE.MeshBasicMaterial({ color: 0xffffff })); hl.position.set(.035, .04, .085); eyeShape.add(hl);
+  // jar balanced on the head
+  const jar = new THREE.Group(); upper.add(jar);
+  const jarGlass = new THREE.MeshStandardMaterial({ color: 0xd6ecff, transparent: true, opacity: .22, roughness: .05, metalness: .1, side: THREE.DoubleSide, depthWrite: false });
+  const jw = new THREE.Mesh(new THREE.CylinderGeometry(.13, .12, .28, 28, 1, true), jarGlass); jw.position.y = .15; jar.add(jw);
+  const jb = new THREE.Mesh(new THREE.CircleGeometry(.12, 28).rotateX(-Math.PI / 2), jarGlass); jb.position.y = .012; jar.add(jb);
+  const jr = new THREE.Mesh(new THREE.TorusGeometry(.13, .014, 8, 32), brass); jr.rotation.x = Math.PI / 2; jr.position.y = .29; jar.add(jr);
+  const jarLight = new THREE.PointLight(0xffc766, 0, 6, 1.6); jarLight.position.y = .45; jar.add(jarLight);
+  const jarGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffd27a, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
+  jarGlow.position.y = .15; jarGlow.scale.setScalar(.9); jar.add(jarGlow);
+  const shadow = new THREE.Mesh(new THREE.CircleGeometry(.42, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: .4, depthWrite: false }));
+  shadow.position.y = .015; root.add(shadow);
+  return { root, wheel, upper, bodyPivot, eyeShape, pupil, eyeMat, jar, jarLight, jarGlow, shadow };
+})();
+
+/* path along the cliff, and the meadow circle */
+const PATH = new THREE.CatmullRomCurve3([V3(5, 0, 2), V3(8, 0, 1.15), V3(11, 0, 1.0), V3(13.8, 0, 1.55), V3(16.1, 0, 2.5)]);
+const PATH_LEN = PATH.getLength(), R_C = 0.9, CIRCLE_W = -TAU / (3 * BAR);
+const circA = (t) => Math.PI + CIRCLE_W * (t - EV.chorus) + 0.5 * Math.sin(TAU * (t - EV.chorus) / (4 * BAR));
+const circP = (t) => { const a = circA(t); return V3(M0.x + R_C * Math.cos(a), 0, M0.z + R_C * Math.sin(a)); };
+const headingOf = (dx, dz) => Math.atan2(dx, dz);
+const CAM_A = { p: V3(8.6, 1.5, 7.4), l: V3(3.2, 2.8, -0.5), fov: 42 };
+const H_LENS = headingOf(CAM_A.p.x - S0.x, CAM_A.p.z - S0.z);
+const H_SEA = Math.PI - 0.6, H_LAMP = headingOf(-G0.x, -G0.z);
+
+/* firefly roster (deterministic) */
+const NF = 56, NS = 6;   // first NS fireflies keep Pip company in the opening/closing frame
+const FF = [];
+{
+  const order = [...Array(NF).keys()].sort((a, b) => hash(a + 500) - hash(b + 500));
+  for (let i = 0; i < NF; i++) {
+    const near = V3(S0.x - 2.6 + hash(i + 70) * 4.2, 1.0 + hash(i + 71) * 2.2, S0.z - 1.8 + hash(i + 72) * 3);
+    const ma = hash(i + 73) * TAU, mr = 2.2 + hash(i + 74) * 3.5;
+    const dir = V3(Math.cos(ma) * 1.2, 0.3 + hash(i + 75) * 0.9, Math.sin(ma) * 1.2 - 0.6);
+    FF.push({
+      ph: hash(i + 1) * TAU, r: 0.55 + hash(i + 7) * 1.35, h: hash(i + 13), sp: (0.8 + hash(i + 19) * 0.7) * (i % 5 === 0 ? -1 : 1),
+      n1: 3 + Math.floor(hash(i + 23) * 5), n2: 4 + Math.floor(hash(i + 29) * 5), tw: 24 + Math.floor(hash(i + 31) * 30),
+      near, meadow: V3(M0.x + Math.cos(ma) * mr, 0.5 + hash(i + 76) * 2.0, M0.z + Math.sin(ma) * mr * .7), dir,
+      catchT: lerp(EV.catchA, EV.catchB, order.indexOf(i) / (NF - 1)),
+      pourT: lerp(EV.pourStart, EV.pourEnd - 0.55, hash(i + 37)),
+      relT: lerp(EV.release, lerp(EV.release, EV.releaseEnd, 0.45), hash(i + 41)),
+    });
+  }
+}
+function ffDrift(f, i, t) {
+  const k = i < NS ? (t < EV.bridge ? sstep(EV.roll, EV.arrive, t) : 0) : 1;
+  const b = i < NS ? v3lerp(f.near, f.meadow, k) : f.meadow;
+  return V3(b.x + .5 * loopSin(f.n1, t, f.ph), b.y + .3 * loopSin(f.n2, t, f.ph * 1.3), b.z + .5 * loopSin(f.n1 + 1, t, f.ph + 1));
+}
+function ffSwirl(f, t) {
+  const p = beatPulse(t), a = f.ph + f.sp * t * 1.5 + 0.35 * p * Math.sign(f.sp), r = f.r * (1 + 0.22 * p);
+  return V3(M0.x + Math.cos(a) * r, 2.05 + 0.55 * Math.sin(f.ph * 2 + t * Math.abs(f.sp) * 1.2) + 0.7 * (f.h - .5) + 0.12 * p, M0.z + Math.sin(a) * r);
+}
+const ffSwirlW = (f, t) => sstep(EV.swirl - 1.2 + f.h * .6, EV.swirl + 1.3 + f.h * .8, t);
+const ffFree = (f, i, t) => v3lerp(ffDrift(f, i, t), ffSwirl(f, t), ffSwirlW(f, t));
+const jarLocal = (f, t) => V3(.075 * Math.cos(f.ph + t * 1.7 * f.sp), .05 + .17 * f.h + .015 * Math.sin(t * 3 + f.ph), .075 * Math.sin(f.ph + t * 1.7 * f.sp));
+
+/* firefly points */
+const ffGeo = new THREE.BufferGeometry();
+const ffPos = new Float32Array(NF * 3), ffA = new Float32Array(NF), ffS = new Float32Array(NF);
+ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
+ffGeo.setAttribute('aA', new THREE.BufferAttribute(ffA, 1));
+ffGeo.setAttribute('aS', new THREE.BufferAttribute(ffS, 1));
+const ffU = { uScale: { value: 1 } };
+const fireflies = new THREE.Points(ffGeo, new THREE.ShaderMaterial({
+  uniforms: ffU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute float aA, aS; uniform float uScale; varying float vA;
+    void main(){ vA = aA; vec4 mv = modelViewMatrix*vec4(position,1.); gl_PointSize = max(aS*uScale/-mv.z, 1.5); gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying float vA;
+    void main(){ float d = length(gl_PointCoord-.5); float core = smoothstep(.5,.0,d);
+      float g = pow(core, 6.)*3.5 + pow(core,2.)*.45; if (vA*g < .002) discard;
+      gl_FragColor = vec4(vec3(1.,.86,.42)*g*vA, 1.); }`
+}));
+fireflies.frustumCulled = false; scene.add(fireflies);
+const swarmLight = new THREE.PointLight(0xffd27a, 0, 9, 1.8); swarmLight.position.set(M0.x, 2.1, M0.z); scene.add(swarmLight);
+
+/* =====================================================================
+   ACTING — Pip's pose as a pure function of time
+   ===================================================================== */
+function blinkAmt(t, t0, close = .12, hold = .04, open = .14) {
+  if (t < t0 || t > t0 + close + hold + open) return 0;
+  const u = t - t0; return u < close ? ease(u / close) : u < close + hold ? 1 : 1 - ease((u - close - hold) / open);
+}
+function pipPose(t) {
+  const P = { pos: S0.clone(), head: H_LENS, leanF: 0, leanS: 0, squash: 0.018 * Math.sin(TAU * t / (2 * BAR)),
+    open: 1, wide: 1, lx: 0, ly: .15, roll: 0, jarTilt: 0, onGallery: false };
+  const breathe = P.squash;
+  if (t < EV.roll) {                                   // look to lens, then turn toward the path
+    const k = ease(sstep(EV.turn, EV.roll - .1, t)), h0 = headingOf(PATH.getTangentAt(0).x, PATH.getTangentAt(0).z);
+    P.head = angLerp(H_LENS, h0, k);
+    P.lx = 0.8 * Math.sin(Math.PI * sstep(EV.turn - .25, EV.roll - .3, t)); // eyes lead the turn
+    P.squash += 0.09 * Math.exp(-Math.pow((t - (EV.roll - .2)) / .16, 2));   // anticipation crouch
+    P.leanF = -0.08 * Math.exp(-Math.pow((t - (EV.roll - .2)) / .2, 2));
+    P.open = 1 - blinkAmt(t, EV.turn - .15);
+  } else if (t < EV.chorus) {                          // VERSE: roll along the dark cliff
+    const k = sstep(EV.roll, EV.arrive, t), k2 = sstep(EV.roll, EV.arrive, t + .05), u = k;
+    P.pos = PATH.getPointAt(u); P.roll = u * PATH_LEN;
+    const tg = PATH.getTangentAt(Math.min(u, .999)), tg2 = PATH.getTangentAt(Math.min(u + .01, .999));
+    P.head = headingOf(tg.x, tg.z);
+    const speed = (k2 - k) / .05 * PATH_LEN;
+    P.leanF = 0.065 * speed - 0.25 * Math.exp(-Math.pow((t - EV.arrive - .15) / .3, 2));
+    P.leanS = -(headingOf(tg2.x, tg2.z) - P.head) * 6 * speed * .1;
+    P.squash += 0.025 * speed / 2.4 * Math.abs(Math.sin(TAU * t / BEAT));
+    const up = sstep(EV.swarmIn + 1, EV.arrive, t);
+    P.ly = lerp(.1, .85, up); P.lx = .3 * Math.sin(t * 1.3) * up; P.wide = 1 + .25 * sstep(EV.arrive - 1, EV.arrive, t);
+    if (t > EV.arrive) {
+      const h1 = headingOf(...((d) => [d.x, d.z])(circP(EV.chorus + .1).sub(circP(EV.chorus))));
+      P.head = angLerp(P.head, h1, ease(sstep(EV.arrive + .1, EV.chorus, t)));
+    }
+    P.open = 1 - blinkAmt(t, EV.swarmIn + 1.4);
+  } else if (t < EV.bridge) {                          // CHORUS: dance under the swarm, catch
+    P.pos = circP(t); P.roll = PATH_LEN + R_C * Math.abs(circA(t) - Math.PI);
+    const d = circP(t + .05).sub(P.pos), sp = d.length() / .05;
+    P.head = headingOf(d.x, d.z);
+    P.leanF = .05 + .06 * sp; P.leanS = 0.35 * sp * Math.sign(CIRCLE_W) * -.4;
+    P.squash += 0.11 * beatPulse(t);
+    let c = 0; for (const f of FF) c += Math.exp(-Math.pow((t - f.catchT - .7) / .1, 2));
+    P.open = 1 - .45 * clamp(c); P.wide = 1.05;
+    P.ly = .75; P.lx = .35 * Math.sin(TAU * t / (2 * BAR));
+    P.jarTilt = .1 * Math.sin(TAU * t / BAR) + .25 * clamp(c) * Math.sin(t * 20);
+  } else if (t < EV.finale) {                          // BRIDGE + POUR: alone at the top of the stairs
+    P.pos = G0.clone(); P.onGallery = true; P.head = H_SEA;
+    P.squash = 0.012 * Math.sin(TAU * t / (2 * BAR));
+    const sad = sstep(EV.sadLook - .5, EV.sadLook + .8, t), look = sstep(EV.jarLook - .3, EV.jarLook + .4, t);
+    P.ly = lerp(lerp(.1, -.55, sad), .9, look); P.lx = lerp(.2, -.3, sad) * (1 - look);
+    P.open = lerp(lerp(.9, .62, sad), 1, look) * (1 - blinkAmt(t, EV.bridgeBlink, .25, .1, .3));
+    P.leanF = lerp(.08 * sad, -.12, look);
+    // pour: turn to the lantern, tip the jar in
+    const face = ease(sstep(EV.faceLamp, EV.faceLamp + .6, t));
+    P.head = angLerp(P.head, H_LAMP, face);
+    const tip = sstep(EV.pourStart - .2, EV.pourStart + .4, t) * (1 - sstep(EV.pourEnd - .1, EV.finale - .05, t));
+    P.leanF = lerp(P.leanF, .5, tip); P.jarTilt = .35 * tip + .05 * Math.sin(t * 9) * tip;
+    P.ly = lerp(P.ly, .6, face); P.lx = lerp(P.lx, 0, face); P.open = Math.max(P.open * (1 - face * .4), lerp(P.open, .85, face));
+  } else if (t < EV.outro) {                           // FINALE: lamp ignites, Pip glows with it
+    P.pos = G0.clone(); P.onGallery = true;
+    const s = t - EV.finale, surprise = Math.exp(-s * 2.4);
+    P.head = angLerp(H_LAMP, H_SEA, ease(sstep(EV.finale + 1.2, EV.finale + 2.6, t)));
+    P.squash = -0.14 * surprise * Math.cos(s * 9) + 0.06 * beatPulse(t) * sstep(.8, 2, s);
+    P.wide = 1 + .35 * surprise; P.open = lerp(.55, 1, surprise);
+    P.leanF = -.18 * surprise; P.leanS = .07 * Math.sin(TAU * t / (2 * BEAT)) * sstep(1.5, 3, s);
+    P.lx = .55 * Math.sin(beamAngle(t) - P.head + .6) * sstep(2, 3, s); P.ly = lerp(.9, .25, sstep(1, 3, s));
+    P.jarTilt = -P.leanS * .6;
+  } else {                                             // OUTRO: held shot, slow blink, look to lens
+    const hOut = H_LENS - 1.25;
+    const lookK = ease(sstep(EV.lookLens, EV.lookDone, t));
+    P.head = angLerp(hOut, H_LENS, lookK);
+    const watch = sstep(EV.release - .5, EV.release + .5, t) * (1 - sstep(EV.releaseEnd - .8, EV.releaseEnd + .3, t));
+    P.lx = lerp(lerp(-.65, -.5, watch), 0, ease(sstep(EV.lookLens - .35, EV.lookDone - .5, t)));
+    P.ly = lerp(lerp(.35, .9, watch), .15, ease(sstep(EV.lookLens - .35, EV.lookDone - .5, t)));
+    P.open = (1 - .12 * sstep(EV.releaseEnd - .5, EV.blink, t) * (1 - sstep(EV.blink + .9, EV.blink + 1.4, t))) * (1 - blinkAmt(t, EV.blink, .5, .3, .55));
+    P.squash += -0.05 * Math.exp(-Math.pow((t - EV.releaseEnd - .2) / .25, 2));
+    P.leanF = .05 * sstep(EV.outro, EV.release, t) * (1 - lookK) - .06 * Math.exp(-Math.pow((t - EV.lookDone + .5) / .35, 2));
+  }
+  return P;
+}
+function applyPip(P) {
+  pip.root.position.copy(P.pos);
+  pip.root.position.y = P.onGallery ? GAL_Y : landH(P.pos.x, P.pos.z);
+  pip.root.rotation.y = P.head;
+  pip.wheel.rotation.x = P.roll / .2;
+  pip.upper.rotation.set(P.leanF, 0, P.leanS);
+  const sy = 1 - P.squash, sx = 1 + P.squash * .55;
+  pip.bodyPivot.scale.set(sx, sy, sx);
+  pip.jar.position.y = .2 + .8 * sy - .005; pip.jar.rotation.set(-P.leanF * .55 + P.jarTilt, 0, -P.leanS * .6);
+  pip.eyeShape.scale.set(P.wide, Math.max(.06, P.open * P.wide), 1);
+  pip.pupil.position.set(P.lx * .06, P.ly * .05, 0);
+  pip.shadow.scale.setScalar(1 + P.squash * .5);
+}
+
+/* lamp & beam as functions of time */
+function lampLevel(t) {
+  if (t < EV.finale) return 0.14 * sstep(EV.pourStart, EV.finale, t);
+  return (1 + 1.1 * Math.exp(-(t - EV.finale) * 2.0)) * (1 - sstep(EV.release, EV.releaseEnd, t));
+}
+const beamAngle = (t) => 0.9 + TAU * (t - EV.finale) / (3 * BAR);
+
+/* =====================================================================
+   SHOTS — every cut lands on a section change or a downbeat (keys in EV)
+   ===================================================================== */
+const SHOTS = [
+  ['verse', (t, k) => ({ p: CAM_A.p, l: v3lerp(CAM_A.l, V3(6.8, 2.0, .6), ease(sstep(EV.turn, EV.verseWide, t))), fov: CAM_A.fov })],
+  ['verseWide', (t, k) => ({ p: v3lerp(V3(10.5, 4.4, 12.5), V3(13.5, 3.6, 11.5), k), l: v3lerp(V3(8.5, 1.1, 1.0), V3(15.5, 1.8, 2.0), ease(k)), fov: 46 })],
+  ['chorus', (t, k) => { const a = 0.95 + 0.35 * k; return { p: V3(M0.x + 4.6 * Math.sin(a), .62, M0.z + 4.6 * Math.cos(a)), l: V3(M0.x, 1.75, M0.z), fov: 52 }; }],
+  ['chorusClose', (t, k) => { const a = 2.25 - 0.4 * k; return { p: V3(M0.x + 3.0 * Math.sin(a), 1.35, M0.z + 3.0 * Math.cos(a)), l: V3(M0.x, 1.3, M0.z), fov: 44 }; }],
+  ['bridge', (t, k) => ({ p: v3lerp(V3(5.6, 7.9, 1.9), V3(4.2, 7.4, 1.0), ease(k)), l: V3(.6, 6.55, -1.5), fov: 40 })],
+  ['pour', (t, k) => ({ p: v3lerp(V3(-1.35, 7.0, -3.25), V3(-1.15, 6.95, -2.95), k), l: V3(.45, 6.78, -.5), fov: 40 })],
+  ['finale', (t, k) => ({ p: v3lerp(V3(6.6, .9, 6.0), V3(5.0, 1.3, 7.2), ease(k)), l: v3lerp(V3(0, 5.6, -.5), V3(0, 6.3, -.8), k), fov: 50 })],
+  ['sea', (t, k) => ({ p: v3lerp(V3(17, 6.5, -30), V3(12.5, 5.4, -26), ease(k)), l: v3lerp(V3(-3, -1, -8), V3(-4.5, -1.2, -9), k), fov: 46 })],
+  ['keeper', (t, k) => ({ p: v3lerp(V3(3.75, 7.35, -4.75), V3(3.4, 7.25, -4.3), k), l: V3(.75, 6.85, -.9), fov: 38 })],
+  ['outro', () => CAM_A],
+];
+const SHOT_KEYS = SHOTS.map(s => s[0]);
+function shotAt(t) {
+  let i = 0; for (let j = 0; j < SHOTS.length; j++) if (t >= EV[SHOTS[j][0]] - 1e-6) i = j;
+  const t0 = EV[SHOTS[i][0]], t1 = i + 1 < SHOTS.length ? EV[SHOTS[i + 1][0]] : LOOP;
+  return SHOTS[i][1](t, clamp((t - t0) / (t1 - t0)));
+}
+
+/* =====================================================================
+   POST — bloom + vignette
+   ===================================================================== */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .85, .55, .72);
+composer.addPass(bloom);
+const vig = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uWarm: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uWarm; varying vec2 vUv;
+    void main(){ vec4 c = texture2D(tDiffuse, vUv); vec2 d = vUv-.5; float v = 1. - dot(d,d)*1.25;
+      vec3 g = c.rgb * mix(vec3(.92,.97,1.08), vec3(1.08,1.0,.88), uWarm);
+      gl_FragColor = vec4(g*v, c.a); }`
+});
+composer.addPass(vig);
+composer.addPass(new OutputPass());
+
+/* =====================================================================
+   FRAME = f(t)
+   ===================================================================== */
+const _v = new THREE.Vector3();
+function frame(t) {
+  t = ((t % LOOP) + LOOP) % LOOP;
+  const L = lampLevel(t), W = clamp(L);
+  // palette & motivated light
+  mixC(PAL.cool.fog, PAL.warm.fog, W * .85, scene.fog.color);
+  seaU.uFog.value.copy(scene.fog.color);
+  mixC(PAL.cool.zen, PAL.warm.zen, W, skyU.uZen.value); mixC(PAL.cool.hor, PAL.warm.hor, W, skyU.uHor.value);
+  skyU.uWarm.value = W; starU.uT.value = t; starU.uWarm.value = W;
+  mixC(PAL.cool.hemiSky, PAL.warm.hemiSky, W * .8, hemi.color); mixC(PAL.cool.hemiGnd, PAL.warm.hemiGnd, W, hemi.groundColor);
+  hemi.intensity = .5 + .25 * W;
+  moonLight.intensity = .75 - .25 * W;
+  seaU.uT.value = t; seaU.uLamp.value = L; seaU.uWarm.value = W * .8; seaU.uBeam.value = beamAngle(t);
+  lampMat.emissiveIntensity = L * 7; lensMat.emissiveIntensity = L * 1.6;
+  lampGlow.material.opacity = clamp(L); lampGlow.scale.setScalar(2.5 + 4 * L);
+  lampLight.intensity = L * 5;
+  beamGroup.rotation.y = beamAngle(t); beamU.uI.value = clamp(L) * (1 + .3 * (L - 1));
+  const ba = beamAngle(t); beamSpot.intensity = L * 70;
+  beamSpot.target.position.set(LAMP.x + Math.sin(ba) * 40, SEA_Y, LAMP.z + Math.cos(ba) * 40);
+  vig.uniforms.uWarm.value = W * .9;
+  renderer.toneMappingExposure = 1.0 + .12 * W;
+
+  // Pip
+  const P = pipPose(t); applyPip(P);
+  pip.root.updateMatrixWorld(true);
+
+  // fireflies
+  let inJar = 0, swarm = 0;
+  for (let i = 0; i < NF; i++) {
+    const f = FF[i]; let p, a = 1, s = .11;
+    const tw = .72 + .28 * loopSin(f.tw, t, f.ph);
+    if (t >= f.relT) {                                   // released from the lamp into the night
+      const k = clamp((t - f.relT) / 3.2), e = ease(k);
+      const to = i < NS ? ffDrift(f, i, t) : V3(LAMP.x + f.dir.x * 7, LAMP.y + f.dir.y * 4 - 1, LAMP.z + f.dir.z * 7);
+      p = v3lerp(LAMP, to, e); p.y += .8 * Math.sin(Math.PI * k);
+      p.x += .25 * Math.sin(t * 2 + f.ph) * Math.sin(Math.PI * k);
+      a = (i < NS ? 1 : 1 - sstep(.45, 1, k)) * (k < .05 ? k / .05 : 1) * tw;
+    } else if (t >= f.pourT) {                            // poured into the lamp
+      const k = clamp((t - f.pourT) / .55);
+      _v.copy(jarLocal(f, t)); pip.jar.localToWorld(_v);
+      p = v3lerp(_v, LAMP, ease(k)); p.y += .25 * Math.sin(Math.PI * k);
+      a = 1 - sstep(.75, 1, k); s = .1;
+      if (k < .5) inJar += 1 - k * 2;
+    } else if (t >= f.catchT && t < EV.outro) {           // caught: flight into the jar, then home in it
+      const k = clamp((t - f.catchT) / .7);
+      _v.copy(jarLocal(f, t)); pip.jar.localToWorld(_v);
+      if (k < 1) { p = v3lerp(ffFree(f, i, f.catchT), _v, ease(k)); p.y += .55 * Math.sin(Math.PI * k); swarm += 1 - k; }
+      else { p = _v.clone(); inJar++; }
+      s = lerp(.11, .065, k); a = .85 + .15 * tw;
+    } else if (t >= EV.outro) {                           // between lamp and release: inside the lamp
+      p = LAMP.clone(); a = 0;
+    } else {                                              // free: drifting, then swirling to the beat
+      p = ffFree(f, i, t);
+      const w = ffSwirlW(f, t);
+      a = (i < NS ? 1 : sstep(EV.swarmIn + hash(i + 3) * 1.5, EV.swarmIn + 2.5 + hash(i + 4) * 2, t)) * tw * (1 + .5 * w * beatPulse(t));
+      swarm += a * w;
+    }
+    ffPos[i * 3] = p.x; ffPos[i * 3 + 1] = p.y; ffPos[i * 3 + 2] = p.z; ffA[i] = a; ffS[i] = s;
+  }
+  ffGeo.attributes.position.needsUpdate = true; ffGeo.attributes.aA.needsUpdate = true; ffGeo.attributes.aS.needsUpdate = true;
+  const jf = inJar / NF;
+  pip.jarLight.intensity = jf * 1.3 * (1 + .08 * Math.sin(t * 11));
+  pip.jarGlow.material.opacity = jf * .9;
+  swarmLight.intensity = (swarm / NF) * 5;
+
+  updateWorld(t, L);
+
+  // camera
+  const sh = shotAt(t);
+  camera.position.copy(sh.p); camera.lookAt(sh.l);
+  if (camera.fov !== sh.fov) { camera.fov = sh.fov; camera.updateProjectionMatrix(); }
+  ffU.uScale.value = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+  composer.render();
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+/* =====================================================================
+   MUSIC — synthesized lullaby, 90 BPM, A minor lifting to C major.
+   Song form is read from the same EV table (section starts).
+   ===================================================================== */
+const CH = { Am: [45, [57, 60, 64]], F: [41, [53, 57, 60]], C: [48, [55, 60, 64]], G: [43, [55, 59, 62]], E: [40, [56, 59, 64]], Dm: [38, [53, 57, 62]] };
+const CHORUS_MEL = [
+  [[79, 0, 1.5], [76, 1.5, .5], [72, 2, 1], [76, 3, 1]],
+  [[74, 0, 1.5], [71, 1.5, .5], [67, 2, 1], [74, 3, 1]],
+  [[76, 0, 1], [72, 1, 1], [81, 2, 2]],
+  [[77, 0, 1], [76, 1, 1], [74, 2, 1], [72, 3, 1]],
+  [[76, 0, 1.5], [79, 1.5, .5], [84, 2, 2]],
+  [[83, 0, 1], [79, 1, 1], [74, 2, 2]],
+];
+const SONG = {
+  verse: { chords: ['Am', 'F', 'C', 'E'], vel: .5, cut: 650, mel: [
+    [[76, 0, 1], [72, 1, 1], [69, 2, 2]],
+    [[72, 0, 1], [69, 1, .5], [72, 1.5, .5], [77, 2, 2]],
+    [[76, 0, 1.5], [74, 1.5, .5], [72, 2, 1], [67, 3, 1]],
+    [[71, 0, 1], [68, 1, 1], [71, 2, 1], [76, 3, 1]]] },
+  chorus: { chords: ['C', 'G', 'Am', 'F', 'C', 'G'], vel: .62, cut: 1300, mel: CHORUS_MEL },
+  bridge: { chords: ['F', 'Am', 'Dm', 'E'], vel: .38, cut: 420, mel: [
+    [[72, 0, 3]], [[76, 1, 3]], [[77, 0, 2], [74, 2, 2]], [[71, 0, 2], [68, 2, 2]]] },
+  finale: { chords: ['C', 'G', 'Am', 'F', 'C', 'G'], vel: .8, cut: 2400, mel: CHORUS_MEL },
+  outro: { chords: ['F', 'C', 'Dm', 'E'], vel: .45, cut: 600, mel: [
+    [[77, 0, 2], [72, 2, 2]], [[76, 0, 4]], [[74, 0, 2], [77, 2, 2]], [[76, 0, 2], [71, 2, 1], [68, 3, 1]]] },
+};
+function buildScore() {
+  const ev = [], nb = Math.round(LOOP / BAR);
+  for (let b = 0; b < nb; b++) {
+    const t0 = b * BAR, sec = sectionAt(t0 + 1e-3), S = SONG[sec], bi = Math.round((t0 - EV[sec]) / BAR);
+    const [root, tones] = CH[S.chords[bi % S.chords.length]];
+    const full = sec === 'chorus' || sec === 'finale';
+    ev.push({ t: t0, k: 'pad', notes: tones, dur: BAR, vel: S.vel, cut: S.cut });
+    // bass
+    if (sec === 'bridge') ev.push({ t: t0, k: 'bass', m: root, dur: BAR, vel: .35 });
+    else if (sec === 'outro') ev.push({ t: t0, k: 'bass', m: root, dur: BAR, vel: .5 });
+    else { ev.push({ t: t0, k: 'bass', m: root, dur: 2 * BEAT, vel: full ? .75 : .55 }); ev.push({ t: t0 + 2 * BEAT, k: 'bass', m: root + (full ? 7 : 0), dur: 2 * BEAT, vel: full ? .6 : .45 }); }
+    // melody (music box)
+    for (const [m, bt, d] of S.mel[bi % S.mel.length]) {
+      ev.push({ t: t0 + bt * BEAT, k: 'bell', m, dur: d * BEAT, vel: sec === 'bridge' ? .16 : .24 });
+      if (sec === 'finale') ev.push({ t: t0 + bt * BEAT, k: 'bell', m: m + 12, dur: d * BEAT, vel: .08 });
+    }
+    // arpeggio
+    const arp = [0, 1, 2, 1];
+    if (full) for (let s = 0; s < 8; s++) ev.push({ t: t0 + s * BEAT / 2, k: 'bell', m: tones[arp[s % 4]] + 12 + (s === 4 ? 12 : 0), dur: BEAT / 2, vel: sec === 'finale' ? .085 : .07 });
+    else if (sec === 'verse' || sec === 'outro') for (let s = 0; s < 4; s++) ev.push({ t: t0 + s * BEAT, k: 'bell', m: tones[arp[s]] + 12, dur: BEAT, vel: sec === 'outro' ? .045 * (1 - s * .15) : .05 });
+    // heartbeat pulse + shaker
+    if (full) for (let s = 0; s < 4; s++) {
+      if (sec === 'finale' || s % 2 === 0) ev.push({ t: t0 + s * BEAT, k: 'kick', vel: s === 0 ? .55 : .38 });
+      ev.push({ t: t0 + s * BEAT + BEAT / 2, k: 'shk', vel: .05 });
+      ev.push({ t: t0 + s * BEAT, k: 'shk', vel: .022 });
+    }
+  }
+  // ignition: swell into the finale, chime on the downbeat
+  ev.push({ t: EV.finale - 2 * BEAT, k: 'swell', dur: 2 * BEAT });
+  ev.push({ t: EV.finale, k: 'chime' });
+  return ev.sort((a, b) => a.t - b.t);
+}
+const SCORE = buildScore();
+
+let ctx = null, bus = null, startAt = 0, cursor = 0, loopN = 0, noiseBuf = null;
+const mtof = (m) => 440 * Math.pow(2, (m - 69) / 12);
+function initAudio() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const master = ctx.createGain(); master.gain.value = .85;
+  const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 3;
+  master.connect(comp).connect(ctx.destination);
+  const conv = ctx.createConvolver(), len = ctx.sampleRate * 3.2, ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6); }
+  conv.buffer = ir;
+  const rev = ctx.createGain(); rev.gain.value = .55; rev.connect(conv).connect(master);
+  const dry = ctx.createGain(); dry.connect(master);
+  bus = { dry, rev };
+  noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+  const nd = noiseBuf.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+}
+function out(node, wet = .5) { node.connect(bus.dry); const s = ctx.createGain(); s.gain.value = wet; node.connect(s).connect(bus.rev); }
+function playPad(w, e) {
+  const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = e.cut; f.Q.value = .5;
+  const g = ctx.createGain(), pk = e.vel * .045;
+  g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(pk, w + .7); g.gain.setValueAtTime(pk, w + e.dur - .15); g.gain.linearRampToValueAtTime(0, w + e.dur + 1.1);
+  f.connect(g); out(g, .7);
+  for (const n of e.notes) for (const det of [-7, 6]) {
+    const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = mtof(n); o.detune.value = det;
+    o.connect(f); o.start(w); o.stop(w + e.dur + 1.2);
+  }
+}
+function playBell(w, e) {
+  const g = ctx.createGain(), d = Math.max(1.1, e.dur * 1.7);
+  g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(e.vel, w + .006); g.gain.exponentialRampToValueAtTime(.0005, w + d);
+  out(g, .55);
+  for (const [r, a] of [[1, 1], [2, .22], [3.01, .07], [4.2, .03]]) {
+    const o = ctx.createOscillator(), og = ctx.createGain(); o.type = 'sine'; o.frequency.value = mtof(e.m) * r; og.gain.value = a;
+    o.connect(og).connect(g); o.start(w); o.stop(w + d + .05);
+  }
+}
+function playBass(w, e) {
+  const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+  o.type = 'triangle'; o.frequency.value = mtof(e.m); f.type = 'lowpass'; f.frequency.value = 380;
+  g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(e.vel * .32, w + .04); g.gain.setTargetAtTime(e.vel * .2, w + .05, .4); g.gain.setTargetAtTime(0, w + e.dur - .08, .12);
+  o.connect(f).connect(g); out(g, .15); o.start(w); o.stop(w + e.dur + .8);
+}
+function playKick(w, e) {
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.setValueAtTime(105, w); o.frequency.exponentialRampToValueAtTime(42, w + .16);
+  g.gain.setValueAtTime(e.vel * .55, w); g.gain.exponentialRampToValueAtTime(.001, w + .32);
+  o.connect(g); out(g, .08); o.start(w); o.stop(w + .35);
+}
+function playNoise(w, e, kind) {
+  const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain(); s.buffer = noiseBuf;
+  if (kind === 'shk') {
+    f.type = 'bandpass'; f.frequency.value = 7200; f.Q.value = 1.2;
+    g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(e.vel, w + .006); g.gain.exponentialRampToValueAtTime(.0005, w + .07);
+    s.connect(f).connect(g); out(g, .2); s.start(w); s.stop(w + .1);
+  } else {
+    f.type = 'lowpass'; f.frequency.setValueAtTime(250, w); f.frequency.exponentialRampToValueAtTime(5500, w + e.dur);
+    g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(.07, w + e.dur - .02); g.gain.linearRampToValueAtTime(0, w + e.dur + .03);
+    s.connect(f).connect(g); out(g, .9); s.start(w); s.stop(w + e.dur + .1);
+  }
+}
+function playChime(w) {
+  [72, 76, 79, 84, 88, 91].forEach((m, i) => playBell(w + i * .045, { m, dur: 3, vel: .11 }));
+  playBass(w, { m: 36, dur: BAR, vel: .6 });
+}
+function schedule() {
+  const horizon = ctx.currentTime + (document.hidden ? 1.6 : .3);   // survive background-tab timer throttling
+  for (;;) {
+    const e = SCORE[cursor], w = startAt + loopN * LOOP + e.t;
+    if (w > horizon) break;
+    if (w > ctx.currentTime - .02) {
+      if (e.k === 'pad') playPad(w, e); else if (e.k === 'bell') playBell(w, e); else if (e.k === 'bass') playBass(w, e);
+      else if (e.k === 'kick') playKick(w, e); else if (e.k === 'shk' || e.k === 'swell') playNoise(w, e, e.k); else if (e.k === 'chime') playChime(w);
+    }
+    if (++cursor >= SCORE.length) { cursor = 0; loopN++; }
+  }
+}
+
+/* =====================================================================
+   RUN — still first frame + play button; time comes from the audio clock
+   ===================================================================== */
+const hashT = /[#&]t=([\d.]+)/.exec(location.hash);      // optional: #t=12.5 to inspect a frame
+const stillT = hashT ? parseFloat(hashT[1]) : 0;
+let playing = false;
+const btn = document.getElementById('play');
+btn.addEventListener('click', async () => {
+  if (playing) return;
+  initAudio(); await ctx.resume();
+  startAt = ctx.currentTime + .12; cursor = 0; loopN = 0; playing = true;
+  schedule(); setInterval(schedule, 40);
+  btn.classList.add('gone');
+});
+function tick() {
+  const t = playing ? Math.max(0, ctx.currentTime - startAt - (ctx.outputLatency || 0)) : stillT;
+  frame(t);
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>

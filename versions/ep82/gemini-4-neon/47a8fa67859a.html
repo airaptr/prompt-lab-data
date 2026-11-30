@@ -1,0 +1,1987 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #060b16;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #play-btn {
+      position: fixed;
+      left: 50%;
+      bottom: 42px;
+      transform: translateX(-50%);
+      width: 56px;
+      height: 56px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(242, 193, 78, 0.55);
+      background: rgba(8, 16, 32, 0.58);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 20px rgba(46, 196, 182, 0.18);
+      transition: transform 0.25s ease, background 0.25s ease, border-color 0.25s ease, opacity 0.45s ease;
+      z-index: 10;
+    }
+    #play-btn:hover {
+      transform: translateX(-50%) scale(1.08);
+      background: rgba(14, 26, 48, 0.78);
+      border-color: rgba(242, 193, 78, 0.9);
+    }
+    #play-btn.hidden {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(-50%) scale(0.88);
+    }
+    #play-btn svg {
+      width: 20px;
+      height: 20px;
+      margin-left: 3px;
+      fill: #F2C14E;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <button id="play-btn" aria-label="Play">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.86-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/>
+    </svg>
+  </button>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. MASTER EVENT-TIME TABLE (SINGLE SOURCE OF TRUTH FOR MUSIC, CUTS, STORY)
+    // =========================================================================
+    const BPM = 90;
+    const BEAT = 60 / BPM;          // 0.6666667 s
+    const BAR = BEAT * 4;           // 2.6666667 s
+    const TOTAL_BARS = 24;          // 64.0 s total, seamless loop
+    const DURATION = TOTAL_BARS * BAR;
+
+    // Retiming any section or cut is a single edit in this table.
+    // All times are in bars (4 beats per bar, 0..24).
+    const TIMELINE = {
+      sections: [
+        { id: 'verse',        startBar: 0,  endBar: 4  }, // 0.00s - 10.67s  (A minor, cool blue night, cliff roll, fireflies begin swirling)
+        { id: 'chorus',       startBar: 4,  endBar: 12 }, // 10.67s - 32.00s (C major, fireflies swirl to beat, Pip catches them in jar on head)
+        { id: 'bridge',       startBar: 12, endBar: 16 }, // 32.00s - 42.67s (Quiet sparse minor, Pip alone at top of lighthouse stairs)
+        { id: 'final_chorus', startBar: 16, endBar: 22 }, // 42.67s - 58.67s (Radiant C major, lamp ignites, warm gold floods sea & boats)
+        { id: 'outro_hold',   startBar: 22, endBar: 24 }, // 58.67s - 64.00s (Held shot: slow blink, look to lens, resolves seamlessly to t=0)
+      ],
+      // Camera cuts land strictly on downbeats or section changes.
+      shots: [
+        { id: 'verse_hero',     startBar: 0,  endBar: 2  }, // 0.00s - 5.33s   Hero establishing cliff still -> Pip starts rolling, dark lamp
+        { id: 'verse_swirl',    startBar: 2,  endBar: 4  }, // 5.33s - 10.67s  Low tracking shot along cliff as fireflies rise & swirl (<12s!)
+        { id: 'chorus_wide',    startBar: 4,  endBar: 8  }, // 10.67s - 21.33s Fireflies swirl around Pip to the beat; Pip catches first half
+        { id: 'chorus_close',   startBar: 8,  endBar: 12 }, // 21.33s - 32.00s Intimate orbiting close-up: Pip hopping/tilting jar to catch the rest
+        { id: 'bridge_stairs',  startBar: 12, endBar: 16 }, // 32.00s - 42.67s Quiet high-angle / side shot: Pip alone at top of stairs with glowing jar
+        { id: 'ignite_beacon',  startBar: 16, endBar: 18 }, // 42.67s - 48.00s Lantern room ignition! Warm gold explodes across Fresnel lens
+        { id: 'sea_boats_home', startBar: 18, endBar: 22 }, // 48.00s - 58.67s Sweeping aerial sea view: golden beam guides small boats home
+        { id: 'outro_lens',     startBar: 22, endBar: 24 }, // 58.67s - 64.00s Held hero shot matching frame 0: slow blink, look to lens, loop
+      ],
+      // Beat-locked story events (in bars)
+      events: {
+        swirlStartBar:   1.5,  // Fireflies begin swirling at 4.0s (well within first 12s)
+        jarAppearBar:    4.0,  // Pip balances glass jar on head at Chorus downbeat
+        catchBars:       [4.5, 5.25, 6.0, 6.75, 7.5, 8.25, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5], // 12 beat-locked catches
+        bridgeStartBar:  12.0, // Pip reaches top of stairs
+        igniteBar:       16.0, // Lamp blazes back on at Final Chorus downbeat
+        boatsTurnBar:    16.25,// Boats catch the beam and steer home
+        blinkBar:        22.35,// One slow blink in the held ending shot
+        lookLensBar:     22.95,// Look straight to the camera lens
+        loopSettleBar:   23.45,// Gentle settle back to exact t=0 pose & night light
+      },
+    };
+
+    // Pure math helpers
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+    const smoothstep = (a, b, x) => {
+      const t = invLerp(a, b, x);
+      return t * t * (3 - 2 * t);
+    };
+    const smootherstep = (a, b, x) => {
+      const t = invLerp(a, b, x);
+      return t * t * t * (t * (t * 6 - 15) + 10);
+    };
+    const easeOutBack = (t) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+    };
+    // Deterministic pseudo-random for pure-function procedural placement
+    function hash1(n) {
+      const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+      return x - Math.floor(x);
+    }
+
+    // =========================================================================
+    // 2. WEB AUDIO API 90 BPM LULLABY SYNTHESIZER (A MINOR -> C MAJOR)
+    // =========================================================================
+    const MIDI_TO_HZ = (m) => 440 * Math.pow(2, (m - 69) / 12);
+
+    // 24-bar lullaby harmony & melody driven by TIMELINE.sections
+    // MIDI note reference: A3=57, C4=60, D4=62, E4=64, F4=65, G4=67, A4=69, B4=71, C5=72, D5=74, E5=76, F5=77, G5=79, A5=81
+    const CHORDS = [
+      // Verse (0..3): A minor cool night lullaby
+      { root: 45, notes: [57, 60, 64, 69] }, // 0: Am
+      { root: 41, notes: [53, 57, 60, 65] }, // 1: Fmaj7
+      { root: 50, notes: [57, 62, 65, 69] }, // 2: Dm
+      { root: 40, notes: [56, 59, 64, 68] }, // 3: E7
+      // Chorus (4..11): Lifts to bright hopeful C major
+      { root: 48, notes: [60, 64, 67, 72] }, // 4: C
+      { root: 43, notes: [59, 62, 67, 71] }, // 5: G
+      { root: 45, notes: [57, 60, 64, 69] }, // 6: Am
+      { root: 41, notes: [57, 60, 65, 69] }, // 7: F
+      { root: 48, notes: [60, 64, 67, 72] }, // 8: C
+      { root: 43, notes: [59, 62, 67, 71] }, // 9: G
+      { root: 41, notes: [57, 60, 65, 69] }, // 10: F
+      { root: 43, notes: [59, 62, 67, 71] }, // 11: G
+      // Bridge (12..15): The only quiet part — intimate minor reflection
+      { root: 50, notes: [57, 62, 65] },     // 12: Dm
+      { root: 45, notes: [57, 60, 64] },     // 13: Am
+      { root: 41, notes: [53, 57, 60] },     // 14: F
+      { root: 40, notes: [56, 59, 64] },     // 15: E
+      // Final Chorus (16..21): Radiant C major, warm gold floods the scene
+      { root: 48, notes: [60, 64, 67, 72, 76] }, // 16: C (Ignition!)
+      { root: 43, notes: [59, 62, 67, 71, 74] }, // 17: G
+      { root: 45, notes: [57, 60, 64, 69, 72] }, // 18: Am
+      { root: 41, notes: [57, 60, 65, 69, 72] }, // 19: F
+      { root: 48, notes: [60, 64, 67, 72, 76] }, // 20: C
+      { root: 43, notes: [59, 62, 67, 71, 74] }, // 21: G
+      // Outro / Loop Hold (22..23): Tender cadence back to A minor at bar 0
+      { root: 41, notes: [57, 60, 65, 69] }, // 22: Fmaj7
+      { root: 40, notes: [56, 59, 64, 68] }, // 23: E7 -> resolves to Am (bar 0)
+    ];
+
+    // Melody: [beatInBar, midiNote, durationBeats, velocity]
+    const MELODY_BY_BAR = [
+      // Verse (A minor)
+      [[0, 69, 1.5, 0.55], [1.5, 72, 0.5, 0.45], [2, 71, 1.0, 0.50], [3, 69, 1.0, 0.45]],
+      [[0, 65, 1.5, 0.52], [1.5, 69, 0.5, 0.45], [2, 67, 1.5, 0.48], [3.5, 65, 0.5, 0.40]],
+      [[0, 64, 1.5, 0.52], [1.5, 65, 0.5, 0.46], [2, 69, 1.5, 0.55], [3.5, 67, 0.5, 0.42]],
+      [[0, 64, 2.0, 0.50], [2, 68, 1.0, 0.48], [3, 71, 1.0, 0.52]],
+      // Chorus (C major lift!)
+      [[0, 72, 1.0, 0.70], [1, 76, 1.0, 0.68], [2, 79, 1.5, 0.74], [3.5, 76, 0.5, 0.56]],
+      [[0, 74, 1.5, 0.66], [1.5, 76, 0.5, 0.58], [2, 74, 1.0, 0.62], [3, 71, 1.0, 0.58]],
+      [[0, 72, 1.0, 0.66], [1, 69, 1.0, 0.60], [2, 76, 1.5, 0.70], [3.5, 74, 0.5, 0.54]],
+      [[0, 72, 1.5, 0.65], [1.5, 69, 0.5, 0.56], [2, 69, 2.0, 0.60]],
+      [[0, 72, 1.0, 0.72], [1, 76, 1.0, 0.70], [2, 79, 1.0, 0.76], [3, 81, 1.0, 0.74]],
+      [[0, 79, 1.5, 0.72], [1.5, 76, 0.5, 0.60], [2, 74, 1.5, 0.66], [3.5, 72, 0.5, 0.56]],
+      [[0, 77, 1.0, 0.70], [1, 76, 1.0, 0.66], [2, 72, 1.5, 0.68], [3.5, 74, 0.5, 0.58]],
+      [[0, 74, 2.5, 0.66], [2.5, 72, 0.5, 0.54], [3, 71, 1.0, 0.52]],
+      // Bridge (Quiet, sparse, lonely on stairs)
+      [[0, 69, 2.0, 0.36], [2.5, 65, 1.5, 0.32]],
+      [[0, 64, 2.5, 0.34], [3, 69, 1.0, 0.32]],
+      [[0, 72, 2.0, 0.38], [2.5, 69, 1.5, 0.34]],
+      [[0, 68, 2.0, 0.36], [2, 71, 1.0, 0.38], [3, 74, 1.0, 0.44]],
+      // Final Chorus (Radiant C major — warm gold!)
+      [[0, 76, 1.0, 0.85], [1, 79, 1.0, 0.82], [2, 84, 1.5, 0.90], [3.5, 81, 0.5, 0.70]],
+      [[0, 79, 1.5, 0.82], [1.5, 76, 0.5, 0.70], [2, 74, 1.0, 0.76], [3, 79, 1.0, 0.78]],
+      [[0, 81, 1.0, 0.84], [1, 79, 1.0, 0.78], [2, 76, 1.5, 0.80], [3.5, 74, 0.5, 0.68]],
+      [[0, 72, 1.0, 0.78], [1, 77, 1.0, 0.80], [2, 76, 1.5, 0.78], [3.5, 74, 0.5, 0.65]],
+      [[0, 72, 1.0, 0.80], [1, 76, 1.0, 0.82], [2, 79, 1.0, 0.86], [3, 84, 1.0, 0.88]],
+      [[0, 83, 1.5, 0.82], [1.5, 79, 0.5, 0.70], [2, 74, 2.0, 0.72]],
+      // Outro / Loop Hold (Gentle settle back to A minor)
+      [[0, 72, 2.0, 0.54], [2, 69, 2.0, 0.48]],
+      [[0, 68, 2.0, 0.46], [2, 71, 1.0, 0.42], [3, 64, 1.0, 0.40]],
+    ];
+
+    class LullabyAudio {
+      constructor() {
+        this.ctx = null;
+        this.started = false;
+        this.startTime = 0;
+        this.nextStepIndex = 0; // 16th-note step index (4 steps per beat, 16 per bar)
+        this.schedulerTimer = null;
+      }
+
+      start() {
+        if (this.started) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new AudioCtx();
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+
+        // Master bus with gentle limiter/compressor
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.82;
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -14;
+        comp.knee.value = 18;
+        comp.ratio.value = 4;
+        comp.attack.value = 0.015;
+        comp.release.value = 0.25;
+        this.master.connect(comp);
+        comp.connect(this.ctx.destination);
+
+        // Warm stereo reverb impulse response
+        this.reverb = this.ctx.createConvolver();
+        this.reverb.buffer = this._createReverbIR(2.8, 2.6);
+        this.reverbGain = this.ctx.createGain();
+        this.reverbGain.gain.value = 0.34;
+        this.reverb.connect(this.reverbGain);
+        this.reverbGain.connect(this.master);
+
+        // Subtle continuous night sea breeze
+        this._startOceanBed();
+
+        this.started = true;
+        this.startTime = this.ctx.currentTime + 0.06;
+        this.nextStepIndex = 0;
+        this.schedulerTimer = setInterval(() => this._schedule(), 25);
+      }
+
+      getLoopTime() {
+        if (!this.started || !this.ctx) return 0;
+        const elapsed = this.ctx.currentTime - this.startTime;
+        if (elapsed < 0) return 0;
+        return elapsed % DURATION;
+      }
+
+      _createReverbIR(seconds, decay) {
+        const rate = this.ctx.sampleRate;
+        const len = Math.floor(rate * seconds);
+        const buf = this.ctx.createBuffer(2, len, rate);
+        for (let ch = 0; ch < 2; ch++) {
+          const data = buf.getChannelData(ch);
+          for (let i = 0; i < len; i++) {
+            const env = Math.pow(1 - i / len, decay);
+            data[i] = (Math.random() * 2 - 1) * env * 0.5;
+          }
+        }
+        return buf;
+      }
+
+      _startOceanBed() {
+        const rate = this.ctx.sampleRate;
+        const len = rate * 4;
+        const buf = this.ctx.createBuffer(1, len, rate);
+        const data = buf.getChannelData(0);
+        let last = 0;
+        for (let i = 0; i < len; i++) {
+          const white = Math.random() * 2 - 1;
+          last = (last + 0.025 * white) / 1.025;
+          data[i] = last * 3.0;
+        }
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 340;
+
+        const lfo = this.ctx.createOscillator();
+        lfo.frequency.value = 0.14;
+        const lfoGain = this.ctx.createGain();
+        lfoGain.gain.value = 140;
+        lfo.connect(lfoGain);
+        lfoGain.connect(filter.frequency);
+        lfo.start();
+
+        const gain = this.ctx.createGain();
+        gain.gain.value = 0.055;
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.master);
+        src.start();
+      }
+
+      _schedule() {
+        const lookAhead = 0.14;
+        const stepDur = BEAT / 4; // 16th note
+        const totalSteps = TOTAL_BARS * 16;
+
+        while (this.startTime + this.nextStepIndex * stepDur < this.ctx.currentTime + lookAhead) {
+          const when = this.startTime + this.nextStepIndex * stepDur;
+          const stepInLoop = this.nextStepIndex % totalSteps;
+          const bar = Math.floor(stepInLoop / 16);
+          const stepInBar = stepInLoop % 16;
+          const beatInBar = stepInBar / 4;
+          const barPos = bar + beatInBar / 4;
+
+          this._triggerStep(when, bar, stepInBar, beatInBar, barPos);
+          this.nextStepIndex++;
+        }
+      }
+
+      _triggerStep(when, bar, stepInBar, beatInBar, barPos) {
+        const chord = CHORDS[bar];
+        const isVerse = bar < 4;
+        const isChorus = bar >= 4 && bar < 12;
+        const isBridge = bar >= 12 && bar < 16;
+        const isFinal = bar >= 16 && bar < 22;
+        const isOutro = bar >= 22;
+
+        // 1. Warm pad chord on downbeat of each bar
+        if (stepInBar === 0) {
+          const padVol = isBridge ? 0.045 : isFinal ? 0.13 : isChorus ? 0.095 : 0.07;
+          const cutoff = isFinal ? 1600 : isChorus ? 1150 : isBridge ? 620 : 820;
+          this._playPad(when, chord.notes, BAR * 1.05, padVol, cutoff);
+
+          // Golden ignition swell at bar 16 downbeat
+          if (bar === 16) {
+            this._playIgnitionChime(when);
+          }
+        }
+
+        // 2. Gentle arpeggiated harp/celesta accompaniment (8th notes)
+        if (stepInBar % 2 === 0 && !isBridge) {
+          const arpIdx = (stepInBar / 2) % chord.notes.length;
+          const octShift = (stepInBar >= 8 && (isChorus || isFinal)) ? 12 : 0;
+          const arpVol = isFinal ? 0.075 : isChorus ? 0.06 : isOutro ? 0.04 : 0.045;
+          this._playCelesta(when, chord.notes[arpIdx] + octShift, BEAT * 1.1, arpVol, 0.35);
+        }
+
+        // 3. Soft plucked bass (silent in Bridge for true quiet contrast)
+        if (!isBridge) {
+          if (stepInBar === 0) {
+            const bassVol = isFinal ? 0.22 : isChorus ? 0.17 : 0.12;
+            this._playBass(when, chord.root, BEAT * 2.2, bassVol);
+          } else if (stepInBar === 8 && (isChorus || isFinal)) {
+            this._playBass(when, chord.root + 7, BEAT * 1.6, isFinal ? 0.14 : 0.10);
+          }
+        }
+
+        // 4. Lullaby melody
+        const barMelody = MELODY_BY_BAR[bar];
+        if (barMelody) {
+          for (const [mBeat, midi, durBeats, vel] of barMelody) {
+            if (Math.abs(beatInBar - mBeat) < 0.001) {
+              const boost = isFinal ? 1.12 : 1.0;
+              this._playCelesta(when, midi, durBeats * BEAT * 1.15, vel * 0.22 * boost, 0.65);
+              if (isFinal) {
+                // Warm octave shimmer on final chorus lead
+                this._playCelesta(when, midi + 12, durBeats * BEAT * 0.9, vel * 0.07, 0.8);
+              }
+            }
+          }
+        }
+
+        // 5. Soft heartbeat percussion in Chorus & Final Chorus only
+        if (isChorus || isFinal) {
+          if (stepInBar === 0 || stepInBar === 10) {
+            this._playSoftKick(when, isFinal ? 0.16 : 0.11);
+          }
+          if (stepInBar === 4 || stepInBar === 12) {
+            this._playBrushTick(when, isFinal ? 0.055 : 0.035);
+          }
+        }
+
+        // 6. Firefly catch sparkle chimes locked to TIMELINE.events.catchBars
+        for (let i = 0; i < TIMELINE.events.catchBars.length; i++) {
+          if (Math.abs(barPos - TIMELINE.events.catchBars[i]) < 0.01) {
+            const sparkleMidi = 84 + (i % 5) * 2;
+            this._playCelesta(when, sparkleMidi, 0.45, 0.095, 0.9);
+          }
+        }
+      }
+
+      _playCelesta(when, midi, dur, vol, reverbSend) {
+        const freq = MIDI_TO_HZ(midi);
+        const osc1 = this.ctx.createOscillator();
+        const osc2 = this.ctx.createOscillator();
+        osc1.type = 'sine';
+        osc2.type = 'triangle';
+        osc1.frequency.setValueAtTime(freq, when);
+        osc2.frequency.setValueAtTime(freq * 2, when);
+
+        const g1 = this.ctx.createGain();
+        const g2 = this.ctx.createGain();
+        g1.gain.setValueAtTime(0.0001, when);
+        g1.gain.linearRampToValueAtTime(vol, when + 0.012);
+        g1.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.35);
+
+        g2.gain.setValueAtTime(0.0001, when);
+        g2.gain.linearRampToValueAtTime(vol * 0.24, when + 0.008);
+        g2.gain.exponentialRampToValueAtTime(0.0001, when + dur * 0.45 + 0.12);
+
+        osc1.connect(g1);
+        osc2.connect(g2);
+        g1.connect(this.master);
+        g2.connect(this.master);
+
+        const send = this.ctx.createGain();
+        send.gain.value = reverbSend;
+        g1.connect(send);
+        send.connect(this.reverb);
+
+        osc1.start(when);
+        osc2.start(when);
+        osc1.stop(when + dur + 0.45);
+        osc2.stop(when + dur + 0.45);
+      }
+
+      _playPad(when, notes, dur, vol, cutoff) {
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(cutoff, when);
+
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, when);
+        env.gain.linearRampToValueAtTime(vol / notes.length, when + 0.35);
+        env.gain.setValueAtTime(vol / notes.length, when + dur - 0.45);
+        env.gain.exponentialRampToValueAtTime(0.0001, when + dur + 0.25);
+
+        filter.connect(env);
+        env.connect(this.master);
+        env.connect(this.reverb);
+
+        for (const m of notes) {
+          const osc = this.ctx.createOscillator();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(MIDI_TO_HZ(m), when);
+          osc.detune.setValueAtTime((Math.random() - 0.5) * 7, when);
+          osc.connect(filter);
+          osc.start(when);
+          osc.stop(when + dur + 0.3);
+        }
+      }
+
+      _playBass(when, midi, dur, vol) {
+        const osc = this.ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(MIDI_TO_HZ(midi), when);
+
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, when);
+        env.gain.linearRampToValueAtTime(vol, when + 0.03);
+        env.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+
+        osc.connect(env);
+        env.connect(this.master);
+        osc.start(when);
+        osc.stop(when + dur + 0.08);
+      }
+
+      _playSoftKick(when, vol) {
+        const osc = this.ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(98, when);
+        osc.frequency.exponentialRampToValueAtTime(42, when + 0.14);
+
+        const env = this.ctx.createGain();
+        env.gain.setValueAtTime(0.0001, when);
+        env.gain.linearRampToValueAtTime(vol, when + 0.008);
+        env.gain.exponentialRampToValueAtTime(0.0001, when + 0.22);
+
+        osc.connect(env);
+        env.connect(this.master);
+        osc.start(when);
+        osc.stop(when + 0.25);
+      }
+
+      _playBrushTick(when, vol) {
+        const len = Math.floor(this.ctx.sampleRate * 0.045);
+        const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) {
+          d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2);
+        }
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        const hp = this.ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 3200;
+        const env = this.ctx.createGain();
+        env.gain.value = vol;
+        src.connect(hp);
+        hp.connect(env);
+        env.connect(this.master);
+        src.start(when);
+      }
+
+      _playIgnitionChime(when) {
+        // Warm rising C-major harmonic bloom when the lighthouse lamp ignites
+        const notes = [60, 67, 72, 76, 79, 84];
+        notes.forEach((m, idx) => {
+          this._playCelesta(when + idx * 0.045, m, 2.2, 0.11, 0.9);
+        });
+      }
+    }
+
+    const audio = new LullabyAudio();
+
+    // =========================================================================
+    // 3. THREE.JS SCENE, PIP, LIGHTHOUSE, CLIFF, OCEAN, BOATS & FIREFLIES
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#071021');
+    scene.fog = new THREE.FogExp2('#091529', 0.0155);
+
+    const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 260);
+
+    // Helper: procedural radial glow texture for fireflies, lantern halos & moon
+    function makeGlowTexture(innerHex, midHex, outerAlpha = 0) {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const g = c.getContext('2d');
+      const grad = g.createRadialGradient(64, 64, 2, 64, 64, 64);
+      grad.addColorStop(0.0, '#ffffff');
+      grad.addColorStop(0.18, innerHex);
+      grad.addColorStop(0.5, midHex);
+      grad.addColorStop(1.0, `rgba(0,0,0,${outerAlpha})`);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 128, 128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    const warmGlowTex = makeGlowTexture('rgba(255,232,140,0.95)', 'rgba(255,175,45,0.32)');
+    const coolGlowTex = makeGlowTexture('rgba(200,225,255,0.85)', 'rgba(105,155,230,0.22)');
+
+    // --- SKY DOME, STARS & MOTIVATED MOON ---
+    const skyGeo = new THREE.SphereGeometry(180, 32, 20);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uTopColor:    { value: new THREE.Color('#040915') },
+        uMidColor:    { value: new THREE.Color('#0c1b36') },
+        uHorizonCol:  { value: new THREE.Color('#162b4a') },
+        uWarmth:      { value: 0.0 },
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTopColor;
+        uniform vec3 uMidColor;
+        uniform vec3 uHorizonCol;
+        uniform float uWarmth;
+        varying vec3 vWorldPos;
+        void main() {
+          vec3 dir = normalize(vWorldPos);
+          float h = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+          vec3 col = mix(uHorizonCol, uMidColor, smoothstep(0.45, 0.68, h));
+          col = mix(col, uTopColor, smoothstep(0.66, 0.96, h));
+          // Subtle warm horizon lift when lighthouse lamp blazes
+          vec3 warmHorizon = vec3(0.28, 0.19, 0.10);
+          float horizonBand = exp(-abs(dir.y - 0.02) * 7.5);
+          col += warmHorizon * horizonBand * uWarmth * 0.65;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+    // Twinkling stars (pure periodic twinkle locked to DURATION)
+    const STAR_COUNT = 320;
+    const starPositions = new Float32Array(STAR_COUNT * 3);
+    const starPhases = new Float32Array(STAR_COUNT);
+    const starSizes = new Float32Array(STAR_COUNT);
+    for (let i = 0; i < STAR_COUNT; i++) {
+      const theta = hash1(i * 1.37) * Math.PI * 2;
+      const phi = Math.acos(0.12 + hash1(i * 2.91) * 0.86);
+      const r = 155;
+      starPositions[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+      starPositions[i * 3 + 1] = r * Math.cos(phi);
+      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+      starPhases[i] = hash1(i * 4.13) * Math.PI * 2;
+      starSizes[i] = 1.4 + hash1(i * 5.71) * 2.4;
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+    starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSizes, 1));
+    const starMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uTime: { value: 0 }, uDuration: { value: DURATION } },
+      vertexShader: `
+        attribute float aPhase;
+        attribute float aSize;
+        uniform float uTime;
+        uniform float uDuration;
+        varying float vAlpha;
+        void main() {
+          float w = 6.2831853 * 12.0 / uDuration;
+          vAlpha = 0.45 + 0.55 * (0.5 + 0.5 * sin(uTime * w + aPhase));
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * (280.0 / -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          float a = smoothstep(1.0, 0.15, d) * vAlpha;
+          gl_FragColor = vec4(0.84, 0.91, 1.0, a);
+        }
+      `,
+    });
+    scene.add(new THREE.Points(starGeo, starMat));
+
+    // Pale cool moon motivating the directional moonlight
+    const moonPos = new THREE.Vector3(-34, 28, -58);
+    const moonMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(2.8, 24, 24),
+      new THREE.MeshBasicMaterial({ color: '#dbe9ff' })
+    );
+    moonMesh.position.copy(moonPos);
+    scene.add(moonMesh);
+    const moonHalo = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: coolGlowTex, color: '#9ec5ff', transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false })
+    );
+    moonHalo.position.copy(moonPos);
+    moonHalo.scale.set(22, 22, 1);
+    scene.add(moonHalo);
+
+    // --- MOTIVATED LIGHTING ONLY (WARM vs COOL) ---
+    // Cool night sky / ocean bounce hemisphere (strictly cool night motivation)
+    const hemiLight = new THREE.HemisphereLight('#355685', '#0c182c', 0.48);
+    scene.add(hemiLight);
+
+    // Cool directional moonlight from moonPos
+    const moonLight = new THREE.DirectionalLight('#7ea8e6', 1.15);
+    moonLight.position.set(-22, 20, -28);
+    moonLight.castShadow = true;
+    moonLight.shadow.mapSize.set(2048, 2048);
+    moonLight.shadow.camera.near = 2;
+    moonLight.shadow.camera.far = 75;
+    moonLight.shadow.camera.left = -18;
+    moonLight.shadow.camera.right = 18;
+    moonLight.shadow.camera.top = 18;
+    moonLight.shadow.camera.bottom = -18;
+    moonLight.shadow.bias = -0.0005;
+    scene.add(moonLight);
+
+    // Subtle cool rim from ocean reflection
+    const seaRimLight = new THREE.DirectionalLight('#2c5282', 0.38);
+    seaRimLight.position.set(16, 4, 22);
+    scene.add(seaRimLight);
+
+    // Warm motivated light from swirling firefly cluster
+    const swarmLight = new THREE.PointLight('#ffd166', 0.0, 14, 1.6);
+    scene.add(swarmLight);
+
+    // Warm motivated light from the lighthouse lantern room (ignites in Final Chorus)
+    const lanternPointLight = new THREE.PointLight('#ffbe4f', 0.0, 48, 1.35);
+    lanternPointLight.position.set(1.5, 9.0, -3.5);
+    scene.add(lanternPointLight);
+
+    // Warm golden directional wash motivated by the blazing lighthouse lamp flooding the cliff & sea
+    const goldFloodLight = new THREE.DirectionalLight('#ffbe55', 0.0);
+    goldFloodLight.position.set(1.5, 11.5, -3.5);
+    scene.add(goldFloodLight);
+
+    // --- SCULPTED COASTAL CLIFF & PATH ---
+    const cliffGroup = new THREE.Group();
+    scene.add(cliffGroup);
+
+    // Deterministic cliff height function for path/rocks alignment
+    // Top plateau is roughly y = 0 around the cliff path & lighthouse base (radius ~8.5)
+    function cliffHeightAt(x, z) {
+      const dx = x + 0.5;
+      const dz = z + 0.2;
+      const r = Math.hypot(dx * 0.88, dz * 0.96);
+      const ridge = Math.sin(x * 0.45 + 0.4) * Math.cos(z * 0.42 - 0.3) * 0.22;
+      const edgeNoise = Math.sin(Math.atan2(dz, dx) * 5.0 + 0.8) * 0.75 + Math.cos(Math.atan2(dz, dx) * 3.0) * 0.55;
+      const effR = r + edgeNoise * 0.45;
+      if (effR < 6.4) {
+        // Gentle flat-ish top plateau with slight coastal slope
+        return ridge * 0.35 - smoothstep(4.2, 6.4, effR) * 0.22;
+      }
+      const drop = smoothstep(6.2, 11.8, effR);
+      return -0.22 - drop * 5.6 + ridge * (1.0 - drop * 0.5);
+    }
+
+    const cliffGeo = new THREE.PlaneGeometry(28, 28, 72, 72);
+    cliffGeo.rotateX(-Math.PI / 2);
+    const cPos = cliffGeo.attributes.position;
+    const cCols = new Float32Array(cPos.count * 3);
+    const colGrass = new THREE.Color('#1d3247');
+    const colPath  = new THREE.Color('#344559');
+    const colRock  = new THREE.Color('#182334');
+    const tmpCol   = new THREE.Color();
+
+    for (let i = 0; i < cPos.count; i++) {
+      const x = cPos.getX(i);
+      const z = cPos.getZ(i);
+      const y = cliffHeightAt(x, z);
+      cPos.setY(i, y);
+
+      // Blend rock on steep cliffside, grass on plateau, stone path along Pip's route
+      const pathDist = Math.abs(z - (0.35 * x * x * 0.08 - 0.55 * x + 0.6));
+      const onPlateau = smoothstep(-1.4, -0.1, y);
+      const onPath = onPlateau * (1.0 - smoothstep(0.55, 1.35, pathDist)) * smoothstep(-6.8, -5.2, x) * (1.0 - smoothstep(1.2, 2.8, x));
+      tmpCol.copy(colRock).lerp(colGrass, onPlateau * 0.85).lerp(colPath, onPath * 0.85);
+      cCols[i * 3] = tmpCol.r;
+      cCols[i * 3 + 1] = tmpCol.g;
+      cCols[i * 3 + 2] = tmpCol.b;
+    }
+    cliffGeo.setAttribute('color', new THREE.BufferAttribute(cCols, 3));
+    cliffGeo.computeVertexNormals();
+
+    const cliffMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.05,
+      flatShading: true,
+    });
+    const cliffMesh = new THREE.Mesh(cliffGeo, cliffMat);
+    cliffMesh.receiveShadow = true;
+    cliffMesh.castShadow = true;
+    cliffGroup.add(cliffMesh);
+
+    // Coastal boulders & grass tufts
+    const rockMat = new THREE.MeshStandardMaterial({ color: '#223146', roughness: 0.92, flatShading: true });
+    const boulderCoords = [
+      [-5.8, 3.8, 0.75], [-6.6, 1.2, 0.9], [-3.8, 5.2, 0.65], [4.6, 3.6, 0.85],
+      [5.8, -1.8, 1.1], [3.9, -6.2, 0.95], [-2.5, -5.8, 0.85], [-6.0, -3.2, 1.05],
+      [-0.8, 5.4, 0.55], [2.4, 4.9, 0.6], [6.4, 1.4, 0.78],
+    ];
+    boulderCoords.forEach(([bx, bz, bs], idx) => {
+      const geo = new THREE.DodecahedronGeometry(bs, 0);
+      const m = new THREE.Mesh(geo, rockMat);
+      m.position.set(bx, cliffHeightAt(bx, bz) + bs * 0.25, bz);
+      m.rotation.set(hash1(idx * 3.1) * 2, hash1(idx * 5.7) * 3, hash1(idx * 7.3));
+      m.scale.set(1.15, 0.72, 0.95);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      cliffGroup.add(m);
+    });
+
+    // Small wooden pier / harbor post at the foot of the cliff (visual destination for boats!)
+    const pierGroup = new THREE.Group();
+    pierGroup.position.set(9.2, -3.85, 6.2);
+    pierGroup.rotation.y = -0.55;
+    const woodMat = new THREE.MeshStandardMaterial({ color: '#3b2f2a', roughness: 0.9 });
+    const pierDeck = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.18, 5.2), woodMat);
+    pierDeck.position.set(0, 0.45, 0);
+    pierGroup.add(pierDeck);
+    for (let pz = -2.2; pz <= 2.2; pz += 1.45) {
+      for (const px of [-0.65, 0.65]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 1.4, 6), woodMat);
+        post.position.set(px, -0.1, pz);
+        pierGroup.add(post);
+      }
+    }
+    scene.add(pierGroup);
+
+    // --- LIGHTHOUSE WITH EXTERIOR SPIRAL STAIRS & FRESNEL LENS ---
+    const LIGHTHOUSE_POS = new THREE.Vector3(1.5, 0, -3.5);
+    const lhGroup = new THREE.Group();
+    lhGroup.position.copy(LIGHTHOUSE_POS);
+    scene.add(lhGroup);
+
+    const lhWhiteMat = new THREE.MeshStandardMaterial({ color: '#cfd8e3', roughness: 0.85, metalness: 0.04 });
+    const lhRedMat   = new THREE.MeshStandardMaterial({ color: '#9c3d3b', roughness: 0.78, metalness: 0.08 });
+    const lhIronMat  = new THREE.MeshStandardMaterial({ color: '#1b2432', roughness: 0.55, metalness: 0.65 });
+    const lhStoneMat = new THREE.MeshStandardMaterial({ color: '#3a4a5e', roughness: 0.92, metalness: 0.04 });
+    const lhBrassMat = new THREE.MeshStandardMaterial({ color: '#c89b3c', roughness: 0.35, metalness: 0.78 });
+
+    // Stone foundation plinth
+    const lhBase = new THREE.Mesh(new THREE.CylinderGeometry(1.72, 2.05, 1.1, 16), lhStoneMat);
+    lhBase.position.y = 0.25;
+    lhBase.castShadow = true;
+    lhBase.receiveShadow = true;
+    lhGroup.add(lhBase);
+
+    // Tapered lighthouse tower (5 stacked bands: white / red / white / red / white)
+    const bandHeights = [1.45, 1.35, 1.45, 1.35, 1.45];
+    let curY = 0.75;
+    const totalTowerH = bandHeights.reduce((a, b) => a + b, 0); // 7.05 -> top at y=7.8
+    bandHeights.forEach((bh, idx) => {
+      const t0 = (curY - 0.75) / totalTowerH;
+      const t1 = (curY + bh - 0.75) / totalTowerH;
+      const rBot = lerp(1.52, 1.02, t0);
+      const rTop = lerp(1.52, 1.02, t1);
+      const mesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(rTop, rBot, bh + 0.01, 20),
+        idx % 2 === 1 ? lhRedMat : lhWhiteMat
+      );
+      mesh.position.y = curY + bh * 0.5;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      lhGroup.add(mesh);
+      curY += bh;
+    });
+
+    // Small arched door at base
+    const doorMesh = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.05, 0.25), woodMat);
+    doorMesh.position.set(0, 1.1, 1.48);
+    lhGroup.add(doorMesh);
+
+    // Exterior stone spiral staircase wrapping up to the gallery (y = 0.8 .. 7.8)
+    // Top of stairs lands at angle = 0.55 rad (facing front-right/cliff) at y = 7.8
+    const STAIR_COUNT = 34;
+    const STAIR_TOP_Y = 7.8;
+    const STAIR_TOP_ANGLE = 0.65;
+    for (let i = 0; i < STAIR_COUNT; i++) {
+      const f = i / (STAIR_COUNT - 1);
+      const ang = STAIR_TOP_ANGLE - (1 - f) * Math.PI * 2.15;
+      const rTower = lerp(1.55, 1.06, f);
+      const rStep = rTower + 0.34;
+      const yStep = lerp(0.85, STAIR_TOP_Y - 0.12, f);
+      const step = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.14, 0.36), lhStoneMat);
+      step.position.set(Math.sin(ang) * rStep, yStep, Math.cos(ang) * rStep);
+      step.rotation.y = ang + Math.PI / 2;
+      step.castShadow = true;
+      step.receiveShadow = true;
+      lhGroup.add(step);
+
+      // Iron handrail post every 2 steps
+      if (i % 2 === 0) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.62, 6), lhIronMat);
+        post.position.set(Math.sin(ang) * (rStep + 0.26), yStep + 0.34, Math.cos(ang) * (rStep + 0.26));
+        lhGroup.add(post);
+      }
+    }
+
+    // Gallery deck (top of the stairs) at y = 7.8
+    const galleryDeck = new THREE.Mesh(new THREE.CylinderGeometry(1.78, 1.38, 0.26, 24), lhIronMat);
+    galleryDeck.position.y = STAIR_TOP_Y - 0.13;
+    galleryDeck.castShadow = true;
+    galleryDeck.receiveShadow = true;
+    lhGroup.add(galleryDeck);
+
+    // Gallery railing ring & vertical balusters
+    const railRing = new THREE.Mesh(new THREE.TorusGeometry(1.72, 0.032, 8, 32), lhIronMat);
+    railRing.rotation.x = Math.PI / 2;
+    railRing.position.y = STAIR_TOP_Y + 0.56;
+    lhGroup.add(railRing);
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      const bal = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.58, 6), lhIronMat);
+      bal.position.set(Math.sin(a) * 1.72, STAIR_TOP_Y + 0.28, Math.cos(a) * 1.72);
+      lhGroup.add(bal);
+    }
+
+    // Lantern room base drum
+    const lanternBase = new THREE.Mesh(new THREE.CylinderGeometry(0.96, 1.02, 0.55, 16), lhIronMat);
+    lanternBase.position.y = STAIR_TOP_Y + 0.275;
+    lhGroup.add(lanternBase);
+
+    // Lantern glass cylinder
+    const lanternGlassMat = new THREE.MeshPhysicalMaterial({
+      color: '#a8d4f0',
+      roughness: 0.12,
+      metalness: 0.05,
+      transmission: 0.72,
+      transparent: true,
+      opacity: 0.42,
+      ior: 1.45,
+    });
+    const lanternGlass = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.92, 1.55, 16, 1, true), lanternGlassMat);
+    lanternGlass.position.y = STAIR_TOP_Y + 1.32;
+    lhGroup.add(lanternGlass);
+
+    // Lantern mullions (vertical iron bars)
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 1.6, 6), lhIronMat);
+      bar.position.set(Math.sin(a) * 0.93, STAIR_TOP_Y + 1.32, Math.cos(a) * 0.93);
+      lhGroup.add(bar);
+    }
+
+    // Cupola roof dome + spire
+    const cupola = new THREE.Mesh(
+      new THREE.SphereGeometry(1.06, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      lhRedMat
+    );
+    cupola.position.y = STAIR_TOP_Y + 2.04;
+    lhGroup.add(cupola);
+    const finial = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.65, 8), lhBrassMat);
+    finial.position.y = STAIR_TOP_Y + 3.25;
+    lhGroup.add(finial);
+
+    // Rotating Fresnel lens assembly + volumetric light beams
+    const fresnelGroup = new THREE.Group();
+    fresnelGroup.position.y = STAIR_TOP_Y + 1.28;
+    lhGroup.add(fresnelGroup);
+
+    const lensCoreMat = new THREE.MeshStandardMaterial({
+      color: '#ffe5a3',
+      emissive: '#ffaa22',
+      emissiveIntensity: 0.0,
+      roughness: 0.18,
+      metalness: 0.1,
+    });
+    const lensCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.46, 2), lensCoreMat);
+    fresnelGroup.add(lensCore);
+
+    // Brass prism rings around lens
+    for (const ry of [-0.26, 0, 0.26]) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.48 - Math.abs(ry) * 0.35, 0.026, 8, 20), lhBrassMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = ry;
+      fresnelGroup.add(ring);
+    }
+
+    // Bright lamp halo sprite (visible when lamp ignites)
+    const lampHalo = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: warmGlowTex,
+        color: '#ffd275',
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    lampHalo.scale.set(9.5, 9.5, 1);
+    fresnelGroup.add(lampHalo);
+
+    // Volumetric lighthouse beam cones (two opposite beams sweeping the sea!)
+    const beamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uColor:     { value: new THREE.Color('#ffcb6b') },
+        uIntensity: { value: 0.0 },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vUv = uv;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mv.xyz);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uIntensity;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          // vUv.y = 1 at apex (lens), 0 at far end
+          float along = pow(vUv.y, 1.55);
+          float edge = pow(abs(dot(vNormalView, vViewDir)), 1.35);
+          float alpha = along * edge * uIntensity * 0.34;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `,
+    });
+
+    const BEAM_LEN = 66;
+    const beamGeo = new THREE.ConeGeometry(10.5, BEAM_LEN, 28, 1, true);
+    beamGeo.translate(0, -BEAM_LEN * 0.5, 0);
+    beamGeo.rotateX(-Math.PI / 2); // points along +Z, apex at origin
+
+    const beamA = new THREE.Mesh(beamGeo, beamMat);
+    beamA.rotation.x = 0.16; // slight downward tilt across the sea
+    fresnelGroup.add(beamA);
+
+    const beamB = new THREE.Mesh(beamGeo, beamMat);
+    beamB.rotation.y = Math.PI;
+    beamB.rotation.x = 0.16;
+    fresnelGroup.add(beamB);
+
+    // Real Spotlight paired with primary beam to cast warm gold onto ocean & boats
+    const beamSpot = new THREE.SpotLight('#ffcb6b', 0.0, 95, Math.PI * 0.2, 0.72, 1.1);
+    beamSpot.position.set(0, 0, 0);
+    const beamTarget = new THREE.Object3D();
+    beamTarget.position.set(0, -10.5, 45);
+    fresnelGroup.add(beamTarget);
+    beamSpot.target = beamTarget;
+    fresnelGroup.add(beamSpot);
+
+    // --- HERO: PIP (1.2 UNITS TALL, #F2C14E BODY, #2EC4B6 TEAL GLASS EYE, NO ARMS, SINGLE WHEEL) ---
+    const pipRoot = new THREE.Group();
+    scene.add(pipRoot);
+
+    // Squash/stretch & lean hierarchy:
+    // pipRoot (world pos + heading Y) -> pipSquash (squash/stretch around ground y=0) -> pipLean (lean pitch/roll)
+    const pipSquash = new THREE.Group();
+    pipRoot.add(pipSquash);
+
+    // Single wheel assembly (radius 0.21, center at y = 0.21)
+    const wheelRadius = 0.21;
+    const wheelPivot = new THREE.Group();
+    wheelPivot.position.y = wheelRadius;
+    pipSquash.add(wheelPivot);
+
+    const tireMat = new THREE.MeshStandardMaterial({ color: '#1b2029', roughness: 0.85, metalness: 0.1 });
+    const hubMat  = new THREE.MeshStandardMaterial({ color: '#c89b3c', roughness: 0.35, metalness: 0.75 });
+    const darkMetalMat = new THREE.MeshStandardMaterial({ color: '#2b3444', roughness: 0.5, metalness: 0.65 });
+
+    const tireMesh = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.055, 14, 24), tireMat);
+    tireMesh.rotation.y = Math.PI / 2;
+    tireMesh.castShadow = true;
+    wheelPivot.add(tireMesh);
+
+    const wheelHub = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.09, 16), hubMat);
+    wheelHub.rotation.z = Math.PI / 2;
+    wheelPivot.add(wheelHub);
+
+    // Subtle wheel spokes so rotation is clearly readable
+    for (let s = 0; s < 4; s++) {
+      const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.022, 0.26), darkMetalMat);
+      spoke.rotation.x = (s / 4) * Math.PI;
+      wheelPivot.add(spoke);
+    }
+
+    // Upper body tilts around the wheel axle (y = 0.21)
+    const pipLean = new THREE.Group();
+    pipLean.position.y = wheelRadius;
+    pipSquash.add(pipLean);
+
+    // Wheel fork / suspension strut (local y = 0 .. 0.22 -> world 0.21 .. 0.43)
+    const forkL = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.22, 0.055), darkMetalMat);
+    forkL.position.set(-0.085, 0.11, 0);
+    pipLean.add(forkL);
+    const forkR = forkL.clone();
+    forkR.position.x = 0.085;
+    pipLean.add(forkR);
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.13, 0.08, 16), darkMetalMat);
+    collar.position.y = 0.22;
+    pipLean.add(collar);
+
+    // Round body (#F2C14E), centered at local y = 0.56 (world y = 0.77), height ~0.78 -> top at local y = 0.94 (world 1.15)
+    const pipBodyMat = new THREE.MeshStandardMaterial({
+      color: '#F2C14E',
+      roughness: 0.36,
+      metalness: 0.14,
+    });
+    const bodySphere = new THREE.Mesh(new THREE.SphereGeometry(0.39, 32, 24), pipBodyMat);
+    bodySphere.scale.set(1.0, 0.97, 0.98);
+    bodySphere.position.y = 0.56;
+    bodySphere.castShadow = true;
+    bodySphere.receiveShadow = true;
+    pipLean.add(bodySphere);
+
+    // Brass keeper's waist trim & top balancing crown (total height = 0.21 + 0.99 = 1.20 units!)
+    const waistRing = new THREE.Mesh(new THREE.TorusGeometry(0.382, 0.018, 10, 32), hubMat);
+    waistRing.rotation.x = Math.PI / 2;
+    waistRing.position.y = 0.46;
+    pipLean.add(waistRing);
+
+    // Flat brass balancing crown at top of head (world y = 1.16..1.20)
+    const crownBase = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.25, 0.045, 24), darkMetalMat);
+    crownBase.position.y = 0.945;
+    crownBase.castShadow = true;
+    pipLean.add(crownBase);
+    const crownRim = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.19, 0.025, 24), hubMat);
+    crownRim.position.y = 0.978; // 0.21 + 0.978 + 0.0125 = 1.2005 units tall!
+    pipLean.add(crownRim);
+
+    // --- PIP'S TEAL GLASS EYE (#2EC4B6) WITH EXPRESSIVE EYELIDS & GAZE ---
+    const eyeGroup = new THREE.Group();
+    eyeGroup.position.set(0, 0.60, 0.31);
+    pipLean.add(eyeGroup);
+
+    // Brass eyepiece bezel
+    const eyeBezel = new THREE.Mesh(new THREE.TorusGeometry(0.175, 0.026, 14, 28), hubMat);
+    eyeGroup.add(eyeBezel);
+
+    // Dark recessed socket backing
+    const eyeBacking = new THREE.Mesh(
+      new THREE.CircleGeometry(0.165, 24),
+      new THREE.MeshBasicMaterial({ color: '#072426' })
+    );
+    eyeBacking.position.z = -0.01;
+    eyeGroup.add(eyeBacking);
+
+    // Gaze pivot for glowing teal iris & pupil
+    const gazePivot = new THREE.Group();
+    eyeGroup.add(gazePivot);
+
+    const irisMat = new THREE.MeshStandardMaterial({
+      color: '#2EC4B6',
+      emissive: '#2EC4B6',
+      emissiveIntensity: 0.95,
+      roughness: 0.2,
+    });
+    const irisMesh = new THREE.Mesh(new THREE.CircleGeometry(0.132, 24), irisMat);
+    irisMesh.position.z = 0.012;
+    gazePivot.add(irisMesh);
+
+    const pupilMesh = new THREE.Mesh(
+      new THREE.CircleGeometry(0.062, 20),
+      new THREE.MeshBasicMaterial({ color: '#072729' })
+    );
+    pupilMesh.position.z = 0.018;
+    gazePivot.add(pupilMesh);
+
+    // Crisp catchlight dot inside the eye
+    const catchlight = new THREE.Mesh(
+      new THREE.CircleGeometry(0.024, 12),
+      new THREE.MeshBasicMaterial({ color: '#e6fffc' })
+    );
+    catchlight.position.set(0.042, 0.048, 0.022);
+    gazePivot.add(catchlight);
+
+    // Upper & lower curved eyelids (in Pip's #F2C14E body color) for blinks and eye shapes
+    const lidMat = new THREE.MeshStandardMaterial({ color: '#e0ae3d', roughness: 0.42, metalness: 0.14 });
+    const upperLidPivot = new THREE.Group();
+    upperLidPivot.position.z = 0.028;
+    eyeGroup.add(upperLidPivot);
+    const upperLid = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.22), lidMat);
+    upperLid.position.y = 0.11;
+    upperLidPivot.add(upperLid);
+
+    const lowerLidPivot = new THREE.Group();
+    lowerLidPivot.position.z = 0.028;
+    eyeGroup.add(lowerLidPivot);
+    const lowerLid = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.22), lidMat);
+    lowerLid.position.y = -0.11;
+    lowerLidPivot.add(lowerLid);
+
+    // Domed teal glass lens cover (#2EC4B6) over the eye
+    const eyeGlassMat = new THREE.MeshPhysicalMaterial({
+      color: '#2EC4B6',
+      roughness: 0.08,
+      metalness: 0.02,
+      transmission: 0.68,
+      transparent: true,
+      opacity: 0.48,
+      ior: 1.5,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+    });
+    const eyeDome = new THREE.Mesh(
+      new THREE.SphereGeometry(0.168, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      eyeGlassMat
+    );
+    eyeDome.rotation.x = Math.PI / 2;
+    eyeDome.scale.set(1, 0.55, 1);
+    eyeDome.position.z = 0.01;
+    eyeGroup.add(eyeDome);
+
+    // Subtle motivated teal glint from Pip's eye
+    const pipEyeLight = new THREE.PointLight('#2EC4B6', 0.22, 2.2, 2.0);
+    pipEyeLight.position.set(0, 0.60, 0.52);
+    pipLean.add(pipEyeLight);
+
+    // --- GLASS FIREFLY JAR (BALANCED ON PIP'S HEAD) ---
+    const jarPivot = new THREE.Group();
+    jarPivot.position.set(0, 0.99, 0); // sits right on top of Pip's 1.20u crown!
+    pipLean.add(jarPivot);
+
+    const jarGlassMat = new THREE.MeshPhysicalMaterial({
+      color: '#d8f2ff',
+      roughness: 0.1,
+      metalness: 0.05,
+      transmission: 0.78,
+      transparent: true,
+      opacity: 0.42,
+      ior: 1.48,
+      side: THREE.DoubleSide,
+    });
+    const jarBody = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.165, 0.34, 18, 1, true), jarGlassMat);
+    jarBody.position.y = 0.175;
+    jarPivot.add(jarBody);
+
+    const jarBottom = new THREE.Mesh(new THREE.CircleGeometry(0.162, 18), jarGlassMat);
+    jarBottom.rotation.x = -Math.PI / 2;
+    jarBottom.position.y = 0.008;
+    jarPivot.add(jarBottom);
+
+    const jarRim = new THREE.Mesh(new THREE.TorusGeometry(0.135, 0.022, 10, 20), hubMat);
+    jarRim.rotation.x = Math.PI / 2;
+    jarRim.position.y = 0.355;
+    jarPivot.add(jarRim);
+
+    // Warm inner glow core inside the jar (scales with caught fireflies)
+    const jarGlowSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: warmGlowTex,
+        color: '#ffda73',
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    jarGlowSprite.position.y = 0.18;
+    jarGlowSprite.scale.set(0.75, 0.75, 1);
+    jarPivot.add(jarGlowSprite);
+
+    const jarLight = new THREE.PointLight('#ffd166', 0.0, 9.0, 1.6);
+    jarLight.position.set(0, 0.22, 0);
+    jarPivot.add(jarLight);
+
+    // --- FIREFLIES (78 AMBIENT SWIRL + 12 HERO CAUGHT FIREFLIES) ---
+    const AMBIENT_FF_COUNT = 78;
+    const ffPositions = new Float32Array(AMBIENT_FF_COUNT * 3);
+    const ffAlphas = new Float32Array(AMBIENT_FF_COUNT);
+    const ffSizes = new Float32Array(AMBIENT_FF_COUNT);
+    const ffSeeds = [];
+    for (let i = 0; i < AMBIENT_FF_COUNT; i++) {
+      ffSeeds.push({
+        angle0: hash1(i * 1.91) * Math.PI * 2,
+        radius: 1.2 + hash1(i * 3.17) * 5.8,
+        height: 0.4 + hash1(i * 5.23) * 3.8,
+        speed:  1 + Math.floor(hash1(i * 7.41) * 3), // integer harmonic of loop for exact loop!
+        phase:  hash1(i * 9.83) * Math.PI * 2,
+        size:   0.65 + hash1(i * 11.13) * 0.9,
+      });
+    }
+    const ffGeo = new THREE.BufferGeometry();
+    ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPositions, 3));
+    ffGeo.setAttribute('aAlpha', new THREE.BufferAttribute(ffAlphas, 1));
+    ffGeo.setAttribute('aSize', new THREE.BufferAttribute(ffSizes, 1));
+    const ffMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uMap: { value: warmGlowTex } },
+      vertexShader: `
+        attribute float aAlpha;
+        attribute float aSize;
+        varying float vAlpha;
+        void main() {
+          vAlpha = aAlpha;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * (240.0 / max(1.0, -mv.z));
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying float vAlpha;
+        void main() {
+          vec4 tex = texture2D(uMap, gl_PointCoord);
+          gl_FragColor = vec4(tex.rgb * vec3(1.0, 0.88, 0.45), tex.a * vAlpha);
+        }
+      `,
+    });
+    const ffPoints = new THREE.Points(ffGeo, ffMat);
+    ffPoints.frustumCulled = false;
+    scene.add(ffPoints);
+
+    // 12 Hero fireflies that Pip catches into the jar on TIMELINE.events.catchBars
+    const heroFireflies = [];
+    for (let i = 0; i < TIMELINE.events.catchBars.length; i++) {
+      const sprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: warmGlowTex,
+          color: '#ffe074',
+          transparent: true,
+          opacity: 0.95,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      sprite.scale.set(0.32, 0.32, 1);
+      scene.add(sprite);
+      heroFireflies.push({
+        sprite,
+        catchBar: TIMELINE.events.catchBars[i],
+        angle0: (i / 12) * Math.PI * 2 + 0.4,
+        radius: 1.8 + (i % 3) * 0.9,
+        height: 1.4 + (i % 4) * 0.55,
+      });
+    }
+
+    // --- ANIMATED OCEAN ---
+    const OCEAN_Y = -4.2;
+    const oceanGeo = new THREE.PlaneGeometry(190, 190, 88, 88);
+    oceanGeo.rotateX(-Math.PI / 2);
+    const oceanMat = new THREE.MeshStandardMaterial({
+      color: '#0c2240',
+      roughness: 0.24,
+      metalness: 0.52,
+      flatShading: true,
+    });
+    const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
+    oceanMesh.position.y = OCEAN_Y;
+    oceanMesh.receiveShadow = true;
+    scene.add(oceanMesh);
+
+    // Pure periodic ocean wave height (loops seamlessly at t = DURATION)
+    function waveHeightAt(x, z, t) {
+      const w1 = (Math.PI * 2 * 16) / DURATION; // 16 cycles per loop
+      const w2 = (Math.PI * 2 * 24) / DURATION; // 24 cycles per loop
+      return (
+        Math.sin(x * 0.18 + z * 0.12 + t * w1) * 0.24 +
+        Math.cos(x * 0.11 - z * 0.21 + t * w2) * 0.16
+      );
+    }
+
+    // --- FLEET OF SMALL BOATS WITH WARM LANTERNS ---
+    const BOAT_COUNT = 14;
+    const boats = [];
+    const hullMat = new THREE.MeshStandardMaterial({ color: '#4c3426', roughness: 0.85 });
+    const sailMat = new THREE.MeshStandardMaterial({ color: '#d8cfb8', roughness: 0.9, side: THREE.DoubleSide });
+    const boatLanternMat = new THREE.MeshBasicMaterial({ color: '#ffcf70' });
+
+    for (let i = 0; i < BOAT_COUNT; i++) {
+      const g = new THREE.Group();
+      // Curved-looking small boat hull
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.26, 1.45), hullMat);
+      hull.position.y = 0.08;
+      g.add(hull);
+      const bow = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.55, 4), hullMat);
+      bow.rotation.x = Math.PI / 2;
+      bow.rotation.y = Math.PI / 4;
+      bow.position.set(0, 0.10, 0.95);
+      g.add(bow);
+
+      // Mast & small triangular sail
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.03, 1.35, 6), woodMat);
+      mast.position.set(0, 0.78, 0.05);
+      g.add(mast);
+
+      const sailShape = new THREE.BufferGeometry();
+      sailShape.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+        0, 0.35, 0.06,
+        0, 1.38, 0.06,
+        0, 0.38, -0.68,
+      ]), 3));
+      sailShape.computeVertexNormals();
+      const sail = new THREE.Mesh(sailShape, sailMat);
+      g.add(sail);
+
+      // Warm tiny boat lantern at bow
+      const lanternBulb = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), boatLanternMat);
+      lanternBulb.position.set(0, 0.36, 0.82);
+      g.add(lanternBulb);
+
+      const lanternGlow = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: warmGlowTex,
+          color: '#ffae42',
+          transparent: true,
+          opacity: 0.82,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      lanternGlow.position.set(0, 0.38, 0.82);
+      lanternGlow.scale.set(1.25, 1.25, 1);
+      g.add(lanternGlow);
+
+      scene.add(g);
+
+      // Place boats in a wide arc across the sea in front & to the right of the cliff
+      const arcAngle = lerp(-0.55, 2.05, i / (BOAT_COUNT - 1)) + (hash1(i * 4.3) - 0.5) * 0.18;
+      const distOut = 18 + hash1(i * 8.1) * 24;
+      const homeDist = 11.5 + (i % 4) * 2.2;
+      boats.push({
+        group: g,
+        arcAngle,
+        distOut,
+        homeDist,
+        phase: hash1(i * 6.7) * Math.PI * 2,
+        driftSpeed: 1 + (i % 3),
+        wanderHeading: hash1(i * 9.1) * Math.PI * 2,
+      });
+    }
+
+    // =========================================================================
+    // 4. PURE-FUNCTION-OF-TIME CHOREOGRAPHY, LIGHTING, CAMERA & LOOP
+    // =========================================================================
+
+    // Helper: set Pip's expressive eye (blink 0..1, happy 0..1, worry 0..1, gazeX -1..1, gazeY -1..1)
+    function setPipEye(blink, happy, worry, gazeX, gazeY) {
+      gazePivot.position.x = clamp(gazeX, -1, 1) * 0.042;
+      gazePivot.position.y = clamp(gazeY, -1, 1) * 0.036;
+
+      // Upper lid: open at y=+0.155, closed at y=0.0
+      const upperOpen = 0.155 - worry * 0.035;
+      upperLidPivot.position.y = lerp(upperOpen, 0.0, blink);
+      upperLidPivot.rotation.z = worry * 0.18;
+
+      // Lower lid: open at y=-0.155, happy crescent lifts lower lid up to -0.055, closed at y=0.0
+      const lowerOpen = -0.155 + happy * 0.095;
+      lowerLidPivot.position.y = lerp(lowerOpen, 0.0, blink);
+      lowerLidPivot.rotation.z = -worry * 0.08;
+
+      // Slight iris dilation with excitement / warm light
+      const irisScale = 1.0 + happy * 0.08 - worry * 0.05;
+      irisMesh.scale.set(irisScale, irisScale, 1);
+    }
+
+    // Helper: Pip's cliff path (pure function of u in 0..1)
+    function cliffPathPos(u) {
+      const x = lerp(-3.6, -0.35, u);
+      const z = lerp(2.3, 0.85, u) + Math.sin(u * Math.PI) * 0.45;
+      return new THREE.Vector3(x, cliffHeightAt(x, z), z);
+    }
+
+    // Top-of-stairs landing position on the lighthouse gallery
+    const STAIRS_TOP_POS = new THREE.Vector3(
+      LIGHTHOUSE_POS.x + Math.sin(STAIR_TOP_ANGLE) * 1.40,
+      STAIR_TOP_Y,
+      LIGHTHOUSE_POS.z + Math.cos(STAIR_TOP_ANGLE) * 1.40
+    );
+
+    const _vA = new THREE.Vector3();
+    const _vB = new THREE.Vector3();
+    const _jarWorldPos = new THREE.Vector3();
+    const _lensWorldPos = new THREE.Vector3(LIGHTHOUSE_POS.x, STAIR_TOP_Y + 1.28, LIGHTHOUSE_POS.z);
+    const _coolFog = new THREE.Color('#091529');
+    const _warmFog = new THREE.Color('#241d1c');
+    const _coolBg  = new THREE.Color('#071021');
+    const _warmBg  = new THREE.Color('#1a161a');
+    const _coolHemiSky = new THREE.Color('#355685');
+    const _warmHemiSky = new THREE.Color('#9a7748');
+    const _coolHemiGnd = new THREE.Color('#0c182c');
+    const _warmHemiGnd = new THREE.Color('#3a2a1c');
+
+    // Pure function: computes the ENTIRE 3D world state at time rawT (seconds)
+    function updateScene(rawT) {
+      const t = ((rawT % DURATION) + DURATION) % DURATION;
+      const bar = t / BAR;
+      const beat = t / BEAT;
+      const beatFrac = beat - Math.floor(beat);
+      const beatPulse = Math.pow(1 - beatFrac, 2.2); // crisp musical pulse on every 90 BPM beat
+      const loopRad = (t / DURATION) * Math.PI * 2;
+
+      starMat.uniforms.uTime.value = t;
+
+      // -----------------------------------------------------------------------
+      // A. LIGHTHOUSE LAMP IGNITION & WARM-GOLD PALETTE SHIFT
+      // -----------------------------------------------------------------------
+      const ev = TIMELINE.events;
+      // Ignites sharply on bar 16 downbeat, glows through Final Chorus & early Outro,
+      // then gently dims during the final 0.55 bars so t=DURATION matches t=0!
+      const igniteUp = smootherstep(ev.igniteBar - 0.08, ev.igniteBar + 0.35, bar);
+      const loopDim = 1.0 - smootherstep(ev.loopSettleBar, TOTAL_BARS, bar);
+      const lampGlow = igniteUp * loopDim;
+
+      // Rotating Fresnel beam angle (integer revolutions across active span, exact at loop seam)
+      const beamAngle = -0.35 + (bar - ev.igniteBar) * Math.PI * 0.52;
+      fresnelGroup.rotation.y = beamAngle;
+
+      lensCoreMat.emissiveIntensity = lampGlow * (3.2 + 0.45 * beatPulse);
+      lampHalo.material.opacity = lampGlow * (0.88 + 0.12 * beatPulse);
+      const haloScale = 7.5 + lampGlow * 5.0 + beatPulse * 0.7 * lampGlow;
+      lampHalo.scale.set(haloScale, haloScale, 1);
+
+      beamMat.uniforms.uIntensity.value = lampGlow * (0.95 + 0.1 * beatPulse);
+      beamSpot.intensity = lampGlow * 85.0;
+      lanternPointLight.intensity = lampGlow * 34.0;
+      goldFloodLight.intensity = lampGlow * 1.65;
+
+      // Motivated sky / fog / hemisphere shift from cool blue night -> warm gold
+      skyMat.uniforms.uWarmth.value = lampGlow;
+      scene.fog.color.copy(_coolFog).lerp(_warmFog, lampGlow * 0.55);
+      scene.background.copy(_coolBg).lerp(_warmBg, lampGlow * 0.45);
+      hemiLight.color.copy(_coolHemiSky).lerp(_warmHemiSky, lampGlow * 0.75);
+      hemiLight.groundColor.copy(_coolHemiGnd).lerp(_warmHemiGnd, lampGlow * 0.75);
+      hemiLight.intensity = lerp(0.48, 0.82, lampGlow);
+      moonLight.intensity = lerp(1.18, 0.55, lampGlow);
+
+      // -----------------------------------------------------------------------
+      // B. PIP CHOREOGRAPHY (POSITION, WHEEL, LEAN, SQUASH, EYE, JAR)
+      // -----------------------------------------------------------------------
+      let pipX = -3.6, pipY = cliffHeightAt(-3.6, 2.3), pipZ = 2.3;
+      let pipHeading = 0.58;
+      let wheelSpin = 0;
+      let leanX = 0, leanZ = 0;
+      let squashY = 1.0;
+      let blink = 0, happy = 0, worry = 0, gazeX = 0, gazeY = 0;
+      let jarVisible = false;
+      let jarWobbleX = 0, jarWobbleZ = 0;
+
+      // Count how many hero fireflies are currently caught inside the jar
+      let caughtCount = 0;
+      for (let i = 0; i < ev.catchBars.length; i++) {
+        caughtCount += smoothstep(ev.catchBars[i] - 0.15, ev.catchBars[i] + 0.12, bar);
+      }
+      // During late bridge (15.2..16.0), fireflies stream from jar into the Fresnel lens
+      const releaseFrac = smootherstep(15.25, ev.igniteBar, bar);
+      const jarFill = clamp((caughtCount / ev.catchBars.length) * (1.0 - releaseFrac), 0, 1);
+
+      // Find nearest catch beat for Pip's reactive hop & happy blink
+      let catchImpulse = 0;
+      for (let i = 0; i < ev.catchBars.length; i++) {
+        const d = bar - ev.catchBars[i];
+        if (d >= -0.15 && d <= 0.35) {
+          const p = 1.0 - Math.abs(d - 0.05) / 0.3;
+          catchImpulse = Math.max(catchImpulse, clamp(p, 0, 1));
+        }
+      }
+
+      if (bar < 4.0) {
+        // VERSE (0..4): Pip rolls along the cliff, lamp dark, then notices swirling fireflies
+        const moveU = smootherstep(0.35, 3.85, bar);
+        const pos = cliffPathPos(moveU);
+        pipX = pos.x; pipY = pos.y; pipZ = pos.z;
+
+        // Tangent heading along path (exact 0.58 at t=0!)
+        const posAhead = cliffPathPos(clamp(moveU + 0.02, 0, 1));
+        const pathHeading = Math.atan2(posAhead.x - pos.x, posAhead.z - pos.z);
+        const headingBlend = smootherstep(0.0, 0.5, bar);
+        pipHeading = lerp(0.58, pathHeading, headingBlend);
+
+        const speed = moveU > 0.001 && moveU < 0.999 ? Math.sin(moveU * Math.PI) : 0;
+        wheelSpin = moveU * 18.0;
+        leanX = speed * 0.18;
+        leanZ = Math.sin(beat * Math.PI * 0.5) * 0.04 * speed;
+        squashY = 1.0 + Math.sin(beat * Math.PI) * 0.025 * speed;
+
+        // Curious/worried look at dark lamp early, then wonder as fireflies swirl (bars 2..4)
+        const noticeSwirl = smoothstep(1.8, 2.8, bar);
+        worry = lerp(0.45 * smoothstep(0.2, 0.8, bar), 0.0, noticeSwirl);
+        happy = noticeSwirl * 0.35;
+        gazeX = lerp(0.35, Math.sin(beat * 0.8) * 0.55, noticeSwirl);
+        gazeY = lerp(0.35, 0.45 + Math.sin(beat * 1.1) * 0.2, noticeSwirl);
+
+        // Natural blink at bar 1.25 and 3.1
+        const b1 = 1.0 - clamp(Math.abs(bar - 1.25) / 0.07, 0, 1);
+        const b2 = 1.0 - clamp(Math.abs(bar - 3.10) / 0.07, 0, 1);
+        blink = Math.max(b1, b2);
+      } else if (bar < 12.0) {
+        // CHORUS (4..12): Fireflies swirl to the beat, Pip balances glass jar on head and catches them!
+        jarVisible = true;
+        const cu = (bar - 4.0) / 8.0;
+        const danceAng = cu * Math.PI * 2.0;
+        pipX = -0.35 + Math.sin(danceAng) * 1.85;
+        pipZ = 0.85 + Math.sin(danceAng * 2.0) * 0.85;
+        pipY = cliffHeightAt(pipX, pipZ) + catchImpulse * 0.16;
+
+        // Face direction of motion with playful beat turns
+        const vx = Math.cos(danceAng) * 1.85;
+        const vz = Math.cos(danceAng * 2.0) * 1.7;
+        pipHeading = Math.atan2(vx, vz);
+
+        wheelSpin = 18.0 + cu * 42.0;
+        leanX = 0.10 + Math.sin(beat * Math.PI) * 0.08 - catchImpulse * 0.14;
+        leanZ = -Math.cos(beat * Math.PI * 0.5) * 0.11;
+        squashY = 1.0 + catchImpulse * 0.14 - Math.pow(beatPulse, 1.5) * 0.05;
+
+        // Jar wobbles reactively on Pip's head
+        jarWobbleX = -leanX * 0.65 + Math.sin(beat * Math.PI * 2) * 0.05;
+        jarWobbleZ = -leanZ * 0.75 + Math.cos(beat * Math.PI * 2) * 0.05;
+
+        happy = 0.45 + catchImpulse * 0.55;
+        gazeX = Math.sin(beat * 1.2) * 0.4;
+        gazeY = 0.45 + catchImpulse * 0.35;
+        blink = catchImpulse > 0.75 ? (catchImpulse - 0.75) * 3.0 : 0.0;
+      } else if (bar < 16.0) {
+        // BRIDGE (12..16): The only quiet part — Pip alone at the top of the stairs with glowing jar
+        jarVisible = true;
+        const bu = (bar - 12.0) / 4.0;
+        pipX = STAIRS_TOP_POS.x;
+        pipY = STAIRS_TOP_POS.y;
+        pipZ = STAIRS_TOP_POS.z;
+
+        // Face inward toward the dark lantern glass
+        pipHeading = Math.atan2(LIGHTHOUSE_POS.x - pipX, LIGHTHOUSE_POS.z - pipZ);
+        wheelSpin = 0;
+
+        // Gentle breathing & reverent lean upward toward the dead lamp
+        const breath = Math.sin(bu * Math.PI * 4.0);
+        leanX = -0.14 - releaseFrac * 0.18 + breath * 0.025;
+        leanZ = Math.sin(bu * Math.PI * 2.0) * 0.03;
+        squashY = 1.0 + breath * 0.025 - releaseFrac * 0.06;
+
+        jarWobbleX = -leanX * 0.35;
+        jarWobbleZ = -leanZ * 0.35;
+
+        worry = 0.25 * (1.0 - releaseFrac);
+        happy = releaseFrac * 0.5;
+        gazeX = 0;
+        gazeY = 0.55;
+        const bBridge = 1.0 - clamp(Math.abs(bar - 13.8) / 0.11, 0, 1);
+        blink = bBridge;
+      } else if (bar < 22.0) {
+        // FINAL CHORUS (16..22): Lamp ignites! Pip celebrates on the gallery as warm gold floods the scene
+        jarVisible = false;
+        const fu = (bar - 16.0) / 6.0;
+        pipX = STAIRS_TOP_POS.x;
+        pipZ = STAIRS_TOP_POS.z;
+        const joyHop = Math.max(0, Math.sin(beat * Math.PI)) * 0.12 * (1.0 - smoothstep(17.5, 18.5, bar));
+        pipY = STAIRS_TOP_POS.y + joyHop;
+
+        // Turns from lens out toward the sea & boats!
+        const toSeaHeading = Math.atan2(12 - pipX, 14 - pipZ);
+        const toLensHeading = Math.atan2(LIGHTHOUSE_POS.x - pipX, LIGHTHOUSE_POS.z - pipZ);
+        pipHeading = lerp(toLensHeading, toSeaHeading, smootherstep(16.6, 17.8, bar));
+
+        leanX = -0.06 + Math.sin(beat * Math.PI) * 0.06;
+        leanZ = Math.sin(beat * Math.PI * 0.5) * 0.07;
+        squashY = 1.0 + joyHop * 0.9 - beatPulse * 0.035;
+
+        happy = 0.92;
+        gazeX = Math.sin(fu * Math.PI * 2.0) * 0.3;
+        gazeY = 0.25;
+      } else {
+        // OUTRO / HELD SHOT (22..24): Pip back on cliff in hero frame 0 spot.
+        // One slow blink, then a look straight to the lens, settling seamlessly to t=0!
+        jarVisible = false;
+        pipX = -3.6;
+        pipY = cliffHeightAt(-3.6, 2.3);
+        pipZ = 2.3;
+
+        // One slow blink centered around blinkBar (22.35 .. 22.80)
+        const blinkCenter = ev.blinkBar + 0.22;
+        const blinkDist = Math.abs(bar - blinkCenter);
+        blink = smoothstep(0.24, 0.04, blinkDist);
+
+        // Look to the camera lens (camera is at (-5.6, 1.85, 6.2), Pip at (-3.6, 0, 2.3))
+        // Direction from Pip to camera: dx = -2.0, dz = +3.9 -> atan2(-2.0, 3.9) = -0.474 rad
+        const lookIn = smootherstep(ev.lookLensBar, ev.lookLensBar + 0.28, bar);
+        const lookOut = 1.0 - smootherstep(ev.loopSettleBar + 0.05, TOTAL_BARS, bar);
+        const lookAmt = lookIn * lookOut;
+
+        pipHeading = lerp(0.58, -0.45, lookAmt);
+        gazeX = lerp(0.0, -0.08, lookAmt);
+        gazeY = lerp(0.0, 0.22, lookAmt);
+        happy = lerp(0.0, 0.65, lookAmt);
+        leanX = lerp(0.0, -0.06, lookAmt);
+        leanZ = lerp(0.0, 0.05, lookAmt);
+        squashY = 1.0 + Math.sin(lookAmt * Math.PI) * 0.03;
+      }
+
+      // Apply Pip transforms
+      pipRoot.position.set(pipX, pipY, pipZ);
+      pipRoot.rotation.y = pipHeading;
+
+      const scaleXZ = 1.0 / Math.sqrt(Math.max(0.65, squashY));
+      pipSquash.scale.set(scaleXZ, squashY, scaleXZ);
+      wheelPivot.rotation.x = wheelSpin;
+
+      pipLean.rotation.x = leanX;
+      pipLean.rotation.z = leanZ;
+      setPipEye(blink, happy, worry, gazeX, gazeY);
+
+      // Apply Jar transforms & warm motivated light
+      jarPivot.visible = jarVisible;
+      jarPivot.rotation.x = jarWobbleX;
+      jarPivot.rotation.z = jarWobbleZ;
+      jarGlowSprite.material.opacity = jarVisible ? jarFill * (0.85 + 0.15 * beatPulse) : 0;
+      const jScale = 0.35 + jarFill * 0.62 + beatPulse * 0.08 * jarFill;
+      jarGlowSprite.scale.set(jScale, jScale, 1);
+      jarLight.intensity = jarVisible ? jarFill * (4.2 + 0.8 * beatPulse) : 0;
+
+      // Update Pip world matrix so jar world position is exact for hero fireflies
+      pipRoot.updateMatrixWorld(true);
+      _jarWorldPos.set(0, 0.18, 0).applyMatrix4(jarPivot.matrixWorld);
+
+      // -----------------------------------------------------------------------
+      // C. FIREFLIES (SWIRLING WITHIN FIRST 12s, CAUGHT ON BEATS, LOOPING CLEAN)
+      // -----------------------------------------------------------------------
+      // Ambient swirl intensity ramps up from bar 1.5 (4.0s) so by 6-12s they swirl vividly!
+      const swirlRamp = smootherstep(ev.swirlStartBar, 3.4, bar);
+      const bridgeCalm = 1.0 - smootherstep(11.6, 12.6, bar) * (1.0 - smootherstep(15.6, 16.5, bar));
+      const outroCalm = 1.0 - smootherstep(22.0, TOTAL_BARS, bar);
+      const swirlEnergy = swirlRamp * lerp(0.28, 1.0, bridgeCalm) * outroCalm;
+
+      // Swirl center tracks Pip during Verse/Chorus, then orbits lighthouse in Final Chorus
+      let swirlCX = lerp(-2.2, pipX, smootherstep(1.5, 4.0, bar));
+      let swirlCZ = lerp(1.5, pipZ, smootherstep(1.5, 4.0, bar));
+      let swirlCY = lerp(0.6, 1.35, swirlRamp);
+      if (bar >= 12.0 && bar < 22.0) {
+        const lhBlend = smootherstep(12.0, 13.0, bar);
+        swirlCX = lerp(swirlCX, LIGHTHOUSE_POS.x, lhBlend);
+        swirlCZ = lerp(swirlCZ, LIGHTHOUSE_POS.z, lhBlend);
+        swirlCY = lerp(swirlCY, STAIR_TOP_Y + 0.6, lhBlend);
+      } else if (bar >= 22.0) {
+        swirlCX = -2.2;
+        swirlCZ = 1.5;
+        swirlCY = 0.6;
+      }
+
+      const posAttr = ffGeo.attributes.position;
+      const alpAttr = ffGeo.attributes.aAlpha;
+      const sizAttr = ffGeo.attributes.aSize;
+
+      for (let i = 0; i < AMBIENT_FF_COUNT; i++) {
+        const s = ffSeeds[i];
+        // Integer harmonic of loopRad guarantees exact position at t=0 and t=DURATION!
+        const ang = s.angle0 + loopRad * s.speed * 3.0;
+        const radPulse = 1.0 + beatPulse * 0.14 * swirlEnergy;
+        const r = lerp(s.radius * 1.15, s.radius * 0.68, swirlEnergy) * radPulse;
+        const fx = swirlCX + Math.cos(ang) * r;
+        const fz = swirlCZ + Math.sin(ang) * r;
+        const fy = swirlCY + s.height * (0.35 + 0.65 * swirlEnergy) + Math.sin(loopRad * 6.0 + s.phase) * 0.55;
+
+        posAttr.setXYZ(i, fx, Math.max(cliffHeightAt(fx, fz) + 0.25, fy), fz);
+
+        // At t=0 (and t=DURATION), a handful of cliff fireflies glow softly; as swirlEnergy rises, all 78 blaze to the beat!
+        const baseVis = i < 18 ? 0.55 : swirlEnergy * 0.95;
+        const twinkle = 0.55 + 0.45 * Math.sin(loopRad * 12.0 + s.phase);
+        alpAttr.setX(i, clamp(baseVis * twinkle * (0.85 + 0.35 * beatPulse * swirlEnergy), 0, 1));
+        sizAttr.setX(i, s.size * (0.85 + 0.45 * swirlEnergy + 0.25 * beatPulse * swirlEnergy));
+      }
+      posAttr.needsUpdate = true;
+      alpAttr.needsUpdate = true;
+      sizAttr.needsUpdate = true;
+
+      // Motivated warm point light from the swirling firefly cluster
+      swarmLight.position.set(swirlCX, swirlCY + 1.2, swirlCZ);
+      swarmLight.intensity = swirlEnergy * (2.6 + 1.2 * beatPulse) * (bar < 12.0 ? 1.0 : 0.4);
+
+      // 12 Hero fireflies: swirl -> arc into Pip's jar on catchBars -> glow inside jar -> stream into Fresnel lens!
+      for (let i = 0; i < heroFireflies.length; i++) {
+        const hf = heroFireflies[i];
+        const catchT = smootherstep(hf.catchBar - 0.38, hf.catchBar, bar);
+        const relT = smootherstep(15.2 + i * 0.045, ev.igniteBar - 0.05, bar);
+
+        // Pre-catch swirl orbit around Pip
+        const preAng = hf.angle0 + loopRad * 8.0;
+        const preX = swirlCX + Math.cos(preAng) * hf.radius;
+        const preZ = swirlCZ + Math.sin(preAng) * hf.radius;
+        const preY = swirlCY + hf.height + Math.sin(loopRad * 16.0 + i) * 0.35;
+
+        // Inside-jar miniature swirl around _jarWorldPos
+        const inAng = i * 1.7 + loopRad * 24.0;
+        const inX = _jarWorldPos.x + Math.cos(inAng) * 0.08;
+        const inZ = _jarWorldPos.z + Math.sin(inAng) * 0.08;
+        const inY = _jarWorldPos.y + Math.sin(loopRad * 18.0 + i * 2.1) * 0.09;
+
+        // Interpolate: swirl -> jar -> lens
+        _vA.set(preX, preY, preZ).lerp(_vB.set(inX, inY, inZ), catchT);
+        // Add nice upward arc during the catch flight
+        _vA.y += Math.sin(catchT * Math.PI) * 0.55;
+
+        if (relT > 0) {
+          _vA.lerp(_lensWorldPos, relT);
+          _vA.x += Math.sin(relT * Math.PI * 2 + i) * 0.25 * (1 - relT);
+        }
+
+        hf.sprite.position.copy(_vA);
+        const heroVis = smoothstep(1.2, 2.5, bar) * (1.0 - smootherstep(ev.igniteBar, ev.igniteBar + 0.3, bar));
+        hf.sprite.material.opacity = heroVis * (0.85 + 0.15 * beatPulse);
+        const hs = lerp(0.34, 0.14, catchT) * (1.0 + 0.25 * beatPulse);
+        hf.sprite.scale.set(hs, hs, 1);
+      }
+
+      // -----------------------------------------------------------------------
+      // D. OCEAN WAVES & SMALL BOATS FINDING THEIR WAY HOME
+      // -----------------------------------------------------------------------
+      const oPos = oceanGeo.attributes.position;
+      for (let i = 0; i < oPos.count; i++) {
+        const ox = oPos.getX(i);
+        const oz = oPos.getZ(i);
+        oPos.setY(i, waveHeightAt(ox, oz, t));
+      }
+      oPos.needsUpdate = true;
+      oceanGeo.computeVertexNormals();
+
+      // Boats: scattered & drifting slowly in cool night; when beacon ignites, they turn & sail home!
+      // Smoothly return to outer positions during outro_hold (out of close view) so t=DURATION === t=0!
+      const sailHome = smootherstep(ev.boatsTurnBar, 21.8, bar) * (1.0 - smootherstep(22.0, 22.05, bar));
+      const harborX = 9.2, harborZ = 6.2;
+
+      for (let i = 0; i < boats.length; i++) {
+        const b = boats[i];
+        const driftX = Math.sin(loopRad * b.driftSpeed + b.phase) * 1.1;
+        const driftZ = Math.cos(loopRad * b.driftSpeed + b.phase) * 1.1;
+
+        const outX = LIGHTHOUSE_POS.x + Math.cos(b.arcAngle) * b.distOut + driftX;
+        const outZ = LIGHTHOUSE_POS.z + Math.sin(b.arcAngle) * b.distOut + driftZ;
+
+        const inX = harborX + Math.cos(b.arcAngle) * (b.homeDist * 0.48);
+        const inZ = harborZ + Math.sin(b.arcAngle) * (b.homeDist * 0.48);
+
+        const bx = lerp(outX, inX, sailHome);
+        const bz = lerp(outZ, inZ, sailHome);
+        const by = OCEAN_Y + waveHeightAt(bx, bz, t) + 0.08;
+
+        b.group.position.set(bx, by, bz);
+
+        // Heading: aimless wander in dark -> turns straight toward harbor when beacon lights!
+        const toHarbor = Math.atan2(harborX - bx, harborZ - bz);
+        const wander = b.wanderHeading + Math.sin(loopRad * 2.0 + b.phase) * 0.35;
+        const turnBlend = smootherstep(ev.boatsTurnBar, ev.boatsTurnBar + 1.2, bar) * (bar < 22.0 ? 1 : 0);
+        // Shortest angle lerp
+        let diff = toHarbor - wander;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        b.group.rotation.y = wander + diff * turnBlend;
+
+        // Gentle wave pitch & roll
+        b.group.rotation.x = Math.sin(loopRad * 16.0 + b.phase) * 0.07;
+        b.group.rotation.z = Math.cos(loopRad * 14.0 + b.phase) * 0.08;
+      }
+
+      // -----------------------------------------------------------------------
+      // E. CAMERA CUTS (DRIVEN STRICTLY BY TIMELINE.shots ON DOWNBEATS)
+      // -----------------------------------------------------------------------
+      let activeShot = TIMELINE.shots[0];
+      for (const s of TIMELINE.shots) {
+        if (bar >= s.startBar && bar < s.endBar) {
+          activeShot = s;
+          break;
+        }
+      }
+      const u = clamp((bar - activeShot.startBar) / (activeShot.endBar - activeShot.startBar), 0, 1);
+
+      let camPos = new THREE.Vector3(-5.6, 1.85, 6.2);
+      let camLook = new THREE.Vector3(-1.1, 2.55, -0.5);
+      let camFov = 42;
+
+      switch (activeShot.id) {
+        case 'verse_hero': {
+          // Strong establishing still at t=0: Pip foreground-left, dark lighthouse right, starry sky & sea
+          const drift = smootherstep(0.15, 1.0, u);
+          camPos.set(lerp(-5.6, -4.8, drift), lerp(1.85, 1.75, drift), lerp(6.2, 5.4, drift));
+          camLook.set(lerp(-1.1, pipX * 0.55, drift), lerp(2.55, 2.1, drift), lerp(-0.5, -0.8, drift));
+          camFov = 42;
+          break;
+        }
+        case 'verse_swirl': {
+          // Low cliffside tracking shot as fireflies rise & swirl vividly (<12s!)
+          camPos.set(pipX - 2.6, pipY + 1.15, pipZ + 3.4);
+          camLook.set(pipX + 0.5, pipY + 1.35, pipZ - 0.8);
+          camFov = 45;
+          break;
+        }
+        case 'chorus_wide': {
+          // Playful sweeping arc watching Pip catch swirling fireflies to the beat
+          const a = lerp(-0.45, 0.55, u);
+          camPos.set(-0.35 + Math.sin(a) * 6.2, 2.45 + Math.sin(u * Math.PI) * 0.6, 1.0 + Math.cos(a) * 6.2);
+          camLook.set(pipX * 0.65, pipY + 1.25, pipZ * 0.65);
+          camFov = 44;
+          break;
+        }
+        case 'chorus_close': {
+          // Intimate medium-close orbiting Pip & the glowing jar on its head
+          const a = lerp(0.55, -0.35, u);
+          camPos.set(pipX + Math.sin(a) * 3.1, pipY + 1.32, pipZ + Math.cos(a) * 3.1);
+          camLook.set(pipX, pipY + 0.92, pipZ);
+          camFov = 38;
+          break;
+        }
+        case 'bridge_stairs': {
+          // Quiet, intimate shot: Pip alone at the top of the stairs looking up at the dark lantern
+          const push = smootherstep(0, 1, u);
+          camPos.set(
+            STAIRS_TOP_POS.x + lerp(3.4, 2.1, push),
+            STAIRS_TOP_POS.y + lerp(1.35, 0.95, push),
+            STAIRS_TOP_POS.z + lerp(3.2, 2.0, push)
+          );
+          camLook.set(
+            lerp(STAIRS_TOP_POS.x, LIGHTHOUSE_POS.x, 0.35),
+            STAIRS_TOP_POS.y + lerp(0.75, 1.15, push),
+            lerp(STAIRS_TOP_POS.z, LIGHTHOUSE_POS.z, 0.35)
+          );
+          camFov = 39;
+          break;
+        }
+        case 'ignite_beacon': {
+          // Dramatic pull-back from the blazing Fresnel lens as warm gold explodes outward!
+          const pull = smootherstep(0, 1, u);
+          camPos.set(
+            LIGHTHOUSE_POS.x + lerp(3.2, 7.8, pull),
+            STAIR_TOP_Y + lerp(1.6, 3.2, pull),
+            LIGHTHOUSE_POS.z + lerp(4.2, 10.5, pull)
+          );
+          camLook.set(LIGHTHOUSE_POS.x, STAIR_TOP_Y + 1.15, LIGHTHOUSE_POS.z);
+          camFov = lerp(42, 48, pull);
+          break;
+        }
+        case 'sea_boats_home': {
+          // Sweeping coastal/sea view showing the golden lighthouse beam guiding small boats home!
+          const sweep = smootherstep(0, 1, u);
+          camPos.set(lerp(18.5, 9.5, sweep), lerp(9.5, 6.2, sweep), lerp(24.0, 29.0, sweep));
+          camLook.set(lerp(5.5, 4.2, sweep), lerp(0.5, 2.2, sweep), lerp(4.0, 1.5, sweep));
+          camFov = 46;
+          break;
+        }
+        case 'outro_lens': {
+          // Held hero shot matching exact t=0 framing!
+          camPos.set(-5.6, 1.85, 6.2);
+          camLook.set(-1.1, 2.55, -0.5);
+          camFov = 42;
+          break;
+        }
+      }
+
+      camera.position.copy(camPos);
+      if (Math.abs(camera.fov - camFov) > 0.01) {
+        camera.fov = camFov;
+        camera.updateProjectionMatrix();
+      }
+      camera.lookAt(camLook);
+    }
+
+    // =========================================================================
+    // 5. PLAYBACK, RESIZE & RENDER LOOP
+    // =========================================================================
+    let isPlaying = false;
+    let manualTime = null; // optional override for frame-exact inspection
+
+    const playBtn = document.getElementById('play-btn');
+    function startExperience() {
+      if (isPlaying) return;
+      isPlaying = true;
+      manualTime = null;
+      playBtn.classList.add('hidden');
+      audio.start();
+    }
+
+    playBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startExperience();
+    });
+    renderer.domElement.addEventListener('click', () => {
+      if (!isPlaying) startExperience();
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Expose deterministic time-scrubbing hook for QA verification (pure function of t)
+    window.__setTime = (t) => {
+      manualTime = t;
+      updateScene(t);
+      renderer.render(scene, camera);
+    };
+    window.__DURATION = DURATION;
+
+    // Render exact t = 0 still immediately before first click
+    updateScene(0);
+    renderer.render(scene, camera);
+
+    function animate() {
+      requestAnimationFrame(animate);
+      if (manualTime !== null) return;
+      if (isPlaying) {
+        updateScene(audio.getLoopTime());
+        renderer.render(scene, camera);
+      }
+    }
+    animate();
+  </script>
+</body>
+</html>

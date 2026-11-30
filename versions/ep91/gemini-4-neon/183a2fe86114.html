@@ -1,0 +1,1273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nanobot Swarm — 1M GPU Morph</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #03050a;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      color: #e6f1ff;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    #hud {
+      position: fixed;
+      left: 28px;
+      bottom: 26px;
+      z-index: 10;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    #shape-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: rgba(155, 205, 255, 0.55);
+    }
+
+    #shape-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #5eead4;
+      box-shadow: 0 0 10px #5eead4, 0 0 20px rgba(94, 234, 212, 0.6);
+      transition: background 0.6s ease, box-shadow 0.6s ease;
+    }
+
+    #shape-label {
+      font-size: 20px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      color: rgba(235, 246, 255, 0.92);
+      text-shadow: 0 0 18px rgba(96, 180, 255, 0.35);
+      transition: opacity 0.45s ease, transform 0.45s ease;
+    }
+
+    #shape-label.fading {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+
+    #progress-track {
+      width: 140px;
+      height: 2px;
+      background: rgba(140, 190, 255, 0.14);
+      border-radius: 2px;
+      overflow: hidden;
+      margin-top: 2px;
+    }
+
+    #progress-bar {
+      width: 0%;
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #5eead4);
+      box-shadow: 0 0 8px rgba(94, 234, 212, 0.8);
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div id="shape-meta">
+      <span id="shape-dot"></span>
+      <span id="shape-index">01 / 05</span>
+      <span>1,000,000 BOTS</span>
+    </div>
+    <div id="shape-label">Human Hand</div>
+    <div id="progress-track">
+      <div id="progress-bar"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js';
+
+    // -------------------------------------------------------------------------
+    // Configuration
+    // -------------------------------------------------------------------------
+    const BOT_COUNT = 1_000_000;
+    const HOLD_DURATION = 3.0;   // seconds to hold each shape
+    const MORPH_DURATION = 2.6;  // seconds for wave peel + curved flight + settle
+
+    const SHAPE_DEFS = [
+      { name: 'Human Hand',       dot: '#5eead4' },
+      { name: 'Whale',            dot: '#38bdf8' },
+      { name: 'Rocket',           dot: '#fb923c' },
+      { name: 'DNA Double Helix', dot: '#c084fc' },
+      { name: 'Sphere',           dot: '#93c5fd' }
+    ];
+
+    // -------------------------------------------------------------------------
+    // Renderer, Scene, Camera
+    // -------------------------------------------------------------------------
+    const renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+      alpha: false
+    });
+    const getDpr = () => Math.min(window.devicePixelRatio || 1, 1.5);
+    renderer.setPixelRatio(getDpr());
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x03050a, 1);
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 0.35, 8.6);
+
+    // -------------------------------------------------------------------------
+    // Lightweight Custom Quarter-Res Separable Bloom Pipeline (60 FPS friendly)
+    // -------------------------------------------------------------------------
+    const canHalfFloat =
+      renderer.capabilities.isWebGL2 &&
+      (renderer.extensions.has('EXT_color_buffer_float') ||
+       renderer.extensions.has('EXT_color_buffer_half_float'));
+
+    const rtOptions = {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      depthBuffer: false,
+      stencilBuffer: false
+    };
+
+    let rtW = Math.max(1, Math.floor(window.innerWidth * getDpr()));
+    let rtH = Math.max(1, Math.floor(window.innerHeight * getDpr()));
+    let bloomW = Math.max(1, Math.floor(rtW * 0.25));
+    let bloomH = Math.max(1, Math.floor(rtH * 0.25));
+
+    const rtScene = new THREE.WebGLRenderTarget(rtW, rtH, rtOptions);
+    const rtBlurA = new THREE.WebGLRenderTarget(bloomW, bloomH, rtOptions);
+    const rtBlurB = new THREE.WebGLRenderTarget(bloomW, bloomH, rtOptions);
+
+    const postScene = new THREE.Scene();
+    const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+
+    const blurMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / bloomW, 1 / bloomH) },
+        uDir: { value: new THREE.Vector2(1, 0) },
+        uThreshold: { value: 0.0 }
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform sampler2D uTex;
+        uniform vec2 uTexel;
+        uniform vec2 uDir;
+        uniform float uThreshold;
+        varying vec2 vUv;
+
+        void main() {
+          vec2 stepUv = uTexel * uDir * 1.65;
+          vec3 sum = vec3(0.0);
+          float weights[5];
+          weights[0] = 0.227027;
+          weights[1] = 0.1945946;
+          weights[2] = 0.1216216;
+          weights[3] = 0.054054;
+          weights[4] = 0.016216;
+
+          vec3 c0 = texture2D(uTex, vUv).rgb;
+          sum += max(c0 - uThreshold, 0.0) * weights[0];
+          for (int i = 1; i < 5; i++) {
+            vec2 off = stepUv * float(i);
+            vec3 cp = texture2D(uTex, vUv + off).rgb;
+            vec3 cm = texture2D(uTex, vUv - off).rgb;
+            sum += (max(cp - uThreshold, 0.0) + max(cm - uThreshold, 0.0)) * weights[i];
+          }
+          gl_FragColor = vec4(sum, 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false
+    });
+
+    const compositeMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uScene: { value: rtScene.texture },
+        uBloom: { value: rtBlurB.texture },
+        uBloomStrength: { value: 1.15 }
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform sampler2D uScene;
+        uniform sampler2D uBloom;
+        uniform float uBloomStrength;
+        varying vec2 vUv;
+
+        vec3 aces(vec3 x) {
+          const float a = 2.51;
+          const float b = 0.03;
+          const float c = 2.43;
+          const float d = 0.59;
+          const float e = 0.14;
+          return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+        }
+
+        void main() {
+          vec3 base = texture2D(uScene, vUv).rgb;
+          vec3 bloom = texture2D(uBloom, vUv).rgb;
+
+          // Subtle deep-space radial backdrop + soft vignette
+          vec2 p = vUv - 0.5;
+          float r2 = dot(p, p);
+          vec3 bg = mix(vec3(0.012, 0.022, 0.045), vec3(0.004, 0.007, 0.014), smoothstep(0.0, 0.65, r2));
+
+          vec3 col = bg + base + bloom * uBloomStrength;
+          col = aces(col);
+          col = pow(col, vec3(1.0 / 2.2));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false
+    });
+
+    const postQuad = new THREE.Mesh(quadGeo, blurMat);
+    postScene.add(postQuad);
+
+    window.addEventListener('resize', () => {
+      const dpr = getDpr();
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(dpr);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      rtW = Math.max(1, Math.floor(window.innerWidth * dpr));
+      rtH = Math.max(1, Math.floor(window.innerHeight * dpr));
+      bloomW = Math.max(1, Math.floor(rtW * 0.25));
+      bloomH = Math.max(1, Math.floor(rtH * 0.25));
+      rtScene.setSize(rtW, rtH);
+      rtBlurA.setSize(bloomW, bloomH);
+      rtBlurB.setSize(bloomW, bloomH);
+      blurMat.uniforms.uTexel.value.set(1 / bloomW, 1 / bloomH);
+    });
+
+    // -------------------------------------------------------------------------
+    // Fast Deterministic PRNG (Xorshift32) & Geometry Helpers
+    // -------------------------------------------------------------------------
+    function makeRng(seed) {
+      let s = seed | 0;
+      return () => {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        return ((s >>> 0) / 4294967296);
+      };
+    }
+
+    function setBot(pos, col, idx, x, y, z, r, g, b) {
+      const i3 = idx * 3;
+      pos[i3]     = x;
+      pos[i3 + 1] = y;
+      pos[i3 + 2] = z;
+      col[i3]     = r < 0 ? 0 : (r > 255 ? 255 : r | 0);
+      col[i3 + 1] = g < 0 ? 0 : (g > 255 ? 255 : g | 0);
+      col[i3 + 2] = b < 0 ? 0 : (b > 255 ? 255 : b | 0);
+    }
+
+    // Sample a point on a tapered 3D tube/capsule between A and B
+    function sampleTube(rng, ax, ay, az, bx, by, bz, rA, rB, capEnd) {
+      const dx = bx - ax, dy = by - ay, dz = bz - az;
+      const len = Math.hypot(dx, dy, dz) || 1e-5;
+      const ux = dx / len, uy = dy / len, uz = dz / len;
+
+      // Orthonormal basis (vx, vy, vz) and (wx, wy, wz) perpendicular to u
+      let rx = 0, ry = 1, rz = 0;
+      if (Math.abs(uy) > 0.9) { rx = 1; ry = 0; rz = 0; }
+      let vx = uy * rz - uz * ry;
+      let vy = uz * rx - ux * rz;
+      let vz = ux * ry - uy * rx;
+      const vLen = Math.hypot(vx, vy, vz) || 1e-5;
+      vx /= vLen; vy /= vLen; vz /= vLen;
+      const wx = uy * vz - uz * vy;
+      const wy = uz * vx - ux * vz;
+      const wz = ux * vy - uy * vx;
+
+      if (capEnd && rng() < 0.14) {
+        // Rounded fingertip hemisphere at B
+        const theta = rng() * Math.PI * 2;
+        const phi = rng() * Math.PI * 0.5;
+        const sp = Math.sin(phi), cp = Math.cos(phi);
+        const rad = rB * (0.94 + rng() * 0.08);
+        const ct = Math.cos(theta), st = Math.sin(theta);
+        return [
+          bx + rad * (cp * (ct * vx + st * wx) + sp * ux),
+          by + rad * (cp * (ct * vy + st * wy) + sp * uy),
+          bz + rad * (cp * (ct * vz + st * wz) + sp * uz)
+        ];
+      }
+
+      const t = rng();
+      const angle = rng() * Math.PI * 2;
+      // Subtle knuckle swell near ends
+      const swell = 1.0 + 0.05 * Math.cos(t * Math.PI * 2);
+      const rad = (rA + (rB - rA) * t) * swell * (0.93 + rng() * 0.09);
+      const ca = Math.cos(angle), sa = Math.sin(angle);
+      return [
+        ax + dx * t + rad * (ca * vx + sa * wx),
+        ay + dy * t + rad * (ca * vy + sa * wy),
+        az + dz * t + rad * (ca * vz + sa * wz)
+      ];
+    }
+
+    // -------------------------------------------------------------------------
+    // Shape 1: Human Hand (sculpted palm, wrist, 4 articulated fingers + thumb)
+    // -------------------------------------------------------------------------
+    function generateHand() {
+      const pos = new Float32Array(BOT_COUNT * 3);
+      const col = new Uint8Array(BOT_COUNT * 3);
+      const rng = makeRng(13371);
+
+      // Articulated finger joint chains: [ [x,y,z,radius], ... ]
+      const fingers = [
+        // Thumb (left side, angled out)
+        [
+          [-0.95, -1.05,  0.14, 0.34],
+          [-1.58, -0.52,  0.34, 0.25],
+          [-2.02,  0.08,  0.52, 0.20],
+          [-2.28,  0.58,  0.64, 0.16]
+        ],
+        // Index
+        [
+          [-0.78,  0.22,  0.02, 0.24],
+          [-0.96,  1.12,  0.14, 0.20],
+          [-1.08,  1.84,  0.30, 0.17],
+          [-1.15,  2.38,  0.46, 0.135]
+        ],
+        // Middle (longest)
+        [
+          [-0.22,  0.32,  0.00, 0.245],
+          [-0.24,  1.32,  0.10, 0.205],
+          [-0.25,  2.14,  0.25, 0.175],
+          [-0.25,  2.72,  0.42, 0.14]
+        ],
+        // Ring
+        [
+          [ 0.34,  0.25,  0.01, 0.235],
+          [ 0.44,  1.18,  0.12, 0.195],
+          [ 0.52,  1.92,  0.28, 0.165],
+          [ 0.58,  2.46,  0.45, 0.13]
+        ],
+        // Pinky
+        [
+          [ 0.85,  0.06,  0.04, 0.205],
+          [ 1.06,  0.80,  0.15, 0.17],
+          [ 1.22,  1.38,  0.30, 0.145],
+          [ 1.34,  1.82,  0.44, 0.115]
+        ]
+      ];
+
+      const nPalm   = Math.floor(BOT_COUNT * 0.36);
+      const nWrist  = Math.floor(BOT_COUNT * 0.12);
+      const nFingers = BOT_COUNT - nPalm - nWrist;
+
+      // Palm (sculpted rounded organic cushion with cupped front)
+      for (let i = 0; i < nPalm; i++) {
+        const u = rng() * 2 - 1; // -1..1 across width
+        const v = rng() * 2 - 1; // -1..1 wrist to knuckles
+        const angle = rng() * Math.PI * 2;
+
+        // Taper narrower near wrist (v = -1), wider at knuckles (v = +1)
+        const widthProfile = 0.86 + 0.28 * (v * 0.5 + 0.5);
+        const y = -0.68 + v * 0.96;
+
+        // Rounded perimeter cross-section
+        const sx = Math.cos(angle);
+        const sz = Math.sin(angle);
+        const superX = Math.sign(sx) * Math.pow(Math.abs(sx), 0.72);
+        const superZ = Math.sign(sz) * Math.pow(Math.abs(sz), 0.85);
+
+        // Edge rounding at top and bottom of palm
+        const vCap = Math.sqrt(Math.max(0.08, 1.0 - Math.pow(v, 6) * 0.72));
+        const halfW = widthProfile * vCap;
+        const thick = (0.31 - 0.06 * (v * 0.5 + 0.5)) * vCap;
+
+        let x = superX * halfW;
+        let z = superZ * thick;
+
+        // Subtle anatomical palm cup + thenar pad on lower-left
+        const cup = -0.10 * (1.0 - superX * superX) * (1.0 - v * v);
+        if (sz > 0) z += cup;
+        if (x < -0.25 && v < 0.1) {
+          const pad = Math.exp(-((x + 0.75) * (x + 0.75) * 3.5 + (y + 0.95) * (y + 0.95) * 2.5));
+          z += pad * 0.24 * (sz > 0 ? 1 : -0.35);
+        }
+
+        // Slight inner volume vs surface shell
+        const shell = rng() < 0.88 ? (0.95 + rng() * 0.08) : (0.35 + rng() * 0.60);
+        x *= shell;
+        z *= shell;
+
+        const edgeGlow = Math.abs(superX) * 0.5 + (v * 0.5 + 0.5) * 0.5;
+        setBot(pos, col, i,
+          x, y, z,
+          75 + edgeGlow * 95,
+          195 + edgeGlow * 55,
+          245
+        );
+      }
+
+      // Wrist & lower forearm stub
+      for (let i = 0; i < nWrist; i++) {
+        const idx = nPalm + i;
+        const t = rng(); // 0 at palm base, 1 at bottom
+        const ang = rng() * Math.PI * 2;
+        const rx = 0.76 - 0.08 * t;
+        const rz = 0.38 - 0.03 * t;
+        const shell = rng() < 0.9 ? (0.94 + rng() * 0.08) : (0.4 + rng() * 0.55);
+        const x = Math.cos(ang) * rx * shell;
+        const z = Math.sin(ang) * rz * shell;
+        const y = -1.58 - t * 1.15;
+        const fade = 1.0 - t * 0.45;
+        setBot(pos, col, idx, x, y, z, 55 * fade, 165 * fade, 235 * fade);
+      }
+
+      // 5 Articulated fingers
+      const weights = [0.20, 0.21, 0.23, 0.20, 0.16];
+      let cursor = nPalm + nWrist;
+      for (let f = 0; f < 5; f++) {
+        const count = f === 4 ? (BOT_COUNT - cursor) : Math.floor(nFingers * weights[f]);
+        const joints = fingers[f];
+        for (let i = 0; i < count; i++) {
+          const segPick = rng();
+          const seg = segPick < 0.40 ? 0 : (segPick < 0.74 ? 1 : 2);
+          const a = joints[seg];
+          const b = joints[seg + 1];
+          const p = sampleTube(rng, a[0], a[1], a[2], b[0], b[1], b[2], a[3], b[3], seg === 2);
+          const tipGlow = (seg + 0.5) / 3.0;
+          setBot(pos, col, cursor++,
+            p[0], p[1], p[2],
+            90 + tipGlow * 135,
+            215 + tipGlow * 40,
+            255
+          );
+        }
+      }
+
+      // Center the hand slightly right so the outstretched thumb balances around X=0
+      for (let i = 0; i < BOT_COUNT * 3; i += 3) {
+        pos[i] += 0.35;
+      }
+
+      return { positions: pos, colors: col };
+    }
+
+    // -------------------------------------------------------------------------
+    // Shape 2: Whale (humpback/blue whale with body, flippers, flukes & dorsal)
+    // -------------------------------------------------------------------------
+    function generateWhale() {
+      const pos = new Float32Array(BOT_COUNT * 3);
+      const col = new Uint8Array(BOT_COUNT * 3);
+      const rng = makeRng(24682);
+
+      const nBody     = Math.floor(BOT_COUNT * 0.62);
+      const nFlippers = Math.floor(BOT_COUNT * 0.18);
+      const nFlukes   = Math.floor(BOT_COUNT * 0.16);
+      const nDorsal   = BOT_COUNT - nBody - nFlippers - nFlukes;
+
+      // Spine center Y curve along u in [0, 1] (0 = nose at +2.65, 1 = tail base at -2.35)
+      const spineY = (u) => Math.sin(u * Math.PI * 1.35 - 0.25) * 0.34 - u * 0.12;
+
+      // Main fusiform whale body
+      for (let i = 0; i < nBody; i++) {
+        // Bias sampling slightly toward head & torso where surface area is largest
+        const u = Math.pow(rng(), 0.92);
+        const x = 2.68 - u * 5.05;
+        const cy = spineY(u);
+
+        // Smooth anatomical girth profile
+        let ry, rz;
+        if (u < 0.28) {
+          const t = u / 0.28;
+          const s = Math.pow(Math.sin(t * Math.PI * 0.5), 0.78);
+          ry = 0.08 + 0.72 * s;
+          rz = 0.07 + 0.68 * s;
+        } else {
+          const t = (u - 0.28) / 0.72;
+          const taper = Math.pow(1.0 - t, 1.48);
+          ry = 0.11 + 0.69 * taper;
+          rz = 0.08 + 0.67 * Math.pow(1.0 - t, 1.65);
+        }
+
+        const ang = rng() * Math.PI * 2;
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const shell = rng() < 0.90 ? (0.95 + rng() * 0.07) : (0.45 + rng() * 0.50);
+
+        let ly = sa * ry * shell;
+        let lz = ca * rz * shell;
+
+        // Slightly flatter upper rostrum and fuller pleated throat/belly on the front half
+        if (u < 0.42 && sa < 0) {
+          const pleat = Math.sin(ca * 14.0) * 0.028 * (1.0 - u / 0.42);
+          ly *= 1.12;
+          ly += pleat;
+        }
+        // Subtle jawline groove near the head
+        if (u < 0.26 && Math.abs(sa) < 0.15) {
+          lz *= 0.94;
+        }
+
+        const y = cy + ly;
+        const z = lz;
+
+        // Bioluminescent ocean coloring: deep sapphire back, bright aqua belly
+        const belly = Math.max(0, -sa);
+        setBot(pos, col, i,
+          x, y, z,
+          25 + belly * 85,
+          135 + belly * 115,
+          235 + belly * 20
+        );
+      }
+
+      // Two long swept-back humpback pectoral flippers
+      let cursor = nBody;
+      for (let i = 0; i < nFlippers; i++) {
+        const side = (i & 1) ? 1 : -1;
+        const t = rng(); // 0 = shoulder, 1 = flipper tip
+        const chordU = rng() * 2 - 1; // -1 trailing edge, +1 leading edge
+        const chordWidth = (0.44 * Math.sin(Math.pow(t, 0.7) * Math.PI) + 0.06 * (1 - t));
+        const thick = 0.07 * (1.0 - t * 0.75) * Math.sqrt(Math.max(0.05, 1.0 - chordU * chordU));
+
+        const baseX = 1.02;
+        const baseY = spineY(0.33) - 0.36;
+        const baseZ = side * 0.52;
+
+        const x = baseX - t * 1.42 + chordU * chordWidth * 0.65;
+        const y = baseY - t * 0.48 + Math.sin(t * Math.PI) * 0.08 + (rng() * 2 - 1) * thick;
+        const z = baseZ + side * (t * 1.48 + chordU * chordWidth * 0.25);
+
+        const edge = Math.abs(chordU);
+        setBot(pos, col, cursor++,
+          x, y, z,
+          50 + edge * 105,
+          205 + edge * 45,
+          255
+        );
+      }
+
+      // Wide horizontal crescent tail flukes
+      for (let i = 0; i < nFlukes; i++) {
+        const side = (i & 1) ? 1 : -1;
+        const s = rng(); // 0 = center notch, 1 = fluke tip
+        const c = rng() * 2 - 1; // leading to trailing
+        const span = 1.52;
+        const z = side * (0.04 + s * span);
+
+        // Swept crescent curve
+        const sweepBack = Math.pow(s, 1.35) * 0.78;
+        const chord = (0.58 * Math.sin(Math.pow(s, 0.65) * Math.PI) + 0.14 * (1.0 - s));
+        const notch = Math.exp(-s * 12.0) * 0.18;
+
+        const baseX = -2.30;
+        const baseY = spineY(1.0);
+        const thick = 0.06 * (1.0 - s * 0.75) * Math.sqrt(Math.max(0.04, 1.0 - c * c));
+
+        const x = baseX - sweepBack + c * chord * 0.5 + (c < 0 ? notch : 0);
+        const y = baseY + Math.sin(s * Math.PI * 0.6) * 0.10 + (rng() * 2 - 1) * thick;
+
+        setBot(pos, col, cursor++,
+          x, y, z,
+          65 + s * 115,
+          215 + s * 35,
+          255
+        );
+      }
+
+      // Small curved dorsal fin
+      for (let i = 0; i < nDorsal; i++) {
+        const t = rng(); // 0 = base, 1 = tip
+        const c = rng() * 2 - 1;
+        const chord = 0.36 * (1.0 - t * 0.85);
+        const thick = 0.06 * (1.0 - t * 0.8) * Math.sqrt(Math.max(0.05, 1.0 - c * c));
+        const x = -0.58 - t * 0.34 + c * chord * 0.5;
+        const y = spineY(0.64) + 0.34 + t * 0.42;
+        const z = (rng() * 2 - 1) * thick;
+        setBot(pos, col, cursor++, x, y, z, 80, 210, 255);
+      }
+
+      return { positions: pos, colors: col };
+    }
+
+    // -------------------------------------------------------------------------
+    // Shape 3: Rocket (fuselage, ogive nose, porthole, 4 fins, nozzle & plume)
+    // -------------------------------------------------------------------------
+    function generateRocket() {
+      const pos = new Float32Array(BOT_COUNT * 3);
+      const col = new Uint8Array(BOT_COUNT * 3);
+      const rng = makeRng(35793);
+
+      const nBody     = Math.floor(BOT_COUNT * 0.36);
+      const nNose     = Math.floor(BOT_COUNT * 0.18);
+      const nFins     = Math.floor(BOT_COUNT * 0.20);
+      const nNozzle   = Math.floor(BOT_COUNT * 0.08);
+      const nPorthole = Math.floor(BOT_COUNT * 0.04);
+      const nPlume    = BOT_COUNT - nBody - nNose - nFins - nNozzle - nPorthole;
+
+      const bodyR = 0.56;
+      const bodyBot = -1.45;
+      const bodyTop = 1.05;
+      let cursor = 0;
+
+      // Fuselage cylinder with subtle panel rings
+      for (let i = 0; i < nBody; i++) {
+        const t = rng();
+        const y = bodyBot + t * (bodyTop - bodyBot);
+        const ang = rng() * Math.PI * 2;
+        // Slight barrel fullness in the middle of the rocket body
+        const swell = 1.0 + 0.08 * Math.sin(t * Math.PI);
+        const r = bodyR * swell * (0.96 + rng() * 0.05);
+        const x = Math.cos(ang) * r;
+        const z = Math.sin(ang) * r;
+
+        const isRing = (Math.abs(t - 0.18) < 0.018 || Math.abs(t - 0.82) < 0.018);
+        setBot(pos, col, cursor++,
+          x, y, z,
+          isRing ? 120 : 195,
+          isRing ? 225 : 230,
+          255
+        );
+      }
+
+      // Ogive nose cone + tip spire
+      for (let i = 0; i < nNose; i++) {
+        const isSpire = rng() < 0.07;
+        if (isSpire) {
+          const t = rng();
+          const ang = rng() * Math.PI * 2;
+          const r = 0.032 * (1.0 - t * 0.75);
+          setBot(pos, col, cursor++,
+            Math.cos(ang) * r,
+            2.45 + t * 0.42,
+            Math.sin(ang) * r,
+            255, 220, 160
+          );
+        } else {
+          // Area-weighted t so nose tip isn't over-clumped
+          const t = 1.0 - Math.sqrt(rng());
+          const y = bodyTop + t * (2.48 - bodyTop);
+          const r = bodyR * Math.pow(Math.max(0, 1.0 - t * t), 0.72) * (0.96 + rng() * 0.05);
+          const ang = rng() * Math.PI * 2;
+          setBot(pos, col, cursor++,
+            Math.cos(ang) * r, y, Math.sin(ang) * r,
+            210 + t * 45,
+            225 - t * 40,
+            255 - t * 55
+          );
+        }
+      }
+
+      // 4 Swept aerodynamic fins
+      for (let i = 0; i < nFins; i++) {
+        const finIdx = i % 4;
+        const baseAng = finIdx * (Math.PI * 0.5) + Math.PI * 0.25;
+        const ca = Math.cos(baseAng), sa = Math.sin(baseAng);
+        const px = -sa, pz = ca; // perpendicular thickness axis
+
+        const u = rng(); // 0 = root on fuselage, 1 = outer fin tip
+        const v = rng(); // 0 = bottom edge, 1 = top swept edge
+        const r = bodyR * 0.96 + u * 0.78;
+        const yTop = -0.32 - Math.pow(u, 1.15) * 1.18;
+        const yBot = -1.45 - u * 0.52;
+        const y = yBot + v * (yTop - yBot);
+        const thick = 0.048 * (1.0 - u * 0.7);
+        const off = (rng() * 2 - 1) * thick;
+
+        setBot(pos, col, cursor++,
+          ca * r + px * off,
+          y,
+          sa * r + pz * off,
+          120 + u * 130,
+          195 - u * 45,
+          255 - u * 90
+        );
+      }
+
+      // Engine bell nozzle
+      for (let i = 0; i < nNozzle; i++) {
+        const t = rng(); // 0 = throat, 1 = flared bell exit
+        const y = bodyBot - t * 0.52;
+        const r = (0.28 + 0.19 * Math.pow(t, 0.7)) * (0.96 + rng() * 0.06);
+        const ang = rng() * Math.PI * 2;
+        setBot(pos, col, cursor++,
+          Math.cos(ang) * r, y, Math.sin(ang) * r,
+          255, 165 + t * 30, 95
+        );
+      }
+
+      // Glowing circular viewport / porthole ring on front & back
+      for (let i = 0; i < nPorthole; i++) {
+        const side = (i & 1) ? 1 : -1;
+        const ang = rng() * Math.PI * 2;
+        const isRing = rng() < 0.65;
+        const rad = isRing ? (0.21 + rng() * 0.05) : (Math.sqrt(rng()) * 0.20);
+        const lx = Math.cos(ang) * rad;
+        const ly = 0.42 + Math.sin(ang) * rad;
+        const lz = side * Math.sqrt(Math.max(0.05, bodyR * bodyR * 1.12 - lx * lx)) + side * 0.02;
+        setBot(pos, col, cursor++,
+          lx, ly, lz,
+          isRing ? 230 : 80,
+          isRing ? 245 : 240,
+          255
+        );
+      }
+
+      // Fiery plasma exhaust plume
+      for (let i = 0; i < nPlume; i++) {
+        const t = Math.pow(rng(), 0.85); // 0 = nozzle exit, 1 = plume tip
+        const y = -1.97 - t * 1.18;
+        const maxR = 0.41 * Math.sin(Math.pow(1.0 - t, 0.65) * Math.PI * 0.5) * (1.0 - t * 0.35);
+        const r = maxR * Math.pow(rng(), 0.55);
+        const ang = rng() * Math.PI * 2;
+        setBot(pos, col, cursor++,
+          Math.cos(ang) * r, y, Math.sin(ang) * r,
+          255,
+          215 - t * 140,
+          130 - t * 110
+        );
+      }
+
+      return { positions: pos, colors: col };
+    }
+
+    // -------------------------------------------------------------------------
+    // Shape 4: DNA Double Helix (two intertwined strands + 24 base-pair rungs)
+    // -------------------------------------------------------------------------
+    function generateDNA() {
+      const pos = new Float32Array(BOT_COUNT * 3);
+      const col = new Uint8Array(BOT_COUNT * 3);
+      const rng = makeRng(46804);
+
+      const height = 5.3;
+      const turns = 2.35;
+      const helixR = 1.08;
+      const strandTubeR = 0.145;
+      const phaseOffset = 2.72; // slight realistic major/minor groove asymmetry
+
+      const nBackbone = Math.floor(BOT_COUNT * 0.64);
+      const nRungs    = Math.floor(BOT_COUNT * 0.31);
+      const nNodes    = BOT_COUNT - nBackbone - nRungs;
+
+      let cursor = 0;
+
+      // Two sugar-phosphate helical backbones
+      for (let i = 0; i < nBackbone; i++) {
+        const strand = i & 1;
+        const t = rng();
+        const y0 = (t - 0.5) * height;
+        const theta = t * turns * Math.PI * 2 + strand * phaseOffset;
+
+        const cx = Math.cos(theta) * helixR;
+        const cz = Math.sin(theta) * helixR;
+
+        // Cross-section around helix tube
+        const a = rng() * Math.PI * 2;
+        const rad = strandTubeR * (rng() < 0.85 ? (0.85 + rng() * 0.2) : rng());
+        const rx = Math.cos(theta) * Math.cos(a) * rad;
+        const ry = Math.sin(a) * rad;
+        const rz = Math.sin(theta) * Math.cos(a) * rad;
+
+        if (strand === 0) {
+          setBot(pos, col, cursor++, cx + rx, y0 + ry, cz + rz, 55, 225, 255);
+        } else {
+          setBot(pos, col, cursor++, cx + rx, y0 + ry, cz + rz, 195, 110, 255);
+        }
+      }
+
+      // 24 Base-pair rungs connecting the two strands
+      const rungCount = 24;
+      for (let i = 0; i < nRungs; i++) {
+        const k = i % rungCount;
+        const t = (k + 0.5) / rungCount;
+        const y0 = (t - 0.5) * height;
+        const thA = t * turns * Math.PI * 2;
+        const thB = thA + phaseOffset;
+
+        const ax = Math.cos(thA) * helixR;
+        const az = Math.sin(thA) * helixR;
+        const bx = Math.cos(thB) * helixR;
+        const bz = Math.sin(thB) * helixR;
+
+        // Small hydrogen-bond gap at the center for molecular detail
+        let s = rng();
+        if (Math.abs(s - 0.5) < 0.03) s += (s < 0.5 ? -0.04 : 0.04);
+
+        const p = sampleTube(rng, ax, y0, az, bx, y0, bz, 0.068, 0.068, false);
+        const half = s < 0.5;
+        if (half) {
+          setBot(pos, col, cursor++, p[0], p[1], p[2], 70, 245, 215);
+        } else {
+          setBot(pos, col, cursor++, p[0], p[1], p[2], 235, 130, 245);
+        }
+      }
+
+      // Glowing phosphate accent beads along the outer ridge
+      for (let i = 0; i < nNodes; i++) {
+        const k = i % (rungCount * 2);
+        const strand = k & 1;
+        const t = (Math.floor(k / 2) + 0.5) / rungCount;
+        const y0 = (t - 0.5) * height;
+        const theta = t * turns * Math.PI * 2 + strand * phaseOffset;
+        const cx = Math.cos(theta) * (helixR + 0.14);
+        const cz = Math.sin(theta) * (helixR + 0.14);
+
+        const u = rng() * 2 - 1;
+        const phi = rng() * Math.PI * 2;
+        const s = Math.sqrt(1 - u * u);
+        const r = 0.095 * Math.cbrt(rng());
+        setBot(pos, col, cursor++,
+          cx + r * s * Math.cos(phi),
+          y0 + r * u,
+          cz + r * s * Math.sin(phi),
+          225, 245, 255
+        );
+      }
+
+      return { positions: pos, colors: col };
+    }
+
+    // -------------------------------------------------------------------------
+    // Shape 5: Sphere (luminous shell with harmonic bands + inner core)
+    // -------------------------------------------------------------------------
+    function generateSphere() {
+      const pos = new Float32Array(BOT_COUNT * 3);
+      const col = new Uint8Array(BOT_COUNT * 3);
+      const rng = makeRng(57915);
+
+      const R = 2.08;
+      const nShell = Math.floor(BOT_COUNT * 0.86);
+      const nCore  = Math.floor(BOT_COUNT * 0.08);
+      const nRings = BOT_COUNT - nShell - nCore;
+
+      let cursor = 0;
+
+      // Crisp spherical shell with subtle latitude/longitude shimmer
+      for (let i = 0; i < nShell; i++) {
+        const u = rng() * 2 - 1;
+        const phi = rng() * Math.PI * 2;
+        const s = Math.sqrt(Math.max(0, 1 - u * u));
+
+        // Subtle harmonic surface ripple for 3D depth cues
+        const band = Math.abs(Math.sin(u * Math.PI * 6.0));
+        const r = R + (rng() - 0.5) * 0.028;
+
+        const x = r * s * Math.cos(phi);
+        const y = r * u;
+        const z = r * s * Math.sin(phi);
+
+        const bright = 0.72 + 0.28 * band;
+        setBot(pos, col, cursor++,
+          x, y, z,
+          95 + bright * 115,
+          175 + bright * 70,
+          255
+        );
+      }
+
+      // Luminous inner core
+      for (let i = 0; i < nCore; i++) {
+        const u = rng() * 2 - 1;
+        const phi = rng() * Math.PI * 2;
+        const s = Math.sqrt(Math.max(0, 1 - u * u));
+        const r = 0.58 * Math.pow(rng(), 0.42);
+        setBot(pos, col, cursor++,
+          r * s * Math.cos(phi),
+          r * u,
+          r * s * Math.sin(phi),
+          230, 245, 255
+        );
+      }
+
+      // Two delicate tilted meridian energy rings hugging the sphere
+      for (let i = 0; i < nRings; i++) {
+        const ring = i & 1;
+        const a = rng() * Math.PI * 2;
+        const r = R + 0.06 + (rng() - 0.5) * 0.035;
+        let x = Math.cos(a) * r;
+        let y = (rng() - 0.5) * 0.04;
+        let z = Math.sin(a) * r;
+
+        const tilt = ring === 0 ? 0.58 : -0.68;
+        const ct = Math.cos(tilt), st = Math.sin(tilt);
+        const ny = y * ct - z * st;
+        const nz = y * st + z * ct;
+        setBot(pos, col, cursor++, x, ny, nz, 140, 235, 255);
+      }
+
+      return { positions: pos, colors: col };
+    }
+
+    const SHAPE_GENERATORS = [
+      generateHand,
+      generateWhale,
+      generateRocket,
+      generateDNA,
+      generateSphere
+    ];
+
+    // -------------------------------------------------------------------------
+    // GPU Nanobot Swarm Geometry & Shaders (1,000,000 bots on the GPU)
+    // -------------------------------------------------------------------------
+    function buildShapeBuffers(index) {
+      const data = SHAPE_GENERATORS[index]();
+      return {
+        pos: new THREE.BufferAttribute(data.positions, 3),
+        col: new THREE.BufferAttribute(data.colors, 3, true)
+      };
+    }
+
+    const shapes = new Array(SHAPE_GENERATORS.length).fill(null);
+    shapes[0] = buildShapeBuffers(0);
+    shapes[1] = buildShapeBuffers(1);
+    let nextGenIndex = 2;
+
+    // Per-bot random seeds (generated once on CPU, used forever on GPU)
+    const seeds = new Float32Array(BOT_COUNT * 3);
+    const seedRng = makeRng(90210);
+    for (let i = 0; i < BOT_COUNT * 3; i++) {
+      seeds[i] = seedRng();
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', shapes[0].pos);
+    geometry.setAttribute('aTo', shapes[1].pos);
+    geometry.setAttribute('aColorFrom', shapes[0].col);
+    geometry.setAttribute('aColorTo', shapes[1].col);
+    geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 8.0);
+
+    const waveDirections = [
+      new THREE.Vector3( 0.92,  0.34,  0.18).normalize(),
+      new THREE.Vector3(-0.85,  0.42,  0.31).normalize(),
+      new THREE.Vector3( 0.25, -0.94,  0.22).normalize(),
+      new THREE.Vector3( 0.78, -0.35, -0.52).normalize(),
+      new THREE.Vector3(-0.65, -0.62,  0.44).normalize()
+    ];
+
+    const swarmMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime:       { value: 0 },
+        uMorph:      { value: 0 },
+        uPixelRatio: { value: getDpr() },
+        uWaveDir:    { value: waveDirections[0].clone() }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aTo;
+        attribute vec3 aColorFrom;
+        attribute vec3 aColorTo;
+        attribute vec3 aSeed;
+
+        uniform float uTime;
+        uniform float uMorph;
+        uniform float uPixelRatio;
+        uniform vec3  uWaveDir;
+
+        varying vec3  vColor;
+        varying float vAlpha;
+
+        const float PI = 3.14159265359;
+
+        void main() {
+          vec3 pFrom = position;
+          vec3 pTo   = aTo;
+
+          // Directional peel-away wave: bots on one side of the old shape depart first
+          float proj  = clamp((dot(pFrom, uWaveDir) + 2.75) / 5.5, 0.0, 1.0);
+          float delay = clamp(proj * 0.44 + (aSeed.x - 0.5) * 0.08, 0.0, 0.48);
+          float rawT  = clamp((uMorph - delay) / 0.52, 0.0, 1.0);
+
+          // Smooth quintic S-curve for fluid acceleration and gentle slot-settling
+          float t = rawT * rawT * rawT * (rawT * (rawT * 6.0 - 15.0) + 10.0);
+
+          // Mid-flight arc envelope: exact 0 at start & end, 1 at midpoint
+          float arc = sin(t * PI);
+          float arc2 = arc * arc;
+
+          // Curved Bezier-like flight trajectory perpendicular to travel direction
+          vec3 delta = pTo - pFrom;
+          vec3 upRef = abs(uWaveDir.y) > 0.85 ? vec3(1.0, 0.0, 0.2) : vec3(0.0, 1.0, 0.15);
+          vec3 side  = cross(delta, upRef);
+          float sideLen = length(side);
+          side = sideLen > 0.001 ? (side / sideLen) : normalize(cross(uWaveDir, upRef));
+
+          // Coherent 3D murmuration swirl field so neighboring bots stream in curved ribbons
+          vec3 midPos = mix(pFrom, pTo, t);
+          float swirlPhase = uTime * 1.15 + aSeed.y * 6.2831;
+          vec3 curl = vec3(
+            sin(midPos.y * 1.35 + swirlPhase) * cos(midPos.z * 1.1),
+            cos(midPos.z * 1.35 - swirlPhase * 0.9) * sin(midPos.x * 1.1),
+            sin(midPos.x * 1.35 + swirlPhase * 0.8) * cos(midPos.y * 1.1)
+          );
+
+          // Lift off along the wave normal, sweep along the curved arc, and swirl
+          float arcScale = 0.65 + aSeed.y * 1.15;
+          vec3 curvedOffset =
+            side * (arc * arcScale * (aSeed.z > 0.5 ? 1.0 : -0.72)) +
+            uWaveDir * (sin(t * PI * 1.15) * 0.55 * (1.0 - t)) +
+            curl * (arc2 * 0.58);
+
+          vec3 pos = midPos + curvedOffset;
+
+          // Subtle alive nanobot micro-hover while holding a shape
+          float holdAmt = 1.0 - arc;
+          float microPhase = uTime * (1.8 + aSeed.z * 2.4) + aSeed.x * 31.4;
+          pos += vec3(
+            sin(microPhase + pFrom.y * 2.0),
+            cos(microPhase * 0.85 + pFrom.z * 2.0),
+            sin(microPhase * 1.1 + pFrom.x * 2.0)
+          ) * (0.011 * holdAmt);
+
+          vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+
+          // Tiny glowing nanobot size scaled by depth & pixel ratio
+          float depthScale = 9.8 / max(1.5, -mvPosition.z);
+          float sizeJitter = 0.85 + aSeed.z * 0.75 + arc * 0.55;
+          gl_PointSize = clamp(sizeJitter * depthScale * uPixelRatio, 1.0, 4.2);
+
+          // Color morph + travelling energy pulse + bright incandescent flight glow
+          vec3 baseCol = mix(aColorFrom, aColorTo, t);
+          float pulse = 0.86 + 0.14 * sin(dot(pos, vec3(0.45, 0.95, 0.35)) * 2.1 - uTime * 2.4 + aSeed.x * 1.5);
+          vec3 flightCol = vec3(0.75, 0.96, 1.0);
+
+          vColor = mix(baseCol * pulse, flightCol, arc * 0.52);
+          vAlpha = (0.145 + aSeed.z * 0.075) + arc * 0.22;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision mediump float;
+        varying vec3  vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec2 c = gl_PointCoord - 0.5;
+          float d2 = dot(c, c);
+          if (d2 > 0.25) discard;
+          // Soft luminous nanobot core with smooth Gaussian halo
+          float glow = exp(-d2 * 16.0);
+          gl_FragColor = vec4(vColor * glow, vAlpha * glow);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      depthTest: false,
+      blending: THREE.AdditiveBlending
+    });
+
+    const swarmPoints = new THREE.Points(geometry, swarmMaterial);
+    swarmPoints.frustumCulled = false;
+    scene.add(swarmPoints);
+
+    // Subtle deep-space ambient dust (tiny fixed stars for depth parallax)
+    const starCount = 1200;
+    const starPos = new Float32Array(starCount * 3);
+    const starRng = makeRng(7777);
+    for (let i = 0; i < starCount; i++) {
+      const u = starRng() * 2 - 1;
+      const phi = starRng() * Math.PI * 2;
+      const s = Math.sqrt(1 - u * u);
+      const r = 14 + starRng() * 22;
+      starPos[i * 3]     = r * s * Math.cos(phi);
+      starPos[i * 3 + 1] = r * u;
+      starPos[i * 3 + 2] = r * s * Math.sin(phi);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    const starMat = new THREE.PointsMaterial({
+      color: 0x6ea8fe,
+      size: 0.045,
+      transparent: true,
+      opacity: 0.25,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    });
+    scene.add(new THREE.Points(starGeo, starMat));
+
+    // -------------------------------------------------------------------------
+    // HUD & Autonomous Cycle State
+    // -------------------------------------------------------------------------
+    const labelEl = document.getElementById('shape-label');
+    const indexEl = document.getElementById('shape-index');
+    const dotEl   = document.getElementById('shape-dot');
+    const barEl   = document.getElementById('progress-bar');
+
+    let currentIdx = 0;
+    let nextIdx = 1;
+    let phase = 'hold'; // 'hold' | 'morph'
+    let phaseTimer = 0;
+    let labelSwitched = false;
+
+    function updateHud(idx) {
+      const def = SHAPE_DEFS[idx];
+      labelEl.classList.add('fading');
+      setTimeout(() => {
+        labelEl.textContent = def.name;
+        indexEl.textContent = `${String(idx + 1).padStart(2, '0')} / ${String(SHAPE_DEFS.length).padStart(2, '0')}`;
+        dotEl.style.background = def.dot;
+        dotEl.style.boxShadow = `0 0 10px ${def.dot}, 0 0 20px ${def.dot}99`;
+        labelEl.classList.remove('fading');
+      }, 220);
+    }
+
+    // Gentle optional drag offset on top of the autonomous slow orbit
+    let dragAzimuth = 0;
+    let dragElevation = 0;
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+    window.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      dragAzimuth -= (e.clientX - lastX) * 0.004;
+      dragElevation = Math.max(-0.9, Math.min(0.9, dragElevation + (e.clientY - lastY) * 0.004));
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    window.addEventListener('pointerup', () => { dragging = false; });
+
+    // -------------------------------------------------------------------------
+    // Main 60 FPS Render Loop
+    // -------------------------------------------------------------------------
+    let prevTime = performance.now();
+    let elapsed = 0;
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+
+      const dt = Math.min((now - prevTime) * 0.001, 0.05);
+      prevTime = now;
+      elapsed += dt;
+
+      // Finish generating remaining shapes one per frame during the initial hold
+      if (nextGenIndex < SHAPE_GENERATORS.length) {
+        shapes[nextGenIndex] = buildShapeBuffers(nextGenIndex);
+        nextGenIndex++;
+      }
+
+      // Advance autonomous hold -> morph -> hold cycle
+      phaseTimer += dt;
+      if (phase === 'hold') {
+        swarmMaterial.uniforms.uMorph.value = 0.0;
+        const pct = Math.min(100, (phaseTimer / HOLD_DURATION) * 100);
+        barEl.style.width = `${pct.toFixed(1)}%`;
+
+        if (phaseTimer >= HOLD_DURATION && shapes[nextIdx]) {
+          phase = 'morph';
+          phaseTimer = 0;
+          labelSwitched = false;
+          swarmMaterial.uniforms.uWaveDir.value.copy(waveDirections[currentIdx % waveDirections.length]);
+        }
+      } else {
+        const m = Math.min(1.0, phaseTimer / MORPH_DURATION);
+        swarmMaterial.uniforms.uMorph.value = m;
+        barEl.style.width = `${((1.0 - m) * 100).toFixed(1)}%`;
+
+        if (!labelSwitched && m >= 0.48) {
+          labelSwitched = true;
+          updateHud(nextIdx);
+        }
+
+        if (m >= 1.0) {
+          // Zero-copy swap of pre-built GPU BufferAttributes
+          currentIdx = nextIdx;
+          nextIdx = (currentIdx + 1) % SHAPE_GENERATORS.length;
+          if (!shapes[nextIdx]) shapes[nextIdx] = buildShapeBuffers(nextIdx);
+
+          geometry.setAttribute('position', shapes[currentIdx].pos);
+          geometry.setAttribute('aColorFrom', shapes[currentIdx].col);
+          geometry.setAttribute('aTo', shapes[nextIdx].pos);
+          geometry.setAttribute('aColorTo', shapes[nextIdx].col);
+
+          swarmMaterial.uniforms.uMorph.value = 0.0;
+          phase = 'hold';
+          phaseTimer = 0;
+        }
+      }
+
+      swarmMaterial.uniforms.uTime.value = elapsed;
+      swarmMaterial.uniforms.uPixelRatio.value = getDpr();
+
+      // Slowly orbiting camera
+      const orbitAngle = elapsed * 0.22 + dragAzimuth;
+      const elev = 0.14 + Math.sin(elapsed * 0.27) * 0.22 + dragElevation;
+      const radius = 8.4;
+      camera.position.set(
+        Math.sin(orbitAngle) * Math.cos(elev) * radius,
+        Math.sin(elev) * radius * 0.72 + 0.12,
+        Math.cos(orbitAngle) * Math.cos(elev) * radius
+      );
+      camera.lookAt(0, -0.05, 0);
+
+      // Pass 1: Render 1M nanobot swarm to offscreen HDR buffer
+      renderer.setRenderTarget(rtScene);
+      renderer.clear();
+      renderer.render(scene, camera);
+
+      // Pass 2: Horizontal bloom blur (quarter-res)
+      postQuad.material = blurMat;
+      blurMat.uniforms.uTex.value = rtScene.texture;
+      blurMat.uniforms.uDir.value.set(1, 0);
+      blurMat.uniforms.uThreshold.value = 0.06;
+      renderer.setRenderTarget(rtBlurA);
+      renderer.render(postScene, postCamera);
+
+      // Pass 3: Vertical bloom blur (quarter-res)
+      blurMat.uniforms.uTex.value = rtBlurA.texture;
+      blurMat.uniforms.uDir.value.set(0, 1);
+      blurMat.uniforms.uThreshold.value = 0.0;
+      renderer.setRenderTarget(rtBlurB);
+      renderer.render(postScene, postCamera);
+
+      // Pass 4: Composite + ACES Filmic Tone Mapping to screen
+      postQuad.material = compositeMat;
+      renderer.setRenderTarget(null);
+      renderer.render(postScene, postCamera);
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

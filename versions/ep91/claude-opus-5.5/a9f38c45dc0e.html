@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nanobot Swarm · 1,048,576 units</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #020309; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  .hud {
+    position: fixed; left: 28px; bottom: 26px; pointer-events: none;
+    font: 500 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: rgba(170, 220, 255, 0.55); letter-spacing: 0.18em; text-transform: uppercase;
+  }
+  .hud .name {
+    font-size: 20px; letter-spacing: 0.32em; color: rgba(215, 240, 255, 0.95);
+    text-shadow: 0 0 12px rgba(90, 190, 255, 0.7);
+    transition: opacity 0.45s ease, filter 0.45s ease;
+  }
+  .hud .name.fade { opacity: 0; filter: blur(4px); }
+  .hud .bar { width: 180px; height: 1px; background: rgba(120, 190, 255, 0.18); margin-top: 8px; }
+  .hud .bar i { display: block; height: 100%; width: 0; background: rgba(150, 215, 255, 0.85); box-shadow: 0 0 6px #6cf; }
+  .loading {
+    position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none;
+    font: 500 11px ui-monospace, Menlo, monospace; letter-spacing: 0.3em; color: rgba(150, 210, 255, 0.6);
+    transition: opacity 0.8s;
+  }
+</style>
+</head>
+<body>
+<div class="loading" id="loading">ASSEMBLING SWARM…</div>
+<div class="hud">
+  <div id="meta">Nanobot swarm · 1,048,576 units</div>
+  <div class="name" id="name">—</div>
+  <div class="bar"><i id="bar"></i></div>
+</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ---------- shape sampling (CPU, once) ----------
+const SIDE = 1024, N = SIDE * SIDE;
+const rnd = Math.random, PI = Math.PI, TAU = PI * 2;
+const lerp = (a, b, t) => a + (b - a) * t;
+function unit(o) {
+  const z = 2 * rnd() - 1, a = TAU * rnd(), s = Math.sqrt(1 - z * z);
+  o[0] = s * Math.cos(a); o[1] = s * Math.sin(a); o[2] = z; return o;
+}
+function gauss() { return Math.sqrt(-2 * Math.log(rnd() + 1e-9)) * Math.cos(TAU * rnd()); }
+const U = [0, 0, 0];
+
+// tapered capsule surface; sc scales the radial offset per axis
+function capsule(a, b, ra, rb, sc = [1, 1, 1]) {
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  const w = (len + (ra + rb)) * (ra + rb) * (sc[0] + sc[2]) * 0.5;
+  return [w, o => {
+    const t = rnd(); unit(U); const r = lerp(ra, rb, t);
+    for (let k = 0; k < 3; k++) o[k] = lerp(a[k], b[k], t) + U[k] * r * sc[k];
+  }];
+}
+function build(parts) {
+  let tot = 0; const cum = parts.map(p => (tot += p[0]));
+  const pos = new Float32Array(N * 3), o = [0, 0, 0];
+  for (let i = 0; i < N; i++) {
+    const r = rnd() * tot; let j = 0;
+    while (cum[j] < r) j++;
+    parts[j][1](o);
+    pos[3 * i] = o[0]; pos[3 * i + 1] = o[1]; pos[3 * i + 2] = o[2];
+  }
+  return pos;
+}
+
+// --- hand: palm faces +z, fingers up, thumb to +x ---
+function handShape() {
+  const parts = [];
+  parts.push([2.2, o => { // rounded-box palm (superellipsoid)
+    unit(U); const e = 0.42, s = [0.5, 0.62, 0.17];
+    for (let k = 0; k < 3; k++) o[k] = s[k] * Math.sign(U[k]) * Math.pow(Math.abs(U[k]), e);
+    o[1] -= 0.05;
+  }]);
+  const fingers = [ // x, baseY, spread, lengths, radius
+    [0.35, 0.50, 0.10, [0.42, 0.26, 0.20], 0.105],
+    [0.12, 0.56, 0.00, [0.47, 0.30, 0.22], 0.11],
+    [-0.12, 0.53, -0.08, [0.43, 0.28, 0.20], 0.10],
+    [-0.35, 0.42, -0.2, [0.33, 0.21, 0.17], 0.088],
+  ];
+  for (const [x, y0, spr, L, r] of fingers) {
+    let p = [x, y0, 0.02], ang = spr, curl = 0.08, rr = r;
+    for (let j = 0; j < 3; j++) {
+      const q = [p[0] + Math.sin(ang) * L[j], p[1] + Math.cos(ang) * Math.cos(curl) * L[j], p[2] + Math.sin(curl) * L[j]];
+      parts.push(capsule(p, q, rr, rr * 0.9, [1, 1, 0.85]));
+      p = q; rr *= 0.9; curl += 0.14; ang *= 0.9;
+    }
+  }
+  const th = [[0.38, -0.32, 0.04], [0.68, -0.02, 0.14], [0.86, 0.26, 0.2], [0.98, 0.5, 0.22]];
+  const tr = [0.16, 0.13, 0.115, 0.1];
+  for (let j = 0; j < 3; j++) parts.push(capsule(th[j], th[j + 1], tr[j], tr[j + 1], [1, 1, 0.85]));
+  parts.push(capsule([0, -0.62, 0], [0, -1.45, -0.02], 0.38, 0.34, [1, 1, 0.62])); // wrist
+  const pos = build(parts);
+  for (let i = 0; i < N; i++) { pos[3 * i] = (pos[3 * i] - 0.1) * 1.2; pos[3 * i + 1] = (pos[3 * i + 1] + 0.1) * 1.2; pos[3 * i + 2] *= 1.2; }
+  return pos;
+}
+
+// --- whale (humpback-ish): head toward +x ---
+function whaleShape() {
+  const peak = 0.58;
+  const wr = s => s < peak ? 0.035 + 0.5 * Math.pow(Math.sin(PI / 2 * s / peak), 1.6)
+                           : 0.035 + 0.5 * Math.sqrt(Math.max(0, 1 - Math.pow((s - peak) / (1 - peak), 2.2)));
+  const yc = s => 0.28 * Math.pow(1 - s, 3) - 0.04 * s;
+  const X = s => -1.85 + 3.7 * s;
+  const parts = [];
+  parts.push([8, o => {
+    let s; do { s = rnd(); } while (rnd() * 0.54 > wr(s));
+    const r = wr(s), a = TAU * rnd();
+    let y = Math.cos(a) * r * 0.88; if (y < 0) y *= 0.82;
+    if (s > 0.8) y *= 1 - (s - 0.8) * 0.9; // flatter head
+    o[0] = X(s); o[1] = yc(s) + y; o[2] = Math.sin(a) * r * 1.05;
+  }]);
+  parts.push([0.45, o => { // ventral grooves
+    const s = 0.62 + rnd() * 0.36, r = wr(s), a = PI + (Math.floor(rnd() * 9) - 4) * 0.11;
+    o[0] = X(s); o[1] = yc(s) + Math.cos(a) * r * 0.88 * 0.82 * (1 - (s - 0.8) * 0.9 * (s > 0.8)) - 0.01; o[2] = Math.sin(a) * r * 1.05;
+  }]);
+  for (const sg of [-1, 1]) {
+    parts.push([0.55, o => { // flukes
+      const u = Math.sqrt(rnd()), v = rnd();
+      const xle = -1.78 - 0.32 * Math.pow(u, 1.4), chord = 0.36 * (1 - u) + 0.07;
+      const notch = 0.08 * Math.exp(-u * 10);
+      o[0] = xle - (chord - notch) * v; o[2] = sg * (0.03 + 0.85 * u); o[1] = yc(0) + 0.08 * u * u + gauss() * 0.012;
+    }]);
+    const root = [0.75, -0.24, sg * 0.36], d = [-0.42, -0.38, sg * 0.82];
+    const dl = Math.hypot(...d); d[0] /= dl; d[1] /= dl; d[2] /= dl;
+    const pp = [-d[2], 0, d[0]], pl = Math.hypot(...pp); pp[0] /= pl; pp[2] /= pl;
+    parts.push([0.5, o => { // long pectoral fins
+      const u = rnd(), v = rnd() - 0.5, w = 0.24 * (1 - u * 0.75) * Math.sqrt(1 - u * 0.6);
+      for (let k = 0; k < 3; k++) o[k] = root[k] + d[k] * 1.15 * u + pp[k] * w * v;
+      o[1] += gauss() * 0.014 + 0.025 * Math.sin(u * 30) * (v > 0.3);
+    }]);
+  }
+  parts.push([0.08, o => { // dorsal fin
+    const u = rnd(), s = 0.3 + (rnd() - 0.5) * 0.08 * (1 - u) - u * 0.03;
+    o[0] = X(s); o[1] = yc(s) + wr(s) * 0.86 + u * 0.13; o[2] = gauss() * 0.012;
+  }]);
+  return build(parts);
+}
+
+// --- rocket: vertical ---
+function rocketShape() {
+  const R = 0.38, parts = [];
+  parts.push([4.6, o => { const a = TAU * rnd(); o[0] = Math.cos(a) * R; o[2] = Math.sin(a) * R; o[1] = lerp(-1.05, 0.85, rnd()); }]);
+  parts.push([1.6, o => {
+    let s; do { s = rnd(); } while (rnd() > Math.sqrt(1 - s * s) + 0.05);
+    const r = R * Math.pow(1 - s * s, 0.55), a = TAU * rnd();
+    o[0] = Math.cos(a) * r; o[2] = Math.sin(a) * r; o[1] = 0.85 + s * 1.05;
+  }]);
+  for (const yb of [0.85, -0.55, 0.3]) parts.push([0.18, o => { const a = TAU * rnd(), r = R + 0.015 + gauss() * 0.006; o[0] = Math.cos(a) * r; o[2] = Math.sin(a) * r; o[1] = yb + gauss() * 0.012; }]);
+  parts.push([0.22, o => { // porthole
+    const a = TAU * rnd(), r = 0.14 + gauss() * 0.008, ph = Math.cos(a) * r / R;
+    o[0] = Math.sin(ph) * (R + 0.02); o[2] = Math.cos(ph) * (R + 0.02); o[1] = 0.45 + Math.sin(a) * r;
+  }]);
+  for (let f = 0; f < 4; f++) {
+    const ang = PI / 4 + f * PI / 2, c = Math.cos(ang), s = Math.sin(ang);
+    parts.push([0.6, o => {
+      const u = rnd(), v = rnd(), d = R + u * 0.58;
+      const ylo = lerp(-1.05, -1.42, u), yhi = lerp(-0.25, -1.0, u);
+      const t = gauss() * 0.015;
+      o[0] = c * d - s * t; o[2] = s * d + c * t; o[1] = lerp(ylo, yhi, v);
+    }]);
+  }
+  parts.push([0.5, o => { // nozzle
+    const v = rnd(), a = TAU * rnd(), r = lerp(0.24, 0.32, v);
+    o[0] = Math.cos(a) * r; o[2] = Math.sin(a) * r; o[1] = lerp(-1.05, -1.38, v);
+  }]);
+  parts.push([0.75, o => { // exhaust plume
+    const v = Math.pow(rnd(), 0.7), a = TAU * rnd(), r = 0.27 * (1 - v) * Math.sqrt(rnd()) + 0.02;
+    o[0] = Math.cos(a) * r; o[2] = Math.sin(a) * r; o[1] = -1.4 - v * 0.75;
+  }]);
+  const pos = build(parts);
+  for (let i = 0; i < N; i++) pos[3 * i + 1] = (pos[3 * i + 1] + 0.12) * 1.05;
+  return pos;
+}
+
+// --- DNA double helix ---
+function dnaShape() {
+  const H = 1.85, Rh = 0.62, k = 2.55 * TAU / (2 * H), off = 0.78 * PI;
+  const helix = (y, ph) => [Math.cos(k * y + ph) * Rh, y, Math.sin(k * y + ph) * Rh];
+  const parts = [];
+  for (const ph of [0, off]) parts.push([5, o => {
+    const y = lerp(-H, H, rnd()), c = helix(y, ph); unit(U);
+    o[0] = c[0] + U[0] * 0.075; o[1] = c[1] + U[1] * 0.075; o[2] = c[2] + U[2] * 0.075;
+  }]);
+  const rungs = 30;
+  parts.push([3.4, o => {
+    const i = Math.floor(rnd() * rungs), y = lerp(-H + 0.05, H - 0.05, (i + 0.5) / rungs);
+    const a = helix(y, 0), b = helix(y, off), t = rnd(); unit(U);
+    const gap = Math.abs(t - 0.5) < 0.03 ? 0.6 : 1; // base-pair split
+    for (let q = 0; q < 3; q++) o[q] = lerp(a[q], b[q], t) + U[q] * 0.03 * gap;
+  }]);
+  return build(parts);
+}
+
+// --- sphere with a faint lat/long lattice ---
+function sphereShape() {
+  const R = 1.45, parts = [];
+  parts.push([7, o => { unit(U); const r = R - Math.abs(gauss()) * 0.02; o[0] = U[0] * r; o[1] = U[1] * r; o[2] = U[2] * r; }]);
+  parts.push([2, o => {
+    const a = TAU * rnd(), r = R + 0.012;
+    if (rnd() < 0.5) { const m = Math.floor(rnd() * 12) * PI / 12; o[0] = Math.cos(a) * Math.cos(m) * r; o[2] = Math.cos(a) * Math.sin(m) * r; o[1] = Math.sin(a) * r; }
+    else { const lat = (Math.floor(rnd() * 9) - 4) * PI / 10; o[0] = Math.cos(a) * Math.cos(lat) * r; o[2] = Math.sin(a) * Math.cos(lat) * r; o[1] = Math.sin(lat) * r; }
+  }]);
+  return build(parts);
+}
+
+function cloudShape() {
+  return build([[1, o => { unit(U); const r = 3.5 * Math.cbrt(rnd()) + 0.5; o[0] = U[0] * r; o[1] = U[1] * r * 0.7; o[2] = U[2] * r; }]]);
+}
+
+// Sort each shape along a shared sweep axis (rows), then by height within a row.
+// Texel i in shape A pairs with texel i in shape B, so bots that peel off first
+// land first, and neighbours stay neighbours -> a coherent wave.
+function pack(pos) {
+  let mn = 1e9, mx = -1e9;
+  const key = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const k = pos[3 * i] * 0.88 + pos[3 * i + 1] * 0.42 + pos[3 * i + 2] * 0.2;
+    key[i] = k; if (k < mn) mn = k; if (k > mx) mx = k;
+  }
+  const Q = 1048575 / (mx - mn || 1), keys = new Float64Array(N);
+  for (let i = 0; i < N; i++) keys[i] = Math.floor((key[i] - mn) * Q) * 1048576 + i;
+  keys.sort();
+  const order = new Uint32Array(N);
+  for (let i = 0; i < N; i++) order[i] = keys[i] % 1048576;
+  let ymn = 1e9, ymx = -1e9;
+  for (let i = 0; i < N; i++) { const y = pos[3 * i + 1]; if (y < ymn) ymn = y; if (y > ymx) ymx = y; }
+  const Qy = 1048575 / (ymx - ymn || 1), ck = new Float64Array(SIDE), tmp = new Uint32Array(SIDE);
+  for (let c = 0; c < SIDE; c++) {
+    const base = c * SIDE;
+    for (let j = 0; j < SIDE; j++) ck[j] = Math.floor((pos[3 * order[base + j] + 1] - ymn) * Qy) * 1024 + j;
+    ck.sort();
+    for (let j = 0; j < SIDE; j++) tmp[j] = order[base + (ck[j] % 1024)];
+    order.set(tmp, base);
+  }
+  const data = new Float32Array(N * 4);
+  for (let r = 0; r < N; r++) {
+    const i = order[r];
+    data[4 * r] = pos[3 * i]; data[4 * r + 1] = pos[3 * i + 1]; data[4 * r + 2] = pos[3 * i + 2]; data[4 * r + 3] = 1;
+  }
+  const tex = new THREE.DataTexture(data, SIDE, SIDE, THREE.RGBAFormat, THREE.FloatType);
+  tex.minFilter = tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false; tex.needsUpdate = true;
+  return tex;
+}
+
+const SHAPES = [
+  ['Human Hand', handShape], ['Whale', whaleShape], ['Rocket', rocketShape],
+  ['DNA Double Helix', dnaShape], ['Sphere', sphereShape],
+];
+
+// ---------- renderer & swarm ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const PR = Math.min(window.devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.autoClear = true;
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 100);
+
+const ref = new Float32Array(N * 3);
+for (let i = 0; i < N; i++) {
+  ref[3 * i] = ((i % SIDE) + 0.5) / SIDE;
+  ref[3 * i + 1] = (Math.floor(i / SIDE) + 0.5) / SIDE;
+  ref[3 * i + 2] = rnd();
+}
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(ref, 3));
+
+const swarmMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uA: { value: null }, uB: { value: null }, uMorph: { value: 0 },
+    uTime: { value: 0 }, uSize: { value: 7.5 * PR }, uH: { value: innerHeight * PR },
+  },
+  vertexShader: /* glsl */`
+    uniform sampler2D uA, uB;
+    uniform float uMorph, uTime, uSize, uH;
+    varying vec3 vCol;
+    varying float vA;
+    vec3 h3(float n) { return fract(sin(vec3(n, n + 1.731, n + 3.117)) * 43758.5453) * 2.0 - 1.0; }
+    void main() {
+      vec2 uv = position.xy; float seed = position.z;
+      vec3 a = texture2D(uA, uv).xyz;
+      vec3 b = texture2D(uB, uv).xyz;
+      // wave order: texture row == rank along the sweep axis
+      float delay = (uv.y + uv.x / 1024.0) * 0.52 + seed * 0.08;
+      float t = clamp((uMorph - delay) / 0.4, 0.0, 1.0);
+      float e = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+      vec3 r1 = h3(seed * 91.7), r2 = h3(seed * 53.3 + 7.0);
+      vec3 na = normalize(a + vec3(1e-4)), nb = normalize(b + vec3(1e-4));
+      vec3 c1 = a + na * 0.95 + r1 * 0.55 + vec3(-0.35, 0.35, 0.0);   // peel outward
+      vec3 c2 = b + nb * 0.85 + r2 * 0.55 + vec3(0.35, 0.25, 0.0);    // swoop in
+      float o = 1.0 - e;
+      vec3 p = o * o * o * a + 3.0 * o * o * e * c1 + 3.0 * o * e * e * c2 + e * e * e * b;
+      float fly = sin(3.14159265 * t);
+      // idle micro-motion so the swarm feels alive
+      float s40 = seed * 40.0;
+      p += (0.006 + 0.03 * fly) * vec3(sin(uTime * 2.1 + s40), sin(uTime * 2.7 + s40 * 1.3), sin(uTime * 1.9 + s40 * 0.7));
+
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = max(1.25, uSize * (uH / 1000.0) / -mv.z * (1.0 + fly * 0.5));
+
+      float hue = fract(seed * 7.13);
+      vec3 base = mix(vec3(0.22, 0.68, 1.0), vec3(0.48, 0.42, 1.0), hue);
+      base = mix(base, vec3(0.85, 0.95, 1.0), step(0.965, fract(seed * 13.7)));
+      vec3 hot = vec3(1.0, 0.72, 0.42);
+      vCol = mix(base, hot, fly * 0.85);
+      float tw = 0.8 + 0.2 * sin(uTime * 3.0 + seed * 120.0);
+      vA = (0.16 + 0.32 * fly) * tw * clamp(1.6 - (-mv.z - 4.0) * 0.12, 0.55, 1.3);
+    }`,
+  fragmentShader: /* glsl */`
+    varying vec3 vCol;
+    varying float vA;
+    void main() {
+      vec2 c = gl_PointCoord * 2.0 - 1.0;
+      float d = dot(c, c);
+      if (d > 1.0) discard;
+      gl_FragColor = vec4(vCol * vA * exp(-d * 2.5), 1.0);
+    }`,
+  blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true,
+});
+const swarm = new THREE.Points(geo, swarmMat);
+swarm.frustumCulled = false;
+scene.add(swarm);
+
+// ---------- bloom (bright-pass + 3-level gaussian chain) ----------
+const rtOpts = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+const rtMain = new THREE.WebGLRenderTarget(1, 1, rtOpts);
+const levels = [0, 1, 2].map(() => [new THREE.WebGLRenderTarget(1, 1, rtOpts), new THREE.WebGLRenderTarget(1, 1, rtOpts)]);
+const fsVert = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const downMat = new THREE.ShaderMaterial({
+  uniforms: { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThr: { value: 0 } },
+  vertexShader: fsVert,
+  fragmentShader: `uniform sampler2D tSrc; uniform vec2 uTexel; uniform float uThr; varying vec2 vUv;
+    void main(){
+      vec3 c = (texture2D(tSrc, vUv + uTexel * vec2(-0.5,-0.5)).rgb + texture2D(tSrc, vUv + uTexel * vec2(0.5,-0.5)).rgb +
+                texture2D(tSrc, vUv + uTexel * vec2(-0.5,0.5)).rgb + texture2D(tSrc, vUv + uTexel * vec2(0.5,0.5)).rgb) * 0.25;
+      float l = max(c.r, max(c.g, c.b));
+      float k = max(l - uThr, 0.0); k = k * k / (k + 0.15 + 1e-4) ;
+      gl_FragColor = vec4(uThr > 0.0 ? c * k / max(l, 1e-4) : c, 1.0);
+    }`,
+});
+const blurMat = new THREE.ShaderMaterial({
+  uniforms: { tSrc: { value: null }, uDir: { value: new THREE.Vector2() } },
+  vertexShader: fsVert,
+  fragmentShader: `uniform sampler2D tSrc; uniform vec2 uDir; varying vec2 vUv;
+    void main(){
+      vec3 c = texture2D(tSrc, vUv).rgb * 0.227027;
+      c += (texture2D(tSrc, vUv + uDir * 1.3846).rgb + texture2D(tSrc, vUv - uDir * 1.3846).rgb) * 0.316216;
+      c += (texture2D(tSrc, vUv + uDir * 3.2308).rgb + texture2D(tSrc, vUv - uDir * 3.2308).rgb) * 0.070270;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+});
+const compMat = new THREE.ShaderMaterial({
+  uniforms: { tBase: { value: rtMain.texture }, tB1: { value: levels[0][0].texture }, tB2: { value: levels[1][0].texture }, tB3: { value: levels[2][0].texture }, uTime: { value: 0 } },
+  vertexShader: fsVert,
+  fragmentShader: `uniform sampler2D tBase, tB1, tB2, tB3; uniform float uTime; varying vec2 vUv;
+    void main(){
+      vec3 base = texture2D(tBase, vUv).rgb;
+      vec3 bloom = texture2D(tB1, vUv).rgb * 0.7 + texture2D(tB2, vUv).rgb * 0.9 + texture2D(tB3, vUv).rgb * 1.2;
+      vec3 c = base + bloom * 0.85;
+      c = 1.0 - exp(-c * 1.15);
+      vec2 q = vUv - 0.5;
+      vec3 bg = mix(vec3(0.004, 0.006, 0.016), vec3(0.016, 0.026, 0.06), clamp(1.0 - length(q) * 1.5, 0.0, 1.0));
+      c = bg + c * (1.0 - dot(q, q) * 0.9);
+      c += (fract(sin(dot(gl_FragCoord.xy + uTime, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const quadScene = new THREE.Scene(), quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), downMat);
+quad.frustumCulled = false; quadScene.add(quad);
+function pass(mat, target) { quad.material = mat; renderer.setRenderTarget(target); renderer.render(quadScene, quadCam); }
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+  const W = Math.floor(w * PR), H = Math.floor(h * PR);
+  rtMain.setSize(W, H);
+  levels.forEach((l, i) => { const d = 2 << i; l[0].setSize(Math.max(1, W / d | 0), Math.max(1, H / d | 0)); l[1].setSize(Math.max(1, W / d | 0), Math.max(1, H / d | 0)); });
+  swarmMat.uniforms.uH.value = H;
+}
+addEventListener('resize', resize);
+resize();
+
+function renderFrame() {
+  renderer.setRenderTarget(rtMain);
+  renderer.render(scene, camera);
+  let src = rtMain;
+  levels.forEach((l, i) => {
+    downMat.uniforms.tSrc.value = src.texture;
+    downMat.uniforms.uTexel.value.set(1 / src.width, 1 / src.height);
+    downMat.uniforms.uThr.value = i === 0 ? 0.12 : 0.0;
+    pass(downMat, l[0]);
+    blurMat.uniforms.tSrc.value = l[0].texture; blurMat.uniforms.uDir.value.set(1 / l[0].width, 0); pass(blurMat, l[1]);
+    blurMat.uniforms.tSrc.value = l[1].texture; blurMat.uniforms.uDir.value.set(0, 1 / l[0].height); pass(blurMat, l[0]);
+    src = l[0];
+  });
+  pass(compMat, null);
+}
+
+// ---------- timeline: hold ~3s, wave-morph, repeat ----------
+const HOLD = 3.0, MORPH = 3.4;
+const nameEl = document.getElementById('name'), barEl = document.getElementById('bar');
+const textures = [];
+let cur = -1, nxt = 0, phase = 'load', phaseT = 0, time = 0, last = performance.now();
+const cloudTex = pack(cloudShape());
+swarmMat.uniforms.uA.value = swarmMat.uniforms.uB.value = cloudTex;
+
+function setLabel(txt) {
+  if (nameEl.textContent === txt) return;
+  nameEl.classList.add('fade');
+  setTimeout(() => { nameEl.textContent = txt; nameEl.classList.remove('fade'); }, 450);
+}
+
+function startMorph() {
+  nxt = (cur + 1) % SHAPES.length;
+  swarmMat.uniforms.uA.value = cur < 0 ? cloudTex : textures[cur];
+  swarmMat.uniforms.uB.value = textures[nxt];
+  phase = 'morph'; phaseT = 0;
+}
+
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  time += dt; phaseT += dt;
+
+  if (phase === 'load') {
+    // build one shape per frame so the page stays responsive
+    if (textures.length < SHAPES.length) textures.push(pack(SHAPES[textures.length][1]()));
+    if (textures.length === SHAPES.length) { document.getElementById('loading').style.opacity = 0; startMorph(); }
+  } else if (phase === 'hold') {
+    barEl.style.width = (100 * phaseT / HOLD).toFixed(1) + '%';
+    if (phaseT >= HOLD) startMorph();
+  } else {
+    const m = Math.min(phaseT / MORPH, 1);
+    swarmMat.uniforms.uMorph.value = m;
+    barEl.style.width = '0%';
+    if (m > 0.45) setLabel(SHAPES[nxt][0]);
+    if (m >= 1) {
+      cur = nxt; phase = 'hold'; phaseT = 0;
+      swarmMat.uniforms.uA.value = swarmMat.uniforms.uB.value = textures[cur];
+      swarmMat.uniforms.uMorph.value = 0;
+    }
+  }
+
+  const ang = time * 0.16;
+  const dist = 6.6 + 0.4 * Math.sin(time * 0.07);
+  camera.position.set(Math.sin(ang) * dist, 0.9 + 0.9 * Math.sin(time * 0.11), Math.cos(ang) * dist);
+  camera.lookAt(0, 0, 0);
+  swarmMat.uniforms.uTime.value = time;
+  compMat.uniforms.uTime.value = time;
+  renderFrame();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

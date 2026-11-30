@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>the room shook a little</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d0b14;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{width:100vw;height:56.25vw;max-height:100vh;max-width:177.78vh;display:block;
+    box-shadow:0 0 60px rgba(0,0,0,.6)}
+</style>
+</head>
+<body>
+<canvas id="c" title="double-click to save"></canvas>
+<script>
+"use strict";
+/* ---------- core ---------- */
+const W = 2400, H = 1350;
+const cv = document.getElementById('c');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+
+let seed = 64199527;
+function rnd(){ seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const R = (a, b) => a + (b - a) * rnd();
+const RI = (a, b) => Math.floor(R(a, b + 1));
+const gauss = () => { let u = 0, v = 0; while (!u) u = rnd(); while (!v) v = rnd();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+const pick = a => a[Math.floor(rnd() * a.length)];
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const TAU = Math.PI * 2;
+
+/* value noise */
+const PERM = new Uint8Array(512);
+(() => { const p = []; for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+  for (let i = 0; i < 512; i++) PERM[i] = p[i & 255]; })();
+const hsh = (x, y) => PERM[(PERM[x & 255] + (y & 255)) & 511] / 255;
+function vnoise(x, y, px = 0, py = 0){
+  let xi = Math.floor(x), yi = Math.floor(y); const xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  let x1 = xi + 1, y1 = yi + 1;
+  if (px){ xi = ((xi % px) + px) % px; x1 = ((x1 % px) + px) % px; }
+  if (py){ yi = ((yi % py) + py) % py; y1 = ((y1 % py) + py) % py; }
+  const a = hsh(xi, yi), b = hsh(x1, yi), c = hsh(xi, y1), d = hsh(x1, y1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y, o = 4){ let s = 0, a = .5, f = 1, n = 0;
+  for (let i = 0; i < o; i++){ s += a * vnoise(x * f + i * 17.3, y * f - i * 9.1); n += a; a *= .5; f *= 2.03; }
+  return s / n; }
+
+/* colour */
+function hex(h){ if (Array.isArray(h)) return h; h = h.replace('#', '');
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]; }
+const mix = (a, b, t) => { a = hex(a); b = hex(b); return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; };
+const rgba = (c, a = 1) => { c = hex(c); return `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`; };
+const jit = (c, n = 14) => { c = hex(c); return [clamp(c[0] + gauss() * n, 0, 255), clamp(c[1] + gauss() * n, 0, 255), clamp(c[2] + gauss() * n, 0, 255)]; };
+function ramp(stops, t){ t = clamp(t);
+  for (let i = 1; i < stops.length; i++) if (t <= stops[i][0]){
+    const [t0, c0] = stops[i - 1], [t1, c1] = stops[i]; return mix(c0, c1, (t - t0) / (t1 - t0 || 1)); }
+  return hex(stops[stops.length - 1][1]); }
+
+/* ---------- paper tooth (fixed to the sheet, like real paper) ---------- */
+const TS = 512;
+const tooth = new Float32Array(TS * TS);
+(() => {
+  for (let y = 0; y < TS; y++) for (let x = 0; x < TS; x++){
+    let t = .2 * vnoise(x / 2, y / 2, 256, 256) + .38 * vnoise(x / 4, y / 4, 128, 128)
+          + .26 * vnoise(x / 8, y / 8, 64, 64) + .1 * vnoise(x / 16, y / 16, 32, 32)
+          + .1 * vnoise(x / 16, y / 4, 32, 128);         // laid fibres
+    t += (rnd() - .5) * .06;
+    tooth[y * TS + x] = t;
+  }
+  let mn = 1e9, mx = -1e9; for (const v of tooth){ if (v < mn) mn = v; if (v > mx) mx = v; }
+  for (let i = 0; i < tooth.length; i++) tooth[i] = (tooth[i] - mn) / (mx - mn);
+})();
+const grainCache = {};
+function grainPattern(th){        // removes pigment from the valleys below `th`
+  const k = Math.round(th * 40); if (grainCache[k]) return grainCache[k];
+  const c = document.createElement('canvas'); c.width = c.height = TS;
+  const g = c.getContext('2d'), id = g.createImageData(TS, TS), d = id.data, t0 = k / 40;
+  for (let i = 0; i < tooth.length; i++){
+    d[i * 4 + 3] = 255 * (1 - smooth(t0 - .09, t0 + .09, tooth[i]));
+  }
+  g.putImageData(id, 0, 0);
+  return grainCache[k] = ctx.createPattern(c, 'repeat');
+}
+
+/* ---------- working layer ---------- */
+const L = document.createElement('canvas'); L.width = W; L.height = H;
+const lx = L.getContext('2d');
+const S1 = document.createElement('canvas'), s1 = S1.getContext('2d');
+function softBlur(c, k){              // finger / tortillon smudge
+  S1.width = Math.ceil(W / k); S1.height = Math.ceil(H / k);
+  s1.imageSmoothingEnabled = true; s1.imageSmoothingQuality = 'high';
+  s1.clearRect(0, 0, S1.width, S1.height); s1.drawImage(c.canvas, 0, 0, S1.width, S1.height);
+  c.clearRect(0, 0, W, H); c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
+  c.drawImage(S1, 0, 0, W, H);
+}
+function layer(fn, o = {}){
+  const { grain = .45, comp = 'source-over', alpha = 1, soft = 0, soft2 = 0 } = o;
+  lx.save(); lx.setTransform(1, 0, 0, 1, 0, 0); lx.globalAlpha = 1;
+  lx.globalCompositeOperation = 'source-over'; lx.clearRect(0, 0, W, H); lx.restore();
+  lx.save(); fn(lx); lx.restore();
+  if (soft) softBlur(lx, soft);
+  if (soft2) softBlur(lx, soft2);
+  if (grain > 0){
+    lx.save(); lx.globalCompositeOperation = 'destination-out';
+    lx.fillStyle = grainPattern(grain); lx.fillRect(0, 0, W, H); lx.restore();
+  }
+  ctx.save(); ctx.globalAlpha = alpha; ctx.globalCompositeOperation = comp;
+  ctx.drawImage(L, 0, 0); ctx.restore();
+}
+
+/* ---------- the dry tools ---------- */
+// 1. soft pastel: broad side-of-stick stroke
+function pastel(c, x1, y1, x2, y2, w, col, a = .6, bendAmt = .15){
+  const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1, nx = -dy / len, ny = dx / len;
+  const b = R(-bendAmt, bendAmt) * len, mx = (x1 + x2) / 2 + nx * b, my = (y1 + y2) / 2 + ny * b;
+  c.lineCap = 'round';
+  for (let k = 0; k < 3; k++){
+    const o = (k - 1) * w * .3, ww = w * (k === 1 ? .72 : .34);
+    c.strokeStyle = rgba(k === 1 ? col : jit(col, 8), a * (k === 1 ? 1 : .55)); c.lineWidth = ww;
+    c.beginPath(); c.moveTo(x1 + nx * o + R(-2, 2), y1 + ny * o + R(-2, 2));
+    c.quadraticCurveTo(mx + nx * o, my + ny * o, x2 + nx * o + R(-2, 2), y2 + ny * o + R(-2, 2));
+    c.stroke();
+  }
+}
+// pastel dab along an angle from a centre point
+function pastelAt(c, x, y, ang, len, w, col, a, bend){
+  const ca = Math.cos(ang) * len / 2, sa = Math.sin(ang) * len / 2;
+  pastel(c, x - ca, y - sa, x + ca, y + sa, w, col, a, bend);
+}
+// 2. colored pencil / graphite: tapered flick with pressure
+function flick(c, x1, y1, x2, y2, w, col, a = .7, bend = .06){
+  const dx = x2 - x1, dy = y2 - y1, n = 6, bb = R(-bend, bend);
+  let px = x1, py = y1; c.lineCap = 'round';
+  const hp = R(.15, .5);
+  for (let i = 1; i <= n; i++){
+    const t = i / n, s = Math.sin(t * Math.PI) * bb;
+    const x = x1 + dx * t - dy * s, y = y1 + dy * t + dx * s;
+    const tm = t - .5 / n;
+    const p = Math.pow(1 - tm, .7) * Math.min(1, tm / hp + .35);
+    c.strokeStyle = rgba(col, a * (.25 + .75 * p) * R(.75, 1)); c.lineWidth = w * (.35 + .65 * p);
+    c.beginPath(); c.moveTo(px, py); c.lineTo(x, y); c.stroke(); px = x; py = y;
+  }
+}
+// wobbly hand-drawn line through points, pressure drifting with noise
+function pline(c, pts, w, col, a = .7, wob = 1.2){
+  c.lineCap = 'round'; const off = R(0, 100);
+  for (let i = 1; i < pts.length; i++){
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+    const p = .45 + .55 * vnoise(off + i * .21, 3.3);
+    if (rnd() < .025) continue;                           // the pencil skipped
+    c.strokeStyle = rgba(col, a * p); c.lineWidth = w * (.55 + .6 * p);
+    c.beginPath(); c.moveTo(x0 + gauss() * wob * .3, y0 + gauss() * wob * .3);
+    c.lineTo(x1 + gauss() * wob * .3, y1 + gauss() * wob * .3); c.stroke();
+  }
+}
+function arcPts(cx, cy, rx, ry, a0, a1, step = .03, wob = 0){
+  const p = []; const o = R(0, 50);
+  for (let a = a0; a <= a1; a += step){
+    const r = 1 + (vnoise(o + a * 3, 1) - .5) * wob;
+    p.push([cx + Math.cos(a) * rx * r, cy + Math.sin(a) * ry * r]);
+  }
+  return p;
+}
+// 3. charcoal: dark, broken, crumbly
+function charcoal(c, x1, y1, x2, y2, w, col = '#16121f', a = .55){
+  pastel(c, x1, y1, x2, y2, w, col, a, .08);
+  for (let i = 0; i < 4; i++){ const t = rnd();
+    c.fillStyle = rgba(col, a * R(.3, .8));
+    c.beginPath(); c.arc(lerp(x1, x2, t) + gauss() * w * .5, lerp(y1, y2, t) + gauss() * w * .5, R(.6, 2.2), 0, TAU); c.fill(); }
+}
+// 4. white chalk / conté: crisp, dotted catch-light
+function chalkDot(c, x, y, r, col = '#fffaf0', a = .9){
+  c.fillStyle = rgba(col, a); c.beginPath();
+  const n = 7, o = R(0, TAU);
+  for (let i = 0; i <= n; i++){ const an = o + i / n * TAU, rr = r * R(.6, 1.15);
+    i ? c.lineTo(x + Math.cos(an) * rr, y + Math.sin(an) * rr) : c.moveTo(x + Math.cos(an) * rr, y + Math.sin(an) * rr); }
+  c.fill();
+}
+function twinkle(c, x, y, s, col = '#fffaf0', a = .9){   // the old cel "kira" glint, by hand
+  flick(c, x, y, x, y - s, s * .09 + .8, col, a, .02); flick(c, x, y, x, y + s, s * .09 + .8, col, a, .02);
+  flick(c, x, y, x - s * .8, y, s * .08 + .8, col, a, .02); flick(c, x, y, x + s * .8, y, s * .08 + .8, col, a, .02);
+  chalkDot(c, x, y, s * .14 + .8, col, a);
+}
+
+/* ---------- task queue: the drawing appears as it is made ---------- */
+const tasks = [];
+const step = fn => tasks.push(fn);
+
+/* ================= SCENE ================= */
+const SX = 1470, SY = 818, HZ = 812;          // the sun, half in the sea; the horizon
+const SKY = [[0, '#fff8de'], [.05, '#ffe89a'], [.12, '#ffc773'], [.21, '#ff9a68'], [.31, '#fb6f82'],
+  [.42, '#e0559c'], [.53, '#b04aa6'], [.64, '#7c44aa'], [.75, '#4f3c9c'], [.85, '#2f3080'],
+  [.93, '#1d2160'], [1, '#12163a']];
+function skyT(x, y){ const dx = (x - SX) / 1.55, dy = (y - SY) * 1.08;
+  return clamp(Math.hypot(dx, dy) / 1230 + (fbm(x / 520, y / 380, 3) - .5) * .17); }
+const skyCol = (x, y, d = 0) => ramp(SKY, skyT(x, y) + d);
+
+/* hill crest across the bottom */
+const crest = x => 1148 - 70 * (x / W) + 22 * Math.sin(x / 260 + 1) + 34 * (fbm(x / 420, 7.7, 3) - .5) + 10 * Math.sin(x / 61);
+
+/* the cloud tower — built from lobes like a real cumulonimbus */
+const blobs = [];
+(() => {
+  for (let i = 0; i < 54; i++){
+    const t = i / 53, y = 712 - t * 600;
+    const cx = 1500 - t * 150 + Math.sin(t * 5.2) * 55;
+    const wdt = 470 * (1 - t * .5) + (t > .78 ? (t - .78) * 1500 : 0);
+    const n = 2 + Math.floor(wdt / 85);
+    for (let j = 0; j < n; j++){
+      const x = cx + R(-1, 1) * wdt * .78;
+      const edge = Math.abs(x - cx) / wdt;
+      const r = R(48, 108) * (1 - t * .3) * (1 - edge * .35);
+      blobs.push({ x, y: y + R(-26, 26) + edge * 30, r, t });
+    }
+  }
+  for (let i = 0; i < 46; i++){               // the flat glowing shelf at its base
+    const x = R(880, 2120), d = Math.abs(x - 1500) / 620;
+    blobs.push({ x, y: 712 + R(-12, 14) + d * 20, r: R(30, 62) * (1 - d * .4), t: 0 });
+  }
+  for (let i = 0; i < 26; i++){               // a smaller companion cloud, left
+    const t = i / 25;
+    blobs.push({ x: 560 + R(-150, 150) * (1 - t * .5) + t * 30, y: 640 - t * 170 + R(-15, 15), r: R(30, 62) * (1 - t * .35), t: .25 + t * .4, side: 1 });
+  }
+  for (let i = 0; i < 16; i++){               // and one drifting in from the right edge
+    const t = i / 15;
+    blobs.push({ x: 2330 + R(-120, 110), y: 560 - t * 130 + R(-14, 14), r: R(34, 66), t: .35 + t * .4, side: 2 });
+  }
+  blobs.sort((a, b) => (a.y + a.r * .4) - (b.y + b.r * .4));
+})();
+
+/* ---- 0. the sheet ---- */
+step(() => {
+  ctx.fillStyle = '#efe4cc'; ctx.fillRect(0, 0, W, H);
+  const m = document.createElement('canvas'); m.width = W / 6; m.height = H / 6;
+  const g = m.getContext('2d'), id = g.createImageData(m.width, m.height), d = id.data;
+  for (let y = 0; y < m.height; y++) for (let x = 0; x < m.width; x++){
+    const n = fbm(x / 40, y / 40, 4), i = (y * m.width + x) * 4;
+    d[i] = 236 + n * 14; d[i + 1] = 224 + n * 12; d[i + 2] = 198 + n * 10; d[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0); ctx.imageSmoothingEnabled = true; ctx.drawImage(m, 0, 0, W, H);
+  ctx.save(); ctx.globalCompositeOperation = 'multiply'; ctx.globalAlpha = .18;
+  ctx.fillStyle = '#9b8a6c'; ctx.fillRect(0, 0, W, H);           // pre-tone
+  ctx.restore();
+  layer(c => { c.fillStyle = '#efe6d0'; c.fillRect(0, 0, W, H); }, { grain: .52, alpha: .85 });  // paper peaks
+});
+
+/* ---- 1. graphite underdrawing (it stays visible, the way it always does) ---- */
+step(() => layer(c => {
+  const g = '#4d4652';
+  pline(c, Array.from({ length: 80 }, (_, i) => [i / 79 * W, HZ + Math.sin(i * .7) * 1.2]), 1.4, g, .45, 1);
+  pline(c, Array.from({ length: 80 }, (_, i) => [i / 79 * W, HZ + 3 + Math.sin(i * .5) * 1.5]), 1, g, .25, 1);
+  for (let i = 0; i < 70; i++){ const b = pick(blobs);
+    pline(c, arcPts(b.x, b.y, b.r * R(.95, 1.1), b.r * R(.9, 1.05), R(-3.4, -2), R(-.6, .3), .05, .05), 1.1, g, .28); }
+  for (let k = 0; k < 5; k++){ const r = 220 + k * 230;
+    pline(c, arcPts(SX, SY, r, r * .62, Math.PI * 1.05, Math.PI * 1.95, .02, .02), 1, g, .18); }
+  for (let i = 0; i < 9; i++){ const y = R(60, 1300);                   // construction guides toward the sun
+    pline(c, [[0, y], [SX * .5, lerp(y, SY, .5)], [SX, SY]], .9, g, .12); }
+  pline(c, arcPts(SX, SY, 92, 92, 0, TAU, .1), 1.2, g, .35);
+  for (let x = 0; x < W; x += 30) pline(c, [[x, crest(x) - 6], [x + 30, crest(x + 30) - 6]], 1.1, g, .3);
+}, { grain: .4 }));
+
+/* ---- 2. sky: smudged pastel ground, the airbrushed cel-background glow ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 1500; i++){
+    const x = R(-150, W + 150), y = R(-80, HZ + 20);
+    pastelAt(c, x, y, R(-.1, .1) + (x - SX) / W * .2, R(160, 360), R(55, 100), jit(skyCol(x, y), 5), .6, .06);
+  }
+}, { soft: 7, soft2: 3, grain: .14 }));
+
+/* textured pastel strokes swirling around the light */
+step(() => layer(c => {
+  for (let i = 0; i < 3400; i++){
+    const x = R(-60, W + 60), y = R(-40, HZ + 6);
+    const a = Math.atan2((y - SY) * 1.6, x - SX) + Math.PI / 2;
+    const ang = lerp(a, R(-.15, .15), .55) + gauss() * .12;
+    pastelAt(c, x, y, ang, R(50, 150), R(12, 34), jit(skyCol(x, y, gauss() * .035), 11), .42, .2);
+  }
+}, { grain: .5 }));
+
+/* colour accents layered in: the teal band and hot rose, very 1990s */
+step(() => layer(c => {
+  for (let i = 0; i < 900; i++){
+    const x = R(0, W), y = R(0, HZ), t = skyT(x, y);
+    if (t > .6 && t < .86 && x > 1100){ pastelAt(c, x, y, R(-.25, .05), R(60, 180), R(10, 26), jit(pick(['#3fb2b8', '#5cc9c4', '#4a8fc8']), 10), .22 * smooth(.6, .7, t) * (1 - smooth(.8, .86, t)), .2); }
+    else if (t > .25 && t < .45){ pastelAt(c, x, y, R(-.2, .2), R(50, 140), R(8, 22), jit(pick(['#ff4f8b', '#ff7aa0', '#ffb08a']), 10), .25, .2); }
+  }
+}, { grain: .55 }));
+
+/* colored-pencil hatching over the sky, right-handed, in little clusters */
+step(() => layer(c => {
+  for (let k = 0; k < 520; k++){
+    const cx = R(0, W), cy = R(0, HZ - 10), t = skyT(cx, cy);
+    const base = skyCol(cx, cy);
+    const col = rnd() < .55 ? mix(base, t > .6 ? '#241f6e' : '#c83a7a', .35) : mix(base, '#fff1d8', .3);
+    const ang = -1.05 + gauss() * .08, len = R(26, 70), n = RI(5, 12), sp = R(3.5, 6);
+    const ca = Math.cos(ang), sa = Math.sin(ang), px = -sa, py = ca;
+    for (let j = 0; j < n; j++){
+      const ox = cx + px * j * sp + gauss(), oy = cy + py * j * sp + gauss();
+      const l = len * R(.7, 1.1);
+      flick(c, ox, oy, ox + ca * l, oy + sa * l, 1.7, jit(col, 6), .32);
+    }
+  }
+}, { grain: .58 }));
+
+/* the milky band of night creeping in from the left */
+step(() => layer(c => {
+  for (let i = 0; i < 260; i++){ const t = rnd(), x = lerp(-80, 1150, t) + gauss() * 70, y = lerp(560, -60, t) + gauss() * 60;
+    pastelAt(c, x, y, -0.45 + gauss() * .2, R(80, 200), R(20, 60), pick(['#c8c0ff', '#ffd2f0', '#a8e6ff']), .07); }
+}, { soft: 5, grain: .2, comp: 'screen' }));
+
+/* ---- 3. stars, by chalk ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 2600; i++){
+    const x = R(0, W), y = R(0, HZ - 80), t = skyT(x, y);
+    const band = Math.exp(-Math.pow((y - lerp(560, -60, clamp(x / 1150))) / 120, 2)) * (x < 1300 ? 1 : 0);
+    if (rnd() > (t - .7) * 3.2 + band * .5) continue;
+    chalkDot(c, x, y, R(.5, 1.5) * (rnd() < .06 ? 1.8 : 1), pick(['#fffaf0', '#fffaf0', '#cfeeff', '#ffd9ef', '#fff2b8']), R(.4, .95));
+  }
+  for (let i = 0; i < 34; i++){
+    let x, y; do { x = R(0, W); y = R(0, 600); } while (skyT(x, y) < .76);
+    twinkle(c, x, y, R(5, 15), pick(['#fffaf0', '#e6f6ff', '#fff0f8']), R(.6, .95));
+  }
+}, { grain: .2 }));
+
+/* crescent moon, lit on the side that faces the sun */
+step(() => {
+  const mx = 330, my = 200, mr = 60;
+  layer(c => { for (let i = 0; i < 70; i++) pastelAt(c, mx + gauss() * 40, my + gauss() * 40, R(0, TAU), R(60, 160), R(30, 70), '#d9c8ff', .1); },
+    { soft: 6, grain: .1, comp: 'screen' });
+  layer(c => {
+    c.save(); c.beginPath(); c.arc(mx, my, mr, 0, TAU); c.clip();
+    for (let i = 0; i < 90; i++) pastelAt(c, mx + R(-mr, mr), my + R(-mr, mr), .6 + gauss() * .3, R(30, 80), R(8, 18), jit('#fff1cf', 8), .7);
+    c.restore();
+    c.globalCompositeOperation = 'destination-out';
+    c.fillStyle = '#000'; c.beginPath(); c.arc(mx - 24, my - 17, mr * .93, 0, TAU); c.fill();
+    c.globalCompositeOperation = 'source-over';
+    pline(c, arcPts(mx, my, mr, mr, -.55, 2.4, .04, .02), 1.6, '#fffaf0', .9);
+  }, { grain: .33 });
+});
+
+/* falling stars, with the little prism fringe */
+step(() => layer(c => {
+  const fs = [[820, 90, 560, 250, 1], [1960, 70, 1840, 150, .6], [170, 520, 60, 590, .5]];
+  for (const [x1, y1, x2, y2, s] of fs){
+    for (const [o, col] of [[-2.5, '#7fe8ff'], [2.5, '#ff7ac8'], [0, '#fffaf0']])
+      flick(c, x2, y2 + o, x1, y1 + o, (o ? 1.6 : 2.8) * s, col, o ? .45 : .9, .01);
+    twinkle(c, x2, y2, 12 * s, '#fffaf0', .95);
+  }
+}, { grain: .3 }));
+
+/* ---- 4. the sun: bloom, rays, disc ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 700; i++){
+    const r = Math.abs(gauss()) * 300, a = R(Math.PI, TAU) + gauss() * .2;
+    const x = SX + Math.cos(a) * r * 1.6, y = SY + Math.sin(a) * r * .9;
+    pastelAt(c, x, y, a + Math.PI / 2, R(60, 160), R(30, 70), ramp([[0, '#fffbe8'], [.4, '#ffe7a0'], [1, '#ffb070']], r / 600), .35);
+  }
+}, { soft: 8, soft2: 4, grain: .1, comp: 'screen', alpha: .85 }));
+
+step(() => layer(c => {
+  for (let i = 0; i < 34; i++){
+    const a = -Math.PI + .12 + (i / 33) * (Math.PI - .24) + gauss() * .03;
+    const len = R(1300, 2100), spread = R(.012, .04);
+    for (let k = 0; k < 14; k++){
+      const t0 = k / 14, t1 = (k + 1) / 14, aa = a + gauss() * spread;
+      pastel(c, SX + Math.cos(aa) * len * t0 + 40 * Math.cos(a), SY + Math.sin(aa) * len * t0 * .8,
+        SX + Math.cos(aa) * len * t1, SY + Math.sin(aa) * len * t1 * .8, 18 + t1 * 110 * spread * 25,
+        i % 3 ? '#fff0c4' : '#ffd0e4', .065 * (1 - t0 * .85), .01);
+    }
+  }
+}, { soft: 3, grain: .32, comp: 'screen' }));
+
+step(() => layer(c => {
+  c.save(); c.beginPath(); c.arc(SX, SY, 92, 0, TAU); c.clip();
+  for (let i = 0; i < 120; i++){ const y = SY + R(-92, 92);
+    pastelAt(c, SX + R(-90, 90), y, R(-.2, .2), R(60, 160), R(14, 28), mix('#fffdf2', '#ffe07a', smooth(SY - 92, SY + 40, y) * .8), .8); }
+  c.restore();
+  pline(c, arcPts(SX, SY, 93, 93, Math.PI, TAU, .05, .02), 2.2, '#fff6d8', .9);
+}, { grain: .26 }));
+
+/* ---- 5. far stratus, lit gold from beneath ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 520; i++){
+    const y = HZ - Math.pow(rnd(), 1.6) * 150 - 8, x = R(-100, W + 100);
+    const d = Math.abs(x - SX) / W, t = skyT(x, y);
+    const col = mix(ramp([[0, '#fff0b0'], [.25, '#ffb070'], [.5, '#f0688a'], [1, '#6a4aa0']], d * 1.6), skyCol(x, y), .25);
+    pastelAt(c, x, y, R(-.03, .03), R(120, 420), R(3, 11), jit(col, 8), R(.3, .7), .02);
+    if (rnd() < .25) flick(c, x - 80, y + 3, x + R(40, 160), y + 3, 1.6, d < .2 ? '#fff4d0' : '#ffb0a0', .5, .005);
+  }
+}, { grain: .45 }));
+
+/* ---- 6. the cloud tower ---- */
+const cloudShadow = t => ramp([[0, '#c4609a'], [.25, '#a064bc'], [.55, '#7a70c8'], [.85, '#5d78c2'], [1, '#5a86c4']], t);
+const cloudLit = t => ramp([[0, '#ffe08a'], [.15, '#ffb878'], [.38, '#ff92a2'], [.7, '#ff9cb8'], [1, '#ffbcc4']], t);
+function litDir(b){ const lxv = .6 + (b.side === 1 ? .25 : 0), lyv = .65 - b.t * 1.6;
+  const n = Math.hypot(lxv, lyv); return [lxv / n, lyv / n]; }
+
+step(() => layer(c => {                         // smudged volume underneath
+  for (const b of blobs){
+    const [ldx, ldy] = litDir(b);
+    c.fillStyle = rgba(cloudShadow(b.t), .95); c.beginPath(); c.arc(b.x, b.y, b.r, 0, TAU); c.fill();
+    c.save(); c.beginPath(); c.arc(b.x, b.y, b.r, 0, TAU); c.clip();
+    c.fillStyle = rgba(cloudLit(b.t), .9); c.beginPath(); c.arc(b.x + ldx * b.r * .42, b.y + ldy * b.r * .42, b.r * .96, 0, TAU); c.fill();
+    c.restore();
+  }
+}, { soft: 5, grain: .16 }));
+
+step(() => layer(c => {                         // pastel strokes that turn with each lobe
+  for (const b of blobs){
+    const [ldx, ldy] = litDir(b), lcx = b.x + ldx * b.r * .42, lcy = b.y + ldy * b.r * .42, lr = b.r * .96;
+    const li = cloudLit(b.t), sh = mix(cloudShadow(b.t), li, .18);
+    c.save(); c.beginPath(); c.arc(b.x, b.y, b.r, 0, TAU); c.clip();
+    const n = Math.floor(b.r * 1.15);
+    for (let i = 0; i < n; i++){
+      const a = R(0, TAU), rr = Math.sqrt(rnd()) * b.r * 1.02;
+      const x = b.x + Math.cos(a) * rr, y = b.y + Math.sin(a) * rr;
+      const e = (Math.hypot(x - lcx, y - lcy) - lr) / b.r + gauss() * .05;   // signed distance to the light edge
+      let col;
+      if (e < -.08) col = mix(li, '#fff3d2', smooth(-.2, -.6, e) * .5);
+      else if (e < .06) col = mix(li, '#ff6f9e', .45);                       // hot core-shadow line, cel style
+      else col = mix(sh, '#4a4cae', smooth(.15, .8, e) * .22);
+      pastelAt(c, x, y, a + Math.PI / 2 + gauss() * .15, R(.25, .7) * b.r, R(5, 13), jit(col, 9), .55, .25);
+    }
+    // colored pencil hatching inside the shadow side
+    const hx = b.x - ldx * b.r * .45, hy = b.y - ldy * b.r * .45;
+    for (let j = 0, m = Math.floor(b.r / 9); j < m; j++){
+      const ox = hx + gauss() * b.r * .3 + j * 3.5, oy = hy + gauss() * b.r * .3;
+      flick(c, ox, oy, ox + 22, oy - 38, 1.5, mix(sh, '#2c2f86', .5), .3);
+    }
+    c.restore();
+    // a silver lip where the light catches the edge
+    const la = Math.atan2(ldy, ldx);
+    if (rnd() < .4) pline(c, arcPts(b.x, b.y, b.r * .985, b.r * .985, la - R(.3, .8), la + R(.3, .8), .06, .03), R(1.4, 2.6), '#fff4d8', R(.55, .9));
+    if (rnd() < .2) pline(c, arcPts(b.x, b.y, b.r, b.r, la + Math.PI - R(.4, 1), la + Math.PI + R(.2, .8), .06, .03), 1.2, '#3a3488', .35);
+  }
+}, { grain: .48 }));
+
+/* glow pooling under the cloud's shelf */
+step(() => layer(c => {
+  for (let i = 0; i < 260; i++){ const x = R(860, 2140), d = Math.abs(x - SX) / 640;
+    pastelAt(c, x, 722 + gauss() * 14, R(-.05, .05), R(80, 220), R(14, 34), d < .5 ? '#fff0b8' : '#ffb488', .35 * (1 - d * .7)); }
+}, { soft: 4, grain: .2, comp: 'screen' }));
+
+/* the crisp gold underside line, laid with chalk */
+step(() => layer(c => {
+  for (const b of blobs){ if (b.t > .12 || b.side) continue;
+    pline(c, arcPts(b.x, b.y, b.r, b.r, .25 * Math.PI, .82 * Math.PI, .05, .02), R(2, 4), pick(['#fff6cc', '#ffe58a', '#fffaf0']), .85); }
+}, { grain: .3 }));
+
+/* ---- 7. the pulse: rings of light spreading out from the sun ---- */
+step(() => layer(c => {
+  const radii = [210, 340, 520, 760, 1060, 1420];
+  radii.forEach((r, k) => {
+    const fade = 1 - k / radii.length * .7;
+    for (let i = 0; i < 60; i++){
+      const a = R(Math.PI * 1.02, Math.PI * 1.98), ry = r * .6;
+      pastelAt(c, SX + Math.cos(a) * r, SY + Math.sin(a) * ry, a + Math.PI / 2 + Math.atan2(0, 1), R(60, 140), R(16, 36), pick(['#ffe8c0', '#ffc0e0', '#c0f0ff']), .08 * fade);
+    }
+  });
+}, { soft: 4, grain: .2, comp: 'screen' }));
+
+step(() => layer(c => {
+  const radii = [210, 340, 520, 760, 1060, 1420];
+  radii.forEach((r, k) => {
+    const fade = 1 - k / radii.length * .65;
+    for (const [o, col, w] of [[-5, '#8ff0ff', 1.6], [0, '#fffaf0', 2.4], [5, '#ff86c8', 1.6]]){
+      let a = Math.PI * 1.01;
+      while (a < Math.PI * 1.99){
+        const span = R(.08, .32);
+        if (rnd() < .78) pline(c, arcPts(SX, SY, r + o, (r + o) * .6, a, Math.min(a + span, Math.PI * 1.99), .012, .006), w, col, .5 * fade);
+        a += span + R(.01, .06);
+      }
+    }
+  });
+}, { grain: .38 }));
+
+/* ---- 8. the sea, holding the whole sky ---- */
+const seaCol = (x, y) => { const dep = clamp((y - HZ) / 330);
+  return mix(skyCol(x, HZ - (y - HZ) * 2.4 - 8), mix('#232a6e', '#1f4a7a', fbm(x / 300, y / 60, 2)), .25 + dep * .55); };
+step(() => layer(c => {
+  for (let i = 0; i < 1400; i++){ const x = R(-100, W + 100), y = R(HZ - 4, 1200);
+    pastelAt(c, x, y, R(-.02, .02), R(160, 420), R(14, 36), jit(seaCol(x, y), 5), .7, .02); }
+}, { soft: 5, grain: .16 }));
+step(() => layer(c => {
+  for (let i = 0; i < 3600; i++){ const x = R(-60, W + 60), y = HZ + Math.pow(rnd(), 1.15) * 400;
+    const dep = clamp((y - HZ) / 330);
+    let col = seaCol(x, y);
+    if (rnd() < .22) col = mix(col, pick(['#ff9ac0', '#9ad8ff', '#c8a8ff', '#ffd0a0']), .5);
+    if (rnd() < .2) col = mix(col, '#151a4a', .5);
+    pastelAt(c, x, y, R(-.015, .015), R(40, 200) * (.5 + dep), R(2.5, 7) * (.6 + dep), jit(col, 9), .5, .01);
+  }
+}, { grain: .47 }));
+
+/* cloud blush in the water */
+step(() => layer(c => {
+  for (let i = 0; i < 220; i++) pastelAt(c, R(900, 2150), HZ + 20 + Math.abs(gauss()) * 60, 0, R(80, 240), R(8, 18), pick(['#ff9ab4', '#ffc0a0', '#b88ad8']), .22);
+}, { soft: 3, grain: .35 }));
+
+/* far islands on the right, violet against the glow */
+step(() => layer(c => {
+  const top = x => HZ - 10 - 70 * Math.pow(smooth(1850, 2300, x), .8) - 40 * fbm(x / 70, 3, 4) + 26 * smooth(2300, 2420, x)
+    - (x > 1700 && x < 1860 ? 18 * Math.sin((x - 1700) / 160 * Math.PI) : 0);
+  c.save(); c.beginPath(); c.moveTo(1690, HZ + 2);
+  for (let x = 1690; x <= W + 10; x += 6) c.lineTo(x, Math.min(HZ + 1, top(x)));
+  c.lineTo(W + 10, HZ + 2); c.closePath(); c.clip();
+  for (let i = 0; i < 520; i++){ const x = R(1680, W + 10), y = R(680, HZ + 2);
+    pastelAt(c, x, y, R(-.6, .6), R(20, 60), R(5, 12), jit(mix('#5b3c8c', '#7a4a9a', smooth(820, 700, y)), 8), .7); }
+  for (let i = 0; i < 700; i++){ const x = R(1680, W + 10), y = R(680, HZ + 2);   // mist at the waterline
+    pastelAt(c, x, y, 0, R(30, 90), R(2, 5), '#e08ab0', .35 * smooth(HZ - 40, HZ, y)); }
+  c.restore();
+  const pts = []; for (let x = 1700; x <= W; x += 8) pts.push([x, Math.min(HZ, top(x)) + .5]);
+  pline(c, pts, 1.8, '#ffb0b8', .75);
+}, { grain: .4 }));
+
+/* the road of light on the water */
+step(() => layer(c => {
+  for (let i = 0; i < 260; i++){ const y = HZ + Math.pow(rnd(), .8) * 340, w = 20 + (y - HZ) * .9;
+    pastelAt(c, SX + gauss() * w * .4, y, 0, R(30, 120), R(10, 26), pick(['#fff3c0', '#ffd27a', '#ffb6a0']), .35); }
+  for (let i = 0; i < 60; i++) pastelAt(c, SX + gauss() * 40, HZ + R(0, 40), 0, R(100, 240), R(6, 16), '#fffbe4', .5);
+}, { soft: 4, grain: .15, comp: 'screen' }));
+step(() => layer(c => {
+  for (let i = 0; i < 2200; i++){
+    const y = HZ + 2 + Math.pow(rnd(), 1.25) * 360, spread = 26 + (y - HZ) * 1.15;
+    const x = SX + gauss() * spread * .45 * (1 + .2 * Math.sin(y / 9));
+    const l = R(4, 22) * (1 + (y - HZ) / 200), p = Math.exp(-Math.pow((x - SX) / spread, 2));
+    flick(c, x - l / 2, y, x + l / 2, y + R(-.4, .4), R(1.4, 3.2) * (1 + (y - HZ) / 300), pick(['#fffaf0', '#fff1b8', '#ffd890', '#ffe8f4']), clamp(.35 + p * .6), .01);
+  }
+  for (let i = 0; i < 40; i++){ const y = HZ + R(10, 300), x = SX + gauss() * (30 + (y - HZ)) * .35;
+    twinkle(c, x, y, R(5, 13), '#fffaf0', .9); }
+}, { grain: .25 }));
+
+/* ripples echoing the rings above */
+step(() => layer(c => {
+  [140, 260, 430, 650, 920, 1250].forEach((r, k) => {
+    for (const [o, col] of [[0, '#fff4dc'], [3, '#ff9ccc']]){
+      let a = .04;
+      while (a < Math.PI - .04){ const span = R(.05, .22);
+        if (rnd() < .7) pline(c, arcPts(SX, HZ + 60 + k * 18, r + o, (r + o) * .075 + k * 3, a, Math.min(a + span, Math.PI - .04), .01), 1.5, col, .4 * (1 - k * .12));
+        a += span + R(.02, .08); }
+    }
+  });
+}, { grain: .4 }));
+
+/* a little sail out on the glitter, for scale */
+step(() => layer(c => {
+  const bx = 1660, by = 902;
+  c.fillStyle = rgba('#2a2050', .9); c.beginPath(); c.moveTo(bx - 14, by); c.lineTo(bx + 14, by); c.lineTo(bx + 10, by + 4); c.lineTo(bx - 11, by + 4); c.fill();
+  c.beginPath(); c.moveTo(bx, by - 30); c.lineTo(bx + 1, by - 1); c.lineTo(bx - 13, by - 2); c.closePath(); c.fill();
+  pline(c, [[bx + 1, by - 30], [bx + 2, by - 2]], 1.4, '#ffd8a0', .8);
+  flick(c, bx - 22, by + 6, bx + 26, by + 6, 1.6, '#fff0c0', .6);
+}, { grain: .25 }));
+
+/* ---- 9. the headland town, every window lit for dinner ---- */
+const land = x => 868 + Math.pow(clamp(x / 1060), 1.7) * 150 + 22 * (fbm(x / 160, 2.2, 3) - .5) - 20 * Math.exp(-Math.pow((x - 240) / 170, 2));
+step(() => layer(c => {
+  c.save(); c.beginPath(); c.moveTo(-10, H);
+  for (let x = -10; x <= 1080; x += 6) c.lineTo(x, land(x));
+  c.lineTo(1095, 1030); c.lineTo(1095, H); c.closePath(); c.clip();
+  for (let i = 0; i < 1500; i++){ const x = R(-10, 1090), y = R(840, 1200);
+    const lit = smooth(land(x) + 26, land(x), y);
+    pastelAt(c, x, y, R(-.5, .3), R(30, 90), R(8, 20), jit(mix(mix('#2c2454', '#3c2c66', fbm(x / 90, y / 90, 2)), '#d2577a', lit * .7), 7), .75); }
+  c.restore();
+  const pts = []; for (let x = 0; x <= 1060; x += 7) pts.push([x, land(x) + 1]);
+  pline(c, pts, 2.2, '#ff9a8a', .75);
+}, { grain: .42 }));
+
+const houses = [];
+(() => {
+  for (let i = 0; i < 150; i++){
+    const x = R(10, 1000), w = R(18, 46), h = R(14, 40) * (rnd() < .1 ? 2.2 : 1);
+    houses.push({ x, w, h, by: land(x) + R(6, 180) * (1 - x / 1300), roof: rnd() < .55 });
+  }
+  houses.sort((a, b) => a.by - b.by);
+})();
+step(() => layer(c => {
+  for (const hs of houses){
+    const { x, w, h, by } = hs, body = jit(pick(['#2a2556', '#33295f', '#3d2f68', '#28305e']), 5);
+    c.fillStyle = rgba(body, .97); c.fillRect(x, by - h, w, h);
+    if (hs.roof){ c.beginPath(); c.moveTo(x - 4, by - h); c.lineTo(x + w * .45, by - h - w * .45); c.lineTo(x + w + 4, by - h); c.fill(); 
+      pline(c, [[x + w * .45, by - h - w * .45], [x + w + 4, by - h]], 1.6, '#ff8f8a', .7); }
+    else pline(c, [[x, by - h], [x + w, by - h]], 1.5, '#ff9a8a', .6);
+    pline(c, [[x + w, by - h], [x + w, by]], 1.2, '#e8708a', .5);
+    pline(c, [[x, by - h], [x, by]], 1, '#15102a', .6);
+    for (let wy = by - h + 5; wy < by - 5; wy += 8) for (let wx = x + 4; wx < x + w - 5; wx += 8)
+      if (rnd() < .5){ c.fillStyle = rgba(pick(['#ffd47a', '#ffb45e', '#ffe9a8', '#ff9a52']), .95);
+        c.fillRect(wx + R(-.6, .6), wy + R(-.6, .6), 3.6, 4.4); }
+  }
+  for (let i = 0; i < 70; i++){ const x = R(0, 1000), y = land(x) + R(0, 160) * (1 - x / 1300);
+    for (let k = 0; k < 14; k++) pastelAt(c, x + gauss() * 9, y + gauss() * 6, R(0, TAU), R(8, 18), R(5, 10), jit('#1d3348', 8), .8); }
+}, { grain: .3 }));
+step(() => layer(c => {                        // warm light spilling out of the windows
+  for (const hs of houses) if (rnd() < .7) if (rnd() < .5) pastelAt(c, hs.x + hs.w / 2, hs.by - hs.h / 2, 0, hs.w * .7, hs.h * .5, '#ffb060', .18);
+}, { soft: 4, grain: .1, comp: 'screen' }));
+
+/* lighthouse on the point, its beam reaching for the islands */
+step(() => {
+  const lhx = 1040, lby = land(1040) + 2, lty = lby - 92;
+  layer(c => {
+    c.beginPath(); c.moveTo(lhx, lty + 4); c.lineTo(lhx + 620, lty - 150); c.lineTo(lhx + 660, lty - 40); c.closePath();
+    c.fillStyle = 'rgba(255,240,190,.55)'; c.fill();
+    for (let i = 0; i < 30; i++) pastelAt(c, lhx + R(40, 600), lty - R(0, 1) * 90 * (R(0, 1)), -.18, R(60, 160), R(10, 30), '#fff0c0', .12);
+  }, { soft: 4, grain: .25, comp: 'screen', alpha: .7 });
+  layer(c => {
+    c.fillStyle = rgba('#e9dcf2', .95);
+    c.beginPath(); c.moveTo(lhx - 10, lby); c.lineTo(lhx - 6, lty); c.lineTo(lhx + 6, lty); c.lineTo(lhx + 10, lby); c.fill();
+    c.fillStyle = rgba('#d8445e', .9); c.fillRect(lhx - 8.6, lty + 30, 17.2, 12); c.fillRect(lhx - 9.6, lty + 62, 19.2, 12);
+    c.fillStyle = rgba('#7062a8', .7); c.beginPath(); c.moveTo(lhx - 10, lby); c.lineTo(lhx - 6, lty); c.lineTo(lhx - 1, lty); c.lineTo(lhx - 2, lby); c.fill();
+    c.fillStyle = rgba('#2a2050', .95); c.fillRect(lhx - 9, lty - 16, 18, 4); c.beginPath(); c.moveTo(lhx - 8, lty - 16); c.lineTo(lhx, lty - 28); c.lineTo(lhx + 8, lty - 16); c.fill();
+    chalkDot(c, lhx, lty - 8, 6, '#fffbe0', 1); twinkle(c, lhx, lty - 8, 22, '#fffbe0', .95);
+    pline(c, [[lhx + 6, lty], [lhx + 10, lby]], 1.6, '#ffb0a0', .8);
+    pline(c, [[lhx - 6, lty], [lhx - 10, lby]], 1.2, '#1a1430', .7);
+    const foam = []; for (let x = 760; x <= 1094; x += 6) foam.push([x, land(x) + 6 + Math.sin(x / 11) * 1.5]);
+    pline(c, foam, 2, '#ffe6f0', .7);
+  }, { grain: .26 });
+});
+
+/* ---- 10. the hill we are standing on ---- */
+function hillClip(c){ c.beginPath(); c.moveTo(-10, H + 10); for (let x = -10; x <= W + 10; x += 6) c.lineTo(x, crest(x)); c.lineTo(W + 10, H + 10); c.closePath(); }
+step(() => layer(c => {
+  c.save(); hillClip(c); c.clip();
+  for (let i = 0; i < 1600; i++){ const x = R(-20, W + 20), y = R(1000, H + 20), d = clamp((y - crest(x)) / 220);
+    const col = mix(mix('#2d3a6a', '#1f4a5c', fbm(x / 260, y / 160, 3)), '#151a38', d * .75);
+    pastelAt(c, x, y, -.35 + gauss() * .2, R(80, 220), R(24, 54), jit(col, 6), .75); }
+  c.restore();
+}, { soft: 4, grain: .15 }));
+step(() => layer(c => {
+  c.save(); hillClip(c); c.clip();
+  for (let i = 0; i < 2600; i++){ const x = R(-20, W + 20), y = R(1000, H + 20), d = clamp((y - crest(x)) / 220);
+    let col = mix(mix('#34467a', '#2a6068', fbm(x / 200, y / 120, 3)), '#13162e', d * .8);
+    if (rnd() < .12) col = mix(col, '#6a3a7a', .5);
+    pastelAt(c, x, y, -.5 + gauss() * .25, R(30, 90), R(6, 16), jit(col, 8), .55); }
+  for (let i = 0; i < 900; i++){ const x = R(-20, W + 20), y = crest(x) + Math.abs(gauss()) * 16;  // rim of sunset on the crest
+    pastelAt(c, x, y, R(-.2, .2), R(20, 60), R(3, 8), pick(['#ff8a7a', '#ffb070', '#ff6f9a', '#ffd27a']), .5 * Math.exp(-Math.abs(x - SX) / 1400)); }
+  c.restore();
+}, { grain: .48 }));
+
+/* grass, combed by a warm wind */
+step(() => layer(c => {
+  for (let i = 0; i < 9500; i++){
+    const x = R(-30, W + 30), cy = crest(x), y = cy + Math.pow(rnd(), 1.4) * (H + 30 - cy);
+    const d = clamp((y - cy) / (H - cy)), len = (16 + d * 110) * R(.5, 1.2);
+    const ang = -Math.PI / 2 + .38 + (fbm(x / 240, y / 180, 2) - .5) * 1.1 + gauss() * .1;
+    let col = mix(pick(['#1e3d50', '#24505a', '#2b5f62', '#1a2f48', '#30406a']), '#0f1228', d * .55);
+    const tipLit = Math.exp(-(y - cy) / 30);
+    if (rnd() < tipLit) col = pick(['#ff8a78', '#ffb36e', '#ff7aa0', '#ffd88a', '#f6a0c0']);
+    else if (rnd() < .07) col = pick(['#5fb89a', '#7fd0b0', '#4a90a8']);
+    flick(c, x, y, x + Math.cos(ang) * len, y + Math.sin(ang) * len, 1.4 + d * 2.6, jit(col, 8), .7 + d * .25, .14);
+  }
+}, { grain: .4 }));
+
+/* wildflowers: little drops of toy-bright colour */
+step(() => layer(c => {
+  for (let k = 0; k < 110; k++){
+    const cx = R(0, W), ccy = crest(cx), cyy = ccy + Math.pow(rnd(), 1.6) * (H - ccy);
+    const n = RI(3, 12), base = pick(['#ff4f9e', '#3fd8ff', '#ffe04a', '#fffaf0', '#ff5a4a', '#b8ff5a', '#c88aff']);
+    for (let j = 0; j < n; j++){
+      const x = cx + gauss() * 40, y = cyy + gauss() * 14, d = clamp((y - crest(x)) / (H - crest(x)));
+      if (y < crest(x) - 4) continue;
+      const s = 2 + d * 6;
+      flick(c, x, y + s * 4, x + R(-2, 4), y, 1 + d, '#1d3a44', .8, .1);
+      for (let p = 0; p < 5; p++){ const a = p / 5 * TAU + R(0, .5); chalkDot(c, x + Math.cos(a) * s * .7, y + Math.sin(a) * s * .55, s * .55, jit(base, 12), .85); }
+      chalkDot(c, x, y, s * .3, pick(['#fff4b0', '#ffb040']), .95);
+    }
+  }
+}, { grain: .3 }));
+
+/* ---- 11. telephone poles and the long wires home ---- */
+const poles = [
+  { x: 2190, top: 250, base: 1340, w0: 30, w1: 19, bar: 190 },
+  { x: 1130, top: 610, base: crest(1130) + 28, w0: 13, w1: 9, bar: 82 },
+];
+step(() => layer(c => {
+  for (const p of poles){
+    c.fillStyle = rgba('#1a1430', .96);
+    c.beginPath(); c.moveTo(p.x - p.w0 / 2, p.base); c.lineTo(p.x - p.w1 / 2, p.top); c.lineTo(p.x + p.w1 / 2, p.top); c.lineTo(p.x + p.w0 / 2, p.base); c.fill();
+    for (let i = 0; i < 60; i++){ const t = rnd(), y = lerp(p.base, p.top, t), ww = lerp(p.w0, p.w1, t);
+      charcoal(c, p.x + R(-.4, .4) * ww, y, p.x + R(-.4, .4) * ww, y - R(30, 90), ww * .5, '#120e22', .45); }
+    pline(c, [[p.x + p.w0 / 2 - 1, p.base], [p.x + p.w1 / 2 - 1, p.top]], p.w1 * .16 + .8, '#ff8a7a', .85);
+    pline(c, [[p.x + p.w0 / 2 - 3, p.base], [p.x + p.w1 / 2 - 2.5, p.top]], p.w1 * .08 + .6, '#ffd2a0', .5);
+    for (let i = 0; i < 20; i++){ const x = p.x + R(-.35, .3) * p.w1, y = R(p.top, p.base);
+      pline(c, [[x, y], [x + R(-1, 1), y + R(20, 70)]], 1, '#3a3060', .6); }
+    for (const [dy, f] of [[30, 1], [p.bar * .5, .78]]){
+      const y = p.top + dy, hw = p.bar * f / 2, th = p.w1 * .45;
+      c.fillStyle = rgba('#1a1430', .96); c.fillRect(p.x - hw, y, hw * 2, th);
+      pline(c, [[p.x - hw, y], [p.x + hw, y]], 1.4, '#ff9a8a', .7);
+      for (const ix of [-hw * .9, -hw * .55, hw * .55, hw * .9]){
+        c.fillStyle = rgba('#2b2448', .95); c.beginPath(); c.ellipse(p.x + ix, y - th * .5, th * .35, th * .6, 0, 0, TAU); c.fill();
+        chalkDot(c, p.x + ix + th * .15, y - th * .7, th * .18 + .6, '#ffd8c0', .8);
+      }
+    }
+  }
+  const p = poles[0];                           // a small transformer drum
+  c.fillStyle = rgba('#241c3c', .97); c.beginPath(); c.roundRect ? c.roundRect(p.x - 46, p.top + 150, 34, 64, 8) : c.rect(p.x - 46, p.top + 150, 34, 64); c.fill();
+  pline(c, [[p.x - 14, p.top + 154], [p.x - 14, p.top + 210]], 2, '#ff8a7a', .7);
+}, { grain: .3 }));
+
+function wire(c, x1, y1, x2, y2, sag, w, a){
+  const pts = []; for (let i = 0; i <= 140; i++){ const t = i / 140;
+    pts.push([lerp(x1, x2, t), lerp(y1, y2, t) + sag * 4 * t * (1 - t)]); }
+  pline(c, pts, w, '#1b1530', a, .5);
+  return pts;
+}
+const wireBirds = [];
+step(() => layer(c => {
+  const [a, b] = poles;
+  const ends = p => { const r = []; for (const [dy, f] of [[30, 1], [p.bar * .5, .78]]){ const hw = p.bar * f / 2, y = p.top + dy - p.w1 * .5;
+    for (const ix of [-hw * .9, -hw * .55, hw * .55, hw * .9]) r.push([p.x + ix, y]); } return r; };
+  const ea = ends(a), eb = ends(b);
+  ea.forEach((pa, i) => {
+    const pb = eb[i];
+    const pts = wire(c, pa[0], pa[1], pb[0], pb[1], 70 + i * 6, 2.2, .85);
+    if (i === 1 || i === 2) for (const t of [.62, .7, .81]) wireBirds.push(pts[Math.floor(t * 140)]);
+    wire(c, pa[0], pa[1], W + 60, pa[1] - 120 + i * 18, 90, 2.8, .85);
+    wire(c, pb[0], pb[1], 640 + i * 46, 930 + i * 4, 55 + i * 8, 1.2, .75);
+  });
+  for (const [x, y] of wireBirds){                // three small sparrows waiting it out
+    c.fillStyle = rgba('#1b1530', .95); c.beginPath(); c.ellipse(x, y - 7, 6, 7.5, -.2, 0, TAU); c.fill();
+    c.beginPath(); c.arc(x + 3, y - 15, 4.2, 0, TAU); c.fill();
+    c.beginPath(); c.moveTo(x - 4, y - 4); c.lineTo(x - 13, y + 3); c.lineTo(x - 2, y - 1); c.fill();
+    pline(c, arcPts(x, y - 9, 6, 8, -1.2, .7, .15), 1.2, '#ff9a8a', .8);
+  }
+}, { grain: .22 }));
+
+/* ---- 12. grass growing back over the pole feet ---- */
+step(() => layer(c => {
+  for (const p of poles) for (let i = 0; i < 260; i++){
+    const x = p.x + gauss() * p.w0 * 1.6, y = p.base - R(-10, 30), len = R(.3, 1) * p.w0 * 3;
+    const ang = -Math.PI / 2 + .35 + gauss() * .25;
+    flick(c, x, y, x + Math.cos(ang) * len, y + Math.sin(ang) * len, 1.4 + p.w0 * .08, jit(pick(['#1e3d50', '#24505a', '#1a2f48']), 8), .9, .14);
+  }
+}, { grain: .4 }));
+
+/* ---- 13. everything rising: a river of small lights going up into the sky ---- */
+const motes = [];
+(() => {
+  for (let i = 0; i < 620; i++){
+    const t = Math.pow(rnd(), .85);
+    const sp = 30 + t * 230;
+    motes.push({ x: lerp(380, 1760, t) + 300 * Math.sin(t * 5.2 + .4) + gauss() * sp, y: lerp(1060, 40, Math.pow(t, .9)) + 70 * Math.cos(t * 4.1) + gauss() * sp * .5,
+      s: R(1.5, 5) * (1.4 - t * .6), col: pick(['#ffe08a', '#ffc4a0', '#8ff0ff', '#ff8fd0', '#b8ffd8', '#fffaf0', '#fffaf0']) });
+  }
+  for (let i = 0; i < 260; i++){ const x = R(0, W), y = crest(x) + R(-260, 120);   // fireflies lifting off the grass
+    motes.push({ x, y, s: R(1.5, 4.5), col: pick(['#ffe08a', '#d8ff8a', '#fffaf0', '#ffb0d0']) }); }
+})();
+step(() => layer(c => { for (const m of motes) if (rnd() < .6) pastelAt(c, m.x, m.y, R(0, TAU), m.s * 3, m.s * 2.6, m.col, .3); },
+  { soft: 4, grain: .1, comp: 'screen' }));
+step(() => layer(c => {
+  for (const m of motes){
+    flick(c, m.x, m.y, m.x - R(2, 10), m.y + m.s * R(3, 9), m.s * .6, m.col, .35, .2);
+    chalkDot(c, m.x, m.y, m.s * .7, m.col, .9); chalkDot(c, m.x - m.s * .15, m.y - m.s * .15, m.s * .3, '#ffffff', .9);
+    if (rnd() < .07) twinkle(c, m.x, m.y, m.s * 4, '#fffaf0', .85);
+  }
+}, { grain: .22 }));
+
+/* petals torn off the hill by the wind */
+step(() => layer(c => {
+  for (let i = 0; i < 240; i++){
+    const x = R(0, W), y = R(150, 1300), a = -.4 + gauss() * .6, l = R(4, 13);
+    const col = pick(['#ff4f9e', '#3fd8ff', '#ffe04a', '#fffaf0', '#ff7a5a', '#c88aff', '#b8ff5a']);
+    pastelAt(c, x, y, a, l, l * .55, col, .75, .3);
+    chalkDot(c, x + Math.cos(a) * l * .2, y + Math.sin(a) * l * .2 - 1, l * .12 + .5, '#ffffff', .7);
+    if (rnd() < .3) flick(c, x - 40, y + 10, x - 6, y + 1, 1, col, .25, .2);
+  }
+}, { grain: .3 }));
+
+/* ---- 14. a flock heading for the light ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 26; i++){
+    const t = i / 25, x = 1880 + t * 330 + gauss() * 40, y = 420 - t * 230 + gauss() * 30 + Math.sin(i) * 20, s = R(6, 15) * (1.2 - t * .5);
+    const f = R(.2, .7);
+    pline(c, [[x - s, y - s * f], [x - s * .4, y - s * .15], [x, y]], 1.3 + s * .08, '#2a1f4a', .85, .3);
+    pline(c, [[x, y], [x + s * .4, y - s * .2], [x + s * 1.05, y - s * f * 1.1]], 1.3 + s * .08, '#2a1f4a', .85, .3);
+  }
+}, { grain: .25 }));
+
+/* ---- 15. lens ghosts, the old cel-camera way, but by hand ---- */
+step(() => {
+  const gx = 1200 - SX, gy = 675 - SY;
+  const ghosts = [[.55, 26, '#8ff0ff'], [1, 48, '#ff8fd0'], [1.45, 20, '#b8ffd8'], [1.85, 66, '#a890ff'], [2.35, 36, '#ffe08a'], [2.7, 14, '#8ff0ff']];
+  const hexPts = (x, y, r) => { const p = []; const o = R(-.1, .1) + .26; for (let i = 0; i <= 6; i++){ const a = o + i / 6 * TAU; p.push([x + Math.cos(a) * r, y + Math.sin(a) * r]); } return p; };
+  layer(c => { for (const [k, r, col] of ghosts){ const x = SX + gx * k, y = SY + gy * k, p = hexPts(x, y, r);
+    c.fillStyle = rgba(col, .18); c.beginPath(); p.forEach(([px, py], i) => i ? c.lineTo(px, py) : c.moveTo(px, py)); c.fill();
+    for (let i = 0; i < 12; i++) pastelAt(c, x + gauss() * r * .3, y + gauss() * r * .3, R(0, TAU), r * .6, r * .3, col, .1); } },
+    { soft: 2, grain: .3, comp: 'screen' });
+  layer(c => { for (const [k, r, col] of ghosts){ const x = SX + gx * k, y = SY + gy * k;
+    pline(c, hexPts(x, y, r), 1.4, col, .5, .6); } }, { grain: .4, comp: 'screen' });
+});
+
+/* ---- 16. colored pencil through the darks of the hill ---- */
+step(() => layer(c => {
+  c.save(); hillClip(c); c.clip();
+  for (let k = 0; k < 420; k++){
+    const cx = R(0, W), cy = R(crest(cx) + 30, H), d = clamp((cy - crest(cx)) / (H - crest(cx)));
+    const col = pick(['#3a2470', '#1c4a5a', '#5a2a6a', '#22306a']);
+    const ang = (rnd() < .7 ? -1.05 : -2.2) + gauss() * .08, len = R(30, 80), n = RI(5, 11), sp = R(4, 7);
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    for (let j = 0; j < n; j++){ const ox = cx - sa * j * sp, oy = cy + ca * j * sp;
+      flick(c, ox, oy, ox + ca * len * R(.7, 1.1), oy + sa * len * R(.7, 1.1), 1.8, col, .32 + d * .2); }
+  }
+  c.restore();
+}, { grain: .55 }));
+
+/* ---- 17. charcoal pulled in around the edges, then smudged with a finger ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 1600; i++){
+    let x, y; const side = rnd();
+    if (side < .3){ x = R(0, W); y = H - Math.abs(gauss()) * 120; }
+    else if (side < .5){ x = R(0, W); y = Math.abs(gauss()) * 90; }
+    else if (side < .75){ x = Math.abs(gauss()) * 140; y = R(0, H); }
+    else { x = W - Math.abs(gauss()) * 140; y = R(0, H); }
+    charcoal(c, x, y, x + R(-80, 80), y + R(-40, 40), R(20, 60), '#24123c', .3);
+  }
+}, { soft: 6, grain: .12, comp: 'multiply', alpha: .55 }));
+step(() => layer(c => {
+  for (let i = 0; i < 260; i++){ const corner = pick([[0, H], [W, H]]), r = Math.abs(gauss()) * 220, a = R(0, TAU);
+    const x = corner[0] + Math.cos(a) * r, y = corner[1] + Math.sin(a) * r;
+    charcoal(c, x, y, x + R(-50, 50), y + R(-30, 30), R(6, 18), '#0e0a18', .5); }
+}, { grain: .5, alpha: .7 }));
+
+/* ---- 18. where the eraser lifted pigment back to the paper ---- */
+step(() => layer(c => {
+  for (let i = 0; i < 46; i++){ const a = -Math.PI + .25 + rnd() * (Math.PI - .5), r0 = R(140, 300), r1 = r0 + R(80, 260);
+    flick(c, SX + Math.cos(a) * r0, SY + Math.sin(a) * r0 * .8, SX + Math.cos(a) * r1, SY + Math.sin(a) * r1 * .8, R(2, 5), '#fff6e2', .35, .02); }
+}, { grain: .6, comp: 'screen' }));
+
+/* ---- 19. the artist's own traces ---- */
+function fingerprint(c, x, y, rot, col, a){
+  for (let r = 3; r < 36; r += R(2.6, 3.4)){
+    let t = R(0, .6);
+    while (t < TAU - .2){ const span = R(.6, 2.2);
+      if (rnd() < .8){ const p = arcPts(0, 0, r, r * 1.32, t, t + span, .08, .04).map(([px, py]) =>
+        [x + px * Math.cos(rot) - py * Math.sin(rot), y + px * Math.sin(rot) + py * Math.cos(rot)]);
+        pline(c, p, 1.6, col, a, .3); }
+      t += span + R(.1, .4); }
+  }
+}
+step(() => layer(c => {
+  fingerprint(c, 2290, 82, .5, '#ffd0ea', .16);
+  fingerprint(c, 128, 1262, -.3, '#0b0816', .22);
+  fingerprint(c, 2330, 1180, .9, '#ff9ab0', .1);
+}, { grain: .45 }));
+step(() => layer(c => {                        // signature, quick and loopy
+  const pts = []; const ox = 2262, oy = 1306;
+  for (let i = 0; i <= 160; i++){ const t = i / 160;
+    pts.push([ox + t * 96 + 7 * Math.sin(t * 31), oy - 9 * Math.abs(Math.sin(t * 15.5)) * (1 - t * .5) + 3 * Math.cos(t * 31)]); }
+  pline(c, pts, 1.6, '#ffc8a8', .75, .3);
+  flick(c, ox - 4, oy + 9, ox + 112, oy + 5, 1.6, '#ffc8a8', .6, .04);
+  chalkDot(c, ox + 116, oy - 14, 1.6, '#ffc8a8', .8);
+}, { grain: .3 }));
+
+/* ---- 20. one last breath of paper through everything ---- */
+step(() => {
+  const t = document.createElement('canvas'); t.width = t.height = TS;
+  const g = t.getContext('2d'), id = g.createImageData(TS, TS), d = id.data;
+  for (let i = 0; i < tooth.length; i++){ const v = tooth[i];
+    d[i * 4] = 70; d[i * 4 + 1] = 52; d[i * 4 + 2] = 60; d[i * 4 + 3] = 255 * (1 - smooth(.2, .5, v)) * .1;
+  }
+  g.putImageData(id, 0, 0);
+  ctx.save(); ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = ctx.createPattern(t, 'repeat'); ctx.fillRect(0, 0, W, H); ctx.restore();
+  ctx.save(); ctx.globalCompositeOperation = 'soft-light'; ctx.globalAlpha = .18;
+  const gr = ctx.createRadialGradient(SX, SY, 50, SX, SY, 1700); gr.addColorStop(0, '#ffd890'); gr.addColorStop(1, '#3a2060');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H); ctx.restore();
+});
+
+/* ---------- run ---------- */
+let ti = 0;
+function run(){
+  const t0 = performance.now();
+  while (ti < tasks.length && performance.now() - t0 < 24) tasks[ti++]();
+  if (ti < tasks.length) requestAnimationFrame(run);
+}
+requestAnimationFrame(run);
+cv.addEventListener('dblclick', () => { const a = document.createElement('a');
+  a.download = 'the-room-shook-a-little.png'; a.href = cv.toDataURL('image/png'); a.click(); });
+</script>
+</body>
+</html>

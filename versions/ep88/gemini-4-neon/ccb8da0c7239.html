@@ -1,0 +1,1662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Threshold of the Paper-Sky Observatory — Dry Media in JavaScript</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #121014;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: Georgia, 'Times New Roman', serif;
+  }
+  #stage {
+    position: relative;
+    width: min(100vw, 177.7778vh);
+    height: min(100vh, 56.25vw);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.78), 0 0 1px rgba(255, 232, 200, 0.15);
+    background: #f4ecdc;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  #status {
+    position: absolute;
+    bottom: 16px;
+    left: 20px;
+    padding: 6px 12px;
+    background: rgba(18, 16, 26, 0.72);
+    color: #f6e7ce;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    border: 1px solid rgba(255, 215, 160, 0.25);
+    border-radius: 3px;
+    pointer-events: none;
+    transition: opacity 0.8s ease;
+    backdrop-filter: blur(4px);
+  }
+  #status.done { opacity: 0; }
+  #palette-toggle {
+    position: absolute;
+    bottom: 14px;
+    right: 16px;
+    background: rgba(18, 16, 26, 0.45);
+    color: rgba(246, 231, 206, 0.82);
+    border: 1px solid rgba(255, 215, 160, 0.22);
+    padding: 5px 10px;
+    font-size: 11px;
+    font-family: Georgia, serif;
+    letter-spacing: 0.06em;
+    cursor: pointer;
+    border-radius: 3px;
+    opacity: 0.35;
+    transition: opacity 0.25s ease, background 0.25s ease;
+  }
+  #palette-toggle:hover { opacity: 0.95; background: rgba(18, 16, 26, 0.8); }
+  #studio-card {
+    position: absolute;
+    bottom: 46px;
+    right: 16px;
+    width: 280px;
+    padding: 14px 16px;
+    background: rgba(18, 16, 26, 0.88);
+    color: #f4e8d4;
+    border: 1px solid rgba(255, 215, 160, 0.26);
+    border-radius: 4px;
+    font-size: 12px;
+    line-height: 1.5;
+    display: none;
+    backdrop-filter: blur(6px);
+  }
+  #studio-card.open { display: block; }
+  #studio-card h3 {
+    font-size: 13px;
+    font-weight: normal;
+    letter-spacing: 0.06em;
+    color: #ffd89b;
+    margin-bottom: 8px;
+    border-bottom: 1px solid rgba(255, 216, 155, 0.2);
+    padding-bottom: 5px;
+  }
+  #studio-card ul { list-style: none; }
+  #studio-card li { margin-bottom: 5px; color: #e6dac8; }
+  #studio-card li strong { color: #ffbfa0; font-weight: normal; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="art" width="1920" height="1080"></canvas>
+  <div id="status">Preparing cold-press cotton paper...</div>
+  <button id="palette-toggle" title="Toggle dry-media studio notes">Dry Media</button>
+  <div id="studio-card">
+    <h3>Dry Media Studio</h3>
+    <ul>
+      <li><strong>1. Soft Chalk Pastel</strong> — Powdery twilight washes, cloud cathedrals, chamois-smudged blooms.</li>
+      <li><strong>2. Wax Colored Pencil</strong> — Directional hatching, paper-tooth grain, warm botanical &amp; timber shading.</li>
+      <li><strong>3. 2B/6B Graphite &amp; Charcoal</strong> — Expressive double-drawn contours, pentimenti, deep velvet shadows.</li>
+      <li><strong>4. Opaque Dry Chalk Stick</strong> — Broken-edge sunlit rims, water glints, lantern flares &amp; drifting motes.</li>
+    </ul>
+  </div>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('art');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const statusEl = document.getElementById('status');
+  const toggleBtn = document.getElementById('palette-toggle');
+  const studioCard = document.getElementById('studio-card');
+  toggleBtn.addEventListener('click', () => studioCard.classList.toggle('open'));
+
+  const W = 1920;
+  const H = 1080;
+
+  // =========================================================================
+  // 1. DETERMINISTIC PRNG & MULTI-OCTAVE ORGANIC NOISE
+  // =========================================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rand = mulberry32(19960623); // Nostalgic summer twilight seed
+  const randRange = (a, b) => a + (b - a) * rand();
+  const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  // Fast 2D value noise with permutation table
+  const PERM = new Uint8Array(512);
+  const VALS = new Float32Array(256);
+  {
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) { p[i] = i; VALS[i] = rand(); }
+    for (let i = 255; i > 0; i--) {
+      const j = (rand() * (i + 1)) | 0;
+      const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+    }
+    for (let i = 0; i < 512; i++) PERM[i] = p[i & 255];
+  }
+
+  function noise2D(x, y) {
+    const xi = Math.floor(x) & 255;
+    const yi = Math.floor(y) & 255;
+    const xf = x - Math.floor(x);
+    const yf = y - Math.floor(y);
+    const u = xf * xf * (3 - 2 * xf);
+    const v = yf * yf * (3 - 2 * yf);
+    const aa = VALS[PERM[PERM[xi] + yi]];
+    const ab = VALS[PERM[PERM[xi] + yi + 1]];
+    const ba = VALS[PERM[PERM[xi + 1] + yi]];
+    const bb = VALS[PERM[PERM[xi + 1] + yi + 1]];
+    return lerp(lerp(aa, ba, u), lerp(ab, bb, u), v);
+  }
+
+  function fbm(x, y, octaves = 4) {
+    let val = 0, amp = 0.5, freq = 1, norm = 0;
+    for (let i = 0; i < octaves; i++) {
+      val += amp * noise2D(x * freq, y * freq);
+      norm += amp;
+      amp *= 0.5;
+      freq *= 2.03;
+    }
+    return val / norm;
+  }
+
+  // =========================================================================
+  // 2. COLD-PRESS COTTON PAPER SUBSTRATE (TOOTH HEIGHTMAP)
+  // =========================================================================
+  // Tileable 512x512 tooth field for instant lookup during dry-media strokes
+  const TOOTH_SIZE = 512;
+  const paperTooth = new Float32Array(TOOTH_SIZE * TOOTH_SIZE);
+  function buildPaperTooth() {
+    for (let y = 0; y < TOOTH_SIZE; y++) {
+      for (let x = 0; x < TOOTH_SIZE; x++) {
+        const coarse = noise2D(x * 0.08, y * 0.08);
+        const medium = noise2D(x * 0.23 + 17.3, y * 0.23 + 9.1);
+        const fine = noise2D(x * 0.65 + 41.7, y * 0.65 + 28.4);
+        const grain = rand();
+        // Cold-press hills & valleys (0 = deep valley, 1 = high peak)
+        const h = coarse * 0.35 + medium * 0.32 + fine * 0.23 + grain * 0.10;
+        paperTooth[y * TOOTH_SIZE + x] = clamp(h, 0, 1);
+      }
+    }
+  }
+  function getTooth(x, y) {
+    const ix = ((x | 0) & (TOOTH_SIZE - 1));
+    const iy = ((y | 0) & (TOOTH_SIZE - 1));
+    return paperTooth[iy * TOOTH_SIZE + ix];
+  }
+
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function rgba(rgb, a) {
+    return `rgba(${rgb[0] | 0},${rgb[1] | 0},${rgb[2] | 0},${clamp(a, 0, 1).toFixed(3)})`;
+  }
+  function mixRgb(c1, c2, t) {
+    return [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
+  }
+  function jitterColor(rgb, amt = 10) {
+    return [
+      clamp(rgb[0] + randRange(-amt, amt), 0, 255),
+      clamp(rgb[1] + randRange(-amt, amt), 0, 255),
+      clamp(rgb[2] + randRange(-amt, amt), 0, 255)
+    ];
+  }
+
+  // Render warm cream-ivory cold-press cotton paper base
+  function renderPaperBase() {
+    const img = ctx.createImageData(W, H);
+    const d = img.data;
+    for (let y = 0; y < H; y++) {
+      const ny = y / H;
+      for (let x = 0; x < W; x++) {
+        const nx = x / W;
+        const tooth = getTooth(x, y);
+        const warmShift = fbm(nx * 3.5, ny * 3.5, 2) * 8 - 4;
+        const idx = (y * W + x) * 4;
+        const shade = (tooth - 0.5) * 18;
+        d[idx]     = clamp(244 + shade + warmShift, 0, 255);
+        d[idx + 1] = clamp(235 + shade + warmShift * 0.7, 0, 255);
+        d[idx + 2] = clamp(219 + shade - warmShift * 0.4, 0, 255);
+        d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    // Subtle cotton cellulose fibers embedded in paper
+    ctx.save();
+    ctx.lineWidth = 0.7;
+    for (let i = 0; i < 650; i++) {
+      const x = rand() * W;
+      const y = rand() * H;
+      const len = randRange(4, 16);
+      const ang = rand() * Math.PI * 2;
+      ctx.strokeStyle = rand() > 0.5 ? 'rgba(180,162,138,0.14)' : 'rgba(255,252,245,0.22)';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(
+        x + Math.cos(ang + 0.4) * len * 0.5,
+        y + Math.sin(ang + 0.4) * len * 0.5,
+        x + Math.cos(ang) * len,
+        y + Math.sin(ang) * len
+      );
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 3. THE 4 DRY ART TOOLS ENGINE
+  // =========================================================================
+
+  // TOOL 1: SOFT CHALK PASTEL (powdery deposition + chamois smudge)
+  function pastelDab(x, y, radius, colorHex, alpha = 0.22, graininess = 0.65) {
+    const rgb = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+    const tooth = getTooth(x, y);
+    const catchFactor = lerp(1, 0.35 + tooth * 1.15, graininess);
+    const a = clamp(alpha * catchFactor, 0, 0.95);
+    const g = ctx.createRadialGradient(x, y, radius * 0.08, x, y, radius);
+    g.addColorStop(0, rgba(rgb, a));
+    g.addColorStop(0.55, rgba(rgb, a * 0.52));
+    g.addColorStop(1, rgba(rgb, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dry chalk dust specks around the dab catching paper peaks
+    const specks = Math.min(18, Math.max(3, (radius * 0.38) | 0));
+    for (let i = 0; i < specks; i++) {
+      const ang = rand() * Math.PI * 2;
+      const dist = Math.sqrt(rand()) * radius * 0.95;
+      const sx = x + Math.cos(ang) * dist;
+      const sy = y + Math.sin(ang) * dist;
+      const t = getTooth(sx, sy);
+      if (t > 0.46) {
+        ctx.fillStyle = rgba(jitterColor(rgb, 12), a * (t - 0.32) * 1.1);
+        const sz = randRange(0.9, 2.3);
+        ctx.fillRect(sx, sy, sz, sz);
+      }
+    }
+  }
+
+  function pastelStroke(x0, y0, x1, y1, width, colorHex, alpha = 0.16, wobble = 3.5) {
+    const rgb = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+    const dx = x1 - x0, dy = y1 - y0;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.max(4, (dist / Math.max(4, width * 0.28)) | 0);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const env = Math.sin(t * Math.PI); // natural hand pressure fade at ends
+      const n = (noise2D(x0 * 0.02 + t * 4, y0 * 0.02) - 0.5) * 2 * wobble;
+      const px = lerp(x0, x1, t) + (-dy / (dist || 1)) * n;
+      const py = lerp(y0, y1, t) + (dx / (dist || 1)) * n;
+      const r = width * (0.68 + 0.38 * env + randRange(-0.1, 0.1));
+      pastelDab(px, py, r, jitterColor(rgb, 8), alpha * (0.45 + 0.55 * env), 0.72);
+    }
+  }
+
+  // TOOL 2: WAX/OIL COLORED PENCIL (multi-filament toothy hatching & line)
+  function pencilLine(x0, y0, x1, y1, colorHex, opts = {}) {
+    const {
+      width = 1.6,
+      alpha = 0.55,
+      wobble = 1.4,
+      toothSkip = 0.42,
+      strands = 3,
+      taper = true
+    } = opts;
+    const rgb = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+    const dx = x1 - x0, dy = y1 - y0;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) return;
+    const nx = -dy / dist, ny = dx / dist;
+    const steps = Math.max(5, (dist / 4.2) | 0);
+    const seedOff = rand() * 100;
+
+    for (let s = 0; s < strands; s++) {
+      const sOff = (s - (strands - 1) * 0.5) * (width * 0.42);
+      const sCol = jitterColor(rgb, 9);
+      ctx.lineWidth = Math.max(0.55, width * randRange(0.45, 0.85));
+      ctx.lineCap = 'round';
+      for (let i = 0; i < steps; i++) {
+        const t0 = i / steps;
+        const t1 = (i + 1) / steps;
+        const tm = (t0 + t1) * 0.5;
+        const env = taper ? Math.pow(Math.sin(tm * Math.PI), 0.45) : 1;
+        const w0 = (noise2D(seedOff + t0 * 5.2, s * 3.1) - 0.5) * 2 * wobble;
+        const w1 = (noise2D(seedOff + t1 * 5.2, s * 3.1) - 0.5) * 2 * wobble;
+        const ax = lerp(x0, x1, t0) + nx * (sOff + w0);
+        const ay = lerp(y0, y1, t0) + ny * (sOff + w0);
+        const bx = lerp(x0, x1, t1) + nx * (sOff + w1);
+        const by = lerp(y0, y1, t1) + ny * (sOff + w1);
+
+        const tooth = getTooth((ax + bx) * 0.5, (ay + by) * 0.5);
+        if (tooth < toothSkip * 0.65 && rand() < 0.55) continue; // paper valley skip
+        const segAlpha = alpha * env * clamp((tooth - toothSkip * 0.35) * 1.45, 0.15, 1) / Math.sqrt(strands);
+        ctx.strokeStyle = rgba(sCol, segAlpha);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Directional hand-hatched area fill with colored pencil
+  function pencilHatchRect(x, y, w, h, angle, spacing, colorHex, opts = {}) {
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const diag = Math.hypot(w, h);
+    const cx = x + w * 0.5, cy = y + h * 0.5;
+    const count = Math.ceil(diag / spacing);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    for (let i = -count; i <= count; i++) {
+      const off = i * spacing + randRange(-spacing * 0.22, spacing * 0.22);
+      const px = cx - sin * off;
+      const py = cy + cos * off;
+      const half = diag * 0.55;
+      pencilLine(
+        px - cos * half, py - sin * half,
+        px + cos * half, py + sin * half,
+        colorHex,
+        opts
+      );
+    }
+    ctx.restore();
+  }
+
+  // TOOL 3: 2B/6B GRAPHITE & CHARCOAL (expressive double-drawn contours & pentimenti)
+  function charcoalCurve(points, colorHex = '#1f1a28', opts = {}) {
+    const {
+      width = 1.9,
+      alpha = 0.72,
+      passes = 2,
+      wobble = 1.8,
+      overshoot = 6
+    } = opts;
+    if (points.length < 2) return;
+    const rgb = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+
+    for (let p = 0; p < passes; p++) {
+      const passAlpha = p === 0 ? alpha : alpha * 0.42;
+      const passWobble = wobble * (p === 0 ? 1 : 1.75);
+      const passWidth = width * (p === 0 ? 1 : 0.72);
+      for (let i = 0; i < points.length - 1; i++) {
+        let [x0, y0] = points[i];
+        let [x1, y1] = points[i + 1];
+        // Slight human overshoot on first/last segment
+        if (i === 0 && overshoot > 0) {
+          const dx = x1 - x0, dy = y1 - y0, d = Math.hypot(dx, dy) || 1;
+          x0 -= (dx / d) * randRange(0, overshoot);
+          y0 -= (dy / d) * randRange(0, overshoot);
+        }
+        if (i === points.length - 2 && overshoot > 0) {
+          const dx = x1 - x0, dy = y1 - y0, d = Math.hypot(dx, dy) || 1;
+          x1 += (dx / d) * randRange(0, overshoot);
+          y1 += (dy / d) * randRange(0, overshoot);
+        }
+        pencilLine(x0, y0, x1, y1, rgb, {
+          width: passWidth,
+          alpha: passAlpha,
+          wobble: passWobble,
+          toothSkip: 0.34,
+          strands: p === 0 ? 3 : 2,
+          taper: points.length <= 2
+        });
+      }
+    }
+  }
+
+  // TOOL 4: OPAQUE DRY CHALK / OIL-PASTEL HIGHLIGHT STICK
+  function chalkHighlight(x0, y0, x1, y1, colorHex = '#fff5df', opts = {}) {
+    const { width = 4.5, alpha = 0.78, broken = 0.52 } = opts;
+    const rgb = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+    const dx = x1 - x0, dy = y1 - y0;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.max(4, (dist / 2.6) | 0);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const env = Math.sin(t * Math.PI);
+      const px = lerp(x0, x1, t) + randRange(-1.2, 1.2);
+      const py = lerp(y0, y1, t) + randRange(-1.2, 1.2);
+      const tooth = getTooth(px, py);
+      if (tooth < broken) continue; // catches only paper peaks
+      const r = width * (0.4 + 0.6 * env) * randRange(0.65, 1.15);
+      ctx.fillStyle = rgba(jitterColor(rgb, 6), alpha * clamp((tooth - broken + 0.25) * 1.4, 0.2, 1));
+      ctx.beginPath();
+      ctx.ellipse(px, py, r, r * randRange(0.45, 0.85), Math.atan2(dy, dx), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function chalkMote(x, y, radius, colorHex = '#fff6dc', haloHex = '#ffb470', alpha = 0.9) {
+    const core = Array.isArray(colorHex) ? colorHex : hexToRgb(colorHex);
+    const halo = Array.isArray(haloHex) ? haloHex : hexToRgb(haloHex);
+    pastelDab(x, y, radius * 4.5, halo, alpha * 0.26, 0.4);
+    pastelDab(x, y, radius * 2.1, core, alpha * 0.55, 0.35);
+    ctx.fillStyle = rgba(core, alpha);
+    ctx.beginPath();
+    ctx.arc(x, y, radius * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // =========================================================================
+  // 4. 90s OVA PALETTE (RICH TWILIGHT + PEACH-GOLD + VERDIGRIS-TEAL)
+  // =========================================================================
+  const PAL = {
+    zenithDeep:   '#151c40',
+    zenithMid:    '#233568',
+    twilightBlue: '#3b4e87',
+    ovaViolet:    '#6b5996',
+    ovaMauve:     '#a56b9d',
+    peachRose:    '#e57f84',
+    apricotGlow:  '#f7a876',
+    goldenMist:   '#ffd791',
+    creamSun:     '#fff5da',
+    tealDeep:     '#163b49',
+    tealMid:      '#26666f',
+    verdigris:    '#4e9e91',
+    seafoam:      '#a6e3cb',
+    amberLantern: '#ffae42',
+    magentaSpark: '#ff6690',
+    cedarDark:    '#35222a',
+    cedarMid:     '#633a38',
+    cedarWarm:    '#9c5e47',
+    brassDark:    '#6e4b26',
+    brassMid:     '#c78d40',
+    brassBright:  '#ffe194',
+    charcoalInk:  '#1d1726',
+    graphiteSoft: '#3a3248'
+  };
+
+  // =========================================================================
+  // LAYER STUBS — POPULATED IN NEXT STEPS
+  // =========================================================================
+  // =========================================================================
+  // LAYER 1: 90s OVA TWILIGHT-TO-GOLDEN-HOUR SKY (CHALK PASTEL + PENCIL)
+  // =========================================================================
+  const HORIZON_Y = 638;
+
+  function sampleSkyColor(ny) {
+    // Rich 90s OVA vertical progression from Prussian indigo to molten cream-gold
+    const stops = [
+      [0.00, hexToRgb(PAL.zenithDeep)],
+      [0.20, hexToRgb(PAL.zenithMid)],
+      [0.38, hexToRgb(PAL.twilightBlue)],
+      [0.54, hexToRgb(PAL.ovaViolet)],
+      [0.68, hexToRgb(PAL.ovaMauve)],
+      [0.80, hexToRgb(PAL.peachRose)],
+      [0.90, hexToRgb(PAL.apricotGlow)],
+      [0.96, hexToRgb(PAL.goldenMist)],
+      [1.00, hexToRgb(PAL.creamSun)]
+    ];
+    const t = clamp(ny, 0, 1);
+    for (let i = 0; i < stops.length - 1; i++) {
+      if (t >= stops[i][0] && t <= stops[i + 1][0]) {
+        const lt = (t - stops[i][0]) / (stops[i + 1][0] - stops[i][0]);
+        return mixRgb(stops[i][1], stops[i + 1][1], smoothstep(0, 1, lt));
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+
+  function drawSkyLayer() {
+    // 1a. Under-wash of soft chalk pastel bands (paper-tooth sensitive, no flat digital fill)
+    for (let y = 0; y <= HORIZON_Y + 30; y += 16) {
+      const ny = clamp(y / HORIZON_Y, 0, 1);
+      const baseCol = sampleSkyColor(ny);
+      for (let x = -20; x <= W + 20; x += 26) {
+        const wave = (fbm(x * 0.0022, y * 0.004, 3) - 0.5) * 0.11;
+        const col = sampleSkyColor(ny + wave);
+        const r = randRange(26, 48);
+        pastelDab(x + randRange(-9, 9), y + randRange(-7, 7), r, jitterColor(col, 8), 0.42, 0.78);
+      }
+    }
+
+    // 1b. Sweeping diagonal chamois-smudged pastel strokes across the sky
+    for (let i = 0; i < 240; i++) {
+      const y = randRange(10, HORIZON_Y - 10);
+      const x = randRange(-40, W + 40);
+      const len = randRange(90, 260);
+      const ang = randRange(-0.14, 0.08);
+      const ny = clamp(y / HORIZON_Y, 0, 1);
+      const col = jitterColor(sampleSkyColor(ny), 14);
+      pastelStroke(x, y, x + Math.cos(ang) * len, y + Math.sin(ang) * len, randRange(18, 36), col, 0.14, 4.5);
+    }
+
+    // 1c. Radiant golden-peach sun-afterglow centered behind the open threshold
+    const sunX = W * 0.53;
+    const sunY = HORIZON_Y - 36;
+    for (let i = 0; i < 65; i++) {
+      const ang = rand() * Math.PI * 2;
+      const dist = Math.pow(rand(), 1.35) * 440;
+      const px = sunX + Math.cos(ang) * dist * 1.35;
+      const py = sunY + Math.sin(ang) * dist * 0.72;
+      if (py > HORIZON_Y + 25) continue;
+      const t = clamp(dist / 440, 0, 1);
+      const col = mixRgb(hexToRgb(PAL.creamSun), hexToRgb(PAL.apricotGlow), t);
+      pastelDab(px, py, randRange(40, 110), col, (1 - t) * 0.24, 0.45);
+    }
+
+    // 1d. Diagonal wax colored-pencil hatching in upper twilight zenith for unmistakable hand-drawn texture
+    for (let i = 0; i < 260; i++) {
+      const x = randRange(0, W);
+      const y = randRange(0, HORIZON_Y * 0.58);
+      const len = randRange(45, 130);
+      const ang = -0.32 + randRange(-0.08, 0.08);
+      const ny = y / HORIZON_Y;
+      const col = ny < 0.28 ? PAL.zenithDeep : ny < 0.45 ? PAL.twilightBlue : PAL.ovaViolet;
+      pencilLine(x, y, x + Math.cos(ang) * len, y + Math.sin(ang) * len, col, {
+        width: randRange(1.0, 2.0),
+        alpha: randRange(0.16, 0.34),
+        wobble: 1.5,
+        toothSkip: 0.46,
+        strands: 2
+      });
+    }
+
+    // 1e. Slender 90s OVA crescent moon & hand-dotted chalk stars in the upper twilight
+    const moonX = W * 0.79;
+    const moonY = H * 0.15;
+    pastelDab(moonX, moonY, 68, PAL.seafoam, 0.12, 0.4);
+    pastelDab(moonX, moonY, 34, PAL.creamSun, 0.24, 0.35);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, 21, 0, Math.PI * 2);
+    ctx.clip();
+    for (let i = 0; i < 28; i++) {
+      pastelDab(moonX + randRange(-14, 14), moonY + randRange(-14, 14), randRange(5, 11), PAL.creamSun, 0.6, 0.3);
+    }
+    // Carve crescent shadow with zenith indigo pastel
+    for (let i = 0; i < 24; i++) {
+      pastelDab(moonX - 8 + randRange(-6, 6), moonY - 5 + randRange(-6, 6), 19, PAL.zenithDeep, 0.42, 0.25);
+    }
+    ctx.restore();
+    // Crisp chalk rim on crescent outer edge
+    for (let a = -0.7; a <= 1.9; a += 0.14) {
+      const mx = moonX + Math.cos(a) * 20;
+      const my = moonY + Math.sin(a) * 20;
+      chalkMote(mx, my, 1.5, PAL.creamSun, PAL.goldenMist, 0.65);
+    }
+
+    // Scattered hand-touched twilight stars & subtle four-point chalk sparkles
+    for (let i = 0; i < 115; i++) {
+      const sx = randRange(20, W - 20);
+      const sy = randRange(15, HORIZON_Y * 0.56);
+      const fade = 1 - sy / (HORIZON_Y * 0.6);
+      if (rand() > fade * 1.15) continue;
+      const r = randRange(0.8, 2.2);
+      const col = rand() > 0.35 ? PAL.creamSun : rand() > 0.5 ? PAL.seafoam : PAL.goldenMist;
+      chalkMote(sx, sy, r, col, PAL.ovaViolet, fade * randRange(0.45, 0.92));
+      if (r > 1.85) {
+        const sp = randRange(5, 11);
+        pencilLine(sx - sp, sy, sx + sp, sy, PAL.creamSun, { width: 0.9, alpha: 0.65, wobble: 0.4, strands: 1 });
+        pencilLine(sx, sy - sp, sx, sy + sp, PAL.creamSun, { width: 0.9, alpha: 0.65, wobble: 0.4, strands: 1 });
+      }
+    }
+
+    // 1f. High-altitude cirrus wisps drawn with dry peach-lavender chalk
+    for (let i = 0; i < 14; i++) {
+      const cx = randRange(80, W - 180);
+      const cy = randRange(90, HORIZON_Y * 0.52);
+      const len = randRange(140, 380);
+      const ang = randRange(-0.16, -0.02);
+      const col = cy < 220 ? PAL.ovaMauve : PAL.peachRose;
+      pastelStroke(cx, cy, cx + Math.cos(ang) * len, cy + Math.sin(ang) * len, randRange(10, 22), col, 0.16, 6);
+      chalkHighlight(cx + 12, cy - 3, cx + Math.cos(ang) * len * 0.85, cy + Math.sin(ang) * len * 0.85 - 2, PAL.goldenMist, {
+        width: 2.8, alpha: 0.36, broken: 0.54
+      });
+    }
+  }
+
+  // =========================================================================
+  // LAYER 2: CUMULONIMBUS CLOUD CATHEDRALS & DISTANT COASTAL HORIZON
+  // =========================================================================
+  function drawCloudTower(puffs, lightDirX = -0.65, lightDirY = 0.75) {
+    // 1. Deep shadow underbody in twilight indigo-violet pastel
+    for (const p of puffs) {
+      const [cx, cy, rx, ry] = p;
+      const layers = 9;
+      for (let i = 0; i < layers; i++) {
+        const ox = randRange(-rx * 0.45, rx * 0.45);
+        const oy = randRange(-ry * 0.35, ry * 0.45);
+        const shadowCol = oy > 0 ? PAL.twilightBlue : PAL.ovaViolet;
+        pastelDab(cx + ox, cy + oy, randRange(rx * 0.45, rx * 0.78), jitterColor(hexToRgb(shadowCol), 10), 0.34, 0.72);
+      }
+    }
+    // 2. Rose-mauve mid-volume
+    for (const p of puffs) {
+      const [cx, cy, rx, ry] = p;
+      for (let i = 0; i < 8; i++) {
+        const ox = lightDirX * rx * 0.18 + randRange(-rx * 0.4, rx * 0.4);
+        const oy = randRange(-ry * 0.42, ry * 0.25);
+        const col = oy < -ry * 0.1 ? PAL.ovaMauve : PAL.peachRose;
+        pastelDab(cx + ox, cy + oy, randRange(rx * 0.35, rx * 0.62), jitterColor(hexToRgb(col), 10), 0.32, 0.68);
+      }
+    }
+    // 3. Sunlit peach-apricot & cream-gold billowing crests
+    for (const p of puffs) {
+      const [cx, cy, rx, ry] = p;
+      for (let i = 0; i < 7; i++) {
+        const ox = lightDirX * rx * 0.38 + randRange(-rx * 0.28, rx * 0.25);
+        const oy = -ry * 0.28 + randRange(-ry * 0.28, ry * 0.22);
+        const col = i < 4 ? PAL.apricotGlow : PAL.goldenMist;
+        pastelDab(cx + ox, cy + oy, randRange(rx * 0.22, rx * 0.46), jitterColor(hexToRgb(col), 8), 0.38, 0.58);
+      }
+      // Broken-edge opaque dry chalk rim highlight along sunlit crest
+      const rimPts = 8;
+      const startAng = lightDirX < 0 ? Math.PI * 0.85 : -Math.PI * 0.65;
+      const endAng   = lightDirX < 0 ? Math.PI * 1.65 : Math.PI * 0.15;
+      for (let k = 0; k < rimPts - 1; k++) {
+        const a0 = lerp(startAng, endAng, k / (rimPts - 1));
+        const a1 = lerp(startAng, endAng, (k + 1) / (rimPts - 1));
+        chalkHighlight(
+          cx + Math.cos(a0) * rx * 0.78, cy + Math.sin(a0) * ry * 0.78,
+          cx + Math.cos(a1) * rx * 0.78, cy + Math.sin(a1) * ry * 0.78,
+          PAL.creamSun,
+          { width: randRange(3.2, 5.8), alpha: 0.72, broken: 0.48 }
+        );
+      }
+    }
+    // 4. Colored-pencil directional shading inside the shadow bellies
+    for (const p of puffs) {
+      const [cx, cy, rx, ry] = p;
+      const strokes = Math.max(4, (rx * 0.14) | 0);
+      for (let i = 0; i < strokes; i++) {
+        const sx = cx - lightDirX * rx * 0.22 + randRange(-rx * 0.45, rx * 0.45);
+        const sy = cy + ry * 0.18 + randRange(-ry * 0.25, ry * 0.35);
+        pencilLine(sx - 18, sy + 10, sx + 18, sy - 6, PAL.zenithMid, {
+          width: 1.3, alpha: 0.24, wobble: 1.3, toothSkip: 0.45, strands: 2
+        });
+      }
+    }
+  }
+
+  function drawCloudsAndHorizon() {
+    // Massive right-side 90s OVA cumulonimbus cathedral rising to the top of the frame
+    const rightTower = [
+      [1580, 560, 175, 105], [1740, 545, 195, 115], [1420, 585, 145, 80],
+      [1650, 445, 165, 115], [1810, 420, 165, 120], [1500, 480, 130, 90],
+      [1700, 320, 145, 110], [1835, 290, 130, 105], [1585, 360, 110, 85],
+      [1735, 200, 115, 92],  [1640, 240, 92, 74],   [1785, 115, 86, 68]
+    ];
+    drawCloudTower(rightTower, -0.75, 0.5);
+
+    // Left-background sunlit cloud bank framing the hilltop conservatory
+    const leftBank = [
+      [190, 480, 140, 82], [320, 450, 130, 86], [435, 505, 115, 72],
+      [255, 365, 110, 78], [355, 385, 96, 68],  [125, 395, 105, 72]
+    ];
+    drawCloudTower(leftBank, 0.72, 0.4);
+
+    // Soft low horizon cumulus ribbon glowing in apricot & gold
+    const lowRibbon = [
+      [710, 585, 95, 42], [820, 572, 110, 46], [1190, 578, 125, 48], [1310, 592, 105, 40]
+    ];
+    drawCloudTower(lowRibbon, -0.3, 0.2);
+
+    // Distant open sea band (horizon y = 638 down to 715)
+    for (let y = HORIZON_Y - 4; y <= 720; y += 9) {
+      const t = clamp((y - HORIZON_Y) / 82, 0, 1);
+      const base = mixRgb(hexToRgb(PAL.goldenMist), hexToRgb(PAL.tealMid), smoothstep(0, 1, t));
+      for (let x = 0; x <= W; x += 28) {
+        const distFromSun = Math.abs(x - W * 0.53) / (W * 0.55);
+        const col = mixRgb(base, hexToRgb(PAL.peachRose), (1 - distFromSun) * (1 - t) * 0.55);
+        pastelDab(x + randRange(-8, 8), y + randRange(-3, 3), randRange(18, 32), jitterColor(col, 7), 0.45, 0.72);
+      }
+    }
+
+    // Horizontal colored-pencil water shimmer lines on the distant sea
+    for (let i = 0; i < 160; i++) {
+      const y = randRange(HORIZON_Y + 2, 712);
+      const x = randRange(0, W - 90);
+      const len = randRange(35, 145);
+      const nearSun = Math.abs(x + len * 0.5 - W * 0.53) < 280;
+      const col = nearSun ? PAL.creamSun : (rand() > 0.5 ? PAL.tealDeep : PAL.verdigris);
+      pencilLine(x, y, x + len, y + randRange(-1, 1), col, {
+        width: nearSun ? 1.5 : 1.1, alpha: nearSun ? 0.55 : 0.28, wobble: 0.8, toothSkip: 0.42, strands: 2
+      });
+    }
+
+    // Distant hazy coastal headlands on far right & far left (wide open unobstructed center!)
+    function drawDistantHeadland(pts, fillHex, rimHex) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.clip();
+      const minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
+      const minY = Math.min(...pts.map(p => p[1])), maxY = Math.max(...pts.map(p => p[1]));
+      for (let y = minY; y <= maxY; y += 10) {
+        for (let x = minX; x <= maxX; x += 18) {
+          pastelDab(x, y, randRange(14, 24), jitterColor(hexToRgb(fillHex), 8), 0.46, 0.72);
+        }
+      }
+      pencilHatchRect(minX, minY, maxX - minX, maxY - minY, -0.35, 7, PAL.zenithMid, {
+        width: 1.1, alpha: 0.24, wobble: 1.1, toothSkip: 0.45, strands: 2
+      });
+      ctx.restore();
+      // Sunlit atmospheric rim along top ridge
+      for (let i = 0; i < pts.length - 2; i++) {
+        chalkHighlight(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], rimHex, {
+          width: 2.2, alpha: 0.45, broken: 0.5
+        });
+      }
+    }
+
+    // Far-right cape with tiny distant glowing lighthouse
+    drawDistantHeadland([
+      [1340, HORIZON_Y + 2], [1425, 616], [1515, 608], [1610, 588],
+      [1720, 572], [1840, 558], [1925, 552], [1925, HORIZON_Y + 10], [1340, HORIZON_Y + 10]
+    ], PAL.twilightBlue, PAL.apricotGlow);
+
+    // Tiny distant white lighthouse & warm golden beacon at tip of the cape
+    const lhX = 1438, lhY = 612;
+    pencilLine(lhX, lhY, lhX, lhY - 22, PAL.creamSun, { width: 3.2, alpha: 0.85, wobble: 0.4, strands: 2 });
+    pencilLine(lhX + 1.5, lhY, lhX + 1.5, lhY - 22, PAL.ovaViolet, { width: 1.4, alpha: 0.55, wobble: 0.4, strands: 1 });
+    chalkMote(lhX, lhY - 23, 3.2, PAL.creamSun, PAL.amberLantern, 0.95);
+    // Faint golden light beam sweeping gently into the twilight mist
+    pastelStroke(lhX, lhY - 23, lhX - 110, lhY - 38, 12, PAL.goldenMist, 0.14, 2);
+  }
+
+  // =========================================================================
+  // LAYER 3: CENTERPIECE — CELESTIAL TIMBER-AND-BRASS ARCHWAY & DREAM PORTAL
+  // =========================================================================
+  const ARCH = {
+    cx: 1020,
+    baseY: 716,
+    innerW: 360,
+    innerH: 470,
+    pillarW: 44
+  };
+
+  function traceArchOpening(c, cx, baseY, halfW, straightH, archR) {
+    c.beginPath();
+    c.moveTo(cx - halfW, baseY);
+    c.lineTo(cx - halfW, baseY - straightH);
+    c.arc(cx, baseY - straightH, archR, Math.PI, 0, false);
+    c.lineTo(cx + halfW, baseY);
+    c.closePath();
+  }
+
+  function drawArchwayCenterpiece() {
+    const { cx, baseY, innerW, innerH, pillarW } = ARCH;
+    const halfW = innerW * 0.5;
+    const archR = halfW;
+    const straightH = innerH - archR;
+    const archCenterY = baseY - straightH;
+
+    // 3a. Soft radiant aura spilling out behind the archway into the sky
+    for (let i = 0; i < 55; i++) {
+      const ang = rand() * Math.PI * 2;
+      const dist = randRange(80, 340);
+      const px = cx + Math.cos(ang) * dist * 1.1;
+      const py = archCenterY + 60 + Math.sin(ang) * dist * 1.25;
+      if (py > baseY + 15) continue;
+      const col = rand() > 0.45 ? PAL.goldenMist : PAL.peachRose;
+      pastelDab(px, py, randRange(45, 95), col, 0.14, 0.45);
+    }
+
+    // 3b. INSIDE THE PORTAL: A heightened, luminous 90s OVA dream-sky dimension
+    ctx.save();
+    traceArchOpening(ctx, cx, baseY, halfW, straightH, archR);
+    ctx.clip();
+
+    // Jewel-toned pastel dream-sky wash inside the archway
+    for (let y = archCenterY - archR - 10; y <= baseY + 10; y += 14) {
+      const ny = clamp((y - (archCenterY - archR)) / innerH, 0, 1);
+      for (let x = cx - halfW - 10; x <= cx + halfW + 10; x += 18) {
+        const dx = (x - cx) / halfW;
+        const swirl = Math.sin(ny * 5.5 + dx * 2.2) * 0.12;
+        let col;
+        if (ny + swirl < 0.30) {
+          col = mixRgb(hexToRgb(PAL.tealDeep), hexToRgb(PAL.verdigris), clamp((ny + swirl) / 0.30, 0, 1));
+        } else if (ny + swirl < 0.62) {
+          col = mixRgb(hexToRgb(PAL.verdigris), hexToRgb(PAL.ovaMauve), clamp((ny + swirl - 0.30) / 0.32, 0, 1));
+        } else {
+          col = mixRgb(hexToRgb(PAL.peachRose), hexToRgb(PAL.creamSun), clamp((ny + swirl - 0.62) / 0.38, 0, 1));
+        }
+        pastelDab(x + randRange(-5, 5), y + randRange(-5, 5), randRange(18, 32), jitterColor(col, 10), 0.48, 0.65);
+      }
+    }
+
+    // Swirling golden-peach & seafoam light-ribbons ascending through the portal
+    for (let r = 0; r < 5; r++) {
+      const pts = [];
+      const phase = r * 1.25;
+      const col = r % 2 === 0 ? PAL.goldenMist : (r === 1 ? PAL.seafoam : PAL.magentaSpark);
+      for (let t = 0; t <= 1; t += 0.04) {
+        const py = lerp(baseY + 10, archCenterY - archR + 20, t);
+        const amp = (1 - t * 0.45) * (65 + r * 14);
+        const px = cx + Math.sin(t * 7.2 + phase) * amp + (r - 2) * 18;
+        pts.push([px, py]);
+      }
+      for (let i = 0; i < pts.length - 1; i++) {
+        pastelStroke(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], randRange(10, 19), col, 0.22, 3);
+        chalkHighlight(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], PAL.creamSun, {
+          width: 2.6, alpha: 0.62, broken: 0.48
+        });
+      }
+    }
+
+    // Floating sunlit sky-islands suspended inside the dream portal
+    function drawFloatingIsland(ix, iy, iw, ih) {
+      // Soft golden underside glow
+      pastelDab(ix, iy + ih * 0.6, iw * 0.85, PAL.goldenMist, 0.22, 0.45);
+      // Craggy tapered rock underside
+      const rockPts = [
+        [ix - iw * 0.5, iy],
+        [ix - iw * 0.32, iy + ih * 0.65],
+        [ix - iw * 0.05, iy + ih],
+        [ix + iw * 0.26, iy + ih * 0.62],
+        [ix + iw * 0.5, iy]
+      ];
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(rockPts[0][0], rockPts[0][1]);
+      for (let i = 1; i < rockPts.length; i++) ctx.lineTo(rockPts[i][0], rockPts[i][1]);
+      ctx.closePath();
+      ctx.clip();
+      for (let y = iy; y <= iy + ih; y += 7) {
+        for (let x = ix - iw * 0.5; x <= ix + iw * 0.5; x += 10) {
+          const c = x < ix ? PAL.ovaViolet : PAL.twilightBlue;
+          pastelDab(x, y, 10, c, 0.55, 0.7);
+        }
+      }
+      pencilHatchRect(ix - iw * 0.5, iy, iw, ih, 0.65, 5, PAL.cedarDark, {
+        width: 1.0, alpha: 0.35, wobble: 0.9, strands: 2
+      });
+      ctx.restore();
+
+      // Lush verdigris-emerald mossy crown lit in warm gold
+      for (let i = 0; i < 16; i++) {
+        const bx = ix + randRange(-iw * 0.48, iw * 0.48);
+        const by = iy + randRange(-ih * 0.26, 4);
+        pastelDab(bx, by, randRange(8, 16), i % 3 === 0 ? PAL.seafoam : PAL.verdigris, 0.62, 0.6);
+      }
+      chalkHighlight(ix - iw * 0.45, iy - ih * 0.18, ix + iw * 0.35, iy - ih * 0.22, PAL.creamSun, {
+        width: 3.0, alpha: 0.75, broken: 0.45
+      });
+      charcoalCurve(rockPts, PAL.charcoalInk, { width: 1.2, alpha: 0.55, passes: 1, wobble: 1.1, overshoot: 2 });
+
+      // Shimmering waterfall of golden mist cascading off the island into nothingness
+      for (let k = 0; k < 4; k++) {
+        const wx = ix + randRange(-iw * 0.14, iw * 0.16);
+        pencilLine(wx, iy + 4, wx + randRange(-4, 4), iy + ih + randRange(35, 75), PAL.creamSun, {
+          width: 1.4, alpha: 0.52, wobble: 1.2, toothSkip: 0.35, strands: 2
+        });
+      }
+    }
+
+    drawFloatingIsland(cx - 72, archCenterY + 28, 86, 44);
+    drawFloatingIsland(cx + 84, archCenterY - 36, 70, 36);
+    drawFloatingIsland(cx + 18, archCenterY + 108, 52, 26);
+
+    // Delicate hand-drawn celestial compass arcs & stars inside the portal
+    for (let rad of [68, 118, 165]) {
+      const arcPts = [];
+      for (let a = 0; a <= Math.PI * 2 + 0.1; a += 0.18) {
+        arcPts.push([cx + Math.cos(a) * rad, archCenterY - 12 + Math.sin(a) * rad]);
+      }
+      charcoalCurve(arcPts, PAL.creamSun, { width: 0.9, alpha: 0.42, passes: 1, wobble: 1.0, overshoot: 0 });
+    }
+    for (let i = 0; i < 42; i++) {
+      const sx = cx + randRange(-halfW + 15, halfW - 15);
+      const sy = randRange(archCenterY - archR + 15, baseY - 40);
+      chalkMote(sx, sy, randRange(1.0, 2.6), PAL.creamSun, PAL.amberLantern, randRange(0.55, 0.95));
+    }
+
+    ctx.restore();
+
+    // 3c. THE TIMBER-AND-BRASS ARCHWAY ARCHITECTURE
+    function fillTimberPolygon(pts, baseHex, shadeHex, rimSide = 'inner') {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.clip();
+      const minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
+      const minY = Math.min(...pts.map(p => p[1])), maxY = Math.max(...pts.map(p => p[1]));
+      for (let y = minY; y <= maxY; y += 10) {
+        for (let x = minX; x <= maxX; x += 12) {
+          const t = (x - minX) / Math.max(1, maxX - minX);
+          const col = mixRgb(hexToRgb(baseHex), hexToRgb(shadeHex), rimSide === 'right' ? 1 - t : t);
+          pastelDab(x, y, randRange(12, 20), jitterColor(col, 9), 0.65, 0.72);
+        }
+      }
+      // Hand-drawn wood grain colored pencil strokes
+      pencilHatchRect(minX, minY, maxX - minX, maxY - minY, Math.PI * 0.5, 5.5, PAL.cedarDark, {
+        width: 1.2, alpha: 0.36, wobble: 1.2, toothSkip: 0.4, strands: 2
+      });
+      pencilHatchRect(minX, minY, maxX - minX, maxY - minY, -0.45, 9, PAL.cedarWarm, {
+        width: 1.0, alpha: 0.22, wobble: 1.0, toothSkip: 0.45, strands: 1
+      });
+      ctx.restore();
+      charcoalCurve([...pts, pts[0]], PAL.charcoalInk, { width: 1.8, alpha: 0.74, passes: 2, wobble: 1.4, overshoot: 5 });
+    }
+
+    // Left & right timber pillars stepping out of the water
+    const leftPillar = [
+      [cx - halfW - pillarW, baseY + 8],
+      [cx - halfW - pillarW + 4, archCenterY],
+      [cx - halfW, archCenterY],
+      [cx - halfW, baseY + 8]
+    ];
+    const rightPillar = [
+      [cx + halfW, baseY + 8],
+      [cx + halfW, archCenterY],
+      [cx + halfW + pillarW - 4, archCenterY],
+      [cx + halfW + pillarW, baseY + 8]
+    ];
+    fillTimberPolygon(leftPillar, PAL.cedarDark, PAL.cedarWarm, 'left');
+    fillTimberPolygon(rightPillar, PAL.cedarWarm, PAL.cedarDark, 'left');
+
+    // Stone plinth bases where pillars meet the mirror-pool
+    fillTimberPolygon([
+      [cx - halfW - pillarW - 14, baseY + 14], [cx - halfW - pillarW - 8, baseY - 22],
+      [cx - halfW + 10, baseY - 22], [cx - halfW + 14, baseY + 14]
+    ], PAL.twilightBlue, PAL.cedarDark, 'left');
+    fillTimberPolygon([
+      [cx + halfW - 14, baseY + 14], [cx + halfW - 10, baseY - 22],
+      [cx + halfW + pillarW + 8, baseY - 22], [cx + halfW + pillarW + 14, baseY + 14]
+    ], PAL.cedarMid, PAL.twilightBlue, 'left');
+
+    // Graceful outer wooden arch ring
+    const outerR = archR + pillarW;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, archCenterY, outerR, Math.PI, 0, false);
+    ctx.lineTo(cx + archR, archCenterY);
+    ctx.arc(cx, archCenterY, archR, 0, Math.PI, true);
+    ctx.closePath();
+    ctx.clip();
+    for (let a = Math.PI; a <= Math.PI * 2; a += 0.035) {
+      for (let r = archR; r <= outerR; r += 9) {
+        const px = cx + Math.cos(a) * r;
+        const py = archCenterY + Math.sin(a) * r;
+        const t = (r - archR) / pillarW;
+        const col = mixRgb(hexToRgb(PAL.cedarWarm), hexToRgb(PAL.cedarDark), t);
+        pastelDab(px, py, 14, jitterColor(col, 8), 0.65, 0.7);
+      }
+    }
+    pencilHatchRect(cx - outerR, archCenterY - outerR, outerR * 2, outerR, -0.5, 6.5, PAL.cedarDark, {
+      width: 1.15, alpha: 0.34, wobble: 1.2, strands: 2
+    });
+    ctx.restore();
+
+    // Expressive charcoal contour arcs on inner & outer arch
+    const innerArcPts = [], outerArcPts = [];
+    for (let a = Math.PI; a <= Math.PI * 2 + 0.02; a += 0.08) {
+      innerArcPts.push([cx + Math.cos(a) * archR, archCenterY + Math.sin(a) * archR]);
+      outerArcPts.push([cx + Math.cos(a) * outerR, archCenterY + Math.sin(a) * outerR]);
+    }
+    charcoalCurve(innerArcPts, PAL.charcoalInk, { width: 2.0, alpha: 0.78, passes: 2, wobble: 1.4, overshoot: 4 });
+    charcoalCurve(outerArcPts, PAL.charcoalInk, { width: 2.0, alpha: 0.76, passes: 2, wobble: 1.6, overshoot: 6 });
+
+    // Glowing inner-edge golden chalk rim light spilling from the portal onto the wood
+    for (let i = 0; i < innerArcPts.length - 1; i++) {
+      chalkHighlight(innerArcPts[i][0], innerArcPts[i][1], innerArcPts[i + 1][0], innerArcPts[i + 1][1], PAL.goldenMist, {
+        width: 3.4, alpha: 0.72, broken: 0.44
+      });
+    }
+    chalkHighlight(cx - halfW + 1, archCenterY, cx - halfW + 1, baseY - 22, PAL.goldenMist, { width: 3.2, alpha: 0.68, broken: 0.46 });
+    chalkHighlight(cx + halfW - 1, archCenterY, cx + halfW - 1, baseY - 22, PAL.goldenMist, { width: 3.2, alpha: 0.68, broken: 0.46 });
+
+    // Sculpted sweeping timber cross-lintel crown (subtle upturned eaves evoking 90s OVA shrine-observatory)
+    const crownY = archCenterY - outerR - 8;
+    const crownPts = [
+      [cx - outerR - 68, crownY - 12],
+      [cx - outerR * 0.55, crownY + 8],
+      [cx, crownY + 14],
+      [cx + outerR * 0.55, crownY + 8],
+      [cx + outerR + 68, crownY - 12],
+      [cx + outerR + 58, crownY + 14],
+      [cx, crownY + 38],
+      [cx - outerR - 58, crownY + 14]
+    ];
+    fillTimberPolygon(crownPts, PAL.cedarDark, PAL.cedarMid, 'left');
+    // Sunlit top edge of the sweeping crown
+    for (let i = 0; i < 4; i++) {
+      chalkHighlight(crownPts[i][0], crownPts[i][1], crownPts[i + 1][0], crownPts[i + 1][1], PAL.apricotGlow, {
+        width: 3.6, alpha: 0.72, broken: 0.45
+      });
+    }
+
+    // 3d. FORGED BRASS ORRERY RINGS & SUSPENDED SUN-PRISM AT THE APEX
+    const apexY = archCenterY - archR + 28;
+    const ringConfigs = [
+      { rx: 86, ry: 34, rot: -0.28, col: PAL.brassMid },
+      { rx: 64, ry: 64, rot: 0.15,  col: PAL.brassBright },
+      { rx: 108, ry: 22, rot: 0.22, col: PAL.brassDark }
+    ];
+    for (const rc of ringConfigs) {
+      const pts = [];
+      for (let a = 0; a <= Math.PI * 2 + 0.12; a += 0.14) {
+        const lx = Math.cos(a) * rc.rx;
+        const ly = Math.sin(a) * rc.ry;
+        const rxp = lx * Math.cos(rc.rot) - ly * Math.sin(rc.rot);
+        const ryp = lx * Math.sin(rc.rot) + ly * Math.cos(rc.rot);
+        pts.push([cx + rxp, apexY + ryp]);
+      }
+      charcoalCurve(pts, rc.col, { width: 2.8, alpha: 0.82, passes: 2, wobble: 0.9, overshoot: 0 });
+      for (let i = 0; i < pts.length - 1; i += 2) {
+        chalkHighlight(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], PAL.creamSun, {
+          width: 2.2, alpha: 0.65, broken: 0.5
+        });
+      }
+    }
+    // Radiant glass-and-brass sun-prism hanging at the center of the orrery
+    pastelDab(cx, apexY, 54, PAL.amberLantern, 0.28, 0.35);
+    const prismPts = [
+      [cx, apexY - 26], [cx + 16, apexY], [cx, apexY + 30], [cx - 16, apexY], [cx, apexY - 26]
+    ];
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(prismPts[0][0], prismPts[0][1]);
+    for (let i = 1; i < prismPts.length; i++) ctx.lineTo(prismPts[i][0], prismPts[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = rgba(hexToRgb(PAL.creamSun), 0.85);
+    ctx.fill();
+    ctx.restore();
+    charcoalCurve(prismPts, PAL.brassDark, { width: 1.6, alpha: 0.85, passes: 2, wobble: 0.6, overshoot: 2 });
+    chalkMote(cx, apexY - 2, 7.5, PAL.creamSun, PAL.amberLantern, 0.96);
+
+    // 3e. WIND-SWEPT TRANSLUCENT PAPER-SILK BANNERS STREAMING IN THE BREEZE
+    function drawSilkBanner(sx, sy, len, width, baseHex, edgeHex) {
+      const topPts = [], botPts = [];
+      for (let t = 0; t <= 1; t += 0.08) {
+        const bx = sx + t * len;
+        const wave = Math.sin(t * 5.2 + sy * 0.03) * (14 + t * 22) - t * 28;
+        const w = width * (1 - t * 0.35);
+        topPts.push([bx, sy + wave]);
+        botPts.push([bx, sy + wave + w]);
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(topPts[0][0], topPts[0][1]);
+      for (let i = 1; i < topPts.length; i++) ctx.lineTo(topPts[i][0], topPts[i][1]);
+      for (let i = botPts.length - 1; i >= 0; i--) ctx.lineTo(botPts[i][0], botPts[i][1]);
+      ctx.closePath();
+      ctx.clip();
+      for (let i = 0; i < topPts.length - 1; i++) {
+        pastelStroke(
+          (topPts[i][0] + botPts[i][0]) * 0.5, (topPts[i][1] + botPts[i][1]) * 0.5,
+          (topPts[i + 1][0] + botPts[i + 1][0]) * 0.5, (topPts[i + 1][1] + botPts[i + 1][1]) * 0.5,
+          width * 0.9, baseHex, 0.42, 2.5
+        );
+      }
+      ctx.restore();
+      // Sunlit golden rim on top edge + delicate graphite contour
+      for (let i = 0; i < topPts.length - 1; i++) {
+        chalkHighlight(topPts[i][0], topPts[i][1], topPts[i + 1][0], topPts[i + 1][1], edgeHex, {
+          width: 2.6, alpha: 0.72, broken: 0.45
+        });
+      }
+      charcoalCurve(topPts, PAL.cedarMid, { width: 1.1, alpha: 0.55, passes: 1, wobble: 0.9, overshoot: 3 });
+      charcoalCurve(botPts, PAL.ovaMauve, { width: 1.0, alpha: 0.45, passes: 1, wobble: 0.9, overshoot: 3 });
+    }
+
+    drawSilkBanner(cx + outerR + 48, crownY + 4, 240, 26, PAL.peachRose, PAL.creamSun);
+    drawSilkBanner(cx + outerR + 36, crownY + 18, 180, 18, PAL.goldenMist, PAL.creamSun);
+    drawSilkBanner(cx - outerR - 48, crownY + 8, 130, 16, PAL.apricotGlow, PAL.creamSun);
+  }
+
+  // =========================================================================
+  // LAYER 4: LEFT HILLTOP CONSERVATORY, CYPRESS TREES & TWILIGHT WIND-CHIMES
+  // =========================================================================
+  function drawLeftConservatory() {
+    // 4a. Overgrown coastal hillside rising on the left
+    const hillPts = [
+      [-10, 790], [-10, 520], [115, 505], [250, 535], [395, 582],
+      [535, 645], [645, 708], [670, 742], [-10, 790]
+    ];
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(hillPts[0][0], hillPts[0][1]);
+    for (let i = 1; i < hillPts.length; i++) ctx.lineTo(hillPts[i][0], hillPts[i][1]);
+    ctx.closePath();
+    ctx.clip();
+    for (let y = 500; y <= 785; y += 12) {
+      for (let x = 0; x <= 665; x += 16) {
+        const t = clamp((x / 650) * 0.6 + ((y - 500) / 280) * 0.4, 0, 1);
+        const col = mixRgb(hexToRgb(PAL.tealDeep), hexToRgb(PAL.cedarDark), t * 0.55);
+        pastelDab(x + randRange(-5, 5), y + randRange(-5, 5), randRange(16, 28), jitterColor(col, 10), 0.62, 0.72);
+      }
+    }
+    // Sun-kissed verdigris & warm ochre grass tufts along the ridge
+    for (let i = 0; i < 65; i++) {
+      const gx = randRange(20, 610);
+      const gy = lerp(515, 705, gx / 640) + randRange(-8, 36);
+      pastelDab(gx, gy, randRange(10, 22), i % 3 === 0 ? PAL.verdigris : PAL.tealMid, 0.55, 0.65);
+    }
+    pencilHatchRect(0, 500, 670, 290, -0.52, 7.5, PAL.zenithDeep, {
+      width: 1.25, alpha: 0.34, wobble: 1.4, toothSkip: 0.4, strands: 2
+    });
+    ctx.restore();
+
+    // 4b. Nostalgic Timber-and-Glass Conservatory perched on the hill (x: 105..395, y: 372..568)
+    const bx = 118, by = 438, bw = 262, bh = 138;
+
+    // Warm golden ambient spill around the conservatory windows
+    pastelDab(bx + bw * 0.5, by + bh * 0.45, 195, PAL.amberLantern, 0.22, 0.4);
+
+    // Conservatory main walls (warm cedar & twilight slate shadow)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bx, by, bw, bh);
+    ctx.clip();
+    for (let y = by; y <= by + bh; y += 10) {
+      for (let x = bx; x <= bx + bw; x += 12) {
+        const col = x > bx + bw * 0.68 ? PAL.cedarMid : PAL.cedarDark;
+        pastelDab(x, y, 14, jitterColor(hexToRgb(col), 8), 0.72, 0.68);
+      }
+    }
+    pencilHatchRect(bx, by, bw, bh, Math.PI * 0.5, 6, PAL.charcoalInk, {
+      width: 1.1, alpha: 0.35, wobble: 1.1, strands: 2
+    });
+    ctx.restore();
+
+    // Pitched greenhouse glass roof with glowing warm interior panes
+    const roofPts = [
+      [bx - 22, by + 4], [bx + bw * 0.5, by - 78], [bx + bw + 26, by + 4], [bx - 22, by + 4]
+    ];
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(roofPts[0][0], roofPts[0][1]);
+    ctx.lineTo(roofPts[1][0], roofPts[1][1]);
+    ctx.lineTo(roofPts[2][0], roofPts[2][1]);
+    ctx.closePath();
+    ctx.clip();
+    for (let y = by - 78; y <= by + 6; y += 9) {
+      for (let x = bx - 20; x <= bx + bw + 24; x += 12) {
+        const distCenter = Math.abs(x - (bx + bw * 0.5)) / (bw * 0.6);
+        const col = mixRgb(hexToRgb(PAL.goldenMist), hexToRgb(PAL.tealMid), clamp(distCenter * 0.72, 0, 0.85));
+        pastelDab(x, y, 13, jitterColor(col, 9), 0.68, 0.62);
+      }
+    }
+    ctx.restore();
+
+    // Roof rafters & sunlit ridge highlight
+    for (let k = 0; k <= 6; k++) {
+      const rx = lerp(bx - 12, bx + bw + 14, k / 6);
+      pencilLine(bx + bw * 0.5, by - 76, rx, by + 4, PAL.cedarDark, { width: 2.0, alpha: 0.75, wobble: 0.9, strands: 2 });
+    }
+    charcoalCurve(roofPts, PAL.charcoalInk, { width: 2.1, alpha: 0.82, passes: 2, wobble: 1.3, overshoot: 6 });
+    chalkHighlight(bx + bw * 0.5, by - 76, bx + bw + 22, by + 2, PAL.creamSun, { width: 3.4, alpha: 0.78, broken: 0.42 });
+
+    // Glowing tall arched conservatory windows (warm amber hearth glow inside)
+    const winCount = 4;
+    for (let i = 0; i < winCount; i++) {
+      const wx = bx + 20 + i * 58;
+      const wy = by + 22;
+      const ww = 42, wh = 82;
+      // Interior golden-apricot lantern glow
+      for (let y = wy; y <= wy + wh; y += 8) {
+        const ty = (y - wy) / wh;
+        const col = mixRgb(hexToRgb(PAL.creamSun), hexToRgb(PAL.amberLantern), ty * 0.8);
+        for (let x = wx; x <= wx + ww; x += 9) {
+          pastelDab(x, y, 10, jitterColor(col, 7), 0.78, 0.45);
+        }
+      }
+      // Subtle botanical silhouette inside the warm greenhouse glass (potted fronds, zero people!)
+      pencilLine(wx + ww * 0.3, wy + wh, wx + ww * 0.55, wy + wh * 0.45, PAL.cedarWarm, { width: 1.4, alpha: 0.45, wobble: 1.2, strands: 1 });
+      pencilLine(wx + ww * 0.65, wy + wh, wx + ww * 0.38, wy + wh * 0.52, PAL.cedarWarm, { width: 1.3, alpha: 0.4, wobble: 1.2, strands: 1 });
+      // Mullion crossbars & charcoal frame
+      pencilLine(wx + ww * 0.5, wy, wx + ww * 0.5, wy + wh, PAL.cedarDark, { width: 1.8, alpha: 0.85, wobble: 0.6, strands: 2 });
+      pencilLine(wx, wy + wh * 0.46, wx + ww, wy + wh * 0.46, PAL.cedarDark, { width: 1.8, alpha: 0.85, wobble: 0.6, strands: 2 });
+      charcoalCurve([
+        [wx, wy], [wx + ww, wy], [wx + ww, wy + wh], [wx, wy + wh], [wx, wy]
+      ], PAL.charcoalInk, { width: 1.7, alpha: 0.82, passes: 2, wobble: 0.9, overshoot: 3 });
+      // Window glass specular streak
+      chalkHighlight(wx + 5, wy + 8, wx + ww - 8, wy + 24, PAL.creamSun, { width: 2.2, alpha: 0.72, broken: 0.45 });
+    }
+
+    // Wooden veranda deck extending to the right of the conservatory
+    const deckY = by + bh - 6;
+    pencilLine(bx - 15, deckY, bx + bw + 72, deckY + 12, PAL.cedarDark, { width: 5.5, alpha: 0.85, wobble: 1.2, strands: 3 });
+    chalkHighlight(bx - 10, deckY - 2, bx + bw + 68, deckY + 10, PAL.apricotGlow, { width: 2.4, alpha: 0.62, broken: 0.48 });
+    // Veranda support stilts
+    for (let sx of [bx + 15, bx + 115, bx + 225, bx + bw + 52]) {
+      pencilLine(sx, deckY, sx, deckY + 62, PAL.charcoalInk, { width: 3.4, alpha: 0.82, wobble: 1.0, strands: 2 });
+    }
+
+    // 4c. Tall expressive hand-drawn Cypress trees framing the far left edge
+    function drawCypress(tx, baseY, height, maxW) {
+      const steps = 26;
+      for (let i = 0; i < steps; i++) {
+        const t = i / steps;
+        const y = baseY - t * height;
+        const w = maxW * Math.sin(Math.pow(t, 0.72) * Math.PI) * (1 - t * 0.35) + 4;
+        for (let k = 0; k < 5; k++) {
+          const ox = randRange(-w * 0.7, w * 0.7);
+          const oy = randRange(-8, 8);
+          const isLit = ox > w * 0.15;
+          const col = isLit ? PAL.verdigris : (t > 0.6 ? PAL.tealDeep : PAL.zenithDeep);
+          pastelDab(tx + ox, y + oy, randRange(7, 15), jitterColor(hexToRgb(col), 10), 0.72, 0.72);
+        }
+        // Expressive spiky pencil foliage strokes
+        pencilLine(tx - w * 0.65, y + 6, tx + w * 0.45, y - 8, PAL.charcoalInk, {
+          width: 1.4, alpha: 0.55, wobble: 1.5, strands: 2
+        });
+        if (rand() > 0.35) {
+          chalkHighlight(tx + w * 0.3, y - 3, tx + w * 0.75, y - 9, PAL.apricotGlow, {
+            width: 2.0, alpha: 0.62, broken: 0.5
+          });
+        }
+      }
+      pencilLine(tx, baseY + 15, tx, baseY - height * 0.35, PAL.cedarDark, { width: 4.5, alpha: 0.88, wobble: 1.1, strands: 2 });
+    }
+
+    drawCypress(52, 575, 295, 42);
+    drawCypress(96, 560, 235, 34);
+    drawCypress(425, 622, 185, 28);
+
+    // 4d. Nostalgic 90s OVA twilight gossamer wires & hanging brass wind-chimes / paper lanterns
+    // Spanning from the conservatory eaves to the archway's left beam!
+    const wireStart = [bx + bw + 20, by + 2];
+    const wireEnd   = [ARCH.cx - ARCH.innerW * 0.5 - ARCH.pillarW, ARCH.baseY - (ARCH.innerH - ARCH.innerW * 0.5) + 26];
+    const wirePts1 = [], wirePts2 = [];
+    for (let t = 0; t <= 1.001; t += 0.06) {
+      const sag1 = Math.sin(t * Math.PI) * 58;
+      const sag2 = Math.sin(t * Math.PI) * 86;
+      wirePts1.push([lerp(wireStart[0], wireEnd[0], t), lerp(wireStart[1], wireEnd[1], t) + sag1]);
+      wirePts2.push([lerp(wireStart[0] - 12, wireEnd[0], t), lerp(wireStart[1] + 24, wireEnd[1] + 45, t) + sag2]);
+    }
+    charcoalCurve(wirePts1, PAL.charcoalInk, { width: 1.25, alpha: 0.68, passes: 1, wobble: 0.7, overshoot: 2 });
+    charcoalCurve(wirePts2, PAL.graphiteSoft, { width: 1.0, alpha: 0.55, passes: 1, wobble: 0.7, overshoot: 2 });
+
+    // Glowing warm paper lanterns & glass wind-chimes suspended along the wire
+    for (let idx of [3, 6, 9, 12, 14]) {
+      const [lx, ly] = wirePts1[idx];
+      const drop = randRange(16, 28);
+      pencilLine(lx, ly, lx, ly + drop, PAL.charcoalInk, { width: 1.0, alpha: 0.7, strands: 1 });
+      const lr = randRange(7.5, 11.5);
+      // Warm amber paper lantern glow
+      pastelDab(lx, ly + drop + lr, lr * 3.8, PAL.amberLantern, 0.25, 0.4);
+      pastelDab(lx, ly + drop + lr, lr * 1.4, PAL.peachRose, 0.72, 0.45);
+      chalkMote(lx, ly + drop + lr, lr * 0.55, PAL.creamSun, PAL.goldenMist, 0.92);
+      charcoalCurve([
+        [lx - lr * 0.75, ly + drop + 2], [lx + lr * 0.75, ly + drop + 2],
+        [lx + lr * 0.75, ly + drop + lr * 2], [lx - lr * 0.75, ly + drop + lr * 2], [lx - lr * 0.75, ly + drop + 2]
+      ], PAL.cedarDark, { width: 1.0, alpha: 0.65, passes: 1, wobble: 0.7, overshoot: 1 });
+    }
+  }
+
+  // =========================================================================
+  // LAYER 5: MIRROR-POOL WATER REFLECTIONS (PASTEL SMUDGED + RIPPLE CHALK)
+  // =========================================================================
+  function drawMirrorPoolReflections() {
+    const poolTop = 708;
+    const poolH = H - poolTop;
+
+    // 5a. Snapshot the upper painted world to derive authentic dry-media reflections
+    const upperData = ctx.getImageData(0, 0, W, poolTop).data;
+
+    // Paint the reflected sky, clouds, and glowing archway using soft horizontal pastel smudges
+    for (let y = poolTop; y < H; y += 7) {
+      const dy = y - poolTop;
+      const depthT = clamp(dy / poolH, 0, 1);
+      // Sample mirrored Y with gentle foreshortening
+      const srcY = clamp((poolTop - 4 - dy * 1.18) | 0, 10, poolTop - 1);
+      for (let x = 0; x < W; x += 15) {
+        const rippleShift = Math.sin(dy * 0.19 + fbm(x * 0.008, dy * 0.03, 2) * 7.5) * (6 + depthT * 20);
+        const srcX = clamp((x + rippleShift) | 0, 0, W - 1);
+        const sIdx = (srcY * W + srcX) * 4;
+        const sampled = [upperData[sIdx], upperData[sIdx + 1], upperData[sIdx + 2]];
+        // Blend reflection into cool deep-teal rainwater tint as it nears foreground
+        const waterTint = mixRgb(hexToRgb(PAL.tealMid), hexToRgb(PAL.zenithDeep), depthT * 0.75);
+        const col = mixRgb(sampled, waterTint, 0.24 + depthT * 0.34);
+        pastelDab(x + randRange(-5, 5), y + randRange(-2, 2), randRange(13, 24), jitterColor(col, 8), 0.56, 0.68);
+      }
+    }
+
+    // 5b. Horizontal colored-pencil water ripple shading across the mirror-pool
+    for (let i = 0; i < 340; i++) {
+      const y = randRange(poolTop + 6, H - 18);
+      const t = (y - poolTop) / poolH;
+      const x = randRange(0, W - 120);
+      const len = randRange(40, 175) * (0.65 + t * 0.8);
+      const nearArch = Math.abs(x + len * 0.5 - ARCH.cx) < 250;
+      const col = nearArch && rand() > 0.45 ? PAL.goldenMist : (rand() > 0.5 ? PAL.tealDeep : PAL.ovaViolet);
+      pencilLine(x, y, x + len, y + randRange(-1.4, 1.4), col, {
+        width: randRange(1.0, 2.2),
+        alpha: nearArch ? randRange(0.28, 0.52) : randRange(0.20, 0.38),
+        wobble: 1.0,
+        toothSkip: 0.42,
+        strands: 2
+      });
+    }
+
+    // 5c. Concentric delicate water ripples around the archway's stone plinths
+    for (let px of [ARCH.cx - ARCH.innerW * 0.5 - ARCH.pillarW * 0.5, ARCH.cx + ARCH.innerW * 0.5 + ARCH.pillarW * 0.5]) {
+      for (let r = 1; r <= 4; r++) {
+        const rx = 44 + r * 26;
+        const ry = 7 + r * 4.5;
+        const pts = [];
+        for (let a = 0.08; a <= Math.PI - 0.08; a += 0.14) {
+          pts.push([px + Math.cos(a) * rx, ARCH.baseY + 8 + Math.sin(a) * ry]);
+        }
+        for (let i = 0; i < pts.length - 1; i++) {
+          chalkHighlight(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], PAL.creamSun, {
+            width: 2.0, alpha: 0.65 - r * 0.11, broken: 0.48
+          });
+        }
+      }
+    }
+
+    // 5d. Shimmering broken-edge dry chalk glints dancing down the central light path
+    for (let i = 0; i < 85; i++) {
+      const t = rand();
+      const y = poolTop + 12 + t * (poolH - 35);
+      const spread = 140 + t * 220;
+      const x = ARCH.cx + randRange(-spread, spread);
+      const len = randRange(16, 68) * (0.6 + t * 0.7);
+      chalkHighlight(x - len * 0.5, y, x + len * 0.5, y, i % 3 === 0 ? PAL.creamSun : PAL.goldenMist, {
+        width: randRange(2.0, 4.2), alpha: randRange(0.45, 0.82), broken: 0.46
+      });
+    }
+  }
+
+  // =========================================================================
+  // LAYER 6: TACTILE FOREGROUND — TERRACE, BRASS LANTERN, WILDFLOWERS & MOTES
+  // =========================================================================
+  function drawStoneBlock(pts, baseHex, shadowHex, litEdgeIdx = 0) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.clip();
+    const minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
+    const minY = Math.min(...pts.map(p => p[1])), maxY = Math.max(...pts.map(p => p[1]));
+    for (let y = minY; y <= maxY; y += 10) {
+      for (let x = minX; x <= maxX; x += 14) {
+        const ty = clamp((y - minY) / Math.max(1, maxY - minY), 0, 1);
+        const col = mixRgb(hexToRgb(baseHex), hexToRgb(shadowHex), ty);
+        pastelDab(x + randRange(-4, 4), y + randRange(-4, 4), randRange(12, 22), jitterColor(col, 9), 0.72, 0.75);
+      }
+    }
+    pencilHatchRect(minX, minY, maxX - minX, maxY - minY, -0.42, 6.5, PAL.charcoalInk, {
+      width: 1.2, alpha: 0.32, wobble: 1.2, toothSkip: 0.4, strands: 2
+    });
+    ctx.restore();
+    charcoalCurve([...pts, pts[0]], PAL.charcoalInk, { width: 2.0, alpha: 0.8, passes: 2, wobble: 1.5, overshoot: 5 });
+    const p0 = pts[litEdgeIdx], p1 = pts[(litEdgeIdx + 1) % pts.length];
+    chalkHighlight(p0[0], p0[1], p1[0], p1[1], PAL.apricotGlow, { width: 3.4, alpha: 0.72, broken: 0.45 });
+  }
+
+  function drawWildflower(fx, fy, stemH, lean, petalHex, size = 14) {
+    const tipX = fx + lean;
+    const tipY = fy - stemH;
+    const midX = lerp(fx, tipX, 0.5) + lean * 0.25;
+    const midY = lerp(fy, tipY, 0.5);
+    // Expressive hand-drawn stem
+    charcoalCurve([[fx, fy], [midX, midY], [tipX, tipY]], PAL.tealDeep, {
+      width: 1.8, alpha: 0.82, passes: 1, wobble: 1.1, overshoot: 1
+    });
+    // Small leaves along stem
+    for (let t of [0.38, 0.66]) {
+      const lx = lerp(fx, tipX, t), ly = lerp(fy, tipY, t);
+      const dir = t < 0.5 ? -1 : 1;
+      pencilLine(lx, ly, lx + dir * 16, ly - 10, PAL.verdigris, { width: 2.6, alpha: 0.75, wobble: 1.0, strands: 2 });
+      chalkHighlight(lx + dir * 4, ly - 3, lx + dir * 14, ly - 9, PAL.seafoam, { width: 1.5, alpha: 0.55, broken: 0.45 });
+    }
+    // 5-petal cosmos / evening anemone blossom
+    const petals = 5;
+    const baseAng = rand() * Math.PI * 2;
+    for (let i = 0; i < petals; i++) {
+      const a = baseAng + (i / petals) * Math.PI * 2 + randRange(-0.15, 0.15);
+      const px = tipX + Math.cos(a) * size * 0.72;
+      const py = tipY + Math.sin(a) * size * 0.62;
+      pastelDab(px, py, size * 0.56, jitterColor(hexToRgb(petalHex), 12), 0.82, 0.52);
+      pencilLine(tipX, tipY, px + Math.cos(a) * size * 0.35, py + Math.sin(a) * size * 0.3, PAL.cedarMid, {
+        width: 0.9, alpha: 0.42, wobble: 0.8, strands: 1
+      });
+    }
+    // Bright golden pollen center
+    chalkMote(tipX, tipY, size * 0.22, PAL.creamSun, PAL.amberLantern, 0.95);
+  }
+
+  function drawFoxtailGrass(gx, gy, h, lean) {
+    const pts = [];
+    for (let t = 0; t <= 1; t += 0.25) {
+      pts.push([gx + lean * t * t, gy - h * t]);
+    }
+    charcoalCurve(pts, PAL.tealDeep, { width: 1.5, alpha: 0.78, passes: 1, wobble: 1.0, overshoot: 1 });
+    // Soft backlit sunlit plume at top
+    const [tx, ty] = pts[pts.length - 1];
+    const [px, py] = pts[pts.length - 2];
+    pastelStroke(px, py, tx, ty, 8, PAL.apricotGlow, 0.48, 2.0);
+    chalkHighlight(px, py, tx, ty, PAL.creamSun, { width: 3.2, alpha: 0.75, broken: 0.45 });
+  }
+
+  function drawForegroundAndAtmosphere() {
+    // 6a. Left Foreground: Weathered Stone Terrace Ledge & Balustrade Pillar
+    drawStoneBlock([
+      [-10, 915], [445, 938], [585, 1005], [645, 1090], [-10, 1090]
+    ], PAL.twilightBlue, PAL.zenithDeep, 0);
+
+    // Stone pillar supporting the glowing brass evening lantern
+    drawStoneBlock([
+      [228, 868], [362, 868], [372, 1085], [218, 1085]
+    ], PAL.cedarMid, PAL.cedarDark, 0);
+    // Pillar stone cap
+    drawStoneBlock([
+      [212, 850], [378, 850], [372, 872], [218, 872]
+    ], PAL.ovaMauve, PAL.cedarDark, 0);
+
+    // Warm timber railing extending off the left edge
+    drawStoneBlock([
+      [-10, 862], [218, 870], [218, 892], [-10, 886]
+    ], PAL.cedarWarm, PAL.cedarDark, 0);
+
+    // 6b. Ornate Hand-Forged Brass & Glass Lantern resting on the pillar (x: 295, y: 765..850)
+    const lx = 295, ly = 808;
+    // Rich nostalgic amber hearth halo spilling across stone, wildflowers, and water
+    pastelDab(lx, ly, 210, PAL.amberLantern, 0.26, 0.38);
+    pastelDab(lx, ly, 105, PAL.goldenMist, 0.34, 0.35);
+
+    // Lantern glowing glass chamber
+    const glassPts = [[lx - 26, ly - 32], [lx + 26, ly - 32], [lx + 22, ly + 34], [lx - 22, ly + 34]];
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(glassPts[0][0], glassPts[0][1]);
+    for (let i = 1; i < glassPts.length; i++) ctx.lineTo(glassPts[i][0], glassPts[i][1]);
+    ctx.closePath();
+    ctx.clip();
+    for (let y = ly - 32; y <= ly + 34; y += 6) {
+      for (let x = lx - 26; x <= lx + 26; x += 6) {
+        const d = Math.hypot(x - lx, y - (ly + 4)) / 36;
+        const col = mixRgb(hexToRgb(PAL.creamSun), hexToRgb(PAL.amberLantern), clamp(d, 0, 1));
+        pastelDab(x, y, 8, col, 0.85, 0.35);
+      }
+    }
+    ctx.restore();
+
+    // Inner flickering candle flame
+    chalkMote(lx, ly + 4, 8.5, PAL.creamSun, PAL.amberLantern, 0.98);
+    // Forged brass frame, pitched cap & handle ring
+    charcoalCurve([...glassPts, glassPts[0]], PAL.charcoalInk, { width: 2.2, alpha: 0.88, passes: 2, wobble: 0.9, overshoot: 2 });
+    pencilLine(lx, ly - 32, lx, ly + 34, PAL.brassDark, { width: 1.8, alpha: 0.82, strands: 2 });
+    // Lantern roof hood
+    drawStoneBlock([
+      [lx - 34, ly - 30], [lx, ly - 58], [lx + 34, ly - 30]
+    ], PAL.brassMid, PAL.cedarDark, 0);
+    // Brass ring finial at top
+    const ringPts = [];
+    for (let a = 0; a <= Math.PI * 2 + 0.2; a += 0.3) {
+      ringPts.push([lx + Math.cos(a) * 10, ly - 66 + Math.sin(a) * 10]);
+    }
+    charcoalCurve(ringPts, PAL.brassBright, { width: 2.0, alpha: 0.85, passes: 1, wobble: 0.5, overshoot: 0 });
+    // Warm golden reflection cast onto the stone cap directly beneath the lantern
+    pastelStroke(lx - 58, 858, lx + 62, 858, 16, PAL.goldenMist, 0.42, 2);
+    chalkHighlight(lx - 45, 854, lx + 45, 854, PAL.creamSun, { width: 3.0, alpha: 0.75, broken: 0.45 });
+
+    // 6c. Right Foreground: Low Mossy Stepping-Stone Jetty & Coastal Reeds
+    drawStoneBlock([
+      [1485, 968], [1695, 932], [1930, 898], [1930, 1090], [1415, 1090]
+    ], PAL.twilightBlue, PAL.zenithDeep, 0);
+    drawStoneBlock([
+      [1365, 1018], [1495, 995], [1545, 1045], [1395, 1088]
+    ], PAL.ovaViolet, PAL.zenithDeep, 0);
+
+    // Mossy verdigris patches on the foreground stones
+    for (let i = 0; i < 38; i++) {
+      const mx = rand() > 0.45 ? randRange(1450, 1900) : randRange(20, 560);
+      const my = mx > 1000 ? randRange(930, 1065) : randRange(925, 1065);
+      pastelDab(mx, my, randRange(12, 26), i % 2 === 0 ? PAL.verdigris : PAL.tealMid, 0.52, 0.72);
+    }
+
+    // 6d. Lush Hand-Drawn Botanical Wildflowers & Swaying Foxtail Grasses (both corners)
+    // Left botanical cluster
+    for (let i = 0; i < 22; i++) {
+      drawFoxtailGrass(randRange(12, 540), randRange(990, 1085), randRange(95, 225), randRange(25, 85));
+    }
+    const leftFlowers = [
+      [88, 1045, 165, 38, PAL.peachRose, 17],
+      [152, 1060, 138, 28, PAL.creamSun, 15],
+      [204, 1055, 118, 42, PAL.goldenMist, 14],
+      [395, 1065, 155, 52, PAL.peachRose, 16],
+      [448, 1072, 128, 44, PAL.seafoam, 14],
+      [505, 1080, 105, 36, PAL.apricotGlow, 13],
+      [48, 985, 125, 25, PAL.magentaSpark, 14]
+    ];
+    for (const f of leftFlowers) drawWildflower(...f);
+
+    // Right botanical cluster
+    for (let i = 0; i < 24; i++) {
+      drawFoxtailGrass(randRange(1490, 1910), randRange(975, 1085), randRange(100, 240), randRange(-80, -18));
+    }
+    const rightFlowers = [
+      [1585, 1065, 148, -36, PAL.goldenMist, 15],
+      [1650, 1055, 175, -48, PAL.peachRose, 17],
+      [1725, 1045, 135, -32, PAL.creamSun, 15],
+      [1810, 1030, 188, -55, PAL.apricotGlow, 17],
+      [1872, 1020, 150, -40, PAL.magentaSpark, 15]
+    ];
+    for (const f of rightFlowers) drawWildflower(...f);
+
+    // 6e. ASCENDING EUPHORIC FIREFLIES, WIND-BLOWN PETALS & PRISM MOTES
+    // Lifting in a joyful, trembling spiral from the mirror-pool up into the glowing archway!
+    for (let i = 0; i < 88; i++) {
+      const t = rand();
+      // Spiral curve rising from foreground pool toward the open sky-portal
+      const baseX = lerp(ARCH.cx - 40, ARCH.cx + 120, t) + Math.sin(t * 9.5) * (240 * (1 - t * 0.45));
+      const baseY = lerp(985, 155, t);
+      const px = baseX + randRange(-260, 260) * (1 - t * 0.3);
+      const py = baseY + randRange(-45, 45);
+      const r = randRange(1.4, 4.2) * (1.15 - t * 0.4);
+      const col = i % 4 === 0 ? PAL.creamSun : (i % 3 === 0 ? PAL.goldenMist : (i % 2 === 0 ? PAL.apricotGlow : PAL.seafoam));
+      chalkMote(px, py, r, PAL.creamSun, col, randRange(0.55, 0.96));
+    }
+
+    // Wind-swept drifting apricot & rose-cream petals dancing across the whole 16:9 frame
+    for (let i = 0; i < 52; i++) {
+      const px = randRange(60, W - 60);
+      const py = randRange(140, H - 80);
+      const ang = randRange(-0.8, 0.6);
+      const sz = randRange(4.5, 10.5);
+      const col = i % 3 === 0 ? PAL.creamSun : (i % 2 === 0 ? PAL.peachRose : PAL.apricotGlow);
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(ang);
+      ctx.fillStyle = rgba(jitterColor(hexToRgb(col), 10), randRange(0.65, 0.92));
+      ctx.beginPath();
+      ctx.ellipse(0, 0, sz, sz * 0.48, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Tiny graphite edge whisper on each petal
+      ctx.strokeStyle = rgba(hexToRgb(PAL.cedarMid), 0.32);
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // LAYER 7: HUMAN-DRAWN UNIFICATION — PAPER TOOTH EMBOSS, PENTIMENTI & SIGN
+  // =========================================================================
+  function applyPaperToothUnification() {
+    // 7a. Faint artist pentimenti (subtle hand-drafted horizon & golden-ratio sightlines)
+    pencilLine(42, HORIZON_Y, 210, HORIZON_Y, PAL.graphiteSoft, { width: 0.75, alpha: 0.22, wobble: 0.8, strands: 1 });
+    pencilLine(W - 220, HORIZON_Y, W - 38, HORIZON_Y, PAL.graphiteSoft, { width: 0.75, alpha: 0.22, wobble: 0.8, strands: 1 });
+
+    // 7b. Modulate final pixels gently by the cold-press cotton paper heightmap
+    // so every single pixel of the 1920x1080 canvas breathes with real dry-media tooth!
+    const img = ctx.getImageData(0, 0, W, H);
+    const d = img.data;
+    for (let y = 0; y < H; y++) {
+      const ny = (y / H) - 0.5;
+      const iy = (y & (TOOTH_SIZE - 1)) * TOOTH_SIZE;
+      for (let x = 0; x < W; x++) {
+        const nx = (x / W) - 0.5;
+        const tooth = paperTooth[iy + (x & (TOOTH_SIZE - 1))];
+        // Subtle warm vignette around edges like heavy paper under studio lamplight
+        const dist2 = nx * nx * 1.15 + ny * ny * 1.35;
+        const vig = 1 - smoothstep(0.28, 0.72, dist2) * 0.20;
+        // Dry-media paper grain micro-contrast
+        const grainDelta = (tooth - 0.5) * 19;
+        const idx = (y * W + x) * 4;
+        d[idx]     = clamp(d[idx] * vig + grainDelta + 3, 0, 255);
+        d[idx + 1] = clamp(d[idx + 1] * vig + grainDelta * 0.92 + 1, 0, 255);
+        d[idx + 2] = clamp(d[idx + 2] * vig + grainDelta * 0.84 - 1, 0, 255);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    // 7c. Subtle warm cream paper-margin deckle frame (4px hand-masked painter's tape edge)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(244, 236, 220, 0.42)';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(3, 3, W - 6, H - 6);
+    ctx.restore();
+  }
+
+  async function renderMasterpiece() {
+    const steps = [
+      ['Preparing cold-press cotton paper...', () => { buildPaperTooth(); renderPaperBase(); }],
+      ['Layering twilight chalk-pastel sky & stars...', drawSkyLayer],
+      ['Sculpting cumulonimbus clouds & distant cape...', drawCloudsAndHorizon],
+      ['Drafting the Celestial Archway & dream-sky portal...', drawArchwayCenterpiece],
+      ['Drawing hilltop conservatory, cypress & wind-chimes...', drawLeftConservatory],
+      ['Smudging mirror-pool reflections & water glints...', drawMirrorPoolReflections],
+      ['Sketching foreground terrace, brass lantern & wildflowers...', drawForegroundAndAtmosphere],
+      ['Pressing cold-press paper tooth & final dry-media finish...', applyPaperToothUnification]
+    ];
+    for (const [label, fn] of steps) {
+      statusEl.textContent = label;
+      await new Promise(r => requestAnimationFrame(() => setTimeout(r, 12)));
+      fn();
+    }
+    statusEl.textContent = 'Finished.';
+    setTimeout(() => statusEl.classList.add('done'), 900);
+  }
+
+  renderMasterpiece();
+})();
+</script>
+</body>
+</html>

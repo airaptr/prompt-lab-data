@@ -1,0 +1,2282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Bernina Express — Swiss Alps Window Seat</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0a0d12;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none; -webkit-user-select: none;
+    touch-action: none;
+  }
+  #glcanvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: grab;
+  }
+  #glcanvas.dragging { cursor: grabbing; }
+
+  /* Subtle cinematic HUD */
+  .hud {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 20px 26px;
+  }
+  .hud-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .route-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.42);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.9);
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    opacity: 0.85;
+    transition: opacity 0.8s ease;
+  }
+  .route-badge.faded { opacity: 0.35; }
+  .swiss-cross {
+    width: 14px; height: 14px;
+    background: #d52b1e;
+    border-radius: 2px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .swiss-cross::before, .swiss-cross::after {
+    content: "";
+    position: absolute;
+    background: #fff;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+  }
+  .swiss-cross::before { width: 9px; height: 3px; }
+  .swiss-cross::after { width: 3px; height: 9px; }
+
+  .telemetry {
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.34);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-variant-numeric: tabular-nums;
+    opacity: 0.75;
+    transition: opacity 0.8s ease;
+  }
+  .telemetry.faded { opacity: 0.25; }
+
+  .hud-bottom {
+    display: flex;
+    justify-content: center;
+    align-items: flex-end;
+  }
+  .hint-pill {
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(10, 14, 22, 0.45);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.82);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    transition: opacity 1.2s ease, transform 1.2s ease;
+  }
+  .hint-pill.hidden {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  #fallback {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: #0d1117;
+    color: #e6edf3;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 32px;
+    font-size: 16px;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="hud">
+  <div class="hud-top">
+    <div class="route-badge" id="routeBadge">
+      <span class="swiss-cross"></span>
+      <span id="segmentLabel">Engadin Valley · 1,820 m</span>
+    </div>
+    <div class="telemetry" id="telemetry">84 km/h · 54°</div>
+  </div>
+  <div class="hud-bottom">
+    <div class="hint-pill" id="hintPill">Drag to look 360° · Scroll or pinch to zoom</div>
+  </div>
+</div>
+<div id="fallback">WebGL2 is required to render the Swiss Alps train window scene.</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('glcanvas');
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false
+  });
+  if (!gl) {
+    document.getElementById('fallback').style.display = 'flex';
+    return;
+  }
+
+  // =========================================================================
+  // 1. MATH UTILITIES
+  // =========================================================================
+  const MathUtil = {
+    clamp(x, a, b) { return Math.max(a, Math.min(b, x)); },
+    lerp(a, b, t) { return a + (b - a) * t; },
+    smoothstep(e0, e1, x) {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    },
+    degToRad(d) { return d * Math.PI / 180; },
+
+    mat4Identity() {
+      return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+    },
+    mat4Perspective(fovRad, aspect, near, far) {
+      const f = 1.0 / Math.tan(fovRad * 0.5);
+      const nf = 1.0 / (near - far);
+      const out = new Float32Array(16);
+      out[0] = f / aspect;
+      out[5] = f;
+      out[10] = (far + near) * nf;
+      out[11] = -1;
+      out[14] = (2 * far * near) * nf;
+      return out;
+    },
+    mat4Multiply(a, b) {
+      const out = new Float32Array(16);
+      for (let i = 0; i < 4; i++) {
+        const b0 = b[i*4], b1 = b[i*4+1], b2 = b[i*4+2], b3 = b[i*4+3];
+        out[i*4]   = a[0]*b0 + a[4]*b1 + a[8]*b2  + a[12]*b3;
+        out[i*4+1] = a[1]*b0 + a[5]*b1 + a[9]*b2  + a[13]*b3;
+        out[i*4+2] = a[2]*b0 + a[6]*b1 + a[10]*b2 + a[14]*b3;
+        out[i*4+3] = a[3]*b0 + a[7]*b1 + a[11]*b2 + a[15]*b3;
+      }
+      return out;
+    },
+    mat4LookAt(eye, target, up) {
+      let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+      let len = Math.hypot(zx, zy, zz) || 1;
+      zx /= len; zy /= len; zz /= len;
+      let xx = up[1]*zz - up[2]*zy;
+      let xy = up[2]*zx - up[0]*zz;
+      let xz = up[0]*zy - up[1]*zx;
+      len = Math.hypot(xx, xy, xz) || 1;
+      xx /= len; xy /= len; xz /= len;
+      const yx = zy*xz - zz*xy;
+      const yy = zz*xx - zx*xz;
+      const yz = zx*xy - zy*xx;
+      return new Float32Array([
+        xx, yx, zx, 0,
+        xy, yy, zy, 0,
+        xz, yz, zz, 0,
+        -(xx*eye[0] + xy*eye[1] + xz*eye[2]),
+        -(yx*eye[0] + yy*eye[1] + yz*eye[2]),
+        -(zx*eye[0] + zy*eye[1] + zz*eye[2]),
+        1
+      ]);
+    },
+    mat4Invert(m) {
+      const out = new Float32Array(16);
+      const a00=m[0],a01=m[1],a02=m[2],a03=m[3],
+            a10=m[4],a11=m[5],a12=m[6],a13=m[7],
+            a20=m[8],a21=m[9],a22=m[10],a23=m[11],
+            a30=m[12],a31=m[13],a32=m[14],a33=m[15];
+      const b00=a00*a11-a01*a10, b01=a00*a12-a02*a10, b02=a00*a13-a03*a10,
+            b03=a01*a12-a02*a11, b04=a01*a13-a03*a11, b05=a02*a13-a03*a12,
+            b06=a20*a31-a21*a30, b07=a20*a32-a22*a30, b08=a20*a33-a23*a30,
+            b09=a21*a32-a22*a31, b10=a21*a33-a23*a31, b11=a22*a33-a23*a32;
+      let det = b00*b11 - b01*b10 + b02*b09 + b03*b08 - b04*b07 + b05*b06;
+      if (!det) return MathUtil.mat4Identity();
+      det = 1.0 / det;
+      out[0]=(a11*b11-a12*b10+a13*b09)*det;
+      out[1]=(a02*b10-a01*b11-a03*b09)*det;
+      out[2]=(a31*b05-a32*b04+a33*b03)*det;
+      out[3]=(a22*b04-a21*b05-a23*b03)*det;
+      out[4]=(a12*b08-a10*b11-a13*b07)*det;
+      out[5]=(a00*b11-a02*b08+a03*b07)*det;
+      out[6]=(a32*b02-a30*b05-a33*b01)*det;
+      out[7]=(a20*b05-a22*b02+a23*b01)*det;
+      out[8]=(a10*b10-a11*b08+a13*b06)*det;
+      out[9]=(a01*b08-a00*b10-a03*b06)*det;
+      out[10]=(a30*b04-a31*b02+a33*b00)*det;
+      out[11]=(a21*b02-a20*b04-a23*b00)*det;
+      out[12]=(a11*b07-a10*b09-a12*b06)*det;
+      out[13]=(a00*b09-a01*b07+a02*b06)*det;
+      out[14]=(a31*b01-a30*b03-a32*b00)*det;
+      out[15]=(a20*b03-a21*b01+a22*b00)*det;
+      return out;
+    }
+  };
+
+  // =========================================================================
+  // 2. PROCEDURAL TEXTURES (NO EXTERNAL IMAGES)
+  // =========================================================================
+  function createTextureFromCanvas(c, repeat = true) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    const extAniso = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (extAniso) {
+      const maxA = gl.getParameter(extAniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(gl.TEXTURE_2D, extAniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA));
+    }
+    return tex;
+  }
+
+  function buildProceduralTextures() {
+    // Seeded pseudo-random for deterministic grain
+    let seed = 1337;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    // 1. Warm Swiss Walnut Wood (512x512)
+    const woodCanvas = document.createElement('canvas');
+    woodCanvas.width = 512; woodCanvas.height = 512;
+    const wCtx = woodCanvas.getContext('2d');
+    const wImg = wCtx.createImageData(512, 512);
+    for (let y = 0; y < 512; y++) {
+      for (let x = 0; x < 512; x++) {
+        const u = x / 512, v = y / 512;
+        const warp = Math.sin(v * Math.PI * 4.0 + Math.sin(u * Math.PI * 2.0) * 1.6) * 0.14
+                   + Math.sin(v * Math.PI * 12.0 + u * 6.0) * 0.03;
+        const ring = Math.sin((u * 14.0 + warp * 12.0) * Math.PI * 2.0) * 0.5 + 0.5;
+        const fine = Math.sin((u * 110.0 + v * 6.0) * Math.PI) * 0.06;
+        const n = (rand() - 0.5) * 0.04;
+        const t = MathUtil.clamp(Math.pow(ring, 0.7) + fine + n, 0, 1);
+        const idx = (y * 512 + x) * 4;
+        wImg.data[idx]     = Math.round(MathUtil.lerp(66, 138, t));
+        wImg.data[idx + 1] = Math.round(MathUtil.lerp(38, 86, t));
+        wImg.data[idx + 2] = Math.round(MathUtil.lerp(22, 50, t));
+        wImg.data[idx + 3] = 255;
+      }
+    }
+    wCtx.putImageData(wImg, 0, 0);
+
+    // 2. Glacier Express Burgundy Woven Seat Fabric (256x256)
+    const fabCanvas = document.createElement('canvas');
+    fabCanvas.width = 256; fabCanvas.height = 256;
+    const fCtx = fabCanvas.getContext('2d');
+    const fImg = fCtx.createImageData(256, 256);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const twill = ((x + y) % 6 < 3) ? 1.0 : 0.78;
+        const cross = ((x * 2 - y + 512) % 8 < 4) ? 1.0 : 0.88;
+        const speckle = (rand() - 0.5) * 0.12;
+        const v = MathUtil.clamp(twill * cross + speckle, 0.45, 1.08);
+        const idx = (y * 256 + x) * 4;
+        fImg.data[idx]     = Math.round(MathUtil.clamp(132 * v, 0, 255));
+        fImg.data[idx + 1] = Math.round(MathUtil.clamp(28 * v, 0, 255));
+        fImg.data[idx + 2] = Math.round(MathUtil.clamp(36 * v, 0, 255));
+        fImg.data[idx + 3] = 255;
+      }
+    }
+    fCtx.putImageData(fImg, 0, 0);
+
+    // 3. Textured Charcoal/Blue-Grey Carriage Carpet (256x256)
+    const carpCanvas = document.createElement('canvas');
+    carpCanvas.width = 256; carpCanvas.height = 256;
+    const cCtx = carpCanvas.getContext('2d');
+    const cImg = cCtx.createImageData(256, 256);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const rib = (x % 4 < 2) ? 1.0 : 0.85;
+        const fleck = rand() > 0.94 ? 1.35 : (0.85 + rand() * 0.3);
+        const v = rib * fleck;
+        const idx = (y * 256 + x) * 4;
+        cImg.data[idx]     = Math.round(MathUtil.clamp(36 * v, 0, 255));
+        cImg.data[idx + 1] = Math.round(MathUtil.clamp(40 * v, 0, 255));
+        cImg.data[idx + 2] = Math.round(MathUtil.clamp(48 * v, 0, 255));
+        cImg.data[idx + 3] = 255;
+      }
+    }
+    cCtx.putImageData(cImg, 0, 0);
+
+    // 4. Swiss Rail Destination Display / Placard Texture (512x128)
+    const signCanvas = document.createElement('canvas');
+    signCanvas.width = 512; signCanvas.height = 128;
+    const sCtx = signCanvas.getContext('2d');
+    sCtx.fillStyle = '#10141c';
+    sCtx.fillRect(0, 0, 512, 128);
+    sCtx.strokeStyle = '#2c3442';
+    sCtx.lineWidth = 4;
+    sCtx.strokeRect(4, 4, 504, 120);
+    // Swiss cross icon
+    sCtx.fillStyle = '#d52b1e';
+    sCtx.fillRect(22, 34, 42, 42);
+    sCtx.fillStyle = '#ffffff';
+    sCtx.fillRect(38, 42, 10, 26);
+    sCtx.fillRect(30, 50, 26, 10);
+    // Amber LED text
+    sCtx.fillStyle = '#ffb84d';
+    sCtx.font = 'bold 28px monospace';
+    sCtx.fillText('BERNINA EXPRESS', 82, 54);
+    sCtx.fillStyle = '#ffd699';
+    sCtx.font = '19px monospace';
+    sCtx.fillText('CHUR -> ST. MORITZ -> TIRANO   WAGEN 21', 82, 88);
+
+    // 5. Swiss Railway Ticket on the Table (256x128)
+    const tktCanvas = document.createElement('canvas');
+    tktCanvas.width = 256; tktCanvas.height = 128;
+    const tCtx = tktCanvas.getContext('2d');
+    tCtx.fillStyle = '#f3eee2';
+    tCtx.fillRect(0, 0, 256, 128);
+    tCtx.fillStyle = '#c8232c';
+    tCtx.fillRect(0, 0, 256, 26);
+    tCtx.fillStyle = '#ffffff';
+    tCtx.font = 'bold 13px sans-serif';
+    tCtx.fillText('RhB  SWISS TRAVEL PASS', 12, 18);
+    tCtx.fillStyle = '#22262e';
+    tCtx.font = 'bold 15px monospace';
+    tCtx.fillText('CHUR  ->  TIRANO', 14, 54);
+    tCtx.font = '11px monospace';
+    tCtx.fillStyle = '#4f5662';
+    tCtx.fillText('1. KLASSE   WAGEN 21   PLATZ 42', 14, 76);
+    tCtx.fillText('PANORAMA EXPRESS · FENSTER', 14, 94);
+    // Tiny barcode
+    tCtx.fillStyle = '#1b1e24';
+    for (let i = 0; i < 36; i++) {
+      if (rand() > 0.35) tCtx.fillRect(14 + i * 3, 104, 2, 14);
+    }
+
+    return {
+      wood: createTextureFromCanvas(woodCanvas, true),
+      fabric: createTextureFromCanvas(fabCanvas, true),
+      carpet: createTextureFromCanvas(carpCanvas, true),
+      sign: createTextureFromCanvas(signCanvas, false),
+      ticket: createTextureFromCanvas(tktCanvas, false)
+    };
+  }
+
+  // =========================================================================
+  // 3. JOURNEY TIMELINE & TRAIN SWAY PHYSICS
+  // =========================================================================
+  const LOOP_DURATION = 96.0; // seconds per full Alpine loop
+
+  function getJourneyState(elapsed) {
+    const t = elapsed % LOOP_DURATION;
+
+    // Tunnel occurs cleanly from t = 42s to t = 55s (13 seconds inside mountain)
+    const tunnelEnter = MathUtil.smoothstep(41.55, 42.15, t);
+    const tunnelExit  = 1.0 - MathUtil.smoothstep(54.45, 55.05, t);
+    const tunnelFactor = MathUtil.clamp(tunnelEnter * tunnelExit, 0, 1);
+
+    // Physical 3D tunnel portal distance along Z (positive = ahead, negative = behind)
+    // Entry portal is at t = 41.85s, exit portal is at t = 54.75s
+    const speedEst = 24.5;
+    let portalDist = 9999.0;
+    if (t > 38.0 && t < 44.0) {
+      portalDist = (41.85 - t) * speedEst;
+    } else if (t > 52.5 && t < 58.5) {
+      portalDist = (54.75 - t) * speedEst;
+    }
+
+    // Viaduct crossing from t = 23s to t = 39s
+    const viaductIn  = MathUtil.smoothstep(22.0, 24.5, t);
+    const viaductOut = 1.0 - MathUtil.smoothstep(37.5, 40.0, t);
+    const viaductFactor = MathUtil.clamp(viaductIn * viaductOut, 0, 1);
+
+    // Alpine Lake visibility: strong during 0..24s and 68..96s
+    const lakeA = 1.0 - MathUtil.smoothstep(20.0, 25.0, t);
+    const lakeB = MathUtil.smoothstep(68.0, 74.0, t);
+    const lakeFactor = MathUtil.clamp(Math.max(lakeA, lakeB), 0, 1);
+
+    // Track curvature / banking (positive leans slightly into viaduct curve)
+    const curve = Math.sin(t * 0.14) * 0.35 + viaductFactor * 0.65;
+
+    // Train forward speed in m/s (slightly slower on steep viaduct/glacier pass)
+    const speedMps = 23.5 - viaductFactor * 3.0 + tunnelFactor * 2.5;
+
+    // Segment label + altitude for subtle HUD
+    let label = 'Engadin Valley · 1,820 m';
+    if (tunnelFactor > 0.45) {
+      label = 'Albula Summit Tunnel · 1,815 m';
+    } else if (viaductFactor > 0.45) {
+      label = 'Landwasser Viaduct · 1,076 m';
+    } else if (t >= 55.0 && t < 72.0) {
+      label = 'Bernina Glacier Pass · 2,253 m';
+    } else if (t >= 72.0) {
+      label = 'Lago Bianco · 2,234 m';
+    }
+
+    // Subtle multi-harmonic train sway + rail joint rhythm
+    const jointPhase = (elapsed * 1.45) % 1.0;
+    const jointBump = Math.exp(-Math.pow((jointPhase - 0.12) * 28.0, 2)) * 0.0022
+                    + Math.exp(-Math.pow((jointPhase - 0.19) * 30.0, 2)) * 0.0016;
+
+    const swayX = Math.sin(elapsed * 1.15) * 0.009 + Math.sin(elapsed * 2.7) * 0.0035;
+    const swayY = Math.sin(elapsed * 2.1) * 0.0045 + Math.cos(elapsed * 4.8) * 0.0018 + jointBump;
+    const swayRoll = Math.sin(elapsed * 0.85) * 0.008 + curve * 0.022 + Math.sin(elapsed * 2.3) * 0.0025;
+    const swayPitch = Math.sin(elapsed * 1.65) * 0.0032 + jointBump * 0.7;
+
+    return {
+      loopTime: t,
+      elapsed,
+      tunnelFactor,
+      portalDist,
+      viaductFactor,
+      lakeFactor,
+      curve,
+      speedMps,
+      label,
+      swayX,
+      swayY,
+      swayRoll,
+      swayPitch
+    };
+  }
+
+  // =========================================================================
+  // 4. INTERACTIVE 360° CAMERA (MOUSE + TOUCH + PINCH + AUTO-RETURN)
+  // =========================================================================
+  // Coordinate system inside carriage:
+  //   +X = out the RIGHT panoramic window (default view!)
+  //   -X = across the aisle toward the LEFT panoramic window
+  //   +Y = UP toward panoramic skylight roof
+  //   +Z = FORWARD along train travel direction
+  // Default view: seated comfortably back from the right panoramic window so the walnut sill,
+  // foreground table corner, coffee cup & window frame anchor the breathtaking Alpine vista.
+  const DEFAULT_YAW = 0.22;
+  const DEFAULT_PITCH = -0.06;
+  const DEFAULT_FOV = 58.0;
+  const IDLE_RETURN_DELAY = 4.2; // seconds before smoothly returning to default window view
+
+  const camera = {
+    yaw: DEFAULT_YAW,
+    pitch: DEFAULT_PITCH,
+    fov: DEFAULT_FOV,
+    targetYaw: DEFAULT_YAW,
+    targetPitch: DEFAULT_PITCH,
+    targetFov: DEFAULT_FOV,
+    velYaw: 0,
+    velPitch: 0,
+    isDragging: false,
+    lastInputTime: -999,
+    hasInteracted: false,
+    // Eye seated in right window seat (dx = 0.84m from right panoramic window at x = 1.30)
+    baseEye: [0.46, 1.18, -0.34]
+  };
+
+  const hintPill = document.getElementById('hintPill');
+  const routeBadge = document.getElementById('routeBadge');
+  const telemetryEl = document.getElementById('telemetry');
+  const segmentLabelEl = document.getElementById('segmentLabel');
+
+  setTimeout(() => {
+    hintPill.classList.add('hidden');
+    routeBadge.classList.add('faded');
+    telemetryEl.classList.add('faded');
+  }, 6500);
+
+  function markInput(nowSec) {
+    camera.lastInputTime = nowSec;
+    camera.hasInteracted = true;
+    hintPill.classList.add('hidden');
+  }
+
+  // Mouse drag
+  let lastPointerX = 0, lastPointerY = 0;
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    camera.isDragging = true;
+    canvas.classList.add('dragging');
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    camera.velYaw = 0;
+    camera.velPitch = 0;
+    markInput(performance.now() * 0.001);
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!camera.isDragging) return;
+    const dx = e.clientX - lastPointerX;
+    const dy = e.clientY - lastPointerY;
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    const sens = 0.0036 * (camera.fov / 54.0);
+    camera.targetYaw -= dx * sens;
+    camera.targetPitch = MathUtil.clamp(camera.targetPitch + dy * sens, -1.36, 1.36);
+    camera.velYaw = -dx * sens * 0.35;
+    camera.velPitch = dy * sens * 0.35;
+    markInput(performance.now() * 0.001);
+  });
+
+  window.addEventListener('mouseup', () => {
+    camera.isDragging = false;
+    canvas.classList.remove('dragging');
+  });
+
+  // Scroll wheel zoom
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = MathUtil.clamp(e.deltaY, -120, 120);
+    camera.targetFov = MathUtil.clamp(camera.targetFov + delta * 0.045, 25.0, 82.0);
+    markInput(performance.now() * 0.001);
+  }, { passive: false });
+
+  // Touch drag & pinch-to-zoom
+  let activeTouches = new Map();
+  let lastPinchDist = null;
+
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+    if (activeTouches.size === 1) {
+      camera.isDragging = true;
+      camera.velYaw = 0;
+      camera.velPitch = 0;
+    } else if (activeTouches.size >= 2) {
+      camera.isDragging = false;
+      const pts = Array.from(activeTouches.values());
+      lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
+    markInput(performance.now() * 0.001);
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (activeTouches.size === 1 && e.changedTouches.length === 1) {
+      const t = e.changedTouches[0];
+      const prev = activeTouches.get(t.identifier);
+      if (prev) {
+        const dx = t.clientX - prev.x;
+        const dy = t.clientY - prev.y;
+        const sens = 0.0044 * (camera.fov / 54.0);
+        camera.targetYaw -= dx * sens;
+        camera.targetPitch = MathUtil.clamp(camera.targetPitch + dy * sens, -1.36, 1.36);
+        camera.velYaw = -dx * sens * 0.3;
+        camera.velPitch = dy * sens * 0.3;
+      }
+      activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+    } else {
+      for (const t of e.changedTouches) activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+      if (activeTouches.size >= 2) {
+        const pts = Array.from(activeTouches.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (lastPinchDist !== null) {
+          const diff = lastPinchDist - dist;
+          camera.targetFov = MathUtil.clamp(camera.targetFov + diff * 0.14, 25.0, 82.0);
+        }
+        lastPinchDist = dist;
+      }
+    }
+    markInput(performance.now() * 0.001);
+  }, { passive: false });
+
+  function endTouches(e) {
+    for (const t of e.changedTouches) activeTouches.delete(t.identifier);
+    if (activeTouches.size < 2) lastPinchDist = null;
+    if (activeTouches.size === 0) camera.isDragging = false;
+  }
+  canvas.addEventListener('touchend', endTouches, { passive: false });
+  canvas.addEventListener('touchcancel', endTouches, { passive: false });
+
+  function updateCamera(dt, nowSec) {
+    const idleTime = nowSec - camera.lastInputTime;
+
+    if (!camera.isDragging) {
+      // Gentle inertia decay right after release
+      if (idleTime < 1.0) {
+        camera.targetYaw += camera.velYaw * dt * 10.0;
+        camera.targetPitch = MathUtil.clamp(camera.targetPitch + camera.velPitch * dt * 10.0, -1.36, 1.36);
+        const damp = Math.exp(-dt * 6.5);
+        camera.velYaw *= damp;
+        camera.velPitch *= damp;
+      }
+
+      // Smoothly return to default window view after a few seconds of no input
+      if (camera.hasInteracted && idleTime > IDLE_RETURN_DELAY) {
+        // Normalize targetYaw to shortest angular path to DEFAULT_YAW
+        let diff = ((DEFAULT_YAW - camera.targetYaw + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+        const returnRate = 1.0 - Math.exp(-dt * 1.45);
+        camera.targetYaw += diff * returnRate;
+        camera.targetPitch += (DEFAULT_PITCH - camera.targetPitch) * returnRate;
+        camera.targetFov += (DEFAULT_FOV - camera.targetFov) * returnRate;
+      }
+    }
+
+    // Smooth camera response
+    const follow = 1.0 - Math.exp(-dt * 14.0);
+    camera.yaw += (camera.targetYaw - camera.yaw) * follow;
+    camera.pitch += (camera.targetPitch - camera.pitch) * follow;
+    camera.fov += (camera.targetFov - camera.fov) * follow;
+  }
+
+  function getCameraBasis(journey) {
+    const yaw = camera.yaw;
+    const pitch = camera.pitch + journey.swayPitch;
+    const roll = journey.swayRoll;
+
+    // Forward vector: yaw=0 -> +X (out right window), yaw=+PI/2 -> +Z (train forward)
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const fwd = [cp * cy, sp, cp * sy];
+
+    // Roll-adjusted up vector
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    // World up = [0, 1, 0]; compute right = normalize(cross(fwd, worldUp))
+    let rx = -fwd[2], ry = 0, rz = fwd[0];
+    const rLen = Math.hypot(rx, rz) || 1;
+    rx /= rLen; rz /= rLen;
+    // True up = cross(right, fwd)
+    const ux = ry * fwd[2] - rz * fwd[1];
+    const uy = rz * fwd[0] - rx * fwd[2];
+    const uz = rx * fwd[1] - ry * fwd[0];
+    // Apply subtle train roll around forward axis
+    const up = [
+      ux * cr + rx * sr,
+      uy * cr + ry * sr,
+      uz * cr + rz * sr
+    ];
+
+    const eye = [
+      camera.baseEye[0] + journey.swayX,
+      camera.baseEye[1] + journey.swayY,
+      camera.baseEye[2]
+    ];
+    const target = [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]];
+    return { eye, target, up, fwd };
+  }
+
+  // =========================================================================
+  // 5. SHADER COMPILATION HELPERS
+  // =========================================================================
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(sh));
+      throw new Error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('Program link error:', gl.getProgramInfoLog(prog));
+      throw new Error(gl.getProgramInfoLog(prog));
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return prog;
+  }
+
+  // =========================================================================
+  // 6. FULLSCREEN QUAD VERTEX SHADER (SHARED BY EXTERIOR & POST-PROCESS)
+  // =========================================================================
+  const FULLSCREEN_VERT = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = pos;
+    gl_Position = vec4(pos * 2.0 - 1.0, 0.9999, 1.0);
+  }`;
+
+  // =========================================================================
+  // 7. PHOTOREALISTIC SWISS ALPS EXTERIOR SHADER (RAYMARCHED 360° WORLD)
+  // =========================================================================
+  const EXTERIOR_FRAG = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform mat4 uInvViewProj;
+  uniform vec3 uCamPos;
+  uniform float uTime;
+  uniform float uTravelDist;
+  uniform float uSpeed;
+  uniform float uTunnelFactor;
+  uniform float uPortalDist;
+  uniform float uViaductFactor;
+  uniform float uLakeFactor;
+  uniform float uCurve;
+
+  // --- Fast deterministic hashes & noise ---
+  float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+  }
+
+  float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  const mat2 M2 = mat2(0.80, -0.60, 0.60, 0.80);
+
+  // Ridged multifractal for dramatic glacial Swiss Alpine peaks
+  float ridgedFbm(vec2 p, int octaves) {
+    float sum = 0.0;
+    float amp = 0.52;
+    float weight = 1.0;
+    for (int i = 0; i < 6; i++) {
+      if (i >= octaves) break;
+      float n = 1.0 - abs(vnoise(p) * 2.0 - 1.0);
+      n = n * n * weight;
+      weight = clamp(n * 1.8, 0.0, 1.0);
+      sum += n * amp;
+      p = M2 * p * 2.04 + vec2(17.3, 9.2);
+      amp *= 0.48;
+    }
+    return sum;
+  }
+
+  float softFbm(vec2 p) {
+    float s = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+      s += a * vnoise(p);
+      p = M2 * p * 2.03 + vec2(5.1, 13.7);
+      a *= 0.5;
+    }
+    return s;
+  }
+
+  // Sun direction: crisp late-afternoon golden Alpine sunlight raking across snow peaks
+  vec3 getSunDir() {
+    return normalize(vec3(0.46, 0.34, 0.82));
+  }
+
+  // --- Swiss Alps Terrain Heightfield ---
+  // Track runs along x = 0, y = 0, z = uTravelDist.
+  // +X is the open panoramic valley with lake, villages, and towering Alpine peaks.
+  // -X is the closer steep forested mountain slope on the left side of the train.
+  float terrainHeight(vec2 xz) {
+    float x = xz.x;
+    float z = xz.y;
+
+    // Gentle valley meander
+    float valleyCenter = 340.0 + sin(z * 0.0014) * 140.0;
+    float distFromTrack = abs(x);
+
+    // Base valley profile:
+    // Right side (+X): drops into a scenic valley/gorge around x = 180..520, then rises into massive Alpine peaks
+    // Left side (-X): rises steeply into a forested & snowy mountainside
+    float h = 0.0;
+
+    if (x >= 0.0) {
+      float valleyDip = -115.0 * exp(-pow((x - valleyCenter) / 260.0, 2.0));
+      // Viaduct deepens the immediate gorge under the train
+      float gorgeDip = -120.0 * uViaductFactor * exp(-pow((x - 55.0) / 110.0, 2.0));
+      // Midground hills & far towering Alpine wall
+      float farRise = smoothstep(320.0, 2600.0, x) * 1180.0;
+      float veryFarRise = smoothstep(2100.0, 5800.0, x) * 950.0;
+
+      // Iconic sharp Matterhorn / Bernina ridges + sculpted glacial horns
+      float ridgeMajor = ridgedFbm(xz * 0.00055 + vec2(1.7, 3.1), 5);
+      float ridgeDetail = ridgedFbm(xz * 0.0022 + vec2(8.4, 2.6), 4);
+      float peakMask = smoothstep(260.0, 1400.0, x);
+      float megaPeaks = pow(ridgeMajor, 1.35) * 1420.0 * peakMask;
+      // Periodic hero pyramidal Alpine horns along the far skyline
+      float hornZ = mod(z + 1100.0, 2200.0) - 1100.0;
+      float hornDist = length(vec2((x - 2450.0) * 0.85, hornZ * 0.95));
+      float heroHorn = max(0.0, 1.0 - hornDist / 1150.0);
+      heroHorn = pow(heroHorn, 1.55) * 760.0 * (0.78 + 0.32 * ridgeDetail);
+
+      // Midground rolling alpine benches (good for villages & pine forests)
+      float midHills = (softFbm(xz * 0.0019) - 0.35) * 210.0 * smoothstep(20.0, 240.0, x) * (1.0 - 0.5 * smoothstep(900.0, 2200.0, x));
+
+      h = valleyDip + gorgeDip + farRise * 0.42 + veryFarRise * 0.35 + megaPeaks + heroHorn + ridgeDetail * 145.0 * peakMask + midHills;
+
+      // Keep track shelf carved cleanly near x = 0..22 unless on viaduct
+      float shelfMask = 1.0 - smoothstep(6.0, 38.0, x);
+      float trackShelf = mix(-5.5, -95.0, uViaductFactor);
+      h = mix(h, trackShelf, shelfMask);
+    } else {
+      // Left side (-X): steep Alpine slope rising right beside the train
+      float ax = -x;
+      float slopeRise = smoothstep(8.0, 650.0, ax) * 520.0 + smoothstep(500.0, 3200.0, ax) * 1150.0;
+      float ridgeL = ridgedFbm(xz * 0.00075 + vec2(4.2, 7.8), 5);
+      float detailL = ridgedFbm(xz * 0.003 + vec2(1.1, 6.3), 3);
+      h = slopeRise * 0.55 + pow(ridgeL, 1.25) * 920.0 * smoothstep(30.0, 500.0, ax) + detailL * 85.0 * smoothstep(15.0, 200.0, ax);
+      float shelfMask = 1.0 - smoothstep(5.0, 26.0, ax);
+      h = mix(h, mix(-3.5, -75.0, uViaductFactor), shelfMask);
+    }
+
+    return h;
+  }
+
+  vec3 terrainNormal(vec2 xz, float dist) {
+    float eps = max(0.8, dist * 0.0022);
+    float hL = terrainHeight(xz - vec2(eps, 0.0));
+    float hR = terrainHeight(xz + vec2(eps, 0.0));
+    float hD = terrainHeight(xz - vec2(0.0, eps));
+    float hU = terrainHeight(xz + vec2(0.0, eps));
+    return normalize(vec3(hL - hR, 2.0 * eps, hD - hU));
+  }
+
+  // --- Analytical Sky + Volumetric-Style Alpine Clouds ---
+  vec3 renderSky(vec3 rd, vec3 sunDir) {
+    float sunDot = max(dot(rd, sunDir), 0.0);
+    float up = clamp(rd.y, 0.0, 1.0);
+
+    // Crisp high-altitude Swiss Alpine sky gradient
+    vec3 zenithCol = vec3(0.09, 0.24, 0.58);
+    vec3 midSkyCol = vec3(0.28, 0.52, 0.84);
+    vec3 horizCol  = vec3(0.74, 0.84, 0.94);
+
+    vec3 sky = mix(horizCol, midSkyCol, pow(up, 0.42));
+    sky = mix(sky, zenithCol, pow(up, 1.15));
+
+    // Warm golden Mie scattering near sun
+    vec3 sunScatter = vec3(1.0, 0.82, 0.58) * pow(sunDot, 5.0) * 0.48;
+    vec3 sunGlow    = vec3(1.0, 0.92, 0.78) * pow(sunDot, 36.0) * 1.1;
+    vec3 sunDisc    = vec3(4.5, 4.1, 3.4) * smoothstep(0.9992, 0.99975, sunDot);
+    sky += sunScatter + sunGlow + sunDisc;
+
+    // Layered Alpine cumulus & wispy cirrus clouds
+    if (rd.y > 0.02) {
+      vec2 cloudUv = rd.xz / (rd.y + 0.14) * 0.65 + vec2(uTime * 0.004, uTravelDist * 0.00008);
+      float c1 = softFbm(cloudUv * 1.4);
+      float c2 = softFbm(cloudUv * 3.1 + vec2(c1 * 1.1, -uTime * 0.003));
+      float cloud = smoothstep(0.47, 0.82, c1 * 0.68 + c2 * 0.32);
+      // Fade clouds gently near horizon
+      cloud *= smoothstep(0.02, 0.18, rd.y);
+
+      // Cloud lighting: silver lining toward sun, cool alpine blue on undersides
+      float lightBias = softFbm(cloudUv * 1.4 + sunDir.xz * 0.14);
+      float lit = clamp(0.55 + (c1 - lightBias) * 2.2, 0.0, 1.0);
+      vec3 cloudDark = vec3(0.46, 0.54, 0.68);
+      vec3 cloudBright = vec3(1.08, 1.04, 0.98) + vec3(0.55, 0.42, 0.25) * pow(sunDot, 4.0);
+      vec3 cloudCol = mix(cloudDark, cloudBright, lit);
+      sky = mix(sky, cloudCol, cloud * 0.78);
+    }
+
+    return sky;
+  }
+
+  // --- Soft Terrain Self-Shadowing (6-step directional march) ---
+  float calcTerrainShadow(vec3 p, vec3 sunDir) {
+    float res = 1.0;
+    float t = 18.0;
+    for (int i = 0; i < 6; i++) {
+      vec3 sp = p + sunDir * t;
+      float h = terrainHeight(sp.xz);
+      float diff = sp.y - h;
+      res = min(res, 4.5 * diff / t);
+      if (res < 0.05) return 0.05;
+      t *= 1.95;
+    }
+    return clamp(res, 0.08, 1.0);
+  }
+
+  // --- Procedural Alpine Village Overlay on Valley Benches ---
+  void shadeVillage(vec3 p, vec3 n, float dist, inout vec3 col) {
+    // Villages sit on gentler benches on the +X valley side between y = -95 and y = 45
+    if (p.x < 140.0 || p.x > 680.0 || p.y < -92.0 || p.y > 55.0) return;
+    if (n.y < 0.78) return;
+
+    // Periodic village clusters along the valley
+    float cluster = smoothstep(0.45, 0.78, sin(p.z * 0.0042 + 0.8) * 0.5 + 0.5);
+    if (cluster < 0.1) return;
+
+    vec2 cell = floor(p.xz / 22.0);
+    vec2 f = fract(p.xz / 22.0) - 0.5;
+    vec2 rnd = hash22(cell);
+
+    // Chalet placement probability inside cluster
+    if (rnd.x > 0.32 * cluster) return;
+
+    vec2 housePos = (rnd - 0.5) * 0.35;
+    vec2 d = abs(f - housePos);
+    bool isChalet = (d.x < 0.22 && d.y < 0.16);
+    if (!isChalet) return;
+
+    // Pitched snowy roof + dark wood walls + warm glowing windows
+    float roofRidge = smoothstep(0.0, 0.16, d.y);
+    vec3 snowRoof = vec3(0.92, 0.94, 0.98);
+    vec3 darkTimber = vec3(0.16, 0.11, 0.08);
+    vec3 chaletCol = mix(snowRoof, darkTimber, smoothstep(0.10, 0.15, d.y));
+
+    // Tiny warm glowing window dots
+    float win = step(0.07, d.x) * step(d.x, 0.14) * step(0.11, d.y);
+    float litWin = step(0.35, hash21(cell + 13.7));
+    chaletCol += vec3(2.4, 1.5, 0.55) * win * litWin;
+
+    // Fade cleanly at extreme distance
+    float vFade = 1.0 - smoothstep(950.0, 1600.0, dist);
+    col = mix(col, chaletCol, vFade * 0.92);
+  }
+
+  // --- Curved Stone Viaduct (Landwasser Viaduct) visible in mid/near gorge ---
+  vec4 traceViaduct(vec3 ro, vec3 rd, vec3 sunDir) {
+    if (uViaductFactor < 0.02) return vec4(0.0);
+    // Curved viaduct curving forward (+Z) and slightly toward +X
+    // Represent viaduct wall as an analytical swept surface along z ahead of the train
+    float bestT = 1e9;
+    vec3 bestCol = vec3(0.0);
+    float bestAlpha = 0.0;
+
+    // Check intersection with a stone viaduct parapet & arches curving ahead (z = 12..210m)
+    if (rd.z > 0.08 && rd.x > -0.25 && rd.y < 0.15) {
+      for (int i = 0; i < 24; i++) {
+        float t = 14.0 + float(i) * 8.5;
+        vec3 p = ro + rd * t;
+        float dz = p.z - ro.z;
+        if (dz < 8.0 || dz > 220.0) continue;
+        // Gentle curve of the railway track ahead
+        float archCurveX = 0.0022 * dz * dz;
+        float lateral = abs(p.x - archCurveX);
+        if (lateral < 3.6 && p.y < -0.9 && p.y > -78.0) {
+          // Pier & semicircular arch cutouts every 22m
+          float span = mod(dz, 22.0) - 11.0;
+          float archTop = -12.0;
+          float archR = 7.4;
+          bool inArchHole = (p.y < archTop) && (
+            (p.y < archTop - archR && abs(span) < archR) ||
+            (length(vec2(span, p.y - (archTop - archR))) < archR)
+          );
+          if (!inArchHole) {
+            // Limestone masonry shading
+            float stoneNoise = vnoise(vec2(dz * 0.65, p.y * 0.9));
+            float courses = smoothstep(0.08, 0.18, fract(p.y * 0.85));
+            vec3 limestone = vec3(0.56, 0.54, 0.50) * (0.82 + 0.25 * stoneNoise) * (0.88 + 0.12 * courses);
+            vec3 nV = normalize(vec3(sign(p.x - archCurveX) * 0.9, 0.25, -0.3));
+            float ndl = max(dot(nV, sunDir), 0.0);
+            vec3 lit = limestone * (vec3(0.32, 0.40, 0.54) + vec3(1.25, 1.12, 0.95) * ndl);
+            // Snow dusting on top deck edge
+            if (p.y > -2.4) lit = mix(lit, vec3(0.95, 0.97, 1.0), 0.75);
+            // Aerial haze
+            float fog = 1.0 - exp(-t * 0.0028);
+            bestCol = mix(lit, vec3(0.68, 0.78, 0.90), fog);
+            bestAlpha = uViaductFactor;
+            bestT = t;
+            break;
+          }
+        }
+      }
+    }
+    return vec4(bestCol, bestAlpha);
+  }
+
+  // --- Near-Field High-Speed Layer (Evaluated per temporal shutter tap for TRUE motion blur!) ---
+  // Returns vec4(color, alpha) for catenary masts, overhead wires, viaduct stone parapet, and close pines
+  vec4 sampleNearField(vec3 ro, vec3 rd, float travelZ, vec3 sunDir) {
+    vec4 acc = vec4(0.0);
+
+    // 1. Close Trackside Viaduct Stone Parapet (right outside bottom of window when on viaduct)
+    if (uViaductFactor > 0.05 && rd.x > 0.06 && rd.y < -0.02) {
+      float tPar = 2.85 / rd.x;
+      if (tPar > 0.5 && tPar < 24.0) {
+        vec3 p = ro + rd * tPar;
+        if (p.y < -0.68 && p.y > -2.1) {
+          float pz = p.z + travelZ;
+          float stone = vnoise(vec2(pz * 1.4, p.y * 2.2));
+          float blockJoint = smoothstep(0.03, 0.08, fract(pz * 0.55));
+          vec3 col = vec3(0.55, 0.53, 0.49) * (0.8 + 0.28 * stone) * (0.82 + 0.18 * blockJoint);
+          // Snow cap on parapet coping
+          col = mix(col, vec3(0.96, 0.98, 1.0), smoothstep(-0.84, -0.70, p.y));
+          float ndl = max(dot(normalize(vec3(-0.6, 0.8, 0.1)), sunDir), 0.25);
+          col *= (0.45 + 0.95 * ndl);
+          acc = vec4(col, uViaductFactor);
+        }
+      }
+    }
+
+    // 2. Swiss SBB/RhB Overhead Catenary Masts & Sagging Contact Wire (x = +3.35m, every 36m)
+    if (rd.x > 0.04) {
+      float mastX = 3.35;
+      float tMast = mastX / rd.x;
+      if (tMast > 0.5 && tMast < 45.0) {
+        vec3 p = ro + rd * tMast;
+        float wz = p.z + travelZ;
+        float period = 36.0;
+        float localZ = mod(wz + period * 0.5, period) - period * 0.5;
+
+        // Vertical H-beam galvanized steel pole
+        if (abs(localZ) < 0.115 && p.y > -4.0 && p.y < 3.4) {
+          float groove = smoothstep(0.02, 0.06, abs(localZ));
+          vec3 steel = mix(vec3(0.24, 0.27, 0.31), vec3(0.48, 0.52, 0.57), groove);
+          float rim = max(dot(normalize(vec3(-0.4, 0.3, 0.85)), sunDir), 0.0);
+          steel *= (0.55 + 0.85 * rim);
+          acc = mix(acc, vec4(steel, 1.0), 1.0);
+        }
+        // Horizontal cantilever arm near top of window
+        if (abs(localZ) < 0.45 && abs(p.y - 2.35) < 0.065) {
+          vec3 steel = vec3(0.32, 0.35, 0.39);
+          acc = mix(acc, vec4(steel, 1.0), 0.95);
+        }
+        // Sagging catenary power wire sweeping across top of window
+        float sag = 0.24 * (1.0 - pow(localZ / (period * 0.5), 2.0));
+        float wireY = 2.05 - sag;
+        if (abs(p.y - wireY) < 0.016) {
+          acc = mix(acc, vec4(vec3(0.14, 0.16, 0.20), 1.0), 0.78);
+        }
+      }
+    }
+
+    // 3. Close Trackside Pine Trees (fast parallax, x = 11m and x = 22m planes when not on viaduct)
+    if (uViaductFactor < 0.85 && rd.x > 0.08 && acc.a < 0.95) {
+      for (int layer = 0; layer < 2; layer++) {
+        float planeX = (layer == 0) ? 11.5 : 23.0;
+        float tP = planeX / rd.x;
+        if (tP > 1.0 && tP < 85.0) {
+          vec3 p = ro + rd * tP;
+          float wz = p.z + travelZ + float(layer) * 19.7;
+          float spacing = (layer == 0) ? 14.0 : 11.0;
+          float cellId = floor(wz / spacing);
+          float hRnd = hash11(cellId + float(layer) * 71.3);
+          // Skip some cells so we get open scenic gaps to the mountains & lake!
+          if (hRnd > 0.46) continue;
+
+          float localZ = (fract(wz / spacing) - 0.5) * spacing;
+          float treeH = 9.5 + hash11(cellId * 3.1 + 4.0) * 6.5;
+          float baseY = -6.5 - float(layer) * 2.5;
+          float relY = (p.y - baseY) / treeH;
+
+          if (relY > 0.0 && relY < 1.0) {
+            // Layered alpine spruce silhouette
+            float tier = fract(relY * 7.5);
+            float maxW = (1.0 - relY) * (2.6 + 0.9 * tier);
+            float jag = (vnoise(vec2(wz * 1.3, p.y * 1.9)) - 0.5) * 0.85;
+            if (abs(localZ) < maxW + jag) {
+              vec3 darkPine = vec3(0.05, 0.13, 0.09);
+              vec3 litPine  = vec3(0.12, 0.24, 0.16);
+              float sideLit = smoothstep(-maxW, maxW, localZ * 0.7 + 0.5);
+              vec3 treeCol = mix(darkPine, litPine, sideLit * 0.75);
+              // Snow-laden boughs
+              float snow = smoothstep(0.45, 0.85, tier) * smoothstep(0.15, 0.6, relY) * 0.82;
+              vec3 snowCol = vec3(0.92, 0.96, 1.0) * (0.65 + 0.55 * sideLit);
+              treeCol = mix(treeCol, snowCol, snow);
+              float alpha = (1.0 - uViaductFactor) * 0.96;
+              acc = mix(acc, vec4(treeCol, 1.0), alpha * (1.0 - acc.a));
+            }
+          }
+        }
+      }
+    }
+
+    return acc;
+  }
+
+  // --- Dark Mountain Tunnel Interior (Evaluated per shutter tap for streaking lights & ribs) ---
+  vec3 sampleTunnel(vec3 ro, vec3 rd, float travelZ) {
+    // Cylindrical arched tunnel centered around track (x = 0, y = 1.1, radius = 3.85m)
+    vec2 oc = ro.xy - vec2(0.0, 1.1);
+    vec2 dxy = rd.xy;
+    float a = dot(dxy, dxy);
+    float b = 2.0 * dot(oc, dxy);
+    float c = dot(oc, oc) - 3.85 * 3.85;
+    float disc = b * b - 4.0 * a * c;
+    if (a < 1e-5 || disc < 0.0) {
+      // Looking nearly straight down the dark tunnel axis
+      return vec3(0.008, 0.009, 0.012);
+    }
+    float t = (-b + sqrt(disc)) / (2.0 * a);
+    vec3 hit = ro + rd * max(t, 0.1);
+    float wz = hit.z + travelZ;
+    float ang = atan(hit.y - 1.1, hit.x);
+
+    // Rough rock / shotcrete tunnel wall texture
+    float rock = vnoise(vec2(wz * 0.75, ang * 4.5)) * 0.65 + vnoise(vec2(wz * 2.4, ang * 12.0)) * 0.35;
+    // Structural concrete arch ribs every 5.5m
+    float rib = smoothstep(0.42, 0.50, abs(fract(wz / 5.5) - 0.5));
+    vec3 wallCol = vec3(0.022, 0.024, 0.028) * (0.6 + 0.8 * rock) * (0.75 + 0.45 * rib);
+
+    // Periodic warm sodium-vapor tunnel lights every 22m along upper wall
+    float lightPeriod = 22.0;
+    float lz = mod(wz + lightPeriod * 0.5, lightPeriod) - lightPeriod * 0.5;
+    float lightAng = abs(ang - 0.52); // upper right wall
+    float lightAngL = abs(ang - 2.62); // upper left wall
+    float minAng = min(lightAng, lightAngL);
+
+    // Direct lamp bulb + warm cone wash on surrounding concrete
+    float bulb = exp(-lz * lz * 2.2) * exp(-minAng * minAng * 220.0);
+    float wash = exp(-lz * lz * 0.085) * exp(-minAng * minAng * 2.8);
+
+    vec3 lampCol = vec3(1.0, 0.62, 0.24);
+    vec3 col = wallCol * (1.0 + wash * 14.0 * lampCol) + bulb * lampCol * 9.5;
+    // Slight distance attenuation down the tunnel
+    col *= exp(-max(t - 3.0, 0.0) * 0.045);
+    return col;
+  }
+
+  void main() {
+    // Reconstruct world-space view ray from screen UV
+    vec4 ndc = vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 worldFar = uInvViewProj * ndc;
+    vec3 rd = normalize(worldFar.xyz / worldFar.w - uCamPos);
+    vec3 sunDir = getSunDir();
+
+    // Camera world origin along track
+    vec3 ro = vec3(0.0, 0.0, uTravelDist);
+
+    // --- 1. Base Sky ---
+    vec3 col = renderSky(rd, sunDir);
+
+    // --- 2. Raymarch Swiss Alps Mountains, Lake, Forests & Villages (skip if fully in tunnel) ---
+    if (uTunnelFactor < 0.995) {
+      float t = 18.0;
+      float maxT = 7200.0;
+      float hitT = -1.0;
+
+      // Adaptive raymarch over terrain heightfield
+      for (int i = 0; i < 88; i++) {
+        vec3 p = ro + rd * t;
+        float h = terrainHeight(p.xz);
+        float diff = p.y - h;
+        if (diff < 0.0) {
+          // 4-step binary refinement for crisp mountain silhouettes
+          float tLo = t - max(1.8, t * 0.048);
+          float tHi = t;
+          for (int j = 0; j < 4; j++) {
+            float tMid = 0.5 * (tLo + tHi);
+            vec3 pm = ro + rd * tMid;
+            if (pm.y - terrainHeight(pm.xz) < 0.0) tHi = tMid;
+            else tLo = tMid;
+          }
+          hitT = 0.5 * (tLo + tHi);
+          break;
+        }
+        t += max(2.2, min(diff * 0.48, t * 0.055));
+        if (t > maxT) break;
+      }
+
+      // Check Alpine Glacial Lake plane intersection (y = -88.0m on +X valley floor)
+      float lakeY = -88.0;
+      float lakeT = -1.0;
+      if (uLakeFactor > 0.02 && rd.y < -0.005) {
+        float tl = (lakeY - ro.y) / rd.y;
+        if (tl > 30.0 && tl < 4500.0 && (hitT < 0.0 || tl < hitT)) {
+          vec3 lp = ro + rd * tl;
+          if (lp.x > 60.0 && lp.x < 1100.0) {
+            lakeT = tl;
+          }
+        }
+      }
+
+      if (lakeT > 0.0) {
+        // --- Photorealistic Glacial Turquoise Alpine Lake ---
+        vec3 lp = ro + rd * lakeT;
+        float r1 = vnoise(lp.xz * 0.08 + vec2(uTime * 0.35, -uTime * 0.22));
+        float r2 = vnoise(lp.xz * 0.24 - vec2(uTime * 0.28, uTime * 0.41));
+        vec3 wn = normalize(vec3((r1 - 0.5) * 0.045 + (r2 - 0.5) * 0.02, 1.0, (r2 - 0.5) * 0.045));
+        vec3 reflDir = reflect(rd, wn);
+        vec3 reflSky = renderSky(vec3(reflDir.x, max(reflDir.y, 0.03), reflDir.z), sunDir);
+        // Subtle reflected snowy mountain silhouette in the lake
+        float reflMtn = smoothstep(0.28, 0.06, reflDir.y) * 0.65;
+        vec3 reflCol = mix(reflSky, vec3(0.76, 0.84, 0.94), reflMtn);
+
+        float fresnel = 0.03 + 0.97 * pow(1.0 - max(dot(-rd, wn), 0.0), 5.0);
+        vec3 glacialWater = vec3(0.04, 0.26, 0.32); // Authentic Swiss glacial turquoise
+        float sunSpec = pow(max(dot(reflDir, sunDir), 0.0), 160.0) * 4.2;
+
+        vec3 waterCol = mix(glacialWater, reflCol, clamp(fresnel * 1.15, 0.12, 0.95)) + vec3(1.0, 0.95, 0.85) * sunSpec;
+
+        // Aerial perspective fog
+        float fog = 1.0 - exp(-lakeT * 0.00028);
+        vec3 fogCol = mix(vec3(0.60, 0.74, 0.92), vec3(0.95, 0.88, 0.78), pow(max(dot(rd, sunDir), 0.0), 4.0) * 0.5);
+        col = mix(col, mix(waterCol, fogCol, fog), uLakeFactor);
+      } else if (hitT > 0.0) {
+        // --- Photorealistic Snow Peaks, Granite Cliffs, Pine Forests & Chalet Villages ---
+        vec3 p = ro + rd * hitT;
+        vec3 n = terrainNormal(p.xz, hitT);
+
+        // Micro-detail normal variation for granite strata & wind-sculpted snow
+        float detailN = vnoise(p.xz * 0.06);
+        float fineN = vnoise(p.xz * 0.25);
+
+        // Slope & altitude determine rock vs snow vs alpine pine forest
+        float treeline = 115.0 + sin(p.z * 0.003) * 45.0 + detailN * 35.0;
+        float forestMask = smoothstep(treeline + 65.0, treeline - 45.0, p.y)
+                         * smoothstep(0.56, 0.76, n.y)
+                         * smoothstep(-86.0, -68.0, p.y);
+
+        float snowSlope = smoothstep(0.50, 0.78, n.y + (p.y - 120.0) * 0.00055 + (detailN - 0.5) * 0.22);
+        float highAltitudeSnow = smoothstep(260.0, 620.0, p.y) * smoothstep(0.38, 0.62, n.y);
+        float snowMask = clamp(max(snowSlope, highAltitudeSnow), 0.0, 1.0);
+
+        // Granite rock with horizontal alpine geological strata
+        float strata = sin(p.y * 0.14 + detailN * 4.0) * 0.5 + 0.5;
+        vec3 rockCol = mix(vec3(0.16, 0.17, 0.20), vec3(0.32, 0.31, 0.30), strata * 0.6 + fineN * 0.4);
+
+        // Dense spruce/pine forest canopy texture
+        float canopy = vnoise(p.xz * 0.42);
+        vec3 pineCol = mix(vec3(0.04, 0.11, 0.07), vec3(0.10, 0.20, 0.12), canopy);
+        // Snow dusting on pine forest
+        pineCol = mix(pineCol, vec3(0.76, 0.84, 0.92), smoothstep(0.62, 0.92, canopy) * 0.45);
+
+        // Pure crisp alpine snow with subtle glacial ice-blue on steep high-altitude facets
+        vec3 snowCol = mix(vec3(0.84, 0.90, 0.98), vec3(0.99, 0.995, 1.0), fineN);
+        float glacierIce = smoothstep(380.0, 880.0, p.y) * smoothstep(0.68, 0.42, n.y);
+        snowCol = mix(snowCol, vec3(0.64, 0.84, 0.96), glacierIce * 0.42);
+
+        vec3 albedo = mix(rockCol, snowCol, snowMask);
+        albedo = mix(albedo, pineCol, forestMask * 0.85);
+
+        // Lighting: warm golden-white direct sun + cool Alpine sky hemisphere fill + terrain shadows
+        float ndl = max(dot(n, sunDir), 0.0);
+        float shadow = (hitT < 5200.0) ? calcTerrainShadow(p + n * 1.5, sunDir) : 1.0;
+
+        vec3 sunLight = vec3(1.55, 1.38, 1.15) * ndl * shadow;
+        // Cool sky-blue ambient in snow shadows (the signature look of real Alpine photography!)
+        vec3 skyAmbient = mix(vec3(0.16, 0.24, 0.40), vec3(0.38, 0.52, 0.78), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+        // Subtle bounce light from sunlit snow slopes
+        vec3 bounceLight = vec3(0.14, 0.16, 0.20) * max(dot(n, -sunDir), 0.0) * 0.4;
+
+        vec3 litCol = albedo * (sunLight + skyAmbient + bounceLight);
+
+        // Subtle sunlit snow specular glint
+        vec3 halfVec = normalize(sunDir - rd);
+        float snowSpec = pow(max(dot(n, halfVec), 0.0), 42.0) * snowMask * shadow * (0.4 + 0.6 * fineN);
+        litCol += vec3(0.55, 0.52, 0.48) * snowSpec;
+
+        // Alpine chalet villages on scenic valley benches
+        shadeVillage(p, n, hitT, litCol);
+
+        // Distance-based atmospheric aerial perspective (crucial for photorealistic depth!)
+        float fogDensity = 0.00024;
+        float fog = 1.0 - exp(-hitT * fogDensity);
+        // Low-lying valley mist
+        float valleyMist = exp(-max(p.y + 85.0, 0.0) * 0.0085) * (1.0 - exp(-hitT * 0.0009)) * 0.42;
+        fog = clamp(fog + valleyMist, 0.0, 0.96);
+
+        float sunAmount = max(dot(rd, sunDir), 0.0);
+        vec3 fogCol = mix(vec3(0.56, 0.71, 0.91), vec3(0.96, 0.87, 0.76), pow(sunAmount, 4.0) * 0.55);
+        col = mix(litCol, fogCol, fog);
+      }
+
+      // --- 3. Midground Curved Stone Viaduct ---
+      vec4 viaduct = traceViaduct(ro, rd, sunDir);
+      if (viaduct.a > 0.01) {
+        col = mix(col, viaduct.rgb, viaduct.a);
+      }
+
+      // --- 4. Near-Field Scenery with TRUE 7-Tap Temporal Shutter Motion Blur ---
+      // Close objects (catenary poles, parapet, close pines) streak naturally with train speed!
+      vec4 nearAccum = vec4(0.0);
+      const int TAPS = 7;
+      float shutterSpan = uSpeed * 0.024; // ~180-deg cinema shutter travel distance (~0.56m)
+      for (int i = 0; i < TAPS; i++) {
+        float frac = (float(i) / float(TAPS - 1)) - 0.5;
+        float sampleZ = uTravelDist + frac * shutterSpan;
+        vec4 s = sampleNearField(vec3(0.0, 0.0, 0.0), rd, sampleZ, sunDir);
+        nearAccum += vec4(s.rgb * s.a, s.a);
+      }
+      nearAccum /= float(TAPS);
+      if (nearAccum.a > 0.001) {
+        col = col * (1.0 - nearAccum.a) + nearAccum.rgb;
+      }
+
+      // --- 4b. Physical 3D Stone Tunnel Portal & Sheer Granite Cliff on Entry / Exit ---
+      if (abs(uPortalDist) < 95.0 && abs(rd.z) > 0.015) {
+        float tPort = uPortalDist / rd.z;
+        if (tPort > 0.35 && tPort < 110.0) {
+          vec3 pp = rd * tPort;
+          float archDist = length(vec2(pp.x, pp.y - 1.1));
+          // Outside the arched tunnel opening (radius 3.85m), draw sheer granite cliff + stone masonry ring
+          if (archDist > 3.75 && pp.y > -12.0 && pp.y < 42.0 && abs(pp.x) < 55.0) {
+            float rockTex = vnoise(pp.xy * 0.45) * 0.65 + vnoise(pp.xy * 1.6) * 0.35;
+            vec3 cliffCol = mix(vec3(0.14, 0.15, 0.17), vec3(0.30, 0.29, 0.28), rockTex);
+            // Cut-stone voussoir masonry ring framing the tunnel portal arch
+            float ring = smoothstep(4.95, 4.75, archDist) * smoothstep(3.70, 3.85, archDist);
+            float stones = smoothstep(0.06, 0.15, fract(atan(pp.y - 1.1, pp.x) * 9.0));
+            vec3 masonry = vec3(0.42, 0.40, 0.37) * (0.78 + 0.25 * stones);
+            cliffCol = mix(cliffCol, masonry, ring * 0.92);
+            // Snow cornice resting on top of the granite cliff face
+            float snowCap = smoothstep(5.5, 11.0, pp.y) * smoothstep(0.38, 0.68, rockTex);
+            cliffCol = mix(cliffCol, vec3(0.92, 0.95, 1.0), snowCap * 0.72);
+            float portNdl = max(dot(normalize(vec3(0.25, 0.35, -sign(uPortalDist))), sunDir), 0.15);
+            cliffCol *= (0.35 + 0.95 * portNdl);
+            float pFade = smoothstep(105.0, 70.0, tPort);
+            col = mix(col, cliffCol, pFade);
+          }
+        }
+      }
+    }
+
+    // --- 5. Mountain Tunnel Passage with Motion-Blurred Walls & Streaking Safety Lamps ---
+    if (uTunnelFactor > 0.002) {
+      vec3 tunAccum = vec3(0.0);
+      const int TTAPS = 7;
+      float shutterSpan = uSpeed * 0.030;
+      for (int i = 0; i < TTAPS; i++) {
+        float frac = (float(i) / float(TTAPS - 1)) - 0.5;
+        tunAccum += sampleTunnel(vec3(0.0, 0.0, 0.0), rd, uTravelDist + frac * shutterSpan);
+      }
+      tunAccum /= float(TTAPS);
+      col = mix(col, tunAccum, uTunnelFactor);
+    }
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // =========================================================================
+  // 8. CARRIAGE INTERIOR 3D PBR SHADER
+  // =========================================================================
+  const INTERIOR_VERT = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in vec3 aNormal;
+  layout(location = 2) in vec2 aUv;
+  layout(location = 3) in vec4 aColor;   // rgb = tint, a = baked AO
+  layout(location = 4) in vec2 aMatInfo; // x = texIndex (0=flat,1=wood,2=fabric,3=carpet,4=sign,5=ticket), y = roughness
+
+  uniform mat4 uViewProj;
+  uniform float uMirrorX; // 0.0 normal, >0.0 mirrors across x = uMirrorX for glass reflections
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out vec2 vUv;
+  out vec4 vColor;
+  out vec2 vMatInfo;
+
+  void main() {
+    vec3 pos = aPos;
+    vec3 nrm = aNormal;
+    if (uMirrorX > 0.001) {
+      pos.x = 2.0 * uMirrorX - pos.x;
+      nrm.x = -nrm.x;
+    }
+    vWorldPos = pos;
+    vNormal = normalize(nrm);
+    vUv = aUv;
+    vColor = aColor;
+    vMatInfo = aMatInfo;
+    gl_Position = uViewProj * vec4(pos, 1.0);
+  }`;
+
+  const INTERIOR_FRAG = `#version 300 es
+  precision highp float;
+
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in vec2 vUv;
+  in vec4 vColor;
+  in vec2 vMatInfo;
+
+  out vec4 fragColor;
+
+  uniform vec3 uCamPos;
+  uniform float uMirrorX;
+  uniform float uTunnelFactor;
+  uniform float uTime;
+  uniform float uTravelDist;
+  uniform sampler2D uTexWood;
+  uniform sampler2D uTexFabric;
+  uniform sampler2D uTexCarpet;
+  uniform sampler2D uTexSign;
+  uniform sampler2D uTexTicket;
+
+  void main() {
+    // When rendering the right-window mirror reflection pass, clip the wall itself
+    // so only true cabin interior geometry (origPos.x < 1.26) reflects on the glass.
+    if (uMirrorX > 0.001 && vWorldPos.x < uMirrorX + 0.025) {
+      discard;
+    }
+
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    // Evaluate cabin lighting in un-mirrored interior coordinates for exact reflected brightness
+    vec3 origPos = (uMirrorX > 0.001) ? vec3(2.0 * uMirrorX - vWorldPos.x, vWorldPos.y, vWorldPos.z) : vWorldPos;
+    vec3 origN   = (uMirrorX > 0.001) ? normalize(vec3(-N.x, N.y, N.z)) : N;
+    vec3 origV   = (uMirrorX > 0.001) ? normalize(vec3(-V.x, V.y, V.z)) : V;
+
+    float matId = vMatInfo.x;
+    float rough = clamp(vMatInfo.y, 0.08, 0.98);
+    float ao = vColor.a;
+
+    // Sample procedural material texture
+    vec3 baseCol = vColor.rgb;
+    float emissive = 0.0;
+    if (matId > 0.5 && matId < 1.5) {
+      baseCol *= texture(uTexWood, vUv).rgb;
+    } else if (matId >= 1.5 && matId < 2.5) {
+      baseCol *= texture(uTexFabric, vUv).rgb;
+    } else if (matId >= 2.5 && matId < 3.5) {
+      baseCol *= texture(uTexCarpet, vUv).rgb;
+    } else if (matId >= 3.5 && matId < 4.5) {
+      baseCol = texture(uTexSign, vUv).rgb;
+      emissive = 1.65;
+    } else if (matId >= 4.5 && matId < 5.5) {
+      baseCol = texture(uTexTicket, vUv).rgb;
+    } else if (matId >= 5.5) {
+      // Warm glowing cabin ceiling light fixtures
+      emissive = 3.2;
+    }
+
+    float daylight = 1.0 - uTunnelFactor;
+
+    // Subtle passing shadow flicker from exterior catenary masts & trees
+    float poleFlicker = 1.0 - 0.14 * exp(-pow(fract(uTravelDist / 36.0) - 0.5, 2.0) * 180.0);
+
+    // 1. Exterior Alpine Sunlight & Cool Sky Fill streaming through right & roof windows
+    vec3 sunDir = normalize(vec3(0.75, 0.42, 0.48));
+    float sunNdl = max(dot(origN, sunDir), 0.0);
+    // Window sunlight mask: stronger near right window (+X) and upper cabin
+    float sunReach = smoothstep(-1.1, 1.15, origPos.x) * smoothstep(0.15, 0.85, origPos.y);
+    vec3 extSun = vec3(1.55, 1.40, 1.18) * sunNdl * daylight * poleFlicker * (0.35 + 0.85 * sunReach);
+
+    // Cool Alpine snow-bounce & blue sky ambient entering from both windows
+    vec3 skyFill = mix(vec3(0.18, 0.24, 0.34), vec3(0.45, 0.56, 0.72), clamp(origN.x * 0.4 + origN.y * 0.4 + 0.5, 0.0, 1.0)) * daylight * 0.72;
+
+    // 2. Warm Swiss Cabin Interior Lighting (ceiling lamps + luggage rack LEDs + cozy bounce)
+    vec3 cabinWarm = vec3(0.0);
+    vec3 lampPos[3];
+    lampPos[0] = vec3(0.0, 2.18, -0.35);
+    lampPos[1] = vec3(0.0, 2.18, 1.65);
+    lampPos[2] = vec3(0.0, 2.18, -2.35);
+
+    vec3 specAccum = vec3(0.0);
+    float specPower = mix(96.0, 8.0, rough);
+    float specStrength = mix(0.55, 0.04, rough);
+
+    for (int i = 0; i < 3; i++) {
+      vec3 Lvec = lampPos[i] - origPos;
+      float d = length(Lvec);
+      vec3 L = Lvec / max(d, 0.001);
+      float atten = 1.0 / (1.0 + 0.32 * d * d);
+      float ndl = max(dot(origN, L), 0.0);
+      vec3 lightCol = vec3(1.0, 0.80, 0.54) * (0.95 + 0.35 * uTunnelFactor);
+      cabinWarm += lightCol * ndl * atten * 0.78;
+
+      vec3 H = normalize(L + origV);
+      specAccum += lightCol * pow(max(dot(origN, H), 0.0), specPower) * atten * specStrength;
+    }
+
+    // Exterior sun specular highlight on polished walnut table, ceramic cup & brushed aluminum
+    vec3 Hsun = normalize(sunDir + origV);
+    specAccum += vec3(1.2, 1.1, 0.95) * pow(max(dot(origN, Hsun), 0.0), specPower) * specStrength * daylight * poleFlicker * sunReach;
+
+    // Flashing warm tunnel lights subtly sweeping across interior when inside tunnel
+    float tunPulse = exp(-pow(fract(uTravelDist / 22.0) - 0.5, 2.0) * 18.0) * uTunnelFactor;
+    vec3 tunSweep = vec3(0.85, 0.48, 0.18) * max(dot(origN, normalize(vec3(0.9, 0.35, 0.1))), 0.0) * tunPulse * 0.42;
+
+    // Cozy base cabin bounce so shadows inside carriage stay rich and warm
+    vec3 baseAmb = vec3(0.065, 0.052, 0.042);
+
+    vec3 lit = baseCol * (extSun + skyFill + cabinWarm + tunSweep + baseAmb) * ao + specAccum * ao;
+    lit += baseCol * emissive;
+
+    fragColor = vec4(lit, 1.0);
+  }`;
+
+  // =========================================================================
+  // 9. WINDOW GLASS SHADER (PHYSICAL FRESNEL + REAL-TIME INTERIOR REFLECTION)
+  // =========================================================================
+  const GLASS_VERT = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec3 aPos;
+  layout(location = 1) in vec3 aNormal;
+  layout(location = 2) in vec2 aUv;
+
+  uniform mat4 uViewProj;
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out vec2 vUv;
+  out vec4 vClipPos;
+
+  void main() {
+    vWorldPos = aPos;
+    vNormal = normalize(aNormal);
+    vUv = aUv;
+    vec4 cp = uViewProj * vec4(aPos, 1.0);
+    vClipPos = cp;
+    gl_Position = cp;
+  }`;
+
+  const GLASS_FRAG = `#version 300 es
+  precision highp float;
+
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in vec2 vUv;
+  in vec4 vClipPos;
+
+  out vec4 fragColor;
+
+  uniform vec3 uCamPos;
+  uniform float uTunnelFactor;
+  uniform sampler2D uReflTex;
+
+  float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    vec3 N = normalize(vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+
+    // Physical Schlick Fresnel for laminated train glass (double-glazed slight boost)
+    float fresnel = 0.045 + 0.72 * pow(1.0 - ndv, 4.2);
+
+    // Screen-space UV of the mirrored interior reflection FBO (exact for right main window)
+    vec2 screenUv = (vClipPos.xy / vClipPos.w) * 0.5 + 0.5;
+    vec3 rightRefl = texture(uReflTex, clamp(screenUv, 0.002, 0.998)).rgb;
+
+    // Warm procedural cabin reflection for left window & curved panoramic roof skylights
+    vec3 R = reflect(-V, N);
+    float lampStreak = exp(-pow(R.y - 0.42, 2.0) * 28.0) * (0.45 + 0.55 * pow(sin(vWorldPos.z * 1.55) * 0.5 + 0.5, 4.0));
+    vec3 fallbackRefl = mix(vec3(0.14, 0.05, 0.05), vec3(0.26, 0.20, 0.15), clamp(R.y + 0.4, 0.0, 1.0))
+                      + vec3(1.15, 0.88, 0.55) * lampStreak * 0.9;
+
+    // Blend exact mirror FBO on right main panoramic glass (N.x < -0.7) vs procedural cabin reflection on other panes
+    float isRightPane = smoothstep(-0.55, -0.85, N.x);
+    vec3 reflCol = mix(fallbackRefl, rightRefl, isRightPane);
+
+    // Subtle edge frost / condensation & faint window dust near gasket edges
+    vec2 edge = min(vUv, 1.0 - vUv);
+    float edgeDist = min(edge.x, edge.y);
+    float edgeFrost = smoothstep(0.055, 0.0, edgeDist) * 0.22;
+    float microSpeck = smoothstep(0.985, 1.0, hash21(floor(vUv * 240.0))) * 0.08;
+
+    // In bright Alpine daylight, reflections are subtle and realistic;
+    // inside a dark tunnel, reflections of the warm lit cabin become vivid!
+    float reflBoost = mix(0.42, 1.25, uTunnelFactor);
+    vec3 glassTint = vec3(0.78, 0.88, 0.92);
+
+    vec3 outCol = reflCol * reflBoost * glassTint + vec3(0.75, 0.84, 0.95) * (edgeFrost * (1.0 - 0.65 * uTunnelFactor) + microSpeck);
+    float alpha = clamp(fresnel * mix(0.62, 0.94, uTunnelFactor) + edgeFrost * 0.5, 0.03, 0.88);
+
+    fragColor = vec4(outCol, alpha);
+  }`;
+
+  // =========================================================================
+  // 10. CINEMATIC POST-PROCESSING (AUTO-EXPOSURE, BLOOM, ACES, VIGNETTE, GRAIN)
+  // =========================================================================
+  const POST_FRAG = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform sampler2D uSceneTex;
+  uniform vec2 uTexelSize;
+  uniform float uExposure;
+  uniform float uExitFlash;
+  uniform float uTime;
+
+  vec3 acesFilm(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    // Subtle optical chromatic aberration toward viewport corners
+    vec2 centered = vUv - 0.5;
+    float r2 = dot(centered, centered);
+    vec2 caOffset = centered * r2 * 0.0045;
+
+    float cr = texture(uSceneTex, vUv + caOffset).r;
+    float cg = texture(uSceneTex, vUv).g;
+    float cb = texture(uSceneTex, vUv - caOffset).b;
+    vec3 hdr = vec3(cr, cg, cb);
+
+    // 9-tap soft cinematic bloom for sun glare, snow sparkle, cabin lamps & tunnel exit flash
+    vec3 bloom = vec3(0.0);
+    float rad = 2.5 + uExitFlash * 6.0;
+    vec2 offs[8];
+    offs[0] = vec2( 1.0,  0.0);
+    offs[1] = vec2(-1.0,  0.0);
+    offs[2] = vec2( 0.0,  1.0);
+    offs[3] = vec2( 0.0, -1.0);
+    offs[4] = vec2( 0.7,  0.7);
+    offs[5] = vec2(-0.7,  0.7);
+    offs[6] = vec2( 0.7, -0.7);
+    offs[7] = vec2(-0.7, -0.7);
+
+    for (int i = 0; i < 8; i++) {
+      vec3 s1 = texture(uSceneTex, vUv + offs[i] * uTexelSize * rad).rgb;
+      vec3 s2 = texture(uSceneTex, vUv + offs[i] * uTexelSize * rad * 2.4).rgb;
+      bloom += max(s1 - vec3(0.95), 0.0) * 0.55 + max(s2 - vec3(0.85), 0.0) * 0.45;
+    }
+    bloom *= 0.125;
+
+    // Combine HDR + bloom + dazzling tunnel exit glare
+    vec3 col = (hdr + bloom * (0.38 + uExitFlash * 0.95)) * uExposure;
+    col += vec3(1.0, 0.97, 0.90) * uExitFlash * 0.28;
+
+    // ACES Filmic tone mapping
+    col = acesFilm(col);
+
+    // Gamma correction
+    col = pow(col, vec3(1.0 / 2.2));
+
+    // Subtle cinematic optical vignette
+    float vig = 1.0 - r2 * 0.52;
+    col *= clamp(vig, 0.55, 1.0);
+
+    // Fine monochrome cinema film grain
+    float grain = (hash12(gl_FragCoord.xy + fract(uTime) * 137.0) - 0.5) * 0.018;
+    col = clamp(col + grain, 0.0, 1.0);
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  // =========================================================================
+  // 11. 360° SWISS PANORAMA EXPRESS CARRIAGE GEOMETRY BUILDER
+  // =========================================================================
+  // Builds two meshes:
+  //   1) Solid carriage interior (positions, normals, uvs, color+AO, matInfo)
+  //   2) Panoramic window glass panes (positions, normals, uvs)
+  function buildCarriageGeometry() {
+    const pos = [], nrm = [], uv = [], col = [], mat = [], idx = [];
+    let vCount = 0;
+
+    function addQuad(p0, p1, p2, p3, n, u0, v0, u1, v1, rgb, ao, matId, rough) {
+      const base = vCount;
+      const pts = [p0, p1, p2, p3];
+      const uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+      for (let i = 0; i < 4; i++) {
+        pos.push(pts[i][0], pts[i][1], pts[i][2]);
+        nrm.push(n[0], n[1], n[2]);
+        uv.push(uvs[i][0], uvs[i][1]);
+        col.push(rgb[0], rgb[1], rgb[2], ao);
+        mat.push(matId, rough);
+      }
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      vCount += 4;
+    }
+
+    function addBox(x0, y0, z0, x1, y1, z1, rgb, ao, matId, rough, uvScale = 1.0) {
+      const dx = (x1 - x0) * uvScale, dy = (y1 - y0) * uvScale, dz = (z1 - z0) * uvScale;
+      // +X
+      addQuad([x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0], [1,0,0], 0,0, dz,dy, rgb, ao, matId, rough);
+      // -X
+      addQuad([x0,y0,z1],[x0,y0,z0],[x0,y1,z0],[x0,y1,z1], [-1,0,0], 0,0, dz,dy, rgb, ao, matId, rough);
+      // +Y
+      addQuad([x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1], [0,1,0], 0,0, dx,dz, rgb, ao, matId, rough);
+      // -Y
+      addQuad([x0,y0,z1],[x1,y0,z1],[x1,y0,z0],[x0,y0,z0], [0,-1,0], 0,0, dx,dz, rgb, ao * 0.85, matId, rough);
+      // +Z
+      addQuad([x1,y0,z1],[x0,y0,z1],[x0,y1,z1],[x1,y1,z1], [0,0,1], 0,0, dx,dy, rgb, ao, matId, rough);
+      // -Z
+      addQuad([x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0], [0,0,-1], 0,0, dx,dy, rgb, ao, matId, rough);
+    }
+
+    function addCylinder(cx, y0, cz, rBot, rTop, h, segs, rgb, ao, matId, rough) {
+      const y1 = y0 + h;
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const c0 = Math.cos(a0), s0 = Math.sin(a0);
+        const c1 = Math.cos(a1), s1 = Math.sin(a1);
+        const n = [Math.cos((a0 + a1) * 0.5), 0.12, Math.sin((a0 + a1) * 0.5)];
+        const len = Math.hypot(n[0], n[1], n[2]);
+        n[0] /= len; n[1] /= len; n[2] /= len;
+        addQuad(
+          [cx + c0 * rBot, y0, cz + s0 * rBot],
+          [cx + c1 * rBot, y0, cz + s1 * rBot],
+          [cx + c1 * rTop, y1, cz + s1 * rTop],
+          [cx + c0 * rTop, y1, cz + s0 * rTop],
+          n, i / segs, 0, (i + 1) / segs, 1, rgb, ao, matId, rough
+        );
+      }
+      // Top cap
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        const base = vCount;
+        const pts = [
+          [cx, y1, cz],
+          [cx + Math.cos(a1) * rTop, y1, cz + Math.sin(a1) * rTop],
+          [cx + Math.cos(a0) * rTop, y1, cz + Math.sin(a0) * rTop]
+        ];
+        for (let k = 0; k < 3; k++) {
+          pos.push(pts[k][0], pts[k][1], pts[k][2]);
+          nrm.push(0, 1, 0);
+          uv.push(0.5, 0.5);
+          col.push(rgb[0], rgb[1], rgb[2], ao);
+          mat.push(matId, rough);
+        }
+        idx.push(base, base + 1, base + 2);
+        vCount += 3;
+      }
+    }
+
+    // Palette constants
+    const DARK_FRAME = [0.11, 0.12, 0.14];
+    const ALUM       = [0.62, 0.65, 0.70];
+    const WALL_CREAM = [0.76, 0.74, 0.70];
+    const WOOD_TINT  = [1.0, 0.96, 0.90];
+    const FABRIC_T   = [1.0, 1.0, 1.0];
+    const LEATHER    = [0.13, 0.12, 0.14];
+    const HEAD_LINEN = [0.92, 0.91, 0.88];
+    const LAMP_GLOW  = [1.0, 0.88, 0.68];
+
+    const Z_MIN = -3.4, Z_MAX = 3.6;
+    const W = 1.30; // half-width
+
+    // --- 1. Floor (Textured Charcoal Carpet) ---
+    addQuad([-W, 0, Z_MIN], [W, 0, Z_MIN], [W, 0, Z_MAX], [-W, 0, Z_MAX], [0,1,0], 0,0, 5,14, [1,1,1], 0.88, 3, 0.92);
+
+    // --- 2. Lower Side Walls below Windows (y = 0 .. 0.80) ---
+    addBox( W - 0.04, 0.0, Z_MIN,  W + 0.04, 0.79, Z_MAX, WALL_CREAM, 0.85, 0, 0.72);
+    addBox(-W - 0.04, 0.0, Z_MIN, -W + 0.04, 0.79, Z_MAX, WALL_CREAM, 0.85, 0, 0.72);
+    // Warm Walnut Window Sills along both sides
+    addBox( W - 0.12, 0.78, Z_MIN,  W + 0.02, 0.83, Z_MAX, WOOD_TINT, 0.96, 1, 0.34, 1.2);
+    addBox(-W - 0.02, 0.78, Z_MIN, -W + 0.12, 0.83, Z_MAX, WOOD_TINT, 0.96, 1, 0.34, 1.2);
+    // Lower dark baseboard heater grilles
+    addBox( W - 0.07, 0.02, Z_MIN,  W - 0.03, 0.22, Z_MAX, DARK_FRAME, 0.70, 0, 0.55);
+    addBox(-W + 0.03, 0.02, Z_MIN, -W + 0.07, 0.22, Z_MAX, DARK_FRAME, 0.70, 0, 0.55);
+
+    // --- 3. Panoramic Window Mullions (Vertical Pillars + Curved Skylight Ribs) ---
+    // Pillars at z = -2.6, -0.78, +1.12, +2.95 (leaving a huge clear panoramic bay right beside our seat!)
+    const pillarZs = [-2.65, -0.78, 1.12, 2.95];
+    for (const pz of pillarZs) {
+      // Right & left side vertical window mullions
+      addBox( W - 0.06, 0.82, pz - 0.065,  W + 0.04, 1.99, pz + 0.065, DARK_FRAME, 0.92, 0, 0.38);
+      addBox(-W - 0.04, 0.82, pz - 0.065, -W + 0.06, 1.99, pz + 0.065, DARK_FRAME, 0.92, 0, 0.38);
+      // Angled skylight roof ribs connecting side wall (x=±1.30, y=1.98) to ceiling spine (x=±0.52, y=2.34)
+      for (const side of [1, -1]) {
+        const steps = 4;
+        for (let s = 0; s < steps; s++) {
+          const t0 = s / steps, t1 = (s + 1) / steps;
+          const xA = side * MathUtil.lerp(W, 0.52, t0);
+          const yA = MathUtil.lerp(1.98, 2.34, t0);
+          const xB = side * MathUtil.lerp(W, 0.52, t1);
+          const yB = MathUtil.lerp(1.98, 2.34, t1);
+          addBox(
+            Math.min(xA, xB) - 0.02, Math.min(yA, yB) - 0.02, pz - 0.055,
+            Math.max(xA, xB) + 0.02, Math.max(yA, yB) + 0.02, pz + 0.055,
+            DARK_FRAME, 0.92, 0, 0.40
+          );
+        }
+      }
+    }
+    // Horizontal longitudinal frame rails at top of side windows (y = 1.98)
+    addBox( W - 0.05, 1.95, Z_MIN,  W + 0.04, 2.02, Z_MAX, DARK_FRAME, 0.90, 0, 0.38);
+    addBox(-W - 0.04, 1.95, Z_MIN, -W + 0.05, 2.02, Z_MAX, DARK_FRAME, 0.90, 0, 0.38);
+
+    // --- 4. Central Ceiling Spine + Warm Recessed Ceiling Lamps ---
+    addBox(-0.54, 2.32, Z_MIN, 0.54, 2.40, Z_MAX, WALL_CREAM, 0.94, 0, 0.65);
+    addBox(-0.56, 2.28, Z_MIN, -0.50, 2.35, Z_MAX, ALUM, 0.95, 0, 0.28);
+    addBox( 0.50, 2.28, Z_MIN,  0.56, 2.35, Z_MAX, ALUM, 0.95, 0, 0.28);
+
+    // Glowing recessed ceiling lamps
+    const lampZs = [-2.35, -0.35, 1.65];
+    for (const lz of lampZs) {
+      addBox(-0.22, 2.30, lz - 0.22, 0.22, 2.322, lz + 0.22, LAMP_GLOW, 1.0, 6, 0.15);
+      // Thin aluminum bezel around lamp
+      addBox(-0.25, 2.295, lz - 0.25, 0.25, 2.318, lz - 0.22, ALUM, 0.95, 0, 0.25);
+      addBox(-0.25, 2.295, lz + 0.22, 0.25, 2.318, lz + 0.25, ALUM, 0.95, 0, 0.25);
+    }
+
+    // --- 5. Brushed Aluminum Overhead Luggage Racks ---
+    for (const side of [1, -1]) {
+      const rx0 = side > 0 ? 0.68 : -1.24;
+      const rx1 = side > 0 ? 1.24 : -0.68;
+      // Front edge bar + glass-slat rails
+      addBox(side > 0 ? 0.66 : -0.71, 1.84, Z_MIN + 0.2, side > 0 ? 0.71 : -0.66, 1.88, Z_MAX - 0.2, ALUM, 0.95, 0, 0.22);
+      addBox(rx0, 1.855, Z_MIN + 0.2, rx1, 1.872, Z_MAX - 0.2, [0.42, 0.45, 0.50], 0.85, 0, 0.32);
+      // Warm LED under-rack strip
+      addBox(side > 0 ? 0.96 : -1.00, 1.845, Z_MIN + 0.3, side > 0 ? 1.00 : -0.96, 1.855, Z_MAX - 0.3, [1.0, 0.84, 0.58], 1.0, 6, 0.2);
+    }
+
+    // --- 6. Front & Rear Walnut Bulkheads + Vestibule Glass Door + Destination Display ---
+    // Front bulkhead (z = Z_MAX)
+    addBox(-W, 0.0, Z_MAX - 0.06, -0.36, 2.34, Z_MAX + 0.04, WOOD_TINT, 0.90, 1, 0.42, 0.8);
+    addBox( 0.36, 0.0, Z_MAX - 0.06,  W, 2.34, Z_MAX + 0.04, WOOD_TINT, 0.90, 1, 0.42, 0.8);
+    addBox(-0.38, 1.98, Z_MAX - 0.06, 0.38, 2.34, Z_MAX + 0.04, WOOD_TINT, 0.90, 1, 0.42, 0.8);
+    // Sliding door frame & dark glass
+    addBox(-0.36, 0.0, Z_MAX - 0.04, 0.36, 0.82, Z_MAX + 0.02, DARK_FRAME, 0.85, 0, 0.35);
+    addBox(-0.36, 0.82, Z_MAX - 0.04, -0.28, 1.98, Z_MAX + 0.02, DARK_FRAME, 0.88, 0, 0.35);
+    addBox( 0.28, 0.82, Z_MAX - 0.04,  0.36, 1.98, Z_MAX + 0.02, DARK_FRAME, 0.88, 0, 0.35);
+    addBox(-0.28, 0.82, Z_MAX - 0.01,  0.28, 1.96, Z_MAX + 0.01, [0.06, 0.08, 0.11], 0.9, 0, 0.12);
+    // Glowing Bernina Express LED Destination Display above front door
+    addQuad([-0.46, 2.04, Z_MAX - 0.065], [0.46, 2.04, Z_MAX - 0.065], [0.46, 2.26, Z_MAX - 0.065], [-0.46, 2.26, Z_MAX - 0.065], [0,0,-1], 0,1, 1,0, [1,1,1], 1.0, 4, 0.2);
+
+    // Rear bulkhead (z = Z_MIN)
+    addBox(-W, 0.0, Z_MIN - 0.04, -0.36, 2.34, Z_MIN + 0.06, WOOD_TINT, 0.88, 1, 0.42, 0.8);
+    addBox( 0.36, 0.0, Z_MIN - 0.04,  W, 2.34, Z_MIN + 0.06, WOOD_TINT, 0.88, 1, 0.42, 0.8);
+    addBox(-0.38, 1.98, Z_MIN - 0.04, 0.38, 2.34, Z_MIN + 0.06, WOOD_TINT, 0.88, 1, 0.42, 0.8);
+    addBox(-0.36, 0.0, Z_MIN - 0.02, 0.36, 1.98, Z_MIN + 0.04, DARK_FRAME, 0.85, 0, 0.35);
+
+    // --- 7. Plush Glacier Express Burgundy Seats (4-seat bays on both sides of the aisle) ---
+    function addSeat(cx, cz, facingSign) {
+      // facingSign: +1 = faces +Z (forward), -1 = faces -Z (backward)
+      const sw = 0.24; // half-width of one seat
+      const sd = 0.25; // half-depth of cushion
+      // Pedestal base
+      addBox(cx - 0.14, 0.0, cz - 0.14, cx + 0.14, 0.36, cz + 0.14, DARK_FRAME, 0.65, 0, 0.55);
+      // Seat cushion (burgundy fabric)
+      addBox(cx - sw, 0.36, cz - sd, cx + sw, 0.49, cz + sd, FABRIC_T, 0.90, 2, 0.88, 2.2);
+      // Backrest (burgundy fabric)
+      const bz0 = facingSign > 0 ? cz - sd - 0.04 : cz + sd - 0.08;
+      const bz1 = facingSign > 0 ? cz - sd + 0.08 : cz + sd + 0.04;
+      addBox(cx - sw, 0.46, bz0, cx + sw, 1.06, bz1, FABRIC_T, 0.92, 2, 0.88, 2.2);
+      // Dark leather headrest bolster
+      addBox(cx - sw * 0.92, 1.04, bz0 - 0.01, cx + sw * 0.92, 1.24, bz1 + 0.01, LEATHER, 0.94, 0, 0.36);
+      // Crisp white Swiss antimacassar headrest cover
+      const linenZ = facingSign > 0 ? bz1 + 0.014 : bz0 - 0.014;
+      const ln = [0, 0, facingSign];
+      if (facingSign > 0) {
+        addQuad([cx - 0.17, 1.02, linenZ], [cx + 0.17, 1.02, linenZ], [cx + 0.17, 1.22, linenZ], [cx - 0.17, 1.22, linenZ], ln, 0,0,1,1, HEAD_LINEN, 0.96, 0, 0.82);
+      } else {
+        addQuad([cx + 0.17, 1.02, linenZ], [cx - 0.17, 1.02, linenZ], [cx - 0.17, 1.22, linenZ], [cx + 0.17, 1.22, linenZ], ln, 0,0,1,1, HEAD_LINEN, 0.96, 0, 0.82);
+      }
+      // Walnut armrests
+      addBox(cx - sw - 0.03, 0.62, cz - 0.20, cx - sw + 0.02, 0.67, cz + 0.18, WOOD_TINT, 0.92, 1, 0.35, 2.0);
+      addBox(cx + sw - 0.02, 0.62, cz - 0.20, cx + sw + 0.03, 0.67, cz + 0.18, WOOD_TINT, 0.92, 1, 0.35, 2.0);
+    }
+
+    // Right side (+X) seating bays:
+    // Bay 1 (OUR bay! We sit at x=0.68, z=-0.32 facing +Z)
+    addSeat(0.84, -0.40, +1); // our window seat
+    addSeat(0.35, -0.40, +1); // aisle seat beside us
+    addSeat(0.84,  0.94, -1); // facing window seat
+    addSeat(0.35,  0.94, -1); // facing aisle seat
+    // Bay 2 (ahead)
+    addSeat(0.84,  1.58, +1);
+    addSeat(0.35,  1.58, +1);
+    addSeat(0.84,  2.85, -1);
+    addSeat(0.35,  2.85, -1);
+    // Bay 0 (behind us)
+    addSeat(0.84, -2.35, +1);
+    addSeat(0.35, -2.35, +1);
+    addSeat(0.84, -1.04, -1);
+    addSeat(0.35, -1.04, -1);
+
+    // Left side (-X) seating bays (across the aisle):
+    addSeat(-0.84, -0.40, +1);
+    addSeat(-0.35, -0.40, +1);
+    addSeat(-0.84,  0.94, -1);
+    addSeat(-0.35,  0.94, -1);
+    addSeat(-0.84,  1.58, +1);
+    addSeat(-0.35,  1.58, +1);
+    addSeat(-0.84, -1.04, -1);
+    addSeat(-0.35, -1.04, -1);
+    addSeat(-0.84, -2.35, +1);
+    addSeat(-0.35, -2.35, +1);
+
+    // --- 8. Polished Walnut Folding Window Tables ---
+    function addBayTable(side, cz) {
+      const tx0 = side > 0 ? 0.56 : -1.26;
+      const tx1 = side > 0 ? 1.26 : -0.56;
+      // Table top
+      addBox(tx0, 0.72, cz - 0.24, tx1, 0.755, cz + 0.24, WOOD_TINT, 0.96, 1, 0.24, 1.5);
+      // Brushed aluminum support leg
+      const legX = side > 0 ? 0.88 : -0.88;
+      addBox(legX - 0.025, 0.0, cz - 0.025, legX + 0.025, 0.72, cz + 0.025, ALUM, 0.82, 0, 0.28);
+    }
+    addBayTable(+1,  0.18); // OUR window table (framed naturally in lower-right foreground!)
+    addBayTable(+1,  2.21);
+    addBayTable(+1, -1.70);
+    addBayTable(-1,  0.18);
+    addBayTable(-1, -1.70);
+
+    // --- 9. Storytelling Props on OUR Window Table (z = 0.18, y = 0.755) ---
+    // Ceramic white espresso saucer & cup
+    addCylinder(1.04, 0.755, 0.11, 0.068, 0.072, 0.008, 18, [0.95, 0.94, 0.92], 0.98, 0, 0.14);
+    addCylinder(1.04, 0.763, 0.11, 0.036, 0.044, 0.078, 18, [0.96, 0.95, 0.93], 0.98, 0, 0.12);
+    // Dark espresso crema inside top of cup
+    addCylinder(1.04, 0.832, 0.11, 0.037, 0.037, 0.004, 16, [0.22, 0.11, 0.05], 0.95, 0, 0.10);
+    // Cup handle
+    addBox(0.992, 0.785, 0.104, 1.006, 0.825, 0.116, [0.95, 0.94, 0.92], 0.96, 0, 0.14);
+    // Tiny silver teaspoon beside saucer
+    addBox(1.06, 0.757, 0.20, 1.16, 0.761, 0.212, ALUM, 0.98, 0, 0.12);
+
+    // Swiss Travel Pass / RhB Ticket lying on our table
+    addQuad([0.78, 0.757, 0.02], [0.93, 0.757, 0.04], [0.92, 0.757, 0.13], [0.77, 0.757, 0.11], [0,1,0], 0,0, 1,1, [1,1,1], 0.98, 5, 0.65);
+
+    // --- 10. Upload Solid Carriage Mesh VAO ---
+    const solidVao = gl.createVertexArray();
+    gl.bindVertexArray(solidVao);
+
+    function bindAttrib(loc, data, size) {
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    }
+    bindAttrib(0, pos, 3);
+    bindAttrib(1, nrm, 3);
+    bindAttrib(2, uv,  2);
+    bindAttrib(3, col, 4);
+    bindAttrib(4, mat, 2);
+
+    const solidEbo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, solidEbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+
+    // --- 11. Build Panoramic Window Glass Panes (Right, Left & Curved Skylights) ---
+    const gPos = [], gNrm = [], gUv = [], gIdx = [];
+    let gCount = 0;
+    function addGlassQuad(p0, p1, p2, p3, n) {
+      const base = gCount;
+      const pts = [p0, p1, p2, p3];
+      const uvs = [[0,0],[1,0],[1,1],[0,1]];
+      for (let i = 0; i < 4; i++) {
+        gPos.push(pts[i][0], pts[i][1], pts[i][2]);
+        gNrm.push(n[0], n[1], n[2]);
+        gUv.push(uvs[i][0], uvs[i][1]);
+      }
+      gIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      gCount += 4;
+    }
+
+    const windowSpans = [[-3.35, -2.71], [-2.59, -0.84], [-0.72, 1.06], [1.18, 2.89], [3.01, 3.54]];
+    const skyNormR = [-0.42, -0.907, 0];
+    const skyNormL = [ 0.42, -0.907, 0];
+    for (const [z0, z1] of windowSpans) {
+      // Right main panoramic window (x = +1.29)
+      addGlassQuad([W - 0.01, 0.83, z0], [W - 0.01, 0.83, z1], [W - 0.01, 1.95, z1], [W - 0.01, 1.95, z0], [-1, 0, 0]);
+      // Right curved panoramic roof skylight
+      addGlassQuad([W - 0.01, 2.00, z0], [W - 0.01, 2.00, z1], [0.55, 2.33, z1], [0.55, 2.33, z0], skyNormR);
+      // Left main panoramic window (x = -1.29)
+      addGlassQuad([-W + 0.01, 0.83, z1], [-W + 0.01, 0.83, z0], [-W + 0.01, 1.95, z0], [-W + 0.01, 1.95, z1], [1, 0, 0]);
+      // Left curved panoramic roof skylight
+      addGlassQuad([-W + 0.01, 2.00, z1], [-W + 0.01, 2.00, z0], [-0.55, 2.33, z0], [-0.55, 2.33, z1], skyNormL);
+    }
+
+    const glassVao = gl.createVertexArray();
+    gl.bindVertexArray(glassVao);
+    bindAttrib(0, gPos, 3);
+    bindAttrib(1, gNrm, 3);
+    bindAttrib(2, gUv,  2);
+    const glassEbo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glassEbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(gIdx), gl.STATIC_DRAW);
+
+    gl.bindVertexArray(null);
+
+    return {
+      solidVao, solidCount: idx.length,
+      glassVao, glassCount: gIdx.length
+    };
+  }
+
+  // =========================================================================
+  // 12. WEBGL2 PIPELINE INITIALIZATION (FBOs, PROGRAMS, TEXTURES)
+  // =========================================================================
+  const hasFloatFbo = !!gl.getExtension('EXT_color_buffer_float');
+  const fboInternalFmt = hasFloatFbo ? gl.RGBA16F : gl.RGBA8;
+  const fboType = hasFloatFbo ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+
+  const progExterior = createProgram(FULLSCREEN_VERT, EXTERIOR_FRAG);
+  const progInterior = createProgram(INTERIOR_VERT, INTERIOR_FRAG);
+  const progGlass    = createProgram(GLASS_VERT, GLASS_FRAG);
+  const progPost     = createProgram(FULLSCREEN_VERT, POST_FRAG);
+
+  const textures = buildProceduralTextures();
+  const carriage = buildCarriageGeometry();
+  const emptyVao = gl.createVertexArray();
+
+  // Cache uniform locations
+  const uExt = {
+    invViewProj:   gl.getUniformLocation(progExterior, 'uInvViewProj'),
+    camPos:        gl.getUniformLocation(progExterior, 'uCamPos'),
+    time:          gl.getUniformLocation(progExterior, 'uTime'),
+    travelDist:    gl.getUniformLocation(progExterior, 'uTravelDist'),
+    speed:         gl.getUniformLocation(progExterior, 'uSpeed'),
+    tunnelFactor:  gl.getUniformLocation(progExterior, 'uTunnelFactor'),
+    portalDist:    gl.getUniformLocation(progExterior, 'uPortalDist'),
+    viaductFactor: gl.getUniformLocation(progExterior, 'uViaductFactor'),
+    lakeFactor:    gl.getUniformLocation(progExterior, 'uLakeFactor'),
+    curve:         gl.getUniformLocation(progExterior, 'uCurve')
+  };
+
+  const uInt = {
+    viewProj:     gl.getUniformLocation(progInterior, 'uViewProj'),
+    mirrorX:      gl.getUniformLocation(progInterior, 'uMirrorX'),
+    camPos:       gl.getUniformLocation(progInterior, 'uCamPos'),
+    tunnelFactor: gl.getUniformLocation(progInterior, 'uTunnelFactor'),
+    time:         gl.getUniformLocation(progInterior, 'uTime'),
+    travelDist:   gl.getUniformLocation(progInterior, 'uTravelDist'),
+    texWood:      gl.getUniformLocation(progInterior, 'uTexWood'),
+    texFabric:    gl.getUniformLocation(progInterior, 'uTexFabric'),
+    texCarpet:    gl.getUniformLocation(progInterior, 'uTexCarpet'),
+    texSign:      gl.getUniformLocation(progInterior, 'uTexSign'),
+    texTicket:    gl.getUniformLocation(progInterior, 'uTexTicket')
+  };
+
+  const uGlass = {
+    viewProj:     gl.getUniformLocation(progGlass, 'uViewProj'),
+    camPos:       gl.getUniformLocation(progGlass, 'uCamPos'),
+    tunnelFactor: gl.getUniformLocation(progGlass, 'uTunnelFactor'),
+    reflTex:      gl.getUniformLocation(progGlass, 'uReflTex')
+  };
+
+  const uPost = {
+    sceneTex:  gl.getUniformLocation(progPost, 'uSceneTex'),
+    texelSize: gl.getUniformLocation(progPost, 'uTexelSize'),
+    exposure:  gl.getUniformLocation(progPost, 'uExposure'),
+    exitFlash: gl.getUniformLocation(progPost, 'uExitFlash'),
+    time:      gl.getUniformLocation(progPost, 'uTime')
+  };
+
+  // Create FBO helper (color texture + depth renderbuffer)
+  function createRenderTarget(w, h) {
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+
+    const colorTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, colorTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, fboInternalFmt, w, h, 0, gl.RGBA, fboType, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0);
+
+    const depthRb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, colorTex, depthRb, width: w, height: h };
+  }
+
+  let sceneRT = null;
+  const REFL_SIZE = 512;
+  const reflRT = createRenderTarget(REFL_SIZE, REFL_SIZE);
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    const w = Math.max(2, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(2, Math.floor(window.innerHeight * dpr));
+    if (canvas.width === w && canvas.height === h && sceneRT) return;
+    canvas.width = w;
+    canvas.height = h;
+    if (sceneRT) {
+      gl.deleteFramebuffer(sceneRT.fbo);
+      gl.deleteTexture(sceneRT.colorTex);
+      gl.deleteRenderbuffer(sceneRT.depthRb);
+    }
+    sceneRT = createRenderTarget(w, h);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================================
+  // 13. MAIN RENDER LOOP (AUTO-EXPOSURE, REFLECTION PASS, SCENE, POST)
+  // =========================================================================
+  let lastTimeMs = performance.now();
+  let startTimeMs = lastTimeMs;
+  let travelDist = 120.0; // start at a particularly scenic valley bend
+  let currentExposure = 0.88;
+  let hudTimer = 0;
+
+  function drawInterior(viewProj, eye, journey, mirrorX) {
+    gl.useProgram(progInterior);
+    gl.uniformMatrix4fv(uInt.viewProj, false, viewProj);
+    gl.uniform1f(uInt.mirrorX, mirrorX);
+    gl.uniform3fv(uInt.camPos, eye);
+    gl.uniform1f(uInt.tunnelFactor, journey.tunnelFactor);
+    gl.uniform1f(uInt.time, journey.elapsed);
+    gl.uniform1f(uInt.travelDist, travelDist);
+
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, textures.wood);   gl.uniform1i(uInt.texWood, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.fabric); gl.uniform1i(uInt.texFabric, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.carpet); gl.uniform1i(uInt.texCarpet, 2);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.sign);   gl.uniform1i(uInt.texSign, 3);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, textures.ticket); gl.uniform1i(uInt.texTicket, 4);
+
+    gl.bindVertexArray(carriage.solidVao);
+    gl.drawElements(gl.TRIANGLES, carriage.solidCount, gl.UNSIGNED_INT, 0);
+  }
+
+  function renderFrame(nowMs) {
+    requestAnimationFrame(renderFrame);
+
+    const dt = Math.min((nowMs - lastTimeMs) * 0.001, 0.05);
+    lastTimeMs = nowMs;
+    const elapsed = (nowMs - startTimeMs) * 0.001;
+    const nowSec = nowMs * 0.001;
+
+    const journey = getJourneyState(elapsed);
+    travelDist += journey.speedMps * dt;
+    updateCamera(dt, nowSec);
+
+    // Physically inspired asymmetric auto-exposure adaptation (tunnel entry/exit)
+    const targetExposure = MathUtil.lerp(0.86, 2.38, journey.tunnelFactor);
+    const adaptRate = (targetExposure > currentExposure) ? 1.25 : 1.75;
+    currentExposure += (targetExposure - currentExposure) * (1.0 - Math.exp(-dt * adaptRate));
+    // Dazzling overexposure bloom right when bursting out of a tunnel into bright snow
+    const exitFlash = MathUtil.clamp((currentExposure - targetExposure) * 1.15, 0.0, 1.0);
+
+    // Compute camera matrices
+    const aspect = canvas.width / canvas.height;
+    const { eye, target, up } = getCameraBasis(journey);
+    const proj = MathUtil.mat4Perspective(MathUtil.degToRad(camera.fov), aspect, 0.05, 80.0);
+    const view = MathUtil.mat4LookAt(eye, target, up);
+    const viewProj = MathUtil.mat4Multiply(proj, view);
+    const invViewProj = MathUtil.mat4Invert(viewProj);
+
+    // -----------------------------------------------------------------------
+    // PASS 1: Real-time mirrored interior reflection FBO for window glass
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, reflRT.fbo);
+    gl.viewport(0, 0, REFL_SIZE, REFL_SIZE);
+    gl.clearColor(0.03, 0.025, 0.022, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE); // mirrored geometry flips winding
+    drawInterior(viewProj, eye, journey, 1.29);
+
+    // -----------------------------------------------------------------------
+    // PASS 2: Main HDR Scene (Exterior Swiss Alps + 3D Carriage + Glass)
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneRT.fbo);
+    gl.viewport(0, 0, sceneRT.width, sceneRT.height);
+    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 2a. Exterior 360° Raymarched Swiss Alps World (background pass)
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(progExterior);
+    gl.uniformMatrix4fv(uExt.invViewProj, false, invViewProj);
+    gl.uniform3fv(uExt.camPos, eye);
+    gl.uniform1f(uExt.time, elapsed);
+    gl.uniform1f(uExt.travelDist, travelDist);
+    gl.uniform1f(uExt.speed, journey.speedMps);
+    gl.uniform1f(uExt.tunnelFactor, journey.tunnelFactor);
+    gl.uniform1f(uExt.portalDist, journey.portalDist);
+    gl.uniform1f(uExt.viaductFactor, journey.viaductFactor);
+    gl.uniform1f(uExt.lakeFactor, journey.lakeFactor);
+    gl.uniform1f(uExt.curve, journey.curve);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 2b. 3D Carriage Interior (with depth testing)
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.disable(gl.CULL_FACE);
+    drawInterior(viewProj, eye, journey, 0.0);
+
+    // 2c. Panoramic Window Glass Panes (Fresnel reflections of interior)
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.useProgram(progGlass);
+    gl.uniformMatrix4fv(uGlass.viewProj, false, viewProj);
+    gl.uniform3fv(uGlass.camPos, eye);
+    gl.uniform1f(uGlass.tunnelFactor, journey.tunnelFactor);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, reflRT.colorTex);
+    gl.uniform1i(uGlass.reflTex, 0);
+    gl.bindVertexArray(carriage.glassVao);
+    gl.drawElements(gl.TRIANGLES, carriage.glassCount, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+
+    // -----------------------------------------------------------------------
+    // PASS 3: Post-Processing (Auto-Exposure, Bloom, ACES Tone Map, Grain)
+    // -----------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(progPost);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneRT.colorTex);
+    gl.uniform1i(uPost.sceneTex, 0);
+    gl.uniform2f(uPost.texelSize, 1.0 / sceneRT.width, 1.0 / sceneRT.height);
+    gl.uniform1f(uPost.exposure, currentExposure);
+    gl.uniform1f(uPost.exitFlash, exitFlash);
+    gl.uniform1f(uPost.time, elapsed);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Update subtle HUD telemetry 4x/sec
+    hudTimer += dt;
+    if (hudTimer > 0.25) {
+      hudTimer = 0;
+      segmentLabelEl.textContent = journey.label;
+      telemetryEl.textContent = `${Math.round(journey.speedMps * 3.6)} km/h · ${Math.round(camera.fov)}°`;
+    }
+  }
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

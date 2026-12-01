@@ -1,0 +1,1982 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Voxel Archipelago City</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0a1020;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #hud {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    display: grid;
+    grid-template-columns: repeat(2, auto);
+    gap: 8px 18px;
+    padding: 11px 16px;
+    background: rgba(10, 15, 28, 0.56);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.34);
+    color: #f4f7ff;
+    pointer-events: none;
+    user-select: none;
+    z-index: 10;
+  }
+  .hud-item {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 66px;
+  }
+  .hud-label {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: rgba(190, 210, 240, 0.72);
+    text-transform: uppercase;
+  }
+  .hud-val {
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+    color: #ffffff;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="hud-item">
+    <span class="hud-label">YEAR</span>
+    <span class="hud-val" id="hud-year">1920</span>
+  </div>
+  <div class="hud-item">
+    <span class="hud-label">PEOPLE</span>
+    <span class="hud-val" id="hud-people">0</span>
+  </div>
+  <div class="hud-item">
+    <span class="hud-label">BUILDINGS</span>
+    <span class="hud-val" id="hud-buildings">0</span>
+  </div>
+  <div class="hud-item">
+    <span class="hud-label">CARS</span>
+    <span class="hud-val" id="hud-cars">0</span>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function() {
+  'use strict';
+
+  // =========================================================================
+  // 1. DETERMINISTIC SEEDED PRNG & MATH HELPERS
+  // =========================================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const rand = mulberry32(20260412);
+  const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  function easeOutBounceSpring(u) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    // Slight springy overshoot then settle
+    const back = 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
+    return clamp(back, 0, 1.12);
+  }
+  function easeOutCubic(u) {
+    const t = clamp(u, 0, 1);
+    return 1 - Math.pow(1 - t, 3);
+  }
+  function easeInOutCubic(u) {
+    const t = clamp(u, 0, 1);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  // =========================================================================
+  // 2. THREE.JS RENDERER, SCENE, CAMERA & LIGHTING
+  // =========================================================================
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x9bc8f0, 0.0052);
+
+  const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.3, 420);
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // Directional Sun / Moon Light
+  const sunLight = new THREE.DirectionalLight(0xfff5e0, 1.35);
+  sunLight.position.set(36, 48, 28);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.width = 2048;
+  sunLight.shadow.mapSize.height = 2048;
+  sunLight.shadow.camera.near = 5;
+  sunLight.shadow.camera.far = 160;
+  sunLight.shadow.camera.left = -45;
+  sunLight.shadow.camera.right = 45;
+  sunLight.shadow.camera.top = 42;
+  sunLight.shadow.camera.bottom = -42;
+  sunLight.shadow.bias = -0.0005;
+  scene.add(sunLight);
+
+  const hemiLight = new THREE.HemisphereLight(0x9bd0ff, 0x4b6e44, 0.65);
+  scene.add(hemiLight);
+
+  const fillLight = new THREE.DirectionalLight(0x6e95d8, 0.25);
+  fillLight.position.set(-30, 18, -26);
+  scene.add(fillLight);
+
+  // =========================================================================
+  // 3. CUSTOM PROCEDURAL GLSL SKY DOME, TWINKLING STARS & VOXEL CRESCENT MOON
+  // =========================================================================
+  const skyUniforms = {
+    uTopColor: { value: new THREE.Color(0x2d7de0) },
+    uMidColor: { value: new THREE.Color(0x6eb6f5) },
+    uHorizonColor: { value: new THREE.Color(0xd7ecff) },
+    uSunDir: { value: new THREE.Vector3(0.5, 0.6, 0.4).normalize() },
+    uSunColor: { value: new THREE.Color(0xfff6d8) },
+    uSunStrength: { value: 0.7 }
+  };
+
+  const skyGeo = new THREE.SphereGeometry(210, 32, 24);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: skyUniforms,
+    vertexShader: `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uTopColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uHorizonColor;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform float uSunStrength;
+      varying vec3 vWorldPos;
+      void main() {
+        vec3 dir = normalize(vWorldPos);
+        float h = clamp(dir.y, 0.0, 1.0);
+        vec3 col = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.28, h));
+        col = mix(col, uTopColor, smoothstep(0.22, 0.85, h));
+        // Subtle lower-horizon haze blend
+        if (dir.y < 0.0) {
+          col = mix(uHorizonColor, uHorizonColor * 0.65, clamp(-dir.y * 4.0, 0.0, 1.0));
+        }
+        float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+        float halo = pow(sunDot, 10.0) * 0.42 * uSunStrength;
+        float disc = smoothstep(0.9965, 0.9992, sunDot) * 1.15 * uSunStrength;
+        col += uSunColor * (halo + disc);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  const skyDome = new THREE.Mesh(skyGeo, skyMat);
+  scene.add(skyDome);
+
+  // Twinkling Stars (custom ShaderMaterial Points)
+  const STAR_COUNT = 520;
+  const starPositions = new Float32Array(STAR_COUNT * 3);
+  const starPhases = new Float32Array(STAR_COUNT);
+  const starSizes = new Float32Array(STAR_COUNT);
+  const starColors = new Float32Array(STAR_COUNT * 3);
+  const starPalette = [
+    new THREE.Color(0xffffff),
+    new THREE.Color(0xdbe8ff),
+    new THREE.Color(0xfff0d0),
+    new THREE.Color(0xc2d8ff)
+  ];
+  for (let i = 0; i < STAR_COUNT; i++) {
+    const theta = rand() * Math.PI * 2;
+    const phi = Math.acos(lerp(0.08, 0.99, rand()));
+    const r = 175 + rand() * 15;
+    starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+    starPositions[i * 3 + 1] = r * Math.cos(phi);
+    starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    starPhases[i] = rand() * Math.PI * 2;
+    starSizes[i] = 1.6 + rand() * 2.8;
+    const sc = starPalette[Math.floor(rand() * starPalette.length)];
+    starColors[i * 3] = sc.r;
+    starColors[i * 3 + 1] = sc.g;
+    starColors[i * 3 + 2] = sc.b;
+  }
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+  starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+  starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSizes, 1));
+  starGeo.setAttribute('aColor', new THREE.BufferAttribute(starColors, 3));
+
+  const starUniforms = {
+    uTime: { value: 0 },
+    uOpacity: { value: 0 }
+  };
+  const starMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: starUniforms,
+    vertexShader: `
+      attribute float aPhase;
+      attribute float aSize;
+      attribute vec3 aColor;
+      uniform float uTime;
+      varying float vTwinkle;
+      varying vec3 vColor;
+      void main() {
+        vColor = aColor;
+        vTwinkle = 0.55 + 0.45 * sin(uTime * 3.8 + aPhase * 6.2831);
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * (280.0 / -mvPos.z);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uOpacity;
+      varying float vTwinkle;
+      varying vec3 vColor;
+      void main() {
+        vec2 c = gl_PointCoord - vec2(0.5);
+        float d = length(c);
+        if (d > 0.5) discard;
+        float alpha = smoothstep(0.5, 0.08, d) * vTwinkle * uOpacity;
+        gl_FragColor = vec4(vColor, alpha);
+      }
+    `
+  });
+  const starField = new THREE.Points(starGeo, starMat);
+  scene.add(starField);
+
+  // Procedural radial glow texture (used for moon halo, street lamps, headlights, spire)
+  function createGlowTexture(innerHex, midHex) {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const ctx = c.getContext('2d');
+    const g = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+    g.addColorStop(0.0, innerHex);
+    g.addColorStop(0.32, midHex);
+    g.addColorStop(1.0, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  const warmGlowTex = createGlowTexture('rgba(255, 245, 200, 1.0)', 'rgba(255, 190, 90, 0.42)');
+  const cyanGlowTex = createGlowTexture('rgba(210, 255, 255, 1.0)', 'rgba(50, 215, 255, 0.45)');
+  const redGlowTex = createGlowTexture('rgba(255, 140, 120, 1.0)', 'rgba(255, 40, 30, 0.40)');
+
+  // Voxel Crescent Moon positioned in upper-east sky to frame behind Landmark Tower at t = 9-12s
+  const moonGroup = new THREE.Group();
+  const moonMat = new THREE.MeshBasicMaterial({ color: 0xfff3c4, transparent: true, opacity: 0 });
+  const moonBoxGeo = new THREE.BoxGeometry(1.15, 1.15, 1.15);
+  for (let my = -5; my <= 5; my++) {
+    for (let mz = -5; mz <= 5; mz++) {
+      const rOuter = Math.hypot(my, mz);
+      const rCut = Math.hypot(my - 1.3, mz - 2.1);
+      if (rOuter <= 4.6 && rCut >= 3.35) {
+        const m = new THREE.Mesh(moonBoxGeo, moonMat);
+        m.position.set(0, my * 1.12, mz * 1.12);
+        moonGroup.add(m);
+      }
+    }
+  }
+  const moonHaloMat = new THREE.SpriteMaterial({
+    map: warmGlowTex,
+    color: 0xffeeb0,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const moonHalo = new THREE.Sprite(moonHaloMat);
+  moonHalo.scale.set(28, 28, 1);
+  moonGroup.add(moonHalo);
+  moonGroup.position.set(118, 66, -28);
+  moonGroup.lookAt(0, 10, 0);
+  scene.add(moonGroup);
+
+  // =========================================================================
+  // 4. TWIN-ISLAND ARCHIPELAGO, FACETED WATER, PIER, TREES & CLOUDS
+  // =========================================================================
+  function riverCenterX(z) {
+    return -5.0 + Math.sin(z * 0.13) * 2.1;
+  }
+
+  // Returns terrain height level: 0 = water, 0.35 = sand beach, 1 = flat plateau, 2..4 = terraced hills
+  function sampleIslandLevel(x, z) {
+    const rx = riverCenterX(z);
+    const riverHalfW = 3.8 + Math.cos(z * 0.17) * 0.45;
+    if (Math.abs(x - rx) < riverHalfW) return 0;
+
+    // West Island ellipse centered at (-17.5, 0)
+    const wx = (x + 17.8) / 11.2;
+    const wz = z / 16.0;
+    const wDist = Math.hypot(wx, wz) + Math.sin(x * 0.27 + z * 0.22) * 0.065;
+
+    // East Island ellipse centered at (16.5, 0)
+    const ex = (x - 16.5) / 18.8;
+    const ez = z / 20.5;
+    const eDist = Math.hypot(ex, ez) + Math.cos(x * 0.21 - z * 0.25) * 0.055;
+
+    const d = Math.min(wDist, eDist);
+    if (d > 1.02) return 0;
+    if (d > 0.91) return 0.35; // sandy beach
+
+    // Ensure flat buildable urban core on both islands
+    const inWestCore = (x >= -23.5 && x <= -9.2 && Math.abs(z) <= 12.2);
+    const inEastCore = (x >= -0.8 && x <= 30.8 && Math.abs(z) <= 15.2);
+    if (inWestCore || inEastCore) return 1;
+
+    // Terraced grass hills on outer edges
+    const hillNoise = Math.sin(x * 0.31) * Math.cos(z * 0.29) + Math.sin((x + z) * 0.18) * 0.5;
+    if (d < 0.78 && hillNoise > 0.45) return 3;
+    if (d < 0.86 && hillNoise > -0.15) return 2;
+    return 1;
+  }
+
+  const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const staticVoxels = []; // { x, y, z, sx, sy, sz, color }
+  const treeCandidates = [];
+
+  function pushStatic(x, y, z, sx, sy, sz, hex) {
+    staticVoxels.push({ x, y, z, sx, sy, sz, color: hex });
+  }
+
+  // Generate twin-island terrain voxels
+  const grassPalette = [0x58a846, 0x62b44d, 0x4f9c3e, 0x69bc53];
+  const sandPalette = [0xe8d59e, 0xdfca8f, 0xeddba7];
+  const hillPalette = [0x4c953c, 0x55a344, 0x458b36];
+
+  for (let gx = -32; gx <= 38; gx++) {
+    for (let gz = -23; gz <= 23; gz++) {
+      const lv = sampleIslandLevel(gx, gz);
+      if (lv <= 0) continue;
+      const rx = riverCenterX(gz);
+      const nearRiver = Math.abs(Math.abs(gx - rx) - 4.2) < 1.15 && Math.abs(gz) <= 13;
+
+      if (lv < 0.5) {
+        // Sandy beach
+        const col = sandPalette[Math.floor(rand() * sandPalette.length)];
+        pushStatic(gx, 0.12, gz, 1.01, 0.55, 1.01, col);
+      } else {
+        // Base earth/stone foundation under plateau
+        const baseCol = nearRiver ? 0x8b9099 : 0x7c654b;
+        pushStatic(gx, -0.05, gz, 1.01, 1.1, 1.01, baseCol);
+        // Top grass layer at Y = 0.5..1.0 (surface at Y = 1.0)
+        const gCol = nearRiver && Math.abs(gz) < 11.5
+          ? 0x9aa0aa
+          : grassPalette[Math.floor(rand() * grassPalette.length)];
+        pushStatic(gx, 0.75, gz, 1.01, 0.52, 1.01, gCol);
+
+        // Terraced hills
+        if (lv >= 2) {
+          pushStatic(gx, 1.45, gz, 1.01, 0.9, 1.01, hillPalette[Math.floor(rand() * hillPalette.length)]);
+        }
+        if (lv >= 3) {
+          pushStatic(gx, 2.35, gz, 1.01, 0.9, 1.01, hillPalette[Math.floor(rand() * hillPalette.length)]);
+        }
+
+        // Candidate for trees (only outer green areas, never in road/building/park lots)
+        const inWestLots = (gx >= -23 && gx <= -9.5 && Math.abs(gz) <= 11.5);
+        const inEastLots = (gx >= 0.5 && gx <= 30.5 && Math.abs(gz) <= 14.2);
+        const inPavilionPark = (gx >= -20 && gx <= -12 && gz >= 11 && gz <= 17);
+        if (!inWestLots && !inEastLots && !inPavilionPark && !nearRiver) {
+          treeCandidates.push({ x: gx, y: lv >= 3 ? 2.8 : (lv >= 2 ? 1.9 : 1.0), z: gz });
+        }
+      }
+    }
+  }
+
+  // Wooden Pier on West Island South Coast (X = -16, Z = 15..22)
+  for (let pz = 14.5; pz <= 21.5; pz += 0.7) {
+    const plankCol = (Math.round(pz * 2) % 2 === 0) ? 0x9b6b43 : 0x8a5d38;
+    pushStatic(-16, 0.62, pz, 2.5, 0.18, 0.62, plankCol);
+  }
+  // Pier pilings & bollards
+  for (let pz = 15.5; pz <= 21.5; pz += 2.0) {
+    pushStatic(-17.1, 0.15, pz, 0.34, 1.6, 0.34, 0x5c3c22);
+    pushStatic(-14.9, 0.15, pz, 0.34, 1.6, 0.34, 0x5c3c22);
+    pushStatic(-17.1, 0.95, pz, 0.28, 0.25, 0.28, 0xc79a63);
+    pushStatic(-14.9, 0.95, pz, 0.28, 0.25, 0.28, 0xc79a63);
+  }
+  // Moored little voxel rowboat beside the pier
+  pushStatic(-13.6, 0.22, 19.6, 1.0, 0.32, 2.0, 0xd85a3a);
+  pushStatic(-13.6, 0.36, 19.6, 0.72, 0.18, 1.5, 0xf2dfc0);
+
+  // Add scattered Oak, Pine, and Cherry-Blossom voxel trees on the islands
+  function addVoxelTree(tx, ty, tz, kind) {
+    if (kind === 'oak') {
+      pushStatic(tx, ty + 0.75, tz, 0.42, 1.5, 0.42, 0x6e472b);
+      const leafCols = [0x3c8f38, 0x48a241, 0x2f7d2c];
+      pushStatic(tx, ty + 1.85, tz, 1.8, 1.15, 1.8, leafCols[0]);
+      pushStatic(tx, ty + 2.65, tz, 1.25, 0.75, 1.25, leafCols[1]);
+      pushStatic(tx + 0.35, ty + 1.95, tz - 0.3, 0.9, 0.8, 0.9, leafCols[2]);
+    } else if (kind === 'pine') {
+      pushStatic(tx, ty + 0.7, tz, 0.36, 1.4, 0.36, 0x5c3a21);
+      pushStatic(tx, ty + 1.55, tz, 1.65, 0.85, 1.65, 0x235e3c);
+      pushStatic(tx, ty + 2.35, tz, 1.25, 0.85, 1.25, 0x2a6e46);
+      pushStatic(tx, ty + 3.1, tz, 0.82, 0.8, 0.82, 0x337f52);
+      pushStatic(tx, ty + 3.7, tz, 0.4, 0.55, 0.4, 0x3d915f);
+    } else {
+      // Cherry blossom
+      pushStatic(tx, ty + 0.75, tz, 0.38, 1.5, 0.38, 0x624034);
+      pushStatic(tx, ty + 1.85, tz, 1.85, 1.05, 1.85, 0xf6a6c1);
+      pushStatic(tx + 0.25, ty + 2.5, tz + 0.15, 1.25, 0.75, 1.25, 0xffc2d7);
+      pushStatic(tx - 0.3, ty + 2.0, tz - 0.25, 0.95, 0.75, 0.95, 0xea89ab);
+    }
+  }
+
+  const placedTrees = [];
+  for (let i = 0; i < treeCandidates.length; i++) {
+    const c = treeCandidates[i];
+    if (rand() > 0.13) continue;
+    let tooClose = false;
+    for (let j = 0; j < placedTrees.length; j++) {
+      if (Math.hypot(placedTrees[j].x - c.x, placedTrees[j].z - c.z) < 2.5) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+    placedTrees.push(c);
+    const r = rand();
+    const kind = r < 0.42 ? 'oak' : (r < 0.76 ? 'pine' : 'cherry');
+    addVoxelTree(c.x, c.y, c.z, kind);
+  }
+
+  // Build Static Terrain + Trees InstancedMesh
+  const staticMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const staticMesh = new THREE.InstancedMesh(unitBoxGeo, staticMat, staticVoxels.length);
+  staticMesh.castShadow = true;
+  staticMesh.receiveShadow = true;
+  const tmpDummy = new THREE.Object3D();
+  const tmpColor = new THREE.Color();
+  for (let i = 0; i < staticVoxels.length; i++) {
+    const v = staticVoxels[i];
+    tmpDummy.position.set(v.x, v.y, v.z);
+    tmpDummy.rotation.set(0, 0, 0);
+    tmpDummy.scale.set(v.sx, v.sy, v.sz);
+    tmpDummy.updateMatrix();
+    staticMesh.setMatrixAt(i, tmpDummy.matrix);
+    tmpColor.setHex(v.color);
+    staticMesh.setColorAt(i, tmpColor);
+  }
+  staticMesh.instanceMatrix.needsUpdate = true;
+  if (staticMesh.instanceColor) staticMesh.instanceColor.needsUpdate = true;
+  scene.add(staticMesh);
+
+  // Gently Animated Faceted Water
+  const waterGeo = new THREE.PlaneGeometry(240, 240, 64, 64);
+  waterGeo.rotateX(-Math.PI / 2);
+  const waterBaseY = new Float32Array(waterGeo.attributes.position.count);
+  const waterPhases = new Float32Array(waterGeo.attributes.position.count);
+  for (let i = 0; i < waterGeo.attributes.position.count; i++) {
+    const wx = waterGeo.attributes.position.getX(i);
+    const wz = waterGeo.attributes.position.getZ(i);
+    waterBaseY[i] = 0;
+    waterPhases[i] = wx * 0.18 + wz * 0.22 + rand() * 0.6;
+  }
+  const waterMat = new THREE.MeshPhongMaterial({
+    color: 0x2692c8,
+    emissive: 0x051828,
+    specular: 0x99dfff,
+    shininess: 65,
+    flatShading: true,
+    transparent: true,
+    opacity: 0.92
+  });
+  const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+  waterMesh.position.y = 0.05;
+  waterMesh.receiveShadow = true;
+  scene.add(waterMesh);
+
+  // Deep ocean floor plane below water
+  const seabedMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(260, 260),
+    new THREE.MeshLambertMaterial({ color: 0x0d3652 })
+  );
+  seabedMesh.rotation.x = -Math.PI / 2;
+  seabedMesh.position.y = -0.8;
+  scene.add(seabedMesh);
+
+  // Drifting Voxel Clouds
+  const cloudsGroup = new THREE.Group();
+  const cloudMat = new THREE.MeshLambertMaterial({
+    color: 0xffffff,
+    emissive: 0x222630,
+    emissiveIntensity: 0.25,
+    transparent: true,
+    opacity: 0.92
+  });
+  const clouds = [];
+  for (let i = 0; i < 11; i++) {
+    const cg = new THREE.Group();
+    const parts = 3 + Math.floor(rand() * 3);
+    for (let p = 0; p < parts; p++) {
+      const m = new THREE.Mesh(unitBoxGeo, cloudMat);
+      m.position.set((p - parts * 0.5) * 2.2, (rand() - 0.3) * 0.9, (rand() - 0.5) * 1.8);
+      m.scale.set(2.8 + rand() * 2.4, 1.1 + rand() * 0.9, 2.2 + rand() * 1.8);
+      cg.add(m);
+    }
+    const baseX = lerp(-68, 68, i / 11) + (rand() - 0.5) * 8;
+    const baseY = 26 + rand() * 12;
+    const baseZ = lerp(-48, 48, rand());
+    const speed = 1.1 + rand() * 0.9;
+    cg.position.set(baseX, baseY, baseZ);
+    cloudsGroup.add(cg);
+    clouds.push({ group: cg, baseX, baseY, baseZ, speed });
+  }
+  scene.add(cloudsGroup);
+
+  // =========================================================================
+  // 5. DYNAMIC SELF-BUILDING CITY BLUEPRINT (ROADS, BRIDGE, PARKS, 7 BUILDING TYPES)
+  // =========================================================================
+  const solidBlocks = []; // { x, y, z, sx, sy, sz, color, startT, durT, dropH, dust }
+  const glowBlocks = [];  // { x, y, z, sx, sy, sz, dayColor, nightColor, startT, durT, dropH, winThresh, isSpire }
+  const buildingRecords = []; // { startT, endT, people }
+  const lampHalos = []; // { x, y, z, buildT, scale, type }
+  const dustEvents = []; // { x, y, z, landT, color }
+
+  function addSolid(x, y, z, sx, sy, sz, color, startT, durT, dropH, withDust) {
+    solidBlocks.push({
+      x, y, z, sx, sy, sz, color,
+      startT,
+      durT: durT || 0.34,
+      dropH: dropH !== undefined ? dropH : 6.0
+    });
+    if (withDust) {
+      dustEvents.push({ x, y: y - sy * 0.45, z, landT: startT + (durT || 0.34), color: 0xe6dfd3 });
+    }
+  }
+
+  function addGlow(x, y, z, sx, sy, sz, dayColor, nightColor, startT, durT, dropH, winThresh, isSpire) {
+    glowBlocks.push({
+      x, y, z, sx, sy, sz,
+      dayColor, nightColor,
+      startT,
+      durT: durT || 0.34,
+      dropH: dropH !== undefined ? dropH : 6.0,
+      winThresh: winThresh !== undefined ? winThresh : (0.12 + rand() * 0.72),
+      isSpire: !!isSpire
+    });
+  }
+
+  function bridgeDeckY(x) {
+    if (x <= -10 || x >= 0) return 1.06;
+    const u = (x + 10) / 10;
+    return 1.06 + Math.sin(u * Math.PI) * 2.55;
+  }
+
+  // --- A. ROADS & SIDEWALKS (CLOSED LOOPS) ---
+  function addRoadStrip(x0, z0, x1, z1, baseT, speedPerUnit) {
+    const dx = x1 - x0;
+    const dz = z1 - z0;
+    const len = Math.max(Math.abs(dx), Math.abs(dz));
+    const steps = Math.max(1, Math.round(len));
+    const horiz = Math.abs(dx) >= Math.abs(dz);
+    for (let i = 0; i <= steps; i++) {
+      const f = i / steps;
+      const rx = lerp(x0, x1, f);
+      const rz = lerp(z0, z1, f);
+      const t0 = baseT + i * speedPerUnit;
+      // Asphalt tile (width 2.8)
+      addSolid(rx, 1.03, rz, horiz ? 1.04 : 2.8, 0.1, horiz ? 2.8 : 1.04, 0x333944, t0, 0.28, 3.2, i % 3 === 0);
+      // Dashed yellow center line
+      if (i % 2 === 0) {
+        addSolid(rx, 1.09, rz, horiz ? 0.52 : 0.14, 0.03, horiz ? 0.14 : 0.52, 0xf2c94c, t0 + 0.05, 0.22, 2.5, false);
+      }
+      // Sidewalks on both sides
+      const swOff = 1.75;
+      if (horiz) {
+        addSolid(rx, 1.06, rz - swOff, 1.04, 0.14, 0.75, 0xbec4ce, t0 + 0.04, 0.26, 2.8, false);
+        addSolid(rx, 1.06, rz + swOff, 1.04, 0.14, 0.75, 0xbec4ce, t0 + 0.04, 0.26, 2.8, false);
+      } else {
+        addSolid(rx - swOff, 1.06, rz, 0.75, 0.14, 1.04, 0xbec4ce, t0 + 0.04, 0.26, 2.8, false);
+        addSolid(rx + swOff, 1.06, rz, 0.75, 0.14, 1.04, 0xbec4ce, t0 + 0.04, 0.26, 2.8, false);
+      }
+    }
+  }
+
+  // Starter Road Hub at t = 0 (already actively building at East Bridgehead / Main Ave!)
+  addRoadStrip(2, 0, 12, 0, -0.35, 0.07);
+  addRoadStrip(12, 0, 22, 0, 0.38, 0.065);
+  addRoadStrip(0, 0, 2, 0, 0.35, 0.06);
+  // East Island Cross-Streets & Secondary Avenues
+  addRoadStrip(2, -12, 2, 12, 0.45, 0.045);
+  addRoadStrip(12, -12, 12, 12, 0.55, 0.045);
+  addRoadStrip(22, -12, 22, 12, 0.85, 0.045);
+  addRoadStrip(2, -12, 22, -12, 0.95, 0.045);
+  addRoadStrip(2, 12, 22, 12, 0.95, 0.045);
+  // West Island Roads (built outward right after bridge starts)
+  addRoadStrip(-10, 0, -22, 0, 1.25, 0.06);
+  addRoadStrip(-10, -10, -10, 10, 1.35, 0.045);
+  addRoadStrip(-22, -10, -22, 10, 1.65, 0.045);
+  addRoadStrip(-22, -10, -10, -10, 1.55, 0.05);
+  addRoadStrip(-22, 10, -10, 10, 1.55, 0.05);
+
+  // --- B. ICONIC VERMILION-RED ARCH / SUSPENSION BRIDGE (X = -10 .. 0, Z = 0) ---
+  const bridgeStartT = 0.85;
+  // Stone Piers at X = -9.4 and X = -0.6
+  [-9.4, -0.6].forEach((px, idx) => {
+    const pt = bridgeStartT + idx * 0.15;
+    addSolid(px, 0.9, -1.7, 1.5, 2.6, 1.2, 0x8e95a0, pt, 0.38, 5.5, true);
+    addSolid(px, 0.9, 1.7, 1.5, 2.6, 1.2, 0x8e95a0, pt, 0.38, 5.5, true);
+    addSolid(px, 2.35, -1.7, 1.7, 0.35, 1.4, 0xb2b8c2, pt + 0.2, 0.3, 4.5, false);
+    addSolid(px, 2.35, 1.7, 1.7, 0.35, 1.4, 0xb2b8c2, pt + 0.2, 0.3, 4.5, false);
+    // Vermilion Red Suspension Pylon Towers
+    for (let h = 0; h < 6; h++) {
+      addSolid(px, 2.9 + h * 1.0, -1.7, 0.65, 1.02, 0.65, 0xd93829, pt + 0.35 + h * 0.09, 0.32, 6.0, h === 0);
+      addSolid(px, 2.9 + h * 1.0, 1.7, 0.65, 1.02, 0.65, 0xd93829, pt + 0.35 + h * 0.09, 0.32, 6.0, false);
+    }
+    // Cross-bracing portal beams between twin pylons
+    addSolid(px, 6.3, 0, 0.45, 0.45, 3.4, 0xe84a36, pt + 0.82, 0.3, 5.0, false);
+    addSolid(px, 8.4, 0, 0.5, 0.55, 3.6, 0xe84a36, pt + 0.92, 0.3, 5.0, false);
+    // Warm top beacon on pylon
+    addGlow(px, 8.95, -1.7, 0.36, 0.36, 0.36, 0xffcccc, 0xffaa55, pt + 1.0, 0.25, 3.0, 0.05, false);
+    addGlow(px, 8.95, 1.7, 0.36, 0.36, 0.36, 0xffcccc, 0xffaa55, pt + 1.0, 0.25, 3.0, 0.05, false);
+  });
+
+  // Arched Bridge Deck, Vermilion Arch Ribs, Suspender Cables & Deck Lamps
+  const bridgeSteps = 20;
+  for (let i = 0; i <= bridgeSteps; i++) {
+    const u = i / bridgeSteps;
+    const bx = lerp(-10, 0, u);
+    const by = bridgeDeckY(bx);
+    const bt = bridgeStartT + 0.35 + Math.abs(u - 0.5) * 0.65 + u * 0.4;
+    // Deck asphalt + steel underside
+    addSolid(bx, by - 0.14, 0, 0.62, 0.28, 3.2, 0x3b424f, bt, 0.32, 5.5, i % 4 === 0);
+    addSolid(bx, by - 0.32, 0, 0.6, 0.18, 3.0, 0x99261b, bt, 0.3, 5.0, false);
+    // Side railings (vermilion)
+    addSolid(bx, by + 0.22, -1.65, 0.58, 0.42, 0.18, 0xe03c2c, bt + 0.1, 0.28, 4.0, false);
+    addSolid(bx, by + 0.22, 1.65, 0.58, 0.42, 0.18, 0xe03c2c, bt + 0.1, 0.28, 4.0, false);
+    if (i % 2 === 0) {
+      addSolid(bx, by + 0.02, 0, 0.34, 0.03, 0.14, 0xf2c94c, bt + 0.08, 0.2, 2.0, false);
+    }
+
+    // Vermilion Arch Rib sweeping up to Y = 8.4 at center
+    const archY = 2.6 + Math.sin(u * Math.PI) * 5.8;
+    addSolid(bx, archY, -1.7, 0.62, 0.48, 0.42, 0xe63c2b, bt + 0.45, 0.34, 7.0, false);
+    addSolid(bx, archY, 1.7, 0.62, 0.48, 0.42, 0xe63c2b, bt + 0.45, 0.34, 7.0, false);
+    if (i > 2 && i < bridgeSteps - 2 && i % 3 === 0) {
+      // Overhead arch bracing
+      addSolid(bx, archY, 0, 0.32, 0.28, 3.2, 0xc73122, bt + 0.55, 0.3, 6.0, false);
+    }
+    // Vertical suspender cables
+    if (i >= 2 && i <= bridgeSteps - 2 && i % 2 === 0) {
+      const cableH = Math.max(0.2, archY - by);
+      addSolid(bx, by + cableH * 0.5, -1.7, 0.11, cableH, 0.11, 0xd8dce3, bt + 0.52, 0.25, 4.0, false);
+      addSolid(bx, by + cableH * 0.5, 1.7, 0.11, cableH, 0.11, 0xd8dce3, bt + 0.52, 0.25, 4.0, false);
+    }
+    // Warm bridge lights along the deck
+    if (i === 4 || i === 10 || i === 16) {
+      addGlow(bx, by + 0.75, -1.68, 0.24, 0.24, 0.24, 0xffe8c2, 0xffd27d, bt + 0.6, 0.25, 3.0, 0.08, false);
+      addGlow(bx, by + 0.75, 1.68, 0.24, 0.24, 0.24, 0xffe8c2, 0xffd27d, bt + 0.6, 0.25, 3.0, 0.08, false);
+      lampHalos.push({ x: bx, y: by + 0.78, z: -1.68, buildT: bt + 0.6, scale: 2.8, type: 'warm' });
+      lampHalos.push({ x: bx, y: by + 0.78, z: 1.68, buildT: bt + 0.6, scale: 2.8, type: 'warm' });
+    }
+  }
+
+  // --- C. STREET LAMPS ALONG MAIN AVENUE & AVENUES ---
+  function addStreetLamp(lx, lz, buildT) {
+    addSolid(lx, 1.85, lz, 0.16, 1.75, 0.16, 0x262c38, buildT, 0.28, 3.5, false);
+    addSolid(lx, 2.75, lz, 0.34, 0.12, 0.34, 0x1e2430, buildT + 0.06, 0.24, 3.0, false);
+    addGlow(lx, 2.6, lz, 0.26, 0.28, 0.26, 0xdfe6f0, 0xffd98a, buildT + 0.08, 0.24, 3.0, 0.06, false);
+    lampHalos.push({ x: lx, y: 2.6, z: lz, buildT: buildT + 0.1, scale: 3.1, type: 'warm' });
+  }
+
+  // Main Avenue lamps (both sides, creating glowing evening canyon)
+  for (let lx = 3.5; lx <= 21.5; lx += 3.0) {
+    const lt = 0.8 + (lx - 3.5) * 0.05;
+    addStreetLamp(lx, -2.05, lt);
+    addStreetLamp(lx, 2.05, lt);
+  }
+  // West Main Avenue & Secondary Avenue lamps
+  for (let lx = -20; lx <= -12; lx += 4.0) {
+    addStreetLamp(lx, -2.05, 1.9);
+    addStreetLamp(lx, 2.05, 1.9);
+  }
+  for (let lx = 5; lx <= 19; lx += 7.0) {
+    addStreetLamp(lx, -10.05, 2.0);
+    addStreetLamp(lx, 10.05, 2.0);
+  }
+
+  // --- D. TWO VOXEL PARKS ---
+  // Park 1: Central Plaza Park (X = 4..10, Z = 3..10, center at 7, 6.5)
+  const park1T = 2.0;
+  for (let px = 4; px <= 10; px++) {
+    for (let pz = 3; pz <= 10; pz++) {
+      const distC = Math.hypot(px - 7, pz - 6.5);
+      const isPath = (px === 7 || pz === 6 || pz === 7 || distC < 2.3);
+      const col = isPath ? ((px + pz) % 2 === 0 ? 0xd5cfc2 : 0xc7c0b2) : 0x52ad45;
+      addSolid(px, 1.04, pz, 0.98, 0.12, 0.98, col, park1T + distC * 0.08, 0.3, 3.5, false);
+    }
+  }
+  // Tiered Water Fountain in Center (7, 6.5)
+  addSolid(7, 1.32, 6.5, 2.6, 0.45, 2.6, 0xcbd0d8, park1T + 0.35, 0.35, 4.5, true);
+  addSolid(7, 1.48, 6.5, 2.0, 0.25, 2.0, 0x45b8e8, park1T + 0.42, 0.3, 3.5, false);
+  addSolid(7, 1.9, 6.5, 1.2, 0.65, 1.2, 0xdce0e6, park1T + 0.5, 0.35, 4.5, false);
+  addSolid(7, 2.28, 6.5, 0.55, 0.55, 0.55, 0xe8ecf2, park1T + 0.58, 0.3, 4.0, false);
+  // Park Benches & Flower Beds
+  [[5.2, 6.5, true], [8.8, 6.5, true], [7, 4.4, false], [7, 8.6, false]].forEach(([bx, bz, rot], idx) => {
+    const bt = park1T + 0.5 + idx * 0.08;
+    addSolid(bx, 1.26, bz, rot ? 0.38 : 1.1, 0.24, rot ? 1.1 : 0.38, 0x8f5932, bt, 0.28, 3.5, false);
+  });
+  const flowerCols = [0xff5c8a, 0xffd15c, 0xff7b47, 0xb878ff, 0xfff0f5];
+  [[4.8, 4.0], [9.2, 4.0], [4.8, 9.0], [9.2, 9.0], [5.0, 8.2], [9.0, 4.8]].forEach(([fx, fz], idx) => {
+    const ft = park1T + 0.6 + idx * 0.06;
+    addSolid(fx, 1.22, fz, 0.5, 0.22, 0.5, 0x3b8c36, ft, 0.25, 2.5, false);
+    addSolid(fx, 1.38, fz, 0.36, 0.2, 0.36, flowerCols[idx % flowerCols.length], ft + 0.06, 0.22, 2.5, false);
+  });
+  // Cherry blossom trees in Central Plaza Park corners
+  [[4.6, 3.8], [9.4, 9.2]].forEach(([tx, tz], idx) => {
+    const tt = park1T + 0.7 + idx * 0.1;
+    addSolid(tx, 1.65, tz, 0.34, 1.2, 0.34, 0x624034, tt, 0.32, 4.0, false);
+    addSolid(tx, 2.55, tz, 1.55, 0.95, 1.55, 0xf6a6c1, tt + 0.1, 0.32, 4.5, false);
+    addSolid(tx, 3.15, tz, 1.0, 0.6, 1.0, 0xffc6db, tt + 0.16, 0.28, 4.5, false);
+  });
+  addStreetLamp(5.2, 4.8, park1T + 0.75);
+  addStreetLamp(8.8, 8.2, park1T + 0.75);
+
+  // Park 2: Waterfront Pavilion Park (West Island South, X = -19..-13, Z = 12..15.5)
+  const park2T = 2.6;
+  for (let px = -19; px <= -13; px++) {
+    for (let pz = 12; pz <= 15; pz++) {
+      addSolid(px, 1.04, pz, 0.98, 0.12, 0.98, (px === -16) ? 0xd0c9bc : 0x56b048, park2T + Math.abs(px + 16) * 0.07, 0.28, 3.5, false);
+    }
+  }
+  // Waterfront Voxel Pavilion at (-16, 13.5)
+  addSolid(-16, 1.24, 13.5, 3.0, 0.32, 2.6, 0xc8c3b8, park2T + 0.25, 0.34, 4.5, true);
+  [[-17.2, 12.4], [-14.8, 12.4], [-17.2, 14.6], [-14.8, 14.6]].forEach(([cx, cz]) => {
+    addSolid(cx, 2.05, cz, 0.28, 1.4, 0.28, 0xb83328, park2T + 0.38, 0.3, 4.5, false);
+  });
+  addSolid(-16, 2.9, 13.5, 3.4, 0.34, 3.0, 0xd44234, park2T + 0.5, 0.34, 5.0, false);
+  addSolid(-16, 3.25, 13.5, 2.2, 0.36, 1.9, 0xe8b948, park2T + 0.58, 0.32, 5.0, false);
+  addGlow(-16, 2.6, 13.5, 0.42, 0.42, 0.42, 0xffe4b5, 0xffc663, park2T + 0.65, 0.28, 3.0, 0.08, false);
+  lampHalos.push({ x: -16, y: 2.6, z: 13.5, buildT: park2T + 0.65, scale: 3.4, type: 'warm' });
+  addSolid(-18.2, 1.26, 13.5, 0.4, 0.24, 1.2, 0x8f5932, park2T + 0.6, 0.28, 3.0, false);
+  addSolid(-13.8, 1.26, 13.5, 0.4, 0.24, 1.2, 0x8f5932, park2T + 0.6, 0.28, 3.0, false);
+
+  // --- E. 7 DISTINCT VOXEL BUILDING GENERATORS ---
+  const warmWinPalette = [0xffe08a, 0xffcf6b, 0xfff0b8, 0xffb85c];
+  const coolWinPalette = [0xa8ecff, 0xffe599, 0xd8f3ff, 0xffd275];
+
+  function pickWarmWin() { return warmWinPalette[Math.floor(rand() * warmWinPalette.length)]; }
+  function pickCoolWin() { return coolWinPalette[Math.floor(rand() * coolWinPalette.length)]; }
+
+  // Type 1: Cozy Pitched-Roof Cottage with Chimney
+  function buildCottage(cx, cz, startT, wallCol, roofCol) {
+    const w = 2.6, d = 2.6, h = 2.1;
+    // Foundation & main walls
+    addSolid(cx, 1.2, cz, w + 0.2, 0.32, d + 0.2, 0x8e9299, startT, 0.3, 5.0, true);
+    addSolid(cx, 1.35 + h * 0.5, cz, w, h, d, wallCol, startT + 0.14, 0.38, 6.0, true);
+    // Stepped pitched voxel roof
+    for (let layer = 0; layer < 4; layer++) {
+      const rw = w + 0.4 - layer * 0.62;
+      const rd = d + 0.4;
+      addSolid(cx, 1.35 + h + 0.24 + layer * 0.44, cz, Math.max(0.45, rw), 0.46, rd, roofCol, startT + 0.36 + layer * 0.08, 0.34, 6.5, false);
+    }
+    // Brick Chimney
+    addSolid(cx + 0.72, 1.35 + h + 1.3, cz - 0.62, 0.48, 1.5, 0.48, 0x9b483b, startT + 0.68, 0.32, 6.0, false);
+    // Warm glowing windows & door
+    addSolid(cx, 1.82, cz + d * 0.5 + 0.03, 0.56, 0.95, 0.1, 0x6b3f23, startT + 0.28, 0.28, 3.0, false);
+    [[-0.75, 2.25], [0.75, 2.25]].forEach(([ox, oy]) => {
+      addGlow(cx + ox, oy, cz + d * 0.5 + 0.03, 0.52, 0.58, 0.1, 0x5c7c99, pickWarmWin(), startT + 0.3, 0.28, 3.0);
+      addGlow(cx + ox, oy, cz - d * 0.5 - 0.03, 0.52, 0.58, 0.1, 0x5c7c99, pickWarmWin(), startT + 0.3, 0.28, 3.0);
+    });
+    buildingRecords.push({ startT, endT: startT + 0.95, people: 6 });
+  }
+
+  // Type 2: Corner Shop / Cafe with Striped Awning & Glowing Shopfront
+  function buildCafe(cx, cz, startT, wallCol, stripeA, stripeB) {
+    const w = 3.2, d = 3.2;
+    addSolid(cx, 1.18, cz, w + 0.18, 0.28, d + 0.18, 0x7e838c, startT, 0.3, 5.0, true);
+    // Ground floor + upper floor
+    addSolid(cx, 2.2, cz, w, 1.8, d, wallCol, startT + 0.12, 0.38, 6.5, true);
+    addSolid(cx, 3.85, cz, w - 0.1, 1.55, d - 0.1, wallCol, startT + 0.32, 0.38, 7.0, false);
+    addSolid(cx, 4.72, cz, w + 0.15, 0.26, d + 0.15, 0x525763, startT + 0.52, 0.32, 6.5, false);
+    // Glowing bright shopfront windows on ground floor
+    addGlow(cx, 2.05, cz + d * 0.5 + 0.03, 2.3, 1.15, 0.1, 0x80b5cc, 0xffe291, startT + 0.22, 0.3, 3.5, 0.05);
+    addGlow(cx, 2.05, cz - d * 0.5 - 0.03, 2.3, 1.15, 0.1, 0x80b5cc, 0xffe291, startT + 0.22, 0.3, 3.5, 0.05);
+    addGlow(cx + w * 0.5 + 0.03, 2.05, cz, 0.1, 1.15, 2.1, 0x80b5cc, 0xffd778, startT + 0.24, 0.3, 3.5, 0.05);
+    // Striped Awning along front & back
+    for (let s = 0; s < 6; s++) {
+      const sx = cx - 1.25 + s * 0.5;
+      const sc = (s % 2 === 0) ? stripeA : stripeB;
+      addSolid(sx, 2.86, cz + d * 0.5 + 0.34, 0.5, 0.26, 0.72, sc, startT + 0.42 + s * 0.03, 0.28, 4.5, false);
+      addSolid(sx, 2.86, cz - d * 0.5 - 0.34, 0.5, 0.26, 0.72, sc, startT + 0.42 + s * 0.03, 0.28, 4.5, false);
+    }
+    // Upper windows
+    for (let wx = -0.85; wx <= 0.86; wx += 0.85) {
+      addGlow(cx + wx, 3.9, cz + d * 0.5, 0.46, 0.68, 0.1, 0x52708a, pickWarmWin(), startT + 0.46, 0.28, 4.0);
+      addGlow(cx + wx, 3.9, cz - d * 0.5, 0.46, 0.68, 0.1, 0x52708a, pickWarmWin(), startT + 0.46, 0.28, 4.0);
+    }
+    buildingRecords.push({ startT, endT: startT + 0.85, people: 14 });
+  }
+
+  // Type 3: Mid-Rise Apartment with Projecting Balconies & Rooftop Garden
+  function buildApartment(cx, cz, startT, floors, wallCol, accentCol) {
+    const w = 3.6, d = 3.4, flH = 1.45;
+    addSolid(cx, 1.2, cz, w + 0.2, 0.32, d + 0.2, 0x6f7580, startT, 0.32, 6.0, true);
+    for (let f = 0; f < floors; f++) {
+      const fy = 1.36 + f * flH + flH * 0.5;
+      const ft = startT + 0.14 + f * 0.2;
+      addSolid(cx, fy, cz, w, flH, d, (f === 0) ? accentCol : wallCol, ft, 0.36, 7.5, f === 0);
+      // Projecting balconies on upper floors
+      if (f >= 1) {
+        addSolid(cx - 0.85, fy - 0.45, cz + d * 0.5 + 0.28, 1.35, 0.22, 0.58, 0xd9dde3, ft + 0.08, 0.28, 5.0, false);
+        addSolid(cx - 0.85, fy - 0.18, cz + d * 0.5 + 0.52, 1.35, 0.34, 0.1, 0x454d5c, ft + 0.1, 0.26, 4.5, false);
+        addSolid(cx + 0.85, fy - 0.45, cz - d * 0.5 - 0.28, 1.35, 0.22, 0.58, 0xd9dde3, ft + 0.08, 0.28, 5.0, false);
+        addSolid(cx + 0.85, fy - 0.18, cz - d * 0.5 - 0.52, 1.35, 0.34, 0.1, 0x454d5c, ft + 0.1, 0.26, 4.5, false);
+      }
+      // Windows on all 4 sides
+      for (let wx = -1.1; wx <= 1.11; wx += 1.1) {
+        addGlow(cx + wx, fy + 0.05, cz + d * 0.5 + 0.03, 0.56, 0.72, 0.08, 0x4b6a85, pickWarmWin(), ft + 0.12, 0.28, 4.0);
+        addGlow(cx + wx, fy + 0.05, cz - d * 0.5 - 0.03, 0.56, 0.72, 0.08, 0x4b6a85, pickWarmWin(), ft + 0.12, 0.28, 4.0);
+      }
+      for (let wz = -0.85; wz <= 0.86; wz += 1.7) {
+        addGlow(cx + w * 0.5 + 0.03, fy + 0.05, cz + wz, 0.08, 0.72, 0.56, 0x4b6a85, pickWarmWin(), ft + 0.12, 0.28, 4.0);
+        addGlow(cx - w * 0.5 - 0.03, fy + 0.05, cz + wz, 0.08, 0.72, 0.56, 0x4b6a85, pickWarmWin(), ft + 0.12, 0.28, 4.0);
+      }
+    }
+    // Rooftop Garden (parapet, grass turf, bushes, planter trees)
+    const roofY = 1.36 + floors * flH;
+    const rt = startT + 0.16 + floors * 0.2;
+    addSolid(cx, roofY + 0.18, cz, w + 0.12, 0.34, d + 0.12, 0xbec4ce, rt, 0.32, 6.0, false);
+    addSolid(cx, roofY + 0.38, cz, w - 0.45, 0.18, d - 0.45, 0x52ad45, rt + 0.08, 0.28, 5.0, false);
+    addSolid(cx - 0.9, roofY + 0.8, cz - 0.7, 0.72, 0.72, 0.72, 0x3b8f38, rt + 0.14, 0.28, 5.0, false);
+    addSolid(cx + 0.95, roofY + 0.75, cz + 0.7, 0.65, 0.65, 0.65, 0xf29cb8, rt + 0.16, 0.28, 5.0, false);
+    buildingRecords.push({ startT, endT: rt + 0.45, people: floors * 12 });
+  }
+
+  // Type 4: Modern Glass Office Tower with Horizontal Window Bands & Rooftop Antennas
+  function buildGlassTower(cx, cz, startT, floors, frameCol, glassDayCol) {
+    const w = 3.8, d = 3.8, flH = 1.35;
+    addSolid(cx, 1.25, cz, w + 0.3, 0.42, d + 0.3, 0x4c5666, startT, 0.34, 7.0, true);
+    for (let f = 0; f < floors; f++) {
+      const fy = 1.46 + f * flH + flH * 0.5;
+      const ft = startT + 0.12 + f * 0.15;
+      // Core + spandrel slab
+      addSolid(cx, fy - flH * 0.34, cz, w, 0.38, d, frameCol, ft, 0.34, 8.5, f === 0 || f === Math.floor(floors / 2));
+      addSolid(cx, fy + 0.1, cz, w - 0.24, flH - 0.36, d - 0.24, 0x2f4359, ft + 0.02, 0.34, 8.5, false);
+      // Horizontal glowing window bands segmented per bay
+      for (let bx = -1.2; bx <= 1.21; bx += 0.8) {
+        addGlow(cx + bx, fy + 0.12, cz + d * 0.5 - 0.06, 0.66, 0.78, 0.12, glassDayCol, pickCoolWin(), ft + 0.08, 0.3, 6.0);
+        addGlow(cx + bx, fy + 0.12, cz - d * 0.5 + 0.06, 0.66, 0.78, 0.12, glassDayCol, pickCoolWin(), ft + 0.08, 0.3, 6.0);
+      }
+      for (let bz = -1.2; bz <= 1.21; bz += 0.8) {
+        addGlow(cx + w * 0.5 - 0.06, fy + 0.12, cz + bz, 0.12, 0.78, 0.66, glassDayCol, pickCoolWin(), ft + 0.08, 0.3, 6.0);
+        addGlow(cx - w * 0.5 + 0.06, fy + 0.12, cz + bz, 0.12, 0.78, 0.66, glassDayCol, pickCoolWin(), ft + 0.08, 0.3, 6.0);
+      }
+    }
+    const topY = 1.46 + floors * flH;
+    const rt = startT + 0.14 + floors * 0.15;
+    // Mechanical crown & antennas
+    addSolid(cx, topY + 0.28, cz, w + 0.08, 0.5, d + 0.08, frameCol, rt, 0.34, 8.0, false);
+    addSolid(cx, topY + 0.9, cz, w * 0.62, 0.85, d * 0.62, 0x5c687a, rt + 0.1, 0.32, 7.5, false);
+    addSolid(cx - 0.6, topY + 2.4, cz - 0.4, 0.14, 2.5, 0.14, 0xcad2de, rt + 0.2, 0.3, 7.0, false);
+    addSolid(cx + 0.7, topY + 1.9, cz + 0.5, 0.12, 1.7, 0.12, 0xcad2de, rt + 0.24, 0.28, 7.0, false);
+    addGlow(cx - 0.6, topY + 3.72, cz - 0.4, 0.24, 0.24, 0.24, 0xffaaaa, 0xff4040, rt + 0.28, 0.24, 5.0, 0.08, false);
+    buildingRecords.push({ startT, endT: rt + 0.5, people: floors * 18 });
+  }
+
+  // Type 5: Art-Deco Limestone High-Rise with Stepped Golden Setbacks
+  function buildArtDecoTower(cx, cz, startT, baseFloors) {
+    const stoneCol = 0xe3d6be;
+    const trimCol = 0xd4a442;
+    const flH = 1.38;
+    addSolid(cx, 1.25, cz, 4.2, 0.44, 4.2, 0xb8ab95, startT, 0.34, 7.0, true);
+
+    let curY = 1.47;
+    let curT = startT + 0.14;
+    const tiers = [
+      { floors: Math.floor(baseFloors * 0.48), size: 3.8 },
+      { floors: Math.floor(baseFloors * 0.32), size: 3.0 },
+      { floors: Math.max(2, baseFloors - Math.floor(baseFloors * 0.8)), size: 2.1 }
+    ];
+    tiers.forEach((tier, ti) => {
+      for (let f = 0; f < tier.floors; f++) {
+        const fy = curY + flH * 0.5;
+        addSolid(cx, fy, cz, tier.size, flH, tier.size, stoneCol, curT, 0.34, 8.5, f === 0);
+        // Corner vertical piers
+        const cOff = tier.size * 0.5 - 0.14;
+        [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sz]) => {
+          addSolid(cx + sx * cOff, fy, cz + sz * cOff, 0.34, flH + 0.02, 0.34, 0xc9b99c, curT + 0.03, 0.3, 7.0, false);
+        });
+        // Tall recessed windows
+        const span = tier.size * 0.5 - 0.55;
+        const winStep = Math.max(0.65, span);
+        for (let o = -span; o <= span + 0.05; o += winStep) {
+          addGlow(cx + o, fy, cz + tier.size * 0.5 + 0.02, 0.42, 0.84, 0.08, 0x52657a, pickWarmWin(), curT + 0.08, 0.28, 5.0);
+          addGlow(cx + o, fy, cz - tier.size * 0.5 - 0.02, 0.42, 0.84, 0.08, 0x52657a, pickWarmWin(), curT + 0.08, 0.28, 5.0);
+          addGlow(cx + tier.size * 0.5 + 0.02, fy, cz + o, 0.08, 0.84, 0.42, 0x52657a, pickWarmWin(), curT + 0.08, 0.28, 5.0);
+          addGlow(cx - tier.size * 0.5 - 0.02, fy, cz + o, 0.08, 0.84, 0.42, 0x52657a, pickWarmWin(), curT + 0.08, 0.28, 5.0);
+        }
+        curY += flH;
+        curT += 0.14;
+      }
+      // Stepped Golden Setback Cornice
+      addSolid(cx, curY + 0.16, cz, tier.size + 0.22, 0.34, tier.size + 0.22, trimCol, curT, 0.32, 7.5, false);
+      curY += 0.32;
+    });
+    // Golden Art-Deco Crown & Finial
+    addSolid(cx, curY + 0.55, cz, 1.35, 1.1, 1.35, trimCol, curT + 0.08, 0.32, 7.5, false);
+    addGlow(cx, curY + 1.55, cz, 0.34, 1.2, 0.34, 0xf2d179, 0xffe484, curT + 0.18, 0.3, 6.0, 0.06, false);
+    buildingRecords.push({ startT, endT: curT + 0.45, people: baseFloors * 16 });
+  }
+
+  // Type 6: Civic Clock Tower / Cultural Hall with Colonnade & Copper Dome
+  function buildCivicHall(cx, cz, startT) {
+    // Broad marble plinth
+    addSolid(cx, 1.25, cz, 6.4, 0.44, 4.4, 0xdad5c9, startT, 0.36, 6.0, true);
+    // Main Cultural Hall body
+    addSolid(cx, 2.75, cz, 5.6, 2.6, 3.6, 0xebe4d4, startT + 0.18, 0.4, 7.0, true);
+    // Classical Front & Back Colonnade Pillars
+    for (let px = -2.4; px <= 2.41; px += 0.96) {
+      addSolid(cx + px, 2.68, cz - 1.98, 0.34, 2.45, 0.34, 0xf5f0e4, startT + 0.32, 0.34, 6.0, false);
+      addSolid(cx + px, 2.68, cz + 1.98, 0.34, 2.45, 0.34, 0xf5f0e4, startT + 0.32, 0.34, 6.0, false);
+    }
+    // Entablature & Pediment Roof
+    addSolid(cx, 4.22, cz, 6.0, 0.42, 4.25, 0xdcd5c5, startT + 0.48, 0.36, 7.0, false);
+    // Glowing arched hall windows
+    for (let wx = -1.8; wx <= 1.81; wx += 1.2) {
+      addGlow(cx + wx, 2.8, cz - 1.82, 0.56, 1.25, 0.08, 0x5c778f, 0xffdf8c, startT + 0.38, 0.28, 4.0, 0.1);
+      addGlow(cx + wx, 2.8, cz + 1.82, 0.56, 1.25, 0.08, 0x5c778f, 0xffdf8c, startT + 0.38, 0.28, 4.0, 0.1);
+    }
+    // Oxidized Copper Dome above Hall
+    addSolid(cx - 1.2, 4.8, cz, 2.6, 0.72, 2.6, 0x4ca892, startT + 0.65, 0.36, 7.5, false);
+    addSolid(cx - 1.2, 5.42, cz, 2.0, 0.58, 2.0, 0x58ba9f, startT + 0.74, 0.34, 7.5, false);
+    addSolid(cx - 1.2, 5.9, cz, 1.2, 0.42, 1.2, 0x67c9ad, startT + 0.82, 0.32, 7.0, false);
+    addSolid(cx - 1.2, 6.3, cz, 0.3, 0.55, 0.3, 0xe8c05a, startT + 0.9, 0.28, 6.0, false);
+    // Rising Clock Tower on East Side of Hall
+    const tx = cx + 1.65;
+    for (let h = 0; h < 5; h++) {
+      addSolid(tx, 4.95 + h * 1.1, cz, 1.85, 1.12, 1.85, 0xe5ddc9, startT + 0.6 + h * 0.16, 0.34, 8.0, h === 0);
+    }
+    // Glowing Clock Faces (all 4 sides)
+    const clockY = 9.35;
+    const ct = startT + 1.42;
+    addGlow(tx, clockY, cz - 0.96, 1.05, 1.05, 0.1, 0xf2f0e6, 0xfff3c4, ct, 0.3, 6.0, 0.05);
+    addGlow(tx, clockY, cz + 0.96, 1.05, 1.05, 0.1, 0xf2f0e6, 0xfff3c4, ct, 0.3, 6.0, 0.05);
+    addGlow(tx + 0.96, clockY, cz, 0.1, 1.05, 1.05, 0xf2f0e6, 0xfff3c4, ct, 0.3, 6.0, 0.05);
+    addGlow(tx - 0.96, clockY, cz, 0.1, 1.05, 1.05, 0xf2f0e6, 0xfff3c4, ct, 0.3, 6.0, 0.05);
+    // Clock Tower Copper Spire Roof
+    addSolid(tx, 10.45, cz, 2.05, 0.5, 2.05, 0x4ca892, ct + 0.12, 0.34, 7.5, false);
+    addSolid(tx, 11.1, cz, 1.35, 0.85, 1.35, 0x58ba9f, ct + 0.22, 0.32, 7.5, false);
+    addSolid(tx, 11.9, cz, 0.65, 0.85, 0.65, 0x67c9ad, ct + 0.3, 0.3, 7.0, false);
+    addGlow(tx, 12.6, cz, 0.24, 0.7, 0.24, 0xe8c05a, 0xffdf75, ct + 0.38, 0.28, 6.0, 0.05);
+    buildingRecords.push({ startT, endT: ct + 0.65, people: 42 });
+  }
+
+  // Type 7: Centerpiece Landmark Tower at Eastern End of Main Avenue (X = 27.5, Z = 0)
+  const LANDMARK_X = 27.5;
+  const LANDMARK_Z = 0;
+  function buildLandmarkTower(cx, cz, startT) {
+    // 1. Stepped Podium (startT .. startT+0.8)
+    addSolid(cx, 1.45, cz, 7.6, 0.9, 7.6, 0xcbd0d8, startT, 0.38, 7.5, true);
+    addSolid(cx, 2.35, cz, 6.4, 0.95, 6.4, 0xdce0e6, startT + 0.2, 0.38, 8.0, true);
+    addSolid(cx, 3.25, cz, 5.4, 0.9, 5.4, 0x2d435c, startT + 0.4, 0.38, 8.5, false);
+    // Podium glowing grand entrance facing Main Avenue (-X)
+    addGlow(cx - 2.75, 2.65, cz, 0.16, 1.75, 2.6, 0x7bc6e6, 0xffdf85, startT + 0.48, 0.32, 5.0, 0.04, true);
+
+    // 2. Tapering Shaft with Corner Gold Ribs (14 tiers, rising to Y = 22.8)
+    let curY = 3.7;
+    let curT = startT + 0.62;
+    const shaftTiers = 14;
+    for (let i = 0; i < shaftTiers; i++) {
+      const f = i / (shaftTiers - 1);
+      const sz = lerp(4.8, 3.1, f);
+      const tierH = 1.32;
+      const fy = curY + tierH * 0.5;
+      // Dark architectural glass & steel shaft
+      addSolid(cx, fy, cz, sz, tierH, sz, (i % 2 === 0) ? 0x1e354d : 0x26415e, curT, 0.36, 9.5, i % 3 === 0);
+      // 4 Corner Gold Ribs climbing the tower
+      const cOff = sz * 0.5 + 0.06;
+      [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, szSign]) => {
+        addSolid(cx + sx * cOff, fy, cz + szSign * cOff, 0.36, tierH + 0.04, 0.36, 0xe8b948, curT + 0.04, 0.32, 8.5, false);
+      });
+      // Illuminated horizontal glass bays
+      const span = sz * 0.5 - 0.65;
+      for (let o = -span; o <= span + 0.05; o += Math.max(0.75, span)) {
+        const wCol = (i % 3 === 0) ? 0x70ecff : 0xffe494;
+        addGlow(cx - sz * 0.5 - 0.02, fy, cz + o, 0.09, 0.8, 0.52, 0x5c96b8, wCol, curT + 0.07, 0.3, 6.0, 0.06 + rand() * 0.25, true);
+        addGlow(cx + sz * 0.5 + 0.02, fy, cz + o, 0.09, 0.8, 0.52, 0x5c96b8, wCol, curT + 0.07, 0.3, 6.0, 0.06 + rand() * 0.25, true);
+        addGlow(cx + o, fy, cz - sz * 0.5 - 0.02, 0.52, 0.8, 0.09, 0x5c96b8, wCol, curT + 0.07, 0.3, 6.0, 0.06 + rand() * 0.25, true);
+        addGlow(cx + o, fy, cz + sz * 0.5 + 0.02, 0.52, 0.8, 0.09, 0x5c96b8, wCol, curT + 0.07, 0.3, 6.0, 0.06 + rand() * 0.25, true);
+      }
+      curY += tierH;
+      curT += 0.135;
+    }
+
+    // 3. Cantilevered Observation Deck (Y = 22.2 .. 24.4)
+    addSolid(cx, curY + 0.32, cz, 4.8, 0.62, 4.8, 0xe8b948, curT, 0.38, 9.5, true);
+    addGlow(cx, curY + 1.1, cz, 4.5, 0.96, 4.5, 0x7ce4ff, 0x62f0ff, curT + 0.12, 0.36, 9.0, 0.02, true);
+    addSolid(cx, curY + 1.85, cz, 4.9, 0.54, 4.9, 0xe8b948, curT + 0.24, 0.38, 9.5, false);
+    curY += 2.15;
+    curT += 0.38;
+
+    // 4. Radiant Golden-and-Cyan Spire (finishing near t = 9.75s!)
+    const spireSteps = [
+      { w: 2.6, h: 1.15, col: 0x264463, glow: false },
+      { w: 2.1, h: 0.55, col: 0xf4c84c, glow: true, day: 0xe8c468, night: 0xffdf75 },
+      { w: 1.6, h: 1.25, col: 0x264463, glow: false },
+      { w: 1.25, h: 0.65, col: 0x5ceeff, glow: true, day: 0x7cd8f0, night: 0x54f2ff },
+      { w: 0.85, h: 1.2, col: 0xf4c84c, glow: true, day: 0xe8c468, night: 0xffe47a },
+      { w: 0.45, h: 1.5, col: 0x54f2ff, glow: true, day: 0x8be2f7, night: 0x6af6ff },
+      { w: 0.26, h: 1.8, col: 0xffe680, glow: true, day: 0xf2d985, night: 0xfff3a8 }
+    ];
+    spireSteps.forEach((st, idx) => {
+      const fy = curY + st.h * 0.5;
+      if (st.glow) {
+        addGlow(cx, fy, cz, st.w, st.h, st.w, st.day, st.night, curT, 0.36, 9.0, 0.01, true);
+      } else {
+        addSolid(cx, fy, cz, st.w, st.h, st.w, st.col, curT, 0.36, 9.5, idx === 0);
+      }
+      curY += st.h;
+      curT += 0.14;
+    });
+    // Crown halos for the Landmark Tower spire & observation deck
+    lampHalos.push({ x: cx, y: curY + 0.1, z: cz, buildT: curT, scale: 9.5, type: 'cyan' });
+    lampHalos.push({ x: cx, y: curY - 3.6, z: cz, buildT: curT - 0.5, scale: 11.0, type: 'warm' });
+    buildingRecords.push({ startT, endT: curT + 0.3, people: 240 });
+  }
+
+  // --- F. POPULATE THE TWIN ISLANDS WITH ALL 7 BUILDING TYPES ---
+  // Starter buildings actively under construction at t = 0 s (East waterfront north block)
+  buildCafe(5.5, -4.4, -0.15, 0xf2e3c6, 0xd93c2e, 0xffffff);
+  buildCottage(5.2, -8.5, 0.05, 0xf7e7ce, 0xc95238);
+
+  // West Island Cozy Cottages, Corner Cafe & Apartments
+  buildCottage(-13.2, -4.4, 1.85, 0xfae6c8, 0xc84b31);
+  buildCafe(-13.2, 4.4, 2.05, 0xf4dec2, 0x2b7ab8, 0xffffff);
+  buildCottage(-18.2, -4.4, 2.25, 0xe8f0d8, 0x3b6e8c);
+  buildCottage(-18.2, -8.0, 2.55, 0xf7ded9, 0xb85242);
+  buildCottage(-13.6, -8.0, 2.75, 0xf3e8cb, 0x4b7d52);
+  buildApartment(-18.0, 4.8, 3.05, 4, 0xd98a6c, 0xa85f46);
+  buildCottage(-18.2, 8.2, 2.9, 0xeee5d1, 0xc25b38);
+
+  // East Island Waterfront North & Outer Residential
+  buildApartment(9.0, -4.6, 2.85, 5, 0xdf9f74, 0x9e6343);
+  buildCafe(9.0, -8.6, 2.35, 0xf0e0c4, 0x2f8a5b, 0xffffff);
+  buildCottage(5.5, -14.8, 2.65, 0xf2e8d0, 0xbc4a35);
+  buildApartment(10.0, -14.8, 3.35, 4, 0xd6b08c, 0x8f6e50);
+  buildCottage(16.0, 14.8, 2.8, 0xede3cc, 0x456f8a);
+  buildApartment(10.5, 14.8, 3.45, 4, 0xc98b79, 0x8a5244);
+
+  // Civic Clock Tower / Cultural Hall (Type 6) - South Midtown
+  buildCivicHall(17.0, 8.5, 3.55);
+
+  // Midtown Skyscraper Canyon lining BOTH sides of Main Avenue (Z = ±4.7)
+  // North Side of Main Ave
+  buildGlassTower(15.2, -4.7, 4.35, 10, 0x46586e, 0x62a8cf);
+  buildArtDecoTower(19.3, -4.7, 4.95, 11);
+  // South Side of Main Ave
+  buildArtDecoTower(15.2, 4.7, 4.65, 10);
+  buildGlassTower(19.3, 4.7, 5.15, 11, 0x3d4d63, 0x5aa0c9);
+
+  // Secondary Midtown High-Rises framing the skyline
+  buildApartment(15.2, -9.0, 3.85, 6, 0xdba982, 0x996647);
+  buildGlassTower(19.3, -9.0, 5.45, 9, 0x526173, 0x6cb5d6);
+  buildGlassTower(19.2, -14.8, 5.85, 8, 0x48586b, 0x63a6cc);
+  buildApartment(25.2, -7.2, 4.75, 6, 0xd4967d, 0x915743);
+  buildApartment(25.2, 7.2, 4.85, 6, 0xc9a585, 0x87674d);
+
+  // Centerpiece Landmark Tower at Eastern End of Main Avenue (X = 27.5, Z = 0)
+  buildLandmarkTower(LANDMARK_X, LANDMARK_Z, 5.55);
+
+  // =========================================================================
+  // 6. INSTANCED VOXEL MESHES, DUST PUFFS, FOUNTAIN & LAMP HALOS
+  // =========================================================================
+  const solidMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const solidMesh = new THREE.InstancedMesh(unitBoxGeo, solidMat, solidBlocks.length);
+  solidMesh.castShadow = true;
+  solidMesh.receiveShadow = true;
+  for (let i = 0; i < solidBlocks.length; i++) {
+    tmpColor.setHex(solidBlocks[i].color);
+    solidMesh.setColorAt(i, tmpColor);
+  }
+  if (solidMesh.instanceColor) solidMesh.instanceColor.needsUpdate = true;
+  scene.add(solidMesh);
+
+  const glowMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const glowMesh = new THREE.InstancedMesh(unitBoxGeo, glowMat, glowBlocks.length);
+  const glowDayColors = glowBlocks.map(b => new THREE.Color(b.dayColor));
+  const glowNightColors = glowBlocks.map(b => new THREE.Color(b.nightColor));
+  for (let i = 0; i < glowBlocks.length; i++) {
+    glowMesh.setColorAt(i, glowDayColors[i]);
+  }
+  if (glowMesh.instanceColor) glowMesh.instanceColor.needsUpdate = true;
+  scene.add(glowMesh);
+
+  // Expanding Voxel Dust Puffs Pool
+  const DUST_POOL = 240;
+  const dustMat = new THREE.MeshLambertMaterial({ color: 0xeae3d5, transparent: true, opacity: 0.72 });
+  const dustMesh = new THREE.InstancedMesh(unitBoxGeo, dustMat, DUST_POOL);
+  scene.add(dustMesh);
+
+  // Animated Central Plaza Park Fountain Droplets
+  const FOUNTAIN_DROPS = 28;
+  const fountainMat = new THREE.MeshBasicMaterial({ color: 0x9ce8ff, transparent: true, opacity: 0.85 });
+  const fountainMesh = new THREE.InstancedMesh(unitBoxGeo, fountainMat, FOUNTAIN_DROPS);
+  const fountainSeeds = [];
+  for (let i = 0; i < FOUNTAIN_DROPS; i++) {
+    fountainSeeds.push({
+      angle: (i / FOUNTAIN_DROPS) * Math.PI * 2 + rand() * 0.25,
+      phase: rand(),
+      radius: 0.55 + rand() * 0.55,
+      height: 1.05 + rand() * 0.55
+    });
+  }
+  scene.add(fountainMesh);
+
+  // Additive Glow Halos for Street Lamps, Bridge Lights & Landmark Spire
+  const haloSprites = [];
+  for (let i = 0; i < lampHalos.length; i++) {
+    const h = lampHalos[i];
+    const tex = h.type === 'cyan' ? cyanGlowTex : warmGlowTex;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.position.set(h.x, h.y, h.z);
+    sp.scale.set(h.scale, h.scale, 1);
+    scene.add(sp);
+    haloSprites.push({ sprite: sp, mat, data: h });
+  }
+
+  // =========================================================================
+  // 7. ANIMATED YELLOW TOWER CRANES (RISE, SWING, LOWER LOADS & RETRACT)
+  // =========================================================================
+  const craneYellowMat = new THREE.MeshLambertMaterial({ color: 0xf4be26 });
+  const craneDarkMat = new THREE.MeshLambertMaterial({ color: 0x3b414d });
+  const craneCabMat = new THREE.MeshBasicMaterial({ color: 0x9be3ff });
+  const craneLoadMat = new THREE.MeshLambertMaterial({ color: 0xd9cbb8 });
+  const craneBeaconMat = new THREE.MeshBasicMaterial({ color: 0xff3b30 });
+
+  function createTowerCrane(cfg) {
+    const root = new THREE.Group();
+    root.position.set(cfg.x, 1.0, cfg.z);
+
+    // Base concrete pad
+    const base = new THREE.Mesh(unitBoxGeo, craneDarkMat);
+    base.scale.set(1.5, 0.35, 1.5);
+    base.position.y = 0.18;
+    root.add(base);
+
+    // Vertical Mast (scaled dynamically in Y)
+    const mast = new THREE.Mesh(unitBoxGeo, craneYellowMat);
+    mast.castShadow = true;
+    root.add(mast);
+
+    // Top slewing jib assembly
+    const jibGroup = new THREE.Group();
+    const cab = new THREE.Mesh(unitBoxGeo, craneCabMat);
+    cab.scale.set(0.85, 0.8, 0.85);
+    cab.position.set(0.35, 0.2, 0.35);
+    jibGroup.add(cab);
+
+    const boom = new THREE.Mesh(unitBoxGeo, craneYellowMat);
+    boom.scale.set(cfg.jibLen, 0.42, 0.42);
+    boom.position.set(cfg.jibLen * 0.36, 0.65, 0);
+    boom.castShadow = true;
+    jibGroup.add(boom);
+
+    const counter = new THREE.Mesh(unitBoxGeo, craneDarkMat);
+    counter.scale.set(1.3, 0.85, 0.9);
+    counter.position.set(-cfg.jibLen * 0.24, 0.62, 0);
+    jibGroup.add(counter);
+
+    const apex = new THREE.Mesh(unitBoxGeo, craneYellowMat);
+    apex.scale.set(0.5, 1.4, 0.5);
+    apex.position.set(0, 1.45, 0);
+    jibGroup.add(apex);
+
+    const beacon = new THREE.Mesh(unitBoxGeo, craneBeaconMat);
+    beacon.scale.set(0.3, 0.3, 0.3);
+    beacon.position.set(0, 2.25, 0);
+    jibGroup.add(beacon);
+
+    // Trolley + Cable + Suspended Load
+    const trolley = new THREE.Group();
+    const trolleyBox = new THREE.Mesh(unitBoxGeo, craneDarkMat);
+    trolleyBox.scale.set(0.5, 0.3, 0.55);
+    trolley.add(trolleyBox);
+
+    const cable = new THREE.Mesh(unitBoxGeo, craneDarkMat);
+    trolley.add(cable);
+
+    const load = new THREE.Mesh(unitBoxGeo, craneLoadMat);
+    load.scale.set(0.85, 0.65, 0.85);
+    trolley.add(load);
+
+    jibGroup.add(trolley);
+    root.add(jibGroup);
+    scene.add(root);
+
+    return { root, mast, jibGroup, trolley, cable, load, beacon, cfg };
+  }
+
+  const cranes = [
+    // Active right at t = 0 on the starter hub!
+    createTowerCrane({ x: 7.2, z: -2.4, maxH: 10.5, jibLen: 7.5, riseStart: -0.6, riseEnd: 0.6, retractStart: 4.3, retractEnd: 5.2, phase: 0.4, speed: 0.85 }),
+    createTowerCrane({ x: -11.5, z: -2.4, maxH: 10.0, jibLen: 7.0, riseStart: -0.2, riseEnd: 1.0, retractStart: 4.2, retractEnd: 5.1, phase: 2.1, speed: 0.78 }),
+    // Midtown skyscrapers cranes
+    createTowerCrane({ x: 17.2, z: -6.8, maxH: 22.5, jibLen: 8.5, riseStart: 3.4, riseEnd: 5.6, retractStart: 7.2, retractEnd: 8.2, phase: 1.2, speed: 0.72 }),
+    createTowerCrane({ x: 17.2, z: 2.6, maxH: 21.5, jibLen: 8.2, riseStart: 3.6, riseEnd: 5.8, retractStart: 7.3, retractEnd: 8.3, phase: 3.8, speed: 0.76 }),
+    // Hero Landmark Tower Crane (rises tall, retracts right as spire finishes!)
+    createTowerCrane({ x: 24.4, z: -3.2, maxH: 31.5, jibLen: 9.2, riseStart: 5.1, riseEnd: 8.4, retractStart: 9.4, retractEnd: 10.4, phase: 0.9, speed: 0.68 })
+  ];
+
+  // =========================================================================
+  // 8. LIVING CITY: CARS, BUS, PEDESTRIANS, SAILBOATS & FERRIES
+  // =========================================================================
+  function buildLoopData(pts) {
+    const segs = [];
+    let total = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      segs.push({ ax: a[0], az: a[1], bx: b[0], bz: b[1], len: d, acc: total });
+      total += d;
+    }
+    return { segs, total };
+  }
+
+  function sampleLoop(loop, dist) {
+    let d = ((dist % loop.total) + loop.total) % loop.total;
+    for (let i = 0; i < loop.segs.length; i++) {
+      const s = loop.segs[i];
+      if (d <= s.acc + s.len || i === loop.segs.length - 1) {
+        const f = s.len > 1e-4 ? clamp((d - s.acc) / s.len, 0, 1) : 0;
+        const x = lerp(s.ax, s.bx, f);
+        const z = lerp(s.az, s.bz, f);
+        const yaw = Math.atan2(s.bx - s.ax, s.bz - s.az);
+        return { x, z, yaw };
+      }
+    }
+    return { x: 0, z: 0, yaw: 0 };
+  }
+
+  // Strictly closed road loops matching exact paved roads & bridge lanes
+  const roadLoops = [
+    // Loop 0: Grand Twin-Island Bridge Loop (Eastbound + Westbound across Vermilion Bridge!)
+    buildLoopData([
+      [-21.35, 0.68], [21.35, 0.68], [21.35, 11.35], [2.65, 11.35],
+      [2.65, -0.68], [-21.35, -0.68], [-21.35, -9.35], [-10.65, -9.35], [-10.65, 0.68]
+    ]),
+    // Loop 1: Grand Bridge North Loop (Bus & Express)
+    buildLoopData([
+      [-10.65, 0.68], [21.35, 0.68], [21.35, -11.35], [2.65, -11.35],
+      [2.65, -0.68], [-21.35, -0.68], [-21.35, 9.35], [-10.65, 9.35]
+    ]),
+    // Loop 2: East Island Outer Perimeter
+    buildLoopData([
+      [2.65, -11.35], [21.35, -11.35], [21.35, 11.35], [2.65, 11.35]
+    ]),
+    // Loop 3: East Midtown Inner Loop
+    buildLoopData([
+      [12.65, -11.35], [21.35, -11.35], [21.35, 11.35], [12.65, 11.35]
+    ]),
+    // Loop 4: West Island Loop
+    buildLoopData([
+      [-21.35, -9.35], [-10.65, -9.35], [-10.65, 9.35], [-21.35, 9.35]
+    ])
+  ];
+
+  const vehicleWheelMat = new THREE.MeshLambertMaterial({ color: 0x1b1e24 });
+  const vehicleGlassMat = new THREE.MeshLambertMaterial({ color: 0x8cc8e8 });
+  const headLightMat = new THREE.MeshBasicMaterial({ color: 0xfff4c4 });
+  const tailLightMat = new THREE.MeshBasicMaterial({ color: 0xff2b2b });
+
+  const vehicles = [];
+  const carColors = [0xe84338, 0x2e86de, 0x2ecc71, 0xf5b041, 0xf4f6f9, 0x9b59b6, 0x1abc9c, 0xff6b81, 0x34495e, 0xe67e22];
+
+  function createVehicle(isBus, colorHex, loopIdx, offsetFrac, speed, spawnT) {
+    const g = new THREE.Group();
+    const bodyMat = new THREE.MeshLambertMaterial({ color: colorHex });
+    const w = isBus ? 0.88 : 0.72;
+    const l = isBus ? 2.15 : 1.32;
+    const h = isBus ? 0.86 : 0.42;
+
+    const body = new THREE.Mesh(unitBoxGeo, bodyMat);
+    body.scale.set(w, h, l);
+    body.position.y = h * 0.5 + 0.16;
+    body.castShadow = true;
+    g.add(body);
+
+    if (isBus) {
+      const stripe = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }));
+      stripe.scale.set(w + 0.03, 0.14, l - 0.1);
+      stripe.position.y = 0.56;
+      g.add(stripe);
+      const winBand = new THREE.Mesh(unitBoxGeo, vehicleGlassMat);
+      winBand.scale.set(w + 0.04, 0.28, l - 0.22);
+      winBand.position.y = 0.82;
+      g.add(winBand);
+    } else {
+      const cabin = new THREE.Mesh(unitBoxGeo, vehicleGlassMat);
+      cabin.scale.set(w * 0.84, 0.34, l * 0.54);
+      cabin.position.set(0, h + 0.3, -0.06);
+      g.add(cabin);
+      const roof = new THREE.Mesh(unitBoxGeo, bodyMat);
+      roof.scale.set(w * 0.86, 0.1, l * 0.52);
+      roof.position.set(0, h + 0.48, -0.06);
+      g.add(roof);
+    }
+
+    // Wheels
+    const wheelZ = isBus ? 0.65 : 0.42;
+    [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sz]) => {
+      const wh = new THREE.Mesh(unitBoxGeo, vehicleWheelMat);
+      wh.scale.set(0.14, 0.24, 0.26);
+      wh.position.set(sx * (w * 0.48), 0.14, sz * wheelZ);
+      g.add(wh);
+    });
+
+    // Headlights (+Z front) & Taillights (-Z rear)
+    const hlSprites = [];
+    const tlSprites = [];
+    [-0.24, 0.24].forEach(ox => {
+      const hl = new THREE.Mesh(unitBoxGeo, headLightMat);
+      hl.scale.set(0.14, 0.12, 0.08);
+      hl.position.set(ox, 0.34, l * 0.5 + 0.02);
+      g.add(hl);
+      const hspMat = new THREE.SpriteMaterial({
+        map: warmGlowTex, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      });
+      const hsp = new THREE.Sprite(hspMat);
+      hsp.position.set(ox, 0.34, l * 0.5 + 0.15);
+      hsp.scale.set(1.25, 1.25, 1);
+      g.add(hsp);
+      hlSprites.push(hspMat);
+
+      const tl = new THREE.Mesh(unitBoxGeo, tailLightMat);
+      tl.scale.set(0.14, 0.12, 0.08);
+      tl.position.set(ox, 0.34, -l * 0.5 - 0.02);
+      g.add(tl);
+      const tspMat = new THREE.SpriteMaterial({
+        map: redGlowTex, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      });
+      const tsp = new THREE.Sprite(tspMat);
+      tsp.position.set(ox, 0.34, -l * 0.5 - 0.12);
+      tsp.scale.set(0.95, 0.95, 1);
+      g.add(tsp);
+      tlSprites.push(tspMat);
+    });
+
+    scene.add(g);
+    vehicles.push({ group: g, loopIdx, offsetFrac, speed, spawnT, hlSprites, tlSprites, isBus });
+  }
+
+  // City Bus on Grand Bridge North Loop
+  createVehicle(true, 0xf7b731, 1, 0.08, 4.6, 2.5);
+  // 14 Colorful Cars across all closed loops (several on Main Ave & Bridge!)
+  const carSpecs = [
+    [0, 0.02, 6.2, 2.4], [0, 0.22, 5.8, 2.7], [0, 0.45, 6.0, 3.0], [0, 0.68, 5.5, 3.4], [0, 0.86, 6.4, 3.8],
+    [1, 0.36, 5.7, 2.8], [1, 0.64, 6.1, 3.3], [1, 0.88, 5.9, 4.1],
+    [2, 0.12, 5.4, 2.1], [2, 0.55, 5.8, 2.9],
+    [3, 0.25, 5.2, 2.6], [3, 0.72, 5.6, 3.6],
+    [4, 0.15, 4.8, 2.5], [4, 0.65, 5.1, 3.5]
+  ];
+  carSpecs.forEach(([li, off, sp, st], idx) => {
+    createVehicle(false, carColors[idx % carColors.length], li, off, sp, st);
+  });
+
+  // --- BOBBING VOXEL PEDESTRIANS (SIDEWALKS & PARKS) ---
+  const pedLoops = [
+    // Main Ave North & South Sidewalks
+    buildLoopData([[3.5, -1.85], [20.5, -1.85], [20.5, -2.0], [3.5, -2.0]]),
+    buildLoopData([[3.5, 1.85], [20.5, 1.85], [20.5, 2.0], [3.5, 2.0]]),
+    // Central Plaza Park stroll loop
+    buildLoopData([[5.2, 4.5], [8.8, 4.5], [8.8, 8.5], [5.2, 8.5]]),
+    // Waterfront Pavilion Park stroll loop
+    buildLoopData([[-18.0, 12.6], [-14.0, 12.6], [-14.0, 14.4], [-18.0, 14.4]]),
+    // West Island sidewalk
+    buildLoopData([[-20.0, -1.85], [-11.5, -1.85], [-11.5, 1.85], [-20.0, 1.85]])
+  ];
+  const PED_COUNT = 42;
+  const pedBodyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const pedHeadMat = new THREE.MeshLambertMaterial({ color: 0xffd5b5 });
+  const pedBodyMesh = new THREE.InstancedMesh(unitBoxGeo, pedBodyMat, PED_COUNT);
+  const pedHeadMesh = new THREE.InstancedMesh(unitBoxGeo, pedHeadMat, PED_COUNT);
+  const pedPalette = [0xe74c3c, 0x3498db, 0xf1c40f, 0x2ecc71, 0x9b59b6, 0xff7f50, 0x1abc9c, 0xf8f9fa];
+  const peds = [];
+  for (let i = 0; i < PED_COUNT; i++) {
+    const loopIdx = i % pedLoops.length;
+    peds.push({
+      loopIdx,
+      offsetFrac: rand(),
+      speed: 1.15 + rand() * 0.75,
+      phase: rand() * Math.PI * 2,
+      spawnT: 1.9 + rand() * 3.6
+    });
+    tmpColor.setHex(pedPalette[i % pedPalette.length]);
+    pedBodyMesh.setColorAt(i, tmpColor);
+  }
+  if (pedBodyMesh.instanceColor) pedBodyMesh.instanceColor.needsUpdate = true;
+  scene.add(pedBodyMesh);
+  scene.add(pedHeadMesh);
+
+  // --- SAILBOATS & FERRIES CRUISING WATER & PASSING UNDER BRIDGE ---
+  const boatLoops = [
+    // River channel loop passing straight under the Vermilion Arch Bridge (X ≈ -5 at Z = 0)!
+    buildLoopData([
+      [-5.0, -28], [-6.8, -14], [-5.2, -3], [-4.8, 3], [-3.3, 12], [-5.0, 26],
+      [-26, 26], [-34, 0], [-26, -28]
+    ]),
+    // Reverse river channel loop (passing under bridge northbound)
+    buildLoopData([
+      [-5.0, 28], [-3.6, 14], [-4.9, 2], [-5.2, -4], [-6.8, -14], [-5.0, -27],
+      [20, -30], [42, -16], [42, 16], [22, 29]
+    ])
+  ];
+
+  const boats = [];
+  function createBoat(isFerry, loopIdx, offsetFrac, speed) {
+    const g = new THREE.Group();
+    if (isFerry) {
+      const hull = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0xd93829 }));
+      hull.scale.set(1.5, 0.45, 3.6);
+      hull.position.y = 0.25;
+      g.add(hull);
+      const deck1 = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0xf4f6f9 }));
+      deck1.scale.set(1.32, 0.62, 2.6);
+      deck1.position.y = 0.78;
+      g.add(deck1);
+      const cabinGlow = new THREE.Mesh(unitBoxGeo, new THREE.MeshBasicMaterial({ color: 0xffe291 }));
+      cabinGlow.scale.set(1.36, 0.26, 2.0);
+      cabinGlow.position.y = 0.84;
+      g.add(cabinGlow);
+      const bridgeTop = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0x2979c2 }));
+      bridgeTop.scale.set(1.0, 0.42, 1.3);
+      bridgeTop.position.set(0, 1.3, 0.2);
+      g.add(bridgeTop);
+    } else {
+      // Sailboat (mast height ~2.35 so it clears under the 3.2-high arch bridge!)
+      const hull = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0x8f5631 }));
+      hull.scale.set(1.0, 0.36, 2.3);
+      hull.position.y = 0.2;
+      g.add(hull);
+      const mast = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0x633d24 }));
+      mast.scale.set(0.12, 2.05, 0.12);
+      mast.position.set(0, 1.35, 0.1);
+      g.add(mast);
+      const sail1 = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }));
+      sail1.scale.set(0.1, 1.5, 1.05);
+      sail1.position.set(0, 1.3, -0.45);
+      g.add(sail1);
+      const sail2 = new THREE.Mesh(unitBoxGeo, new THREE.MeshLambertMaterial({ color: 0xfff5e6 }));
+      sail2.scale.set(0.08, 1.05, 0.65);
+      sail2.position.set(0, 1.1, 0.45);
+      g.add(sail2);
+    }
+    scene.add(g);
+    boats.push({ group: g, loopIdx, offsetFrac, speed, phase: rand() * Math.PI * 2 });
+  }
+
+  createBoat(true, 0, 0.08, 4.2);  // Ferry southbound under bridge
+  createBoat(true, 1, 0.04, 3.8);  // Ferry northbound under bridge
+  createBoat(false, 0, 0.45, 3.2); // Sailboat 1
+  createBoat(false, 1, 0.32, 3.4); // Sailboat 2
+  createBoat(false, 0, 0.78, 2.9); // Sailboat 3
+
+  // =========================================================================
+  // 9. EVENING STREET & LANDMARK POINT LIGHTS
+  // =========================================================================
+  const eveningLights = [
+    { light: new THREE.PointLight(0xffb85c, 0, 22, 1.6), x: 5, y: 4.5, z: 0, maxI: 1.6 },
+    { light: new THREE.PointLight(0xffb85c, 0, 22, 1.6), x: 13, y: 4.5, z: 0, maxI: 1.8 },
+    { light: new THREE.PointLight(0xffb85c, 0, 22, 1.6), x: 20, y: 4.8, z: 0, maxI: 2.0 },
+    { light: new THREE.PointLight(0xff9c4a, 0, 20, 1.6), x: -5, y: 5.5, z: 0, maxI: 1.5 },
+    { light: new THREE.PointLight(0xffd26b, 0, 32, 1.4), x: LANDMARK_X - 2.5, y: 12.0, z: 0, maxI: 2.5 },
+    { light: new THREE.PointLight(0x4eeeff, 0, 36, 1.3), x: LANDMARK_X, y: 26.5, z: 0, maxI: 3.2 }
+  ];
+  eveningLights.forEach(el => {
+    el.light.position.set(el.x, el.y, el.z);
+    scene.add(el.light);
+  });
+
+  // =========================================================================
+  // 10. ATMOSPHERE, CAMERA CHOREOGRAPHY, HUD & DETERMINISTIC setTime(t)
+  // =========================================================================
+  const hudYear = document.getElementById('hud-year');
+  const hudPeople = document.getElementById('hud-people');
+  const hudBuildings = document.getElementById('hud-buildings');
+  const hudCars = document.getElementById('hud-cars');
+
+  // Sky color keyframes: Day (0-4s) -> Golden Sunset (4-7.5s) -> Starry Twilight (7.5-12s)
+  const cDayTop = new THREE.Color(0x2372d9);
+  const cDayMid = new THREE.Color(0x6bb8f7);
+  const cDayHor = new THREE.Color(0xdaf0ff);
+  const cDayFog = new THREE.Color(0xb2d8f5);
+
+  const cSetTop = new THREE.Color(0x283578);
+  const cSetMid = new THREE.Color(0xc45c6c);
+  const cSetHor = new THREE.Color(0xff9d52);
+  const cSetFog = new THREE.Color(0xd98762);
+
+  const cNightTop = new THREE.Color(0x050918);
+  const cNightMid = new THREE.Color(0x101c3d);
+  const cNightHor = new THREE.Color(0x24335e);
+  const cNightFog = new THREE.Color(0x141e38);
+
+  const cWaterDay = new THREE.Color(0x2694cc);
+  const cWaterSet = new THREE.Color(0x2d688a);
+  const cWaterNight = new THREE.Color(0x0d2542);
+
+  const cCloudDay = new THREE.Color(0xffffff);
+  const cCloudSet = new THREE.Color(0xffc39c);
+  const cCloudNight = new THREE.Color(0x2c3a5c);
+
+  const cSunDay = new THREE.Color(0xfff6e0);
+  const cSunSet = new THREE.Color(0xff9c4a);
+  const cSunNight = new THREE.Color(0x7ca6e8);
+
+  // Camera Bezier helpers for 7-9s swoop
+  function evalCubicBezier(p0, p1, p2, p3, u, out) {
+    const mu = 1 - u;
+    const b0 = mu * mu * mu;
+    const b1 = 3 * mu * mu * u;
+    const b2 = 3 * mu * u * u;
+    const b3 = u * u * u;
+    out.set(
+      b0 * p0.x + b1 * p1.x + b2 * p2.x + b3 * p3.x,
+      b0 * p0.y + b1 * p1.y + b2 * p2.y + b3 * p3.y,
+      b0 * p0.z + b1 * p1.z + b2 * p2.z + b3 * p3.z
+    );
+    return out;
+  }
+
+  // Exact end of 0-7s orbit
+  const orbitEndAngle = -2.88;
+  const orbitEndR = 42.0;
+  const swoopP0 = new THREE.Vector3(3.5 + Math.cos(orbitEndAngle) * orbitEndR, 22.0, Math.sin(orbitEndAngle) * orbitEndR);
+  const swoopP1 = new THREE.Vector3(-27.5, 14.5, -12.8);
+  const swoopP2 = new THREE.Vector3(-14.5, 6.4, -2.8);
+  const swoopP3 = new THREE.Vector3(-5.5, 4.6, 0.0);
+
+  const lookP0 = new THREE.Vector3(3.5, 4.5, 0.0);
+  const lookP1 = new THREE.Vector3(8.5, 5.2, -1.6);
+  const lookP2 = new THREE.Vector3(19.5, 6.8, -0.4);
+  const lookP3 = new THREE.Vector3(27.5, 8.2, 0.0);
+
+  const camPos = new THREE.Vector3();
+  const camLook = new THREE.Vector3();
+  const zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+
+  function updateAtmosphere(t) {
+    const sunsetMix = smoothstep(3.6, 6.2, t);
+    const nightMix = smoothstep(6.4, 9.2, t);
+    const glowFactor = smoothstep(5.4, 8.6, t);
+
+    // Sky dome colors
+    skyUniforms.uTopColor.value.copy(cDayTop).lerp(cSetTop, sunsetMix).lerp(cNightTop, nightMix);
+    skyUniforms.uMidColor.value.copy(cDayMid).lerp(cSetMid, sunsetMix).lerp(cNightMid, nightMix);
+    skyUniforms.uHorizonColor.value.copy(cDayHor).lerp(cSetHor, sunsetMix).lerp(cNightHor, nightMix);
+
+    // Sun arcs down from high daytime to sunset horizon then shifts to moonlight
+    const sunElev = lerp(0.75, -0.05, smoothstep(2.0, 8.2, t));
+    const sunAzim = lerp(0.65, -0.35, t / 12);
+    skyUniforms.uSunDir.value.set(Math.cos(sunAzim), Math.max(sunElev, 0.03), Math.sin(sunAzim)).normalize();
+    skyUniforms.uSunColor.value.copy(cSunDay).lerp(cSunSet, sunsetMix).lerp(cSunNight, nightMix);
+    skyUniforms.uSunStrength.value = lerp(0.75, 1.0, sunsetMix) * (1.0 - nightMix * 0.92);
+
+    // Fog & Water & Clouds
+    scene.fog.color.copy(cDayFog).lerp(cSetFog, sunsetMix).lerp(cNightFog, nightMix);
+    scene.fog.density = lerp(0.0046, 0.0068, nightMix);
+    waterMat.color.copy(cWaterDay).lerp(cWaterSet, sunsetMix).lerp(cWaterNight, nightMix);
+    cloudMat.color.copy(cCloudDay).lerp(cCloudSet, sunsetMix).lerp(cCloudNight, nightMix);
+
+    // Directional & Hemisphere Lights
+    sunLight.color.copy(cSunDay).lerp(cSunSet, sunsetMix).lerp(cSunNight, nightMix);
+    sunLight.intensity = lerp(1.38, 1.15, sunsetMix) * (1 - nightMix) + 0.42 * nightMix;
+    sunLight.position.set(
+      lerp(36, 48, sunsetMix),
+      lerp(48, 18, sunsetMix) * (1 - nightMix) + 38 * nightMix,
+      lerp(28, -18, sunsetMix)
+    );
+    hemiLight.color.setHex(0x9bd0ff).lerp(new THREE.Color(0xffb480), sunsetMix).lerp(new THREE.Color(0x283e6e), nightMix);
+    hemiLight.groundColor.setHex(0x4b6e44).lerp(new THREE.Color(0x3a2e38), sunsetMix).lerp(new THREE.Color(0x101829), nightMix);
+    hemiLight.intensity = lerp(0.68, 0.55, sunsetMix) * (1 - nightMix) + 0.36 * nightMix;
+
+    // Stars & Voxel Crescent Moon
+    starUniforms.uTime.value = t;
+    starUniforms.uOpacity.value = smoothstep(6.6, 9.2, t);
+    const moonOp = smoothstep(6.8, 9.0, t);
+    moonMat.opacity = moonOp;
+    moonHaloMat.opacity = moonOp * 0.55;
+    moonGroup.visible = moonOp > 0.01;
+
+    // Evening street & landmark point lights
+    const spireReady = smoothstep(7.2, 9.6, t);
+    for (let i = 0; i < eveningLights.length; i++) {
+      const el = eveningLights[i];
+      const mult = (i >= 4) ? glowFactor * spireReady : glowFactor;
+      el.light.intensity = el.maxI * mult;
+    }
+
+    return { glowFactor, nightMix };
+  }
+
+  function updateScene(t) {
+    t = clamp(t, 0, 12);
+    const { glowFactor } = updateAtmosphere(t);
+
+    // 1. Gently Animated Faceted Water
+    const wPos = waterGeo.attributes.position;
+    for (let i = 0; i < wPos.count; i++) {
+      wPos.setY(i, Math.sin(t * 2.1 + waterPhases[i]) * 0.14);
+    }
+    wPos.needsUpdate = true;
+    waterGeo.computeVertexNormals();
+
+    // 2. Drifting Voxel Clouds
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      let cx = c.baseX + t * c.speed;
+      if (cx > 76) cx -= 152;
+      c.group.position.set(cx, c.baseY + Math.sin(t * 0.6 + i) * 0.25, c.baseZ);
+    }
+
+    // 3. Self-Building Solid Voxels (springy drop-in bounce)
+    for (let i = 0; i < solidBlocks.length; i++) {
+      const b = solidBlocks[i];
+      const u = (t - b.startT) / b.durT;
+      if (u <= 0) {
+        solidMesh.setMatrixAt(i, zeroMat);
+      } else if (u >= 1) {
+        tmpDummy.position.set(b.x, b.y, b.z);
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(b.sx, b.sy, b.sz);
+        tmpDummy.updateMatrix();
+        solidMesh.setMatrixAt(i, tmpDummy.matrix);
+      } else {
+        const dropEase = easeOutBounceSpring(u);
+        const curY = b.y + b.dropH * (1 - dropEase);
+        const s = lerp(0.25, 1.0, easeOutCubic(u));
+        tmpDummy.position.set(b.x, curY, b.z);
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.scale.set(b.sx * s, b.sy * s, b.sz * s);
+        tmpDummy.updateMatrix();
+        solidMesh.setMatrixAt(i, tmpDummy.matrix);
+      }
+    }
+    solidMesh.instanceMatrix.needsUpdate = true;
+
+    // 4. Self-Building Glowing Voxels (staggered evening windows + radiant spire)
+    for (let i = 0; i < glowBlocks.length; i++) {
+      const b = glowBlocks[i];
+      const u = (t - b.startT) / b.durT;
+      if (u <= 0) {
+        glowMesh.setMatrixAt(i, zeroMat);
+      } else {
+        if (u >= 1) {
+          tmpDummy.position.set(b.x, b.y, b.z);
+          tmpDummy.scale.set(b.sx, b.sy, b.sz);
+        } else {
+          const dropEase = easeOutBounceSpring(u);
+          const s = lerp(0.25, 1.0, easeOutCubic(u));
+          tmpDummy.position.set(b.x, b.y + b.dropH * (1 - dropEase), b.z);
+          tmpDummy.scale.set(b.sx * s, b.sy * s, b.sz * s);
+        }
+        tmpDummy.rotation.set(0, 0, 0);
+        tmpDummy.updateMatrix();
+        glowMesh.setMatrixAt(i, tmpDummy.matrix);
+
+        // Staggered window illumination at dusk/evening
+        const lit = smoothstep(b.winThresh * 0.75, b.winThresh * 0.75 + 0.25, glowFactor);
+        tmpColor.copy(glowDayColors[i]).lerp(glowNightColors[i], lit);
+        if (b.isSpire && lit > 0.3) {
+          // Subtle radiant pulse on Landmark Tower spire
+          const pulse = 1.0 + Math.sin(t * 4.0 + i * 0.5) * 0.08 * lit;
+          tmpColor.multiplyScalar(pulse);
+        }
+        glowMesh.setColorAt(i, tmpColor);
+      }
+    }
+    glowMesh.instanceMatrix.needsUpdate = true;
+    if (glowMesh.instanceColor) glowMesh.instanceColor.needsUpdate = true;
+
+    // 5. Expanding Voxel Dust Puffs on Block Landings
+    let dustIdx = 0;
+    for (let i = 0; i < dustEvents.length && dustIdx < DUST_POOL - 4; i++) {
+      const de = dustEvents[i];
+      const age = t - de.landT;
+      if (age >= 0 && age < 0.42) {
+        const p = age / 0.42;
+        const rad = 0.25 + easeOutCubic(p) * 1.15;
+        const sc = (1 - p) * 0.48;
+        for (let k = 0; k < 4; k++) {
+          const ang = k * Math.PI * 0.5 + (i % 5) * 0.35;
+          tmpDummy.position.set(
+            de.x + Math.cos(ang) * rad,
+            de.y + 0.15 + p * 0.55,
+            de.z + Math.sin(ang) * rad
+          );
+          tmpDummy.rotation.set(p * 2.0, ang, 0);
+          tmpDummy.scale.set(sc, sc, sc);
+          tmpDummy.updateMatrix();
+          dustMesh.setMatrixAt(dustIdx++, tmpDummy.matrix);
+        }
+      }
+    }
+    for (let i = dustIdx; i < DUST_POOL; i++) {
+      dustMesh.setMatrixAt(i, zeroMat);
+    }
+    dustMesh.instanceMatrix.needsUpdate = true;
+
+    // 6. Central Plaza Park Animated Tiered Water Fountain
+    const fountainReady = smoothstep(park1T + 0.55, park1T + 0.85, t);
+    for (let i = 0; i < FOUNTAIN_DROPS; i++) {
+      if (fountainReady <= 0.01) {
+        fountainMesh.setMatrixAt(i, zeroMat);
+        continue;
+      }
+      const fs = fountainSeeds[i];
+      const p = (t * 1.25 + fs.phase) % 1.0;
+      const r = fs.radius * p;
+      const y = 2.48 + 4 * fs.height * p * (1 - p) - p * 0.92;
+      const s = 0.16 * fountainReady * (1 - p * 0.35);
+      tmpDummy.position.set(7 + Math.cos(fs.angle) * r, y, 6.5 + Math.sin(fs.angle) * r);
+      tmpDummy.rotation.set(0, 0, 0);
+      tmpDummy.scale.set(s, s, s);
+      tmpDummy.updateMatrix();
+      fountainMesh.setMatrixAt(i, tmpDummy.matrix);
+    }
+    fountainMesh.instanceMatrix.needsUpdate = true;
+
+    // 7. Street Lamp & Spire Procedural Additive Glow Halos
+    for (let i = 0; i < haloSprites.length; i++) {
+      const hs = haloSprites[i];
+      const built = smoothstep(hs.data.buildT, hs.data.buildT + 0.3, t);
+      const op = built * glowFactor * (hs.data.type === 'cyan' ? 0.92 : 0.78);
+      hs.mat.opacity = op;
+      hs.sprite.visible = op > 0.01;
+    }
+
+    // 8. Animated Yellow Tower Cranes
+    for (let i = 0; i < cranes.length; i++) {
+      const c = cranes[i];
+      const cfg = c.cfg;
+      const riseU = easeOutCubic((t - cfg.riseStart) / (cfg.riseEnd - cfg.riseStart));
+      const retractU = easeInOutCubic((t - cfg.retractStart) / (cfg.retractEnd - cfg.retractStart));
+      const hFrac = clamp(riseU * (1 - retractU), 0, 1);
+      if (hFrac <= 0.01) {
+        c.root.visible = false;
+        continue;
+      }
+      c.root.visible = true;
+      const curH = Math.max(0.6, cfg.maxH * hFrac);
+      c.mast.scale.set(0.58, curH, 0.58);
+      c.mast.position.y = curH * 0.5;
+      c.jibGroup.position.y = curH;
+      c.jibGroup.rotation.y = Math.sin(t * cfg.speed + cfg.phase) * 1.45 + cfg.phase;
+
+      // Trolley slides along jib & cable lowers/raises voxel load
+      const trolleyX = lerp(1.6, cfg.jibLen * 0.78, 0.5 + 0.5 * Math.sin(t * 1.1 + cfg.phase));
+      c.trolley.position.set(trolleyX, 0.35, 0);
+      const dropLen = lerp(1.2, Math.min(curH * 0.55, 6.5), 0.5 + 0.5 * Math.sin(t * 2.1 + cfg.phase * 1.7));
+      c.cable.scale.set(0.08, dropLen, 0.08);
+      c.cable.position.y = -dropLen * 0.5;
+      c.load.position.y = -dropLen - 0.32;
+      c.load.visible = retractU < 0.15;
+    }
+
+    // 9. Living Vehicles (Cars + Bus strictly on closed loops & bridge arch)
+    let activeCars = 0;
+    for (let i = 0; i < vehicles.length; i++) {
+      const v = vehicles[i];
+      const appear = smoothstep(v.spawnT, v.spawnT + 0.35, t);
+      if (appear <= 0.01) {
+        v.group.visible = false;
+        continue;
+      }
+      v.group.visible = true;
+      activeCars++;
+      const loop = roadLoops[v.loopIdx];
+      const dist = v.offsetFrac * loop.total + t * v.speed;
+      const pose = sampleLoop(loop, dist);
+      // Smoothly rise over the arch bridge when crossing X ∈ [-10, 0] along Main Ave
+      const onBridge = Math.abs(pose.z) < 2.2 && pose.x > -10.2 && pose.x < 0.2;
+      const y = onBridge ? bridgeDeckY(pose.x) : 1.09;
+      v.group.position.set(pose.x, y, pose.z);
+      v.group.rotation.set(0, pose.yaw, 0);
+      // Slight pitch tilt when climbing/descending the arch bridge
+      if (onBridge) {
+        const yAhead = bridgeDeckY(pose.x + Math.sin(pose.yaw) * 0.6);
+        v.group.rotation.x = -(yAhead - y) * 1.1;
+      }
+      v.group.scale.setScalar(appear);
+
+      for (let k = 0; k < v.hlSprites.length; k++) v.hlSprites[k].opacity = glowFactor * 0.85;
+      for (let k = 0; k < v.tlSprites.length; k++) v.tlSprites[k].opacity = glowFactor * 0.85;
+    }
+
+    // 10. Bobbing Voxel Pedestrians
+    let activePeds = 0;
+    for (let i = 0; i < PED_COUNT; i++) {
+      const p = peds[i];
+      const appear = smoothstep(p.spawnT, p.spawnT + 0.3, t);
+      if (appear <= 0.01) {
+        pedBodyMesh.setMatrixAt(i, zeroMat);
+        pedHeadMesh.setMatrixAt(i, zeroMat);
+        continue;
+      }
+      activePeds++;
+      const loop = pedLoops[p.loopIdx];
+      const pose = sampleLoop(loop, p.offsetFrac * loop.total + t * p.speed);
+      const bob = Math.abs(Math.sin(t * 9.5 + p.phase)) * 0.13;
+      tmpDummy.position.set(pose.x, 1.32 + bob, pose.z);
+      tmpDummy.rotation.set(0, pose.yaw, 0);
+      tmpDummy.scale.set(0.24 * appear, 0.36 * appear, 0.24 * appear);
+      tmpDummy.updateMatrix();
+      pedBodyMesh.setMatrixAt(i, tmpDummy.matrix);
+
+      tmpDummy.position.set(pose.x, 1.62 + bob, pose.z);
+      tmpDummy.scale.set(0.22 * appear, 0.22 * appear, 0.22 * appear);
+      tmpDummy.updateMatrix();
+      pedHeadMesh.setMatrixAt(i, tmpDummy.matrix);
+    }
+    pedBodyMesh.instanceMatrix.needsUpdate = true;
+    pedHeadMesh.instanceMatrix.needsUpdate = true;
+
+    // 11. Sailboats & Ferries on Water
+    for (let i = 0; i < boats.length; i++) {
+      const b = boats[i];
+      const loop = boatLoops[b.loopIdx];
+      const pose = sampleLoop(loop, b.offsetFrac * loop.total + t * b.speed);
+      b.group.position.set(pose.x, 0.08 + Math.sin(t * 2.2 + b.phase) * 0.08, pose.z);
+      b.group.rotation.set(
+        Math.sin(t * 1.9 + b.phase) * 0.04,
+        pose.yaw,
+        Math.cos(t * 1.7 + b.phase) * 0.05
+      );
+    }
+
+    // 12. Camera Choreography (0-7s aerial orbit, 7-9s Bezier swoop, 9-12s Main Ave flight + tilt up)
+    if (t <= 7.0) {
+      const u = t / 7.0;
+      const ang = lerp(-2.15, orbitEndAngle, easeInOutCubic(u));
+      const rad = lerp(45.5, orbitEndR, u);
+      const elev = lerp(27.5, 22.0, u);
+      camPos.set(3.5 + Math.cos(ang) * rad, elev, Math.sin(ang) * rad);
+      camLook.copy(lookP0);
+    } else if (t <= 9.0) {
+      const u = easeInOutCubic((t - 7.0) / 2.0);
+      evalCubicBezier(swoopP0, swoopP1, swoopP2, swoopP3, u, camPos);
+      evalCubicBezier(lookP0, lookP1, lookP2, lookP3, u, camLook);
+    } else {
+      const u = clamp((t - 9.0) / 3.0, 0, 1);
+      const moveEase = lerp(u, easeInOutCubic(u), 0.45);
+      camPos.set(lerp(-5.5, 11.2, moveEase), lerp(4.6, 3.85, moveEase), 0.0);
+      camLook.set(27.5, lerp(8.2, 18.2, smoothstep(0.0, 1.0, u)), 0.0);
+    }
+    camera.position.copy(camPos);
+    camera.lookAt(camLook);
+
+    // 13. Sync Translucent Top-Left HUD dynamically to built city state
+    let builtCount = 0;
+    let totalPeople = activePeds;
+    for (let i = 0; i < buildingRecords.length; i++) {
+      const br = buildingRecords[i];
+      if (t >= br.startT) {
+        const prog = clamp((t - br.startT) / Math.max(0.2, br.endT - br.startT), 0, 1);
+        if (prog > 0.35) builtCount++;
+        totalPeople += Math.round(br.people * prog);
+      }
+    }
+    const year = Math.round(lerp(1920, 2026, smoothstep(0, 10.2, t)));
+    hudYear.textContent = String(year);
+    hudPeople.textContent = totalPeople.toLocaleString('en-US');
+    hudBuildings.textContent = String(builtCount);
+    hudCars.textContent = String(activeCars);
+  }
+
+  // =========================================================================
+  // 11. EXPOSE DETERMINISTIC window.setTime(t) & AUTO-PLAY LOOP
+  // =========================================================================
+  let manualMode = false;
+  let currentTime = 0;
+  let startPerf = performance.now();
+
+  window.setTime = function(t) {
+    manualMode = true;
+    currentTime = clamp(Number(t) || 0, 0, 12);
+    updateScene(currentTime);
+    renderer.render(scene, camera);
+  };
+
+  // Initial deterministic render at t = 0
+  updateScene(0);
+  renderer.render(scene, camera);
+
+  function animate(now) {
+    requestAnimationFrame(animate);
+    if (manualMode) return;
+    const elapsed = (now - startPerf) * 0.001;
+    currentTime = elapsed % 12.0;
+    updateScene(currentTime);
+    renderer.render(scene, camera);
+  }
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>

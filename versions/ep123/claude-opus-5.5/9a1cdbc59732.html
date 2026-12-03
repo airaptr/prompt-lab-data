@@ -1,0 +1,1740 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#050201">
+<title>Fireplace</title>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js" crossorigin>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #040201; }
+  body {
+    background:
+      radial-gradient(ellipse 30% 22% at 50% 70%, rgba(255, 118, 36, .26), rgba(255, 90, 20, 0) 72%),
+      radial-gradient(ellipse 85% 75% at 50% 64%, #1a0904 0%, #0a0402 55%, #020100 100%);
+    font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body.idle, body.idle * { cursor: none !important; }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity .5s ease-out; }
+  #c.on { opacity: 1; }
+  .ui { position: fixed; z-index: 2; color: rgba(255, 224, 194, .64); text-shadow: 0 1px 12px rgba(0, 0, 0, .95); }
+  #hint {
+    left: 50%; bottom: 26px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 9px; letter-spacing: .06em; white-space: nowrap;
+    opacity: 0; transition: opacity 1.4s ease; pointer-events: none;
+  }
+  #hint.show { opacity: .75; }
+  #snd {
+    right: 16px; bottom: 16px; width: 40px; height: 40px; padding: 0; margin: 0;
+    border-radius: 50%; border: 1px solid rgba(255, 200, 150, .16); background: rgba(16, 8, 4, .45);
+    display: grid; place-items: center; cursor: pointer; opacity: 0; pointer-events: none;
+    transition: opacity .5s ease; outline: none;
+  }
+  #snd:focus-visible { box-shadow: 0 0 0 2px rgba(255, 190, 120, .6); }
+  body.ui-on #snd.ready { opacity: 1; pointer-events: auto; }
+  #snd svg, #hint svg { width: 18px; height: 18px; display: block; }
+  #snd .off, #snd.muted .on { display: none; }
+  #snd.muted .off { display: block; }
+  #err { inset: 0; display: none; place-items: center; text-align: center; padding: 24px; font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A wood fire burning in a stone fireplace in a dark room"></canvas>
+<div id="hint" class="ui" aria-hidden="true">
+  <svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.6 8.6 0 0 1 0 12" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+  <span>Click anywhere for sound</span>
+</div>
+<button id="snd" class="ui" type="button" aria-label="Mute sound" title="Sound (M)">
+  <svg class="on" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.6 8.6 0 0 1 0 12" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+  <svg class="off" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16.5 9.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+</button>
+<div id="err" class="ui" role="alert"></div>
+
+<script type="module">
+/* =====================================================================
+   A wood fire in a stone fireplace. Everything is procedural:
+   textures are baked on the GPU at start-up, the fire is a shader,
+   embers are simulated on the CPU, and the crackle is synthesized
+   with the Web Audio API. Runs forever; no assets, no input needed.
+   ===================================================================== */
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('c');
+const STATUS = (window.__fire = { stage: 'boot', errors: [], fps: 0, scale: 0, audio: 'off' });
+const origError = console.error.bind(console);
+console.error = (...a) => { STATUS.errors.push(a.map(String).join(' ').slice(0, 2000)); origError(...a); };
+
+function fail(msg, err) {
+  STATUS.stage = 'failed';
+  if (err) STATUS.errors.push(String(err && (err.stack || err.message) || err));
+  const e = $('err');
+  e.textContent = msg;
+  e.style.display = 'grid';
+}
+
+let THREE = null;
+for (const url of [
+  'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js',
+  'https://unpkg.com/three@0.170.0/build/three.module.min.js',
+]) {
+  try { THREE = await import(url); break; } catch (e) { console.warn('three.js failed to load from', url, e); }
+}
+if (!THREE) {
+  fail('The fire needs three.js from the internet — please check your connection and reload.');
+  throw new Error('three.js unavailable');
+}
+
+/* ---------- small helpers ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(20261130);
+const rr = (a, b) => a + (b - a) * rand();
+function hash1(i) {
+  let x = Math.imul(i | 0, 0x27d4eb2d) ^ 0x165667b1;
+  x = Math.imul(x ^ (x >>> 15), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+}
+/* smooth 1D value noise in [0,1] (double precision on the CPU, so it never degrades over time) */
+function noise1(t, seed) {
+  const i = Math.floor(t), f = t - i, u = f * f * (3 - 2 * f);
+  const s = Math.imul(seed | 0, 7919);
+  const a = hash1(i + s), b = hash1(i + 1 + s);
+  return a + (b - a) * u;
+}
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+
+/* =====================================================================
+   Renderer
+   ===================================================================== */
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({
+    canvas, antialias: false, alpha: false, depth: true, stencil: false,
+    powerPreference: 'high-performance',
+  });
+} catch (e) {
+  fail('This browser could not start WebGL 2, which the fire needs.', e);
+  throw e;
+}
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // the composite pass encodes sRGB itself
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.setClearColor(0x000000, 1);
+
+const HDR_TYPE = (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'))
+  ? THREE.HalfFloatType : THREE.UnsignedByteType;
+const MSAA = Math.min(4, renderer.capabilities.maxSamples || 0);
+const ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+/* full-screen pass plumbing */
+const FS_VERT = /* glsl */`
+varying vec2 vUv;
+void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const fsGeo = new THREE.BufferGeometry();
+fsGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+fsGeo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
+const fsMesh = new THREE.Mesh(fsGeo);
+fsMesh.frustumCulled = false;
+const fsScene = new THREE.Scene();
+fsScene.add(fsMesh);
+const fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+function runPass(material, target) {
+  fsMesh.material = material;
+  renderer.setRenderTarget(target);
+  renderer.render(fsScene, fsCam);
+}
+
+/* =====================================================================
+   Procedural textures, baked once on the GPU (all tileable)
+   ===================================================================== */
+const BAKE_FRAG = /* glsl */`
+const int uKind = KIND;
+uniform vec2 uTexel;
+uniform vec2 uStrength;
+varying vec2 vUv;
+
+float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 hash22(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+
+/* periodic gradient noise, ~[-1,1] */
+float gn(vec2 p, vec2 per, float s) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 a = mod(i, per), b = mod(i + 1.0, per);
+  vec2 o = vec2(s * 7.31, s * 3.17);
+  float v00 = dot(hash22(a + o) * 2.0 - 1.0, f);
+  float v10 = dot(hash22(vec2(b.x, a.y) + o) * 2.0 - 1.0, f - vec2(1.0, 0.0));
+  float v01 = dot(hash22(vec2(a.x, b.y) + o) * 2.0 - 1.0, f - vec2(0.0, 1.0));
+  float v11 = dot(hash22(b + o) * 2.0 - 1.0, f - vec2(1.0));
+  return 1.6 * mix(mix(v00, v10, u.x), mix(v01, v11, u.x), u.y);
+}
+float fbm(vec2 p, vec2 per, float s, int oct) {
+  float sum = 0.0, amp = 0.5, nrm = 0.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= oct) break;
+    sum += amp * gn(p, per, s + float(i) * 1.37);
+    nrm += amp; p *= 2.0; per *= 2.0; amp *= 0.5;
+  }
+  return sum / nrm;
+}
+/* periodic voronoi: x = distance to cell edge, y = cell id, zw = offset to cell point */
+vec4 voro(vec2 p, vec2 per, float s, float jit) {
+  vec2 n = floor(p), f = fract(p);
+  vec2 mg = vec2(0.0), mr = vec2(0.0);
+  float md = 8.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 o = 0.5 + jit * (hash22(mod(n + g, per) + s) - 0.5);
+      vec2 r = g + o - f;
+      float d = dot(r, r);
+      if (d < md) { md = d; mr = r; mg = g; }
+    }
+  }
+  md = 8.0;
+  for (int j = -2; j <= 2; j++) {
+    for (int i = -2; i <= 2; i++) {
+      vec2 g = mg + vec2(float(i), float(j));
+      vec2 o = 0.5 + jit * (hash22(mod(n + g, per) + s) - 0.5);
+      vec2 r = g + o - f;
+      vec2 dd = r - mr;
+      if (dot(dd, dd) > 1e-5) md = min(md, dot(0.5 * (mr + r), normalize(dd)));
+    }
+  }
+  return vec4(md, hash12(mod(n + mg, per) + s * 1.91), mr);
+}
+
+/* ---- rubble stone wall (tile 2.4 m) ---- */
+vec4 stoneD(vec2 uv) {
+  vec2 w = vec2(fbm(uv * 3.0, vec2(3.0), 1.0, 3), fbm(uv * 3.0, vec2(3.0), 2.0, 3));
+  vec4 v = voro(uv * 9.0 + w * 0.9, vec2(9.0), 3.0, 0.9);
+  float e = v.x;
+  float mw = 0.05 + 0.03 * gn(uv * 20.0, vec2(20.0), 4.0);
+  float st = smoothstep(mw, mw + 0.07, e);
+  float bul = sqrt(clamp((e - mw) / 0.4, 0.0, 1.0));
+  float det = fbm(uv * 36.0, vec2(36.0), 5.0 + floor(v.y * 8.0), 5);
+  float h = st * (0.45 + 0.35 * bul + 0.2 * v.y) + det * (0.05 + 0.08 * st);
+  h += (1.0 - st) * 0.03 * gn(uv * 220.0, vec2(220.0), 6.0);
+  return vec4(h, v.y, e, st);
+}
+vec3 stoneA(vec2 uv) {
+  vec4 d = stoneD(uv);
+  float id = d.y;
+  vec3 c = id < 0.2 ? vec3(0.47, 0.43, 0.38) : id < 0.4 ? vec3(0.50, 0.41, 0.31) : id < 0.6 ? vec3(0.40, 0.40, 0.40)
+         : id < 0.8 ? vec3(0.34, 0.30, 0.26) : vec3(0.56, 0.48, 0.37);
+  c *= 0.8 + 0.4 * hash12(vec2(id * 73.1, 1.7));
+  c *= 0.82 + 0.45 * (fbm(uv * 12.0, vec2(12.0), 8.0 + id * 9.0, 4) * 0.5 + 0.5);
+  c *= 0.9 + 0.2 * (gn(uv * 260.0, vec2(260.0), 9.0) * 0.5 + 0.5);
+  c *= mix(0.62, 1.0, smoothstep(0.02, 0.22, d.z));
+  vec3 mo = vec3(0.42, 0.39, 0.35) * (0.85 + 0.3 * (gn(uv * 120.0, vec2(120.0), 10.0) * 0.5 + 0.5));
+  return mix(mo, c, d.w);
+}
+
+/* ---- firebrick (tile 1 m) ---- */
+vec4 brickD(vec2 uv) {
+  vec2 cnt = vec2(4.0, 16.0);
+  vec2 p = uv * cnt;
+  float row = floor(p.y);
+  p.x += mod(row, 2.0) * 0.5;
+  vec2 cell = floor(p), f = fract(p);
+  float id = hash12(mod(cell, cnt) + 5.0);
+  vec2 e = min(f, 1.0 - f) * vec2(0.25, 0.0625);
+  float m = smoothstep(0.004, 0.009, e.x) * smoothstep(0.004, 0.009, e.y);
+  float det = fbm(uv * 30.0, vec2(30.0), 3.0 + id * 9.0, 4);
+  float h = m * (0.6 + 0.12 * id + 0.08 * det) + (1.0 - m) * 0.05 * gn(uv * 200.0, vec2(200.0), 1.0);
+  return vec4(h, id, m, det);
+}
+vec3 brickA(vec2 uv) {
+  vec4 b = brickD(uv);
+  vec3 c = mix(vec3(0.55, 0.37, 0.25), vec3(0.66, 0.49, 0.33), b.y);
+  c *= 0.78 + 0.4 * (b.w * 0.5 + 0.5);
+  c *= 0.9 + 0.2 * (gn(uv * 300.0, vec2(300.0), 2.0) * 0.5 + 0.5);
+  return mix(vec3(0.33, 0.31, 0.29), c, b.z);
+}
+
+/* ---- oiled plank floor (tile 1.5 m, boards run along v) ---- */
+vec4 floorD(vec2 uv) {
+  float px = uv.x * 10.0;
+  float pl = floor(px), fx = fract(px);
+  float pid = mod(pl, 10.0);
+  float r1 = hash12(vec2(pid, 1.0)), r2 = hash12(vec2(pid, 2.0));
+  float nJ = r1 < 0.5 ? 1.0 : 2.0;
+  float pv = uv.y * nJ + r2;
+  float seg = floor(pv), fv = fract(pv);
+  float sid = hash12(vec2(pid, mod(seg, nJ) + 7.0));
+  float gx = min(fx, 1.0 - fx) * 0.15;
+  float gv = min(fv, 1.0 - fv) * 1.5 / nJ;
+  float groove = smoothstep(0.0, 0.0022, gx) * smoothstep(0.0, 0.0022, gv);
+  float wob = fbm(vec2(uv.x * 10.0, uv.y * 3.0), vec2(10.0, 3.0), 11.0 + sid * 17.0, 3);
+  float rings = sin((fx * (5.0 + 6.0 * r2) + wob * 1.5 + sid * 3.0) * 6.2831853) * 0.5 + 0.5;
+  float fine = fbm(vec2(uv.x * 160.0, uv.y * 5.0), vec2(160.0, 5.0), 13.0 + sid * 5.0, 3);
+  float h = groove * (0.5 + 0.03 * rings + 0.04 * fine + 0.05 * sid);
+  return vec4(h, sid, rings, fine);
+}
+vec3 floorA(vec2 uv) {
+  vec4 d = floorD(uv);
+  vec3 c = vec3(0.36, 0.22, 0.13) * (0.72 + 0.5 * d.y);
+  c *= 0.82 + 0.25 * d.z;
+  c *= 0.88 + 0.3 * (d.w * 0.5 + 0.5);
+  return mix(vec3(0.05, 0.035, 0.025), c, smoothstep(0.3, 0.5, d.x));
+}
+
+/* ---- hand-hewn oak beam (tile 1.2 m x 0.6 m, grain along u) ---- */
+vec4 oakD(vec2 uv) {
+  float w = fbm(vec2(uv.x * 2.0, uv.y * 6.0), vec2(2.0, 6.0), 21.0, 4);
+  float rings = sin((uv.y * 34.0 + w * 2.5) * 6.2831853) * 0.5 + 0.5;
+  float fine = fbm(vec2(uv.x * 6.0, uv.y * 140.0), vec2(6.0, 140.0), 22.0, 4);
+  float sc = fract(uv.x * 18.0 + 0.4 * fbm(uv * vec2(3.0, 6.0), vec2(3.0, 6.0), 23.0, 2));
+  float adze = smoothstep(0.0, 0.7, sc) * smoothstep(1.0, 0.82, sc);
+  float cn = gn(vec2(uv.x * 3.0, uv.y * 24.0), vec2(3.0, 24.0), 24.0);
+  float crack = smoothstep(0.05, 0.0, abs(cn)) * smoothstep(0.55, 0.8, gn(uv * vec2(2.0, 4.0), vec2(2.0, 4.0), 25.0) * 0.5 + 0.5);
+  float h = 0.5 + 0.07 * adze + 0.025 * rings + 0.035 * fine - 0.3 * crack;
+  return vec4(h, rings, fine, crack);
+}
+vec3 oakA(vec2 uv) {
+  vec4 d = oakD(uv);
+  vec3 c = mix(vec3(0.30, 0.19, 0.11), vec3(0.42, 0.29, 0.18), d.y);
+  c *= 0.82 + 0.35 * (d.z * 0.5 + 0.5);
+  c *= 0.9 + 0.2 * (fbm(uv * vec2(4.0, 8.0), vec2(4.0, 8.0), 26.0, 3) * 0.5 + 0.5);
+  return mix(c, vec3(0.06, 0.04, 0.03), d.w);
+}
+
+/* ---- bark (u around the log, v along it) ---- */
+vec4 barkD(vec2 uv) {
+  vec2 w = vec2(fbm(uv * vec2(3.0, 2.0), vec2(3.0, 2.0), 31.0, 3), fbm(uv * vec2(3.0, 2.0), vec2(3.0, 2.0), 32.0, 3));
+  float n = gn(vec2(uv.x * 16.0 + w.x * 1.5, uv.y * 2.0 + w.y * 0.5), vec2(16.0, 2.0), 33.0);
+  float ridge = 1.0 - abs(clamp(n, -1.0, 1.0));
+  ridge = ridge * ridge * ridge;
+  float plates = fbm(uv * vec2(24.0, 8.0), vec2(24.0, 8.0), 34.0, 4);
+  float brk = smoothstep(0.35, 0.6, gn(uv * vec2(16.0, 10.0), vec2(16.0, 10.0), 35.0) * 0.5 + 0.5);
+  float h = ridge * (0.55 + 0.45 * brk) + plates * 0.18;
+  return vec4(h, ridge, plates, brk);
+}
+vec3 barkFresh(vec2 uv) {
+  vec4 b = barkD(uv);
+  vec3 c = mix(vec3(0.19, 0.14, 0.10), vec3(0.44, 0.38, 0.31), smoothstep(0.1, 0.8, b.x));
+  c *= 0.85 + 0.3 * (b.z * 0.5 + 0.5);
+  float lic = smoothstep(0.62, 0.8, fbm(uv * vec2(6.0, 4.0), vec2(6.0, 4.0), 36.0, 4) * 0.5 + 0.5);
+  return mix(c, vec3(0.45, 0.46, 0.38), lic * 0.35);
+}
+vec4 barkChar(vec2 uv) {
+  vec4 b = barkD(uv);
+  vec4 v = voro(uv * vec2(20.0, 26.0), vec2(20.0, 26.0), 37.0, 0.85);
+  float crack = 1.0 - smoothstep(0.015, 0.06, v.x);
+  float fiss = 1.0 - smoothstep(0.0, 0.3, b.y);
+  float ash = smoothstep(0.5, 0.85, b.x + 0.3 * fbm(uv * vec2(10.0, 6.0), vec2(10.0, 6.0), 38.0, 3)) * (1.0 - crack);
+  vec3 c = vec3(0.17, 0.155, 0.145) * (0.8 + 0.4 * v.y);
+  c = mix(c, vec3(0.58, 0.56, 0.53), ash * 0.8);
+  c = mix(c, vec3(0.09, 0.06, 0.045), crack);
+  float glow = max(crack, fiss * 0.5) * (0.55 + 0.45 * v.y);
+  return vec4(c, glow);
+}
+float charH(vec2 uv) {
+  vec4 b = barkD(uv);
+  vec4 v = voro(uv * vec2(20.0, 26.0), vec2(20.0, 26.0), 37.0, 0.85);
+  return b.x * 0.5 + smoothstep(0.0, 0.12, v.x) * 0.6;
+}
+
+/* ---- end grain on the log caps (radial uv) ---- */
+vec4 endTex(vec2 uv, float charred) {
+  vec2 d = uv - 0.5;
+  float r = length(d) * 2.0;
+  float a = atan(d.y, d.x) / 6.2831853 + 0.5;
+  float wob = fbm(vec2(a * 8.0, r * 3.0), vec2(8.0, 64.0), 51.0, 3);
+  float rings = sin((r + wob * 0.05) * 6.2831853 * 13.0) * 0.5 + 0.5;
+  float checks = smoothstep(0.05, 0.0, abs(gn(vec2(a * 9.0, r * 0.6), vec2(9.0, 64.0), 53.0))) * smoothstep(0.15, 0.6, r);
+  float bark = smoothstep(0.85, 0.92, r);
+  vec3 wood = mix(vec3(0.66, 0.52, 0.36), vec3(0.55, 0.41, 0.27), rings);
+  wood *= 1.0 - 0.55 * checks;
+  wood *= 0.9 + 0.2 * (fbm(uv * 12.0, vec2(12.0), 54.0, 3) * 0.5 + 0.5);
+  vec3 c = mix(wood, vec3(0.24, 0.18, 0.13), bark);
+  float glow = 0.0;
+  if (charred > 0.5) {
+    float ch = smoothstep(0.25, 0.75, r + wob * 0.25);
+    c = mix(c * 0.45, vec3(0.13, 0.11, 0.10), ch);
+    c = mix(c, vec3(0.16, 0.15, 0.14), bark);
+    glow = (smoothstep(0.45, 0.85, r) * (0.45 + 0.55 * rings) + checks) * (1.0 - 0.5 * bark);
+  }
+  return vec4(c, glow);
+}
+
+/* ---- slate hearth (tile 1.2 m x 0.6 m, slabs 0.6 m wide) ---- */
+vec4 slateD(vec2 uv) {
+  float su = fract(uv.x * 2.0);
+  float slab = floor(uv.x * 2.0);
+  float sm = smoothstep(0.0, 0.0035, min(su, 1.0 - su) * 0.6);
+  float layers = fbm(vec2(uv.x * 3.0 + slab * 1.37, uv.y * 20.0), vec2(3.0, 20.0), 61.0 + slab, 5);
+  float det = fbm(uv * vec2(40.0, 20.0), vec2(40.0, 20.0), 62.0, 4);
+  float h = sm * (0.5 + 0.06 * layers + 0.04 * det);
+  return vec4(h, layers, det, sm);
+}
+vec3 slateA(vec2 uv) {
+  vec4 d = slateD(uv);
+  vec3 c = vec3(0.27, 0.28, 0.30) * (0.85 + 0.35 * (d.y * 0.5 + 0.5));
+  c *= 0.9 + 0.2 * (d.z * 0.5 + 0.5);
+  c = mix(c, vec3(0.31, 0.27, 0.22), smoothstep(0.55, 0.9, fbm(uv * vec2(6.0, 3.0), vec2(6.0, 3.0), 63.0, 3) * 0.5 + 0.5) * 0.5);
+  return mix(vec3(0.06), c, d.w);
+}
+
+float H(vec2 uv) {
+  if (uKind == 2) return stoneD(uv).x;
+  if (uKind == 4) return brickD(uv).x;
+  if (uKind == 6) return floorD(uv).x;
+  if (uKind == 8) return oakD(uv).x;
+  if (uKind == 11) return barkD(uv).x;
+  if (uKind == 16) return charH(uv);
+  return slateD(uv).x;
+}
+vec3 lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+
+void main() {
+  vec2 uv = vUv;
+  vec4 o;
+  if (uKind == 0) {
+    vec2 p = uv * 32.0;
+    vec4 n = vec4(gn(p, vec2(32.0), 1.0), gn(p, vec2(32.0), 2.0), gn(p, vec2(32.0), 3.0), gn(p, vec2(32.0), 4.0));
+    o = clamp(n * 0.7 + 0.5, 0.0, 1.0);
+  }
+  else if (uKind == 1) o = vec4(lin(stoneA(uv)), 1.0);
+  else if (uKind == 3) o = vec4(lin(brickA(uv)), 1.0);
+  else if (uKind == 5) o = vec4(lin(floorA(uv)), 1.0);
+  else if (uKind == 7) o = vec4(lin(oakA(uv)), 1.0);
+  else if (uKind == 9) o = vec4(lin(barkFresh(uv)), 1.0);
+  else if (uKind == 10) { vec4 b = barkChar(uv); o = vec4(lin(b.rgb), b.a); }
+  else if (uKind == 12) o = vec4(lin(endTex(uv, 0.0).rgb), 1.0);
+  else if (uKind == 13) { vec4 e = endTex(uv, 1.0); o = vec4(lin(e.rgb), e.a); }
+  else if (uKind == 14) o = vec4(lin(slateA(uv)), 1.0);
+  else {
+    /* tangent-space normal from the height field */
+    float h0 = H(uv), hx = H(uv + vec2(uTexel.x, 0.0)), hy = H(uv + vec2(0.0, uTexel.y));
+    vec3 n = normalize(vec3((h0 - hx) / uTexel.x * uStrength.x, (h0 - hy) / uTexel.y * uStrength.y, 1.0));
+    o = vec4(n * 0.5 + 0.5, 1.0);
+  }
+  gl_FragColor = o;
+}`;
+
+/* one small program per texture kind: KIND is a compile-time constant, so unused code is stripped */
+const bakeMats = new Map();
+function bakeMaterial(kind) {
+  let m = bakeMats.get(kind);
+  if (!m) {
+    m = new THREE.ShaderMaterial({
+      vertexShader: FS_VERT,
+      fragmentShader: BAKE_FRAG,
+      defines: { KIND: kind },
+      uniforms: { uTexel: { value: new THREE.Vector2() }, uStrength: { value: new THREE.Vector2(1, 1) } },
+      depthTest: false,
+      depthWrite: false,
+    });
+    bakeMats.set(kind, m);
+  }
+  return m;
+}
+const TEX = {};
+const bakeJobs = [];
+function renderBake(job) {
+  const m = bakeMaterial(job.kind);
+  m.uniforms.uTexel.value.set(1 / job.w, 1 / job.h);
+  m.uniforms.uStrength.value.set(job.s[0], job.s[1]);
+  runPass(m, job.rt);
+}
+/* tile sizes are in metres; every mesh carries metric UVs so `repeat` = 1 / tile */
+function bakeTarget(name, kind, w, h, tileU, tileV, relief = 0) {
+  const rt = new THREE.WebGLRenderTarget(w, h, {
+    type: THREE.UnsignedByteType, format: THREE.RGBAFormat,
+    wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping,
+    magFilter: THREE.LinearFilter, minFilter: THREE.LinearMipmapLinearFilter,
+    generateMipmaps: true, depthBuffer: false, stencilBuffer: false,
+    anisotropy: ANISO,
+  });
+  bakeJobs.push({ rt, kind, w, h, s: [relief / tileU, relief / tileV] });
+  rt.texture.repeat.set(1 / tileU, 1 / tileV);
+  TEX[name] = rt.texture;
+}
+function createBakeTargets() {
+  bakeTarget('noise', 0, 256, 256, 1, 1);
+  bakeTarget('stoneA', 1, 1024, 1024, 2.4, 2.4);
+  bakeTarget('stoneN', 2, 1024, 1024, 2.4, 2.4, 0.05);
+  bakeTarget('brickA', 3, 512, 512, 1, 1);
+  bakeTarget('brickN', 4, 512, 512, 1, 1, 0.012);
+  bakeTarget('floorA', 5, 1024, 1024, 1.5, 1.5);
+  bakeTarget('floorN', 6, 1024, 1024, 1.5, 1.5, 0.006);
+  bakeTarget('oakA', 7, 1024, 512, 1.2, 0.6);
+  bakeTarget('oakN', 8, 1024, 512, 1.2, 0.6, 0.02);
+  bakeTarget('barkA', 9, 512, 512, 1, 1);
+  bakeTarget('charA', 10, 512, 512, 1, 1);
+  bakeTarget('barkN', 11, 512, 512, 0.47, 0.65, 0.012);
+  bakeTarget('charN', 16, 512, 512, 0.47, 0.65, 0.01);
+  bakeTarget('endA', 12, 256, 256, 1, 1);
+  bakeTarget('endCharA', 13, 256, 256, 1, 1);
+  bakeTarget('slateA', 14, 1024, 512, 1.2, 0.6);
+  bakeTarget('slateN', 15, 1024, 512, 1.2, 0.6, 0.004);
+  /* bark/end textures use the geometry's own 0..1 UVs */
+  for (const k of ['barkA', 'charA', 'barkN', 'charN', 'endA', 'endCharA']) TEX[k].repeat.set(1, 1);
+}
+/* also used to restore the textures after a lost WebGL context */
+function renderAllBakes() {
+  for (const job of bakeJobs) renderBake(job);
+  renderer.setRenderTarget(null);
+  for (const m of bakeMats.values()) m.dispose(); /* free the programs; they only recompile after a context loss */
+}
+
+/* =====================================================================
+   HDR post: scene -> bloom pyramid -> filmic composite
+   ===================================================================== */
+const rtOpt = (depth, samples = 0) => ({
+  type: HDR_TYPE, format: THREE.RGBAFormat,
+  minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+  wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping,
+  generateMipmaps: false, depthBuffer: depth, stencilBuffer: false, samples,
+});
+const sceneRT = new THREE.WebGLRenderTarget(4, 4, rtOpt(true, MSAA));
+const BLOOM_LEVELS = 5;
+const downRT = [], upRT = [];
+for (let i = 0; i < BLOOM_LEVELS; i++) downRT.push(new THREE.WebGLRenderTarget(4, 4, rtOpt(false)));
+for (let i = 0; i < BLOOM_LEVELS - 1; i++) upRT.push(new THREE.WebGLRenderTarget(4, 4, rtOpt(false)));
+
+const downMat = new THREE.ShaderMaterial({
+  vertexShader: FS_VERT,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tSrc; uniform vec2 uTexel; uniform float uPrefilter; uniform float uThreshold; uniform float uKnee;
+    varying vec2 vUv;
+    void main() {
+      vec3 s = texture2D(tSrc, vUv + uTexel * vec2(-1.0, -1.0)).rgb
+             + texture2D(tSrc, vUv + uTexel * vec2( 1.0, -1.0)).rgb
+             + texture2D(tSrc, vUv + uTexel * vec2(-1.0,  1.0)).rgb
+             + texture2D(tSrc, vUv + uTexel * vec2( 1.0,  1.0)).rgb;
+      s *= 0.25;
+      if (uPrefilter > 0.5) {
+        s = min(s, vec3(40.0));
+        float br = max(s.r, max(s.g, s.b));
+        float rq = clamp(br - uThreshold + uKnee, 0.0, 2.0 * uKnee);
+        rq = rq * rq / (4.0 * uKnee + 1e-4);
+        s *= max(rq, br - uThreshold) / max(br, 1e-4);
+      }
+      gl_FragColor = vec4(s, 1.0);
+    }`,
+  uniforms: {
+    tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uPrefilter: { value: 0 },
+    uThreshold: { value: 0.85 }, uKnee: { value: 0.5 },
+  },
+  depthTest: false, depthWrite: false,
+});
+const upMat = new THREE.ShaderMaterial({
+  vertexShader: FS_VERT,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tLow; uniform sampler2D tCur; uniform vec2 uTexel;
+    varying vec2 vUv;
+    void main() {
+      vec2 o = uTexel;
+      vec3 s = texture2D(tLow, vUv).rgb * 4.0;
+      s += (texture2D(tLow, vUv + vec2(o.x, 0.0)).rgb + texture2D(tLow, vUv - vec2(o.x, 0.0)).rgb
+          + texture2D(tLow, vUv + vec2(0.0, o.y)).rgb + texture2D(tLow, vUv - vec2(0.0, o.y)).rgb) * 2.0;
+      s += texture2D(tLow, vUv + o).rgb + texture2D(tLow, vUv - o).rgb
+         + texture2D(tLow, vUv + vec2(o.x, -o.y)).rgb + texture2D(tLow, vUv + vec2(-o.x, o.y)).rgb;
+      gl_FragColor = vec4(texture2D(tCur, vUv).rgb + s / 16.0, 1.0);
+    }`,
+  uniforms: { tLow: { value: null }, tCur: { value: null }, uTexel: { value: new THREE.Vector2() } },
+  depthTest: false, depthWrite: false,
+});
+const compMat = new THREE.ShaderMaterial({
+  vertexShader: FS_VERT,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tScene; uniform sampler2D tBloom;
+    uniform float uBloom; uniform float uExposure; uniform vec2 uRes; uniform float uSeed;
+    varying vec2 vUv;
+    float hash(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+    vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+    vec3 srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+    void main() {
+      vec3 col = texture2D(tScene, vUv).rgb + texture2D(tBloom, vUv).rgb * uBloom;
+      vec2 q = (vUv - vec2(0.5, 0.45)) * vec2(uRes.x / uRes.y, 1.0);
+      float vig = 1.0 - smoothstep(0.3, 1.15, length(q * vec2(0.85, 1.05)));
+      col *= mix(0.2, 1.0, vig);
+      col = srgb(aces(col * uExposure));
+      /* triangular dither: no banding in the dark gradients */
+      float n = hash(gl_FragCoord.xy + uSeed) + hash(gl_FragCoord.xy * 1.37 + uSeed * 1.7 + 11.0) - 1.0;
+      gl_FragColor = vec4(col + n * (2.0 / 255.0), 1.0);
+    }`,
+  uniforms: {
+    tScene: { value: null }, tBloom: { value: null },
+    uBloom: { value: 0.16 }, uExposure: { value: 1.25 }, uRes: { value: new THREE.Vector2(1, 1) }, uSeed: { value: 0 },
+  },
+  depthTest: false, depthWrite: false,
+});
+
+function setPostSize(w, h) {
+  sceneRT.setSize(w, h);
+  let lw = w, lh = h;
+  for (let i = 0; i < BLOOM_LEVELS; i++) {
+    lw = Math.max(1, lw >> 1); lh = Math.max(1, lh >> 1);
+    downRT[i].setSize(lw, lh);
+    if (i < BLOOM_LEVELS - 1) upRT[i].setSize(lw, lh);
+  }
+  compMat.uniforms.uRes.value.set(w, h);
+}
+function renderFrame(scn, cam) {
+  renderer.setRenderTarget(sceneRT);
+  renderer.render(scn, cam);
+  let src = sceneRT;
+  downMat.uniforms.uPrefilter.value = 1;
+  for (let i = 0; i < BLOOM_LEVELS; i++) {
+    downMat.uniforms.tSrc.value = src.texture;
+    downMat.uniforms.uTexel.value.set(1 / src.width, 1 / src.height);
+    runPass(downMat, downRT[i]);
+    downMat.uniforms.uPrefilter.value = 0;
+    src = downRT[i];
+  }
+  let low = downRT[BLOOM_LEVELS - 1];
+  for (let i = BLOOM_LEVELS - 2; i >= 0; i--) {
+    upMat.uniforms.tLow.value = low.texture;
+    upMat.uniforms.tCur.value = downRT[i].texture;
+    upMat.uniforms.uTexel.value.set(1 / low.width, 1 / low.height);
+    runPass(upMat, upRT[i]);
+    low = upRT[i];
+  }
+  compMat.uniforms.tScene.value = sceneRT.texture;
+  compMat.uniforms.tBloom.value = upRT[0].texture;
+  compMat.uniforms.uSeed.value = (compMat.uniforms.uSeed.value + 17.13) % 997;
+  runPass(compMat, null);
+}
+
+/* =====================================================================
+   The room
+   ===================================================================== */
+STATUS.stage = 'scene';
+createBakeTargets();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(36, 1, 0.05, 40);
+
+/* shared, time-varying uniforms (scroll offsets are wrapped on the CPU so precision never degrades) */
+const U = {
+  uNoise: { value: TEX.noise },
+  uT: { value: new THREE.Vector4() },
+  uFire: { value: 1 },
+  uGlow: { value: 1 },
+};
+
+/* fireplace dimensions, metres */
+const OPEN_W = 0.62, OPEN_TOP = 0.95, HEARTH_H = 0.14, BOX_D = 0.5, BACK_W = 0.42, BOX_H = 1.1;
+
+/* metric UVs for boxes: each face is projected along its dominant normal axis */
+function boxUV(geo) {
+  const p = geo.attributes.position, n = geo.attributes.normal, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) {
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i)), az = Math.abs(n.getZ(i));
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    if (ay >= ax && ay >= az) uv.setXY(i, x, z);
+    else if (ax >= az) uv.setXY(i, z, y);
+    else uv.setXY(i, x, y);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+function metricPlane(w, h) {
+  const g = new THREE.PlaneGeometry(w, h);
+  const uv = g.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * w, uv.getY(i) * h);
+  return g;
+}
+
+/* inject world position + shared uniforms into a built-in material */
+const WPOS_VERT = `
+#ifdef USE_INSTANCING
+  vWPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+#else
+  vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+#endif`;
+function patch(material, key, fn) {
+  material.onBeforeCompile = (sh) => {
+    sh.uniforms.uNoise = U.uNoise; sh.uniforms.uT = U.uT; sh.uniforms.uGlow = U.uGlow; sh.uniforms.uFire = U.uFire;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + WPOS_VERT);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nuniform sampler2D uNoise;\nuniform vec4 uT;\nuniform float uGlow;\nuniform float uFire;');
+    fn(sh);
+  };
+  material.customProgramCacheKey = () => 'fire-' + key;
+  return material;
+}
+
+/* ---- materials ----
+   Every textured surface shares ONE shader program (fast start-up); what differs per
+   material - soot, ash, glowing embers - is selected by the uSurf uniform. */
+const SURF_ALBEDO = /* glsl */`
+{
+  int surf = int(uSurf + 0.5);
+  if (surf == 1) {            /* stone: soot plume above the opening, grime at the floor */
+    vec2 d = vWPos.xy - vec2(0.0, ${OPEN_TOP.toFixed(3)});
+    float spread = 0.42 + 0.5 * max(d.y, 0.0);
+    float plume = exp(-d.x * d.x / (spread * spread)) * smoothstep(-0.02, 0.05, d.y) * exp(-max(d.y, 0.0) * 2.4);
+    plume *= 0.7 + 0.6 * texture2D(uNoise, vWPos.xy * 0.6).r;
+    float grime = smoothstep(0.35, 0.0, vWPos.y) * 0.35;
+    diffuseColor.rgb *= 1.0 - clamp(0.85 * plume + grime, 0.0, 0.92);
+  } else if (surf == 2) {     /* firebrick: blackened toward the throat */
+    float pn = texture2D(uNoise, vWPos.xy * 1.3 + vWPos.z * 0.7).r;
+    float h = clamp((vWPos.y - 0.22) / 0.7 + (pn - 0.5) * 0.5, 0.0, 1.0);
+    diffuseColor.rgb *= mix(0.5, 0.06, smoothstep(0.0, 0.85, h));
+  } else if (surf == 3) {     /* firebox floor: a drift of grey ash */
+    float pn = texture2D(uNoise, vWPos.xz * 2.0).g;
+    vec3 ashc = vec3(0.15, 0.145, 0.14) * (0.7 + 0.6 * pn);
+    diffuseColor.rgb = mix(diffuseColor.rgb * 0.25, ashc, smoothstep(0.35, 0.7, pn + 0.15));
+  } else if (surf == 4) {     /* hearth slate: ash spilled at the mouth */
+    float pn = texture2D(uNoise, vWPos.xz * 1.7).b;
+    float ash = exp(-max(vWPos.z, 0.0) / 0.1) * smoothstep(0.75, 0.45, abs(vWPos.x)) * smoothstep(0.3, 0.6, pn + 0.2) * step(0.135, vWPos.y);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.2, 0.19, 0.18), ash * 0.7);
+  }
+}`;
+const SURF_GLOW = /* glsl */`
+#ifdef USE_MAP
+if (uSurf > 4.5) {            /* burning wood: cracks (texture alpha) breathe with heat */
+  float mask = texture2D(map, vMapUv).a;
+  vec3 wp = vWPos;
+  float heat = smoothstep(0.47, 0.21, wp.y) * smoothstep(0.62, 0.2, length((wp.xz - vec2(0.0, -0.2)) * vec2(1.0, 1.6)));
+  float n1 = texture2D(uNoise, wp.xz * 0.9 + vec2(uT.w * 0.03125, 0.0)).r;
+  float n2 = texture2D(uNoise, wp.zy * 1.1 - vec2(0.0, uT.w * 0.0625)).g;
+  float pulse = smoothstep(0.3, 0.75, n1 * 0.55 + n2 * 0.55);
+  float g = min(mask * (0.12 + heat) * (0.3 + 1.2 * pulse) * uGlow, 1.25);
+  totalEmissiveRadiance += vec3(1.0, 0.3, 0.06) * g * 2.2 + vec3(1.0, 0.62, 0.25) * g * g * g * 0.8;
+}
+#endif`;
+function surfaceMat(params, surf) {
+  const uSurf = { value: surf };
+  return patch(new THREE.MeshStandardMaterial(params), 'surface', (sh) => {
+    sh.uniforms.uSurf = uSurf;
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uSurf;')
+      .replace('#include <map_fragment>', '#include <map_fragment>\n' + SURF_ALBEDO)
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n' + SURF_GLOW);
+  });
+}
+TEX.slateA.offset.set(0.25, 0); TEX.slateN.offset.set(0.25, 0);
+const stoneMat = surfaceMat({ map: TEX.stoneA, normalMap: TEX.stoneN, roughness: 0.9 }, 1);
+const brickMat = surfaceMat({ map: TEX.brickA, normalMap: TEX.brickN, roughness: 0.95 }, 2);
+const boxFloorMat = surfaceMat({ map: TEX.brickA, normalMap: TEX.brickN, roughness: 0.98 }, 3);
+const slateMat = surfaceMat({ map: TEX.slateA, normalMap: TEX.slateN, roughness: 0.62 }, 4);
+const floorMat = surfaceMat({ map: TEX.floorA, normalMap: TEX.floorN, roughness: 0.42 }, 0);
+const oakMat = surfaceMat({ map: TEX.oakA, normalMap: TEX.oakN, roughness: 0.78 }, 0);
+const barkMat = surfaceMat({ map: TEX.barkA, normalMap: TEX.barkN, roughness: 0.92 }, 0);
+const charMat = surfaceMat({ map: TEX.charA, normalMap: TEX.charN, roughness: 0.93 }, 5);
+const endMat = surfaceMat({ map: TEX.endA, roughness: 0.9 }, 0);
+const endCharMat = surfaceMat({ map: TEX.endCharA, roughness: 0.95 }, 5);
+const ironMat = new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(0.035, 0.032, 0.03), metalness: 0.7, roughness: 0.45 });
+
+/* ---- stone wall with the firebox opening ---- */
+{
+  const shape = new THREE.Shape();
+  shape.moveTo(-5, 0); shape.lineTo(5, 0); shape.lineTo(5, 4.8); shape.lineTo(-5, 4.8); shape.lineTo(-5, 0);
+  const hole = new THREE.Path();
+  hole.moveTo(-OPEN_W, HEARTH_H); hole.lineTo(-OPEN_W, OPEN_TOP); hole.lineTo(OPEN_W, OPEN_TOP); hole.lineTo(OPEN_W, HEARTH_H); hole.lineTo(-OPEN_W, HEARTH_H);
+  shape.holes.push(hole);
+  const wall = new THREE.Mesh(new THREE.ShapeGeometry(shape), stoneMat);
+  wall.receiveShadow = true;
+  scene.add(wall);
+}
+
+/* ---- firebox: splayed firebrick walls ---- */
+{
+  const back = new THREE.Mesh(metricPlane(BACK_W * 2, BOX_H), brickMat);
+  back.position.set(0, HEARTH_H + BOX_H / 2, -BOX_D);
+  back.receiveShadow = true;
+  scene.add(back);
+  const sideLen = Math.hypot(OPEN_W - BACK_W, BOX_D);
+  const sideAng = Math.atan2(OPEN_W - BACK_W, BOX_D);
+  for (const s of [-1, 1]) {
+    const side = new THREE.Mesh(metricPlane(sideLen, BOX_H), brickMat);
+    side.position.set(s * (OPEN_W + BACK_W) / 2, HEARTH_H + BOX_H / 2, -BOX_D / 2);
+    side.rotation.y = -s * (Math.PI / 2 - sideAng);
+    side.receiveShadow = true;
+    scene.add(side);
+  }
+  const fs = new THREE.Shape();
+  fs.moveTo(-OPEN_W, 0); fs.lineTo(OPEN_W, 0); fs.lineTo(BACK_W, BOX_D); fs.lineTo(-BACK_W, BOX_D); fs.lineTo(-OPEN_W, 0);
+  const fg = new THREE.ShapeGeometry(fs);
+  fg.rotateX(-Math.PI / 2);
+  const boxFloor = new THREE.Mesh(fg, boxFloorMat);
+  boxFloor.position.y = HEARTH_H + 0.0005;
+  boxFloor.receiveShadow = true;
+  scene.add(boxFloor);
+}
+
+/* ---- raised slate hearth, oak mantel beam, plank floor ---- */
+const hearth = new THREE.Mesh(boxUV(new THREE.BoxGeometry(2.3, HEARTH_H, 0.56)), slateMat);
+hearth.position.set(0, HEARTH_H / 2, 0.28);
+hearth.castShadow = true; hearth.receiveShadow = true;
+scene.add(hearth);
+
+const mantel = new THREE.Mesh(boxUV(new THREE.BoxGeometry(2.5, 0.22, 0.27)), oakMat);
+mantel.position.set(0, 1.31, 0.135);
+mantel.castShadow = true; mantel.receiveShadow = true;
+scene.add(mantel);
+
+{
+  const g = new THREE.PlaneGeometry(14, 14);
+  g.rotateX(-Math.PI / 2);
+  const p = g.attributes.position, uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, p.getX(i), -p.getZ(i));
+  const floor = new THREE.Mesh(g, floorMat);
+  floor.position.set(0, 0, 5);
+  floor.receiveShadow = true;
+  scene.add(floor);
+}
+
+/* ---- wrought-iron andirons ---- */
+for (const s of [-1, 1]) {
+  const x = s * 0.3;
+  const parts = [
+    [new THREE.BoxGeometry(0.032, 0.028, 0.5), x, 0.186, -0.23],
+    [new THREE.CylinderGeometry(0.015, 0.019, 0.27, 12), x, HEARTH_H + 0.135, 0.035],
+    [new THREE.SphereGeometry(0.03, 16, 12), x, HEARTH_H + 0.29, 0.035],
+    [new THREE.BoxGeometry(0.075, 0.012, 0.032), x, HEARTH_H + 0.006, 0.035],
+    [new THREE.BoxGeometry(0.026, 0.05, 0.026), x, HEARTH_H + 0.025, -0.45],
+  ];
+  for (const [g, px, py, pz] of parts) {
+    const m = new THREE.Mesh(g, ironMat);
+    m.position.set(px, py, pz);
+    m.receiveShadow = true;
+    scene.add(m);
+  }
+}
+
+/* ---- logs: displaced cylinders, axis along x ---- */
+function makeLogGeometry(radius, length, seed, burnt) {
+  const r = mulberry32(seed);
+  const g = new THREE.CylinderGeometry(radius, radius, length, 22, 10, false);
+  const p = g.attributes.position;
+  const ph = r() * 6.283, ph2 = r() * 6.283, oval = 1 + (r() - 0.5) * 0.16;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const rad = Math.hypot(x, z);
+    if (rad < 1e-6) continue;
+    const ang = Math.atan2(z, x);
+    const t = y / length + 0.5;
+    let k = 1 + 0.05 * Math.sin(ang * 3 + ph + t * 4) + 0.035 * Math.sin(ang * 5 - ph2 + t * 9);
+    k *= 1 + 0.07 * Math.sin(t * 8.2 + ph);
+    k *= Math.cos(ang) ** 2 * oval + Math.sin(ang) ** 2 / oval;
+    if (burnt) k *= 1 - 0.22 * Math.pow(Math.abs(t - 0.5) * 2, 5);
+    p.setX(i, x * k); p.setZ(i, z * k);
+  }
+  g.computeVertexNormals();
+  g.rotateZ(Math.PI / 2);
+  g.rotateX(r() * Math.PI * 2);
+  return g;
+}
+
+/* a small stack of fresh firewood on the hearth */
+{
+  const mats = [barkMat, endMat, endMat];
+  const defs = [[0.835, 0], [0.94, 0], [1.045, 0], [0.8875, 1], [0.9925, 1], [0.94, 2]];
+  let seed = 11;
+  for (const [x, row] of defs) {
+    const rad = rr(0.047, 0.053);
+    const g = makeLogGeometry(rad, rr(0.36, 0.42), seed++, false);
+    g.rotateY(Math.PI / 2);
+    const m = new THREE.Mesh(g, mats);
+    m.position.set(x + rr(-0.005, 0.005), HEARTH_H + 0.05 + row * 0.086, 0.27 + rr(-0.03, 0.03));
+    m.rotation.y = rr(-0.07, 0.07);
+    m.castShadow = true; m.receiveShadow = true;
+    scene.add(m);
+  }
+}
+
+/* ---- lights ---- */
+const FIRE_A = new THREE.Color().setRGB(1.0, 0.40, 0.11);
+const FIRE_B = new THREE.Color().setRGB(1.0, 0.56, 0.24);
+const mainLight = new THREE.PointLight(FIRE_A.clone(), 14, 0, 2);
+mainLight.position.set(0, 0.6, 0.12);
+mainLight.castShadow = true;
+mainLight.shadow.mapSize.set(512, 512);
+mainLight.shadow.camera.near = 0.03;
+mainLight.shadow.camera.far = 12;
+mainLight.shadow.bias = -0.0015;
+mainLight.shadow.normalBias = 0.02;
+mainLight.shadow.radius = 4;
+const innerLight = new THREE.PointLight(new THREE.Color().setRGB(1.0, 0.36, 0.09), 2.0, 2.2, 2);
+innerLight.position.set(0, 0.64, -0.3);
+const bounceLight = new THREE.PointLight(new THREE.Color().setRGB(1.0, 0.33, 0.1), 1.0, 0, 2);
+bounceLight.position.set(0, 0.45, 1.0);
+const hemi = new THREE.HemisphereLight(new THREE.Color().setRGB(0.05, 0.065, 0.11), new THREE.Color().setRGB(0.045, 0.025, 0.012), 3.0);
+scene.add(mainLight, innerLight, bounceLight, hemi);
+const LIGHT_BASE = { main: 11, inner: 2.0, bounce: 1.0 };
+
+/* ---- camera framing: keep the whole fireplace in view at any aspect ratio ---- */
+const CAM_TARGET = new THREE.Vector3(0, 0.72, 0);
+const camBase = new THREE.Vector3(0, 1.05, 3.4);
+function frameCamera(aspect) {
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const dist = Math.min(Math.max(1.06 / t, 1.78 / (t * aspect)), 5.8);
+  const pitch = THREE.MathUtils.degToRad(5.5);
+  camBase.set(0, CAM_TARGET.y + Math.sin(pitch) * dist, Math.cos(pitch) * dist);
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+}
+
+/* =====================================================================
+   The fire
+   ===================================================================== */
+/* ---- three burning logs resting on the andirons ---- */
+[
+  { r: 0.085, len: 0.74, p: [0.02, 0.285, -0.30], ry: 0.05, rz: 0 },
+  { r: 0.075, len: 0.66, p: [-0.03, 0.275, -0.10], ry: -0.07, rz: 0 },
+  { r: 0.068, len: 0.62, p: [0.0, 0.40, -0.20], ry: 0.42, rz: 0.06 },
+].forEach((d, i) => {
+  const m = new THREE.Mesh(makeLogGeometry(d.r, d.len, 101 + i * 7, true), [charMat, endCharMat, endCharMat]);
+  m.position.set(d.p[0], d.p[1], d.p[2]);
+  m.rotation.set(0, d.ry, d.rz);
+  m.receiveShadow = true;
+  scene.add(m);
+});
+
+/* ---- coal bed: instanced charcoal chunks with breathing embers ---- */
+{
+  const N = 70;
+  const g = new THREE.IcosahedronGeometry(1, 1);
+  const p = g.attributes.position;
+  const cache = new Map();
+  for (let i = 0; i < p.count; i++) {
+    const key = p.getX(i).toFixed(3) + ',' + p.getY(i).toFixed(3) + ',' + p.getZ(i).toFixed(3);
+    let k = cache.get(key);
+    if (k === undefined) { k = 0.72 + rand() * 0.5; cache.set(key, k); }
+    p.setXYZ(i, p.getX(i) * k, p.getY(i) * k * 0.6, p.getZ(i) * k);
+  }
+  g.computeVertexNormals();
+  const coalMat = patch(new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(0.03, 0.027, 0.025), roughness: 0.9, flatShading: true }), 'coal', (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec2 aCoal;\nvarying vec2 vCoal;\nvarying vec3 vOP;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCoal = aCoal; vOP = position;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vCoal;\nvarying vec3 vOP;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      {
+        float an = texture2D(uNoise, vOP.xz * 0.23 + vCoal.y * 3.7).b;
+        float ashy = smoothstep(0.1, 0.55, vOP.y) * smoothstep(0.45, 0.65, an);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.2, 0.19, 0.18), ashy * 0.8);
+      }`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        float pulse = texture2D(uNoise, vec2(vCoal.y * 7.0, uT.z * 0.09375)).r;
+        float n = texture2D(uNoise, vOP.xz * 0.21 + vOP.y * 0.13 + vCoal.y * 5.0).g;
+        float cracks = smoothstep(0.42, 0.66, n);
+        float low = smoothstep(0.55, -0.45, vOP.y);
+        float g = min(vCoal.x * (0.22 + 0.78 * cracks) * (0.35 + 1.0 * pulse) * (0.55 + 0.45 * low) * uGlow, 1.15);
+        totalEmissiveRadiance += vec3(1.0, 0.22, 0.035) * g * 2.4 + vec3(1.0, 0.5, 0.14) * g * g * g * 1.0;
+      }`);
+  });
+  const coals = new THREE.InstancedMesh(g, coalMat, N);
+  const aC = new Float32Array(N * 2);
+  const dm = new THREE.Object3D();
+  for (let i = 0; i < N; i++) {
+    const a = rand() * Math.PI * 2, rad = Math.sqrt(rand());
+    const s = rr(0.016, 0.036) * (1.2 - 0.55 * rad);
+    dm.position.set(Math.cos(a) * rad * 0.38, HEARTH_H + s * 0.3, -0.21 + Math.sin(a) * rad * 0.2);
+    dm.rotation.set(rr(-0.35, 0.35), rand() * 6.283, rr(-0.35, 0.35));
+    dm.scale.set(s * rr(0.8, 1.35), s, s * rr(0.8, 1.35));
+    dm.updateMatrix();
+    coals.setMatrixAt(i, dm.matrix);
+    aC[i * 2] = clamp((1.05 - rad * 0.75) * rr(0.55, 1.0), 0.1, 1);
+    aC[i * 2 + 1] = rand();
+  }
+  g.setAttribute('aCoal', new THREE.InstancedBufferAttribute(aC, 2));
+  coals.instanceMatrix.needsUpdate = true;
+  coals.frustumCulled = false;
+  coals.receiveShadow = true;
+  scene.add(coals);
+
+  /* glowing ash bed under it all */
+  const ashGeo = new THREE.CircleGeometry(1, 48);
+  ashGeo.rotateX(-Math.PI / 2);
+  const ashMat = patch(new THREE.MeshStandardMaterial({ color: new THREE.Color().setRGB(0.12, 0.115, 0.11), roughness: 1, transparent: true, depthWrite: false }), 'ash', (sh) => {
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+      {
+        vec2 q = (vWPos.xz - vec2(0.0, -0.21)) / vec2(0.46, 0.27);
+        float r = length(q) + (texture2D(uNoise, vWPos.xz * 1.4).r - 0.5) * 0.35;
+        diffuseColor.a *= smoothstep(1.0, 0.7, r);
+        diffuseColor.rgb *= 0.6 + 0.8 * texture2D(uNoise, vWPos.xz * 6.0).g;
+      }`)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        vec2 q = (vWPos.xz - vec2(0.0, -0.21)) / vec2(0.46, 0.27);
+        float core = smoothstep(0.95, 0.15, length(q));
+        float a = texture2D(uNoise, vWPos.xz * 2.2 + vec2(uT.w * 0.03125, 0.0)).r;
+        float b = texture2D(uNoise, vWPos.xz * 3.1 - vec2(0.0, uT.w * 0.0625)).b;
+        float g = smoothstep(0.45, 0.8, a * 0.6 + b * 0.6) * core * uGlow;
+        totalEmissiveRadiance += vec3(1.0, 0.2, 0.03) * g * 2.0 + vec3(1.0, 0.45, 0.1) * g * g * 1.2;
+      }`);
+  });
+  const ashBed = new THREE.Mesh(ashGeo, ashMat);
+  ashBed.scale.set(0.46, 1, 0.27);
+  ashBed.position.set(0, HEARTH_H + 0.002, -0.21);
+  ashBed.receiveShadow = true;
+  ashBed.renderOrder = 1;
+  scene.add(ashBed);
+}
+
+/* ---- flames: layered sheets of domain-warped, rising turbulence ---- */
+const FLAME_VERT = /* glsl */`
+varying vec2 vUv;
+void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const FLAME_FRAG = /* glsl */`
+uniform sampler2D uNoise;
+uniform vec4 uT;
+uniform float uFire, uSeed, uAspect, uGain, uShape;
+varying vec2 vUv;
+float N(vec2 p) { return texture2D(uNoise, p * 0.03125).r; }
+vec4 N4(vec2 p) { return texture2D(uNoise, p * 0.03125); }
+void main() {
+  float x = (vUv.x - 0.5) * uAspect;
+  float y = vUv.y;
+  /* large, slow eddies bend the whole flame */
+  vec2 warp = (N4(vec2(x * 1.2 + uSeed, y * 1.1 - uT.y)).gb - 0.5) * 2.0;
+  /* rising turbulence; detail scrolls faster than the body */
+  vec2 q = vec2(x * 2.4 + uSeed * 1.7, y * 2.2 - uT.x) + warp * (0.2 + 0.85 * y);
+  float n = N(q) * 0.5
+          + N(q * 2.0 + vec2(3.1, -uT.x)) * 0.25
+          + N(q * 4.0 + vec2(7.7, 1.3)) * 0.125
+          + N(q * 8.0 + vec2(1.9, 5.3)) * 0.0625;
+  n /= 0.9375;
+  /* tongues: the local flame height wanders along the log */
+  float tg = smoothstep(0.3, 0.7, N(vec2(x * 3.2 + uSeed * 4.0, uT.z)));
+  float ax = abs(vUv.x - 0.5) * 2.0;
+  float env = mix(smoothstep(1.0, 0.35, ax), exp(-ax * ax * 3.5), uShape);
+  float H = (0.3 + 0.7 * tg) * env * uFire;
+  /* uneven roots so the base never reads as a bar */
+  float root = 0.72 + 0.56 * N(vec2(x * 5.0 + uSeed * 2.0, uT.z * 2.0 + 7.0));
+  float d = (1.25 - 1.25 * y / max(H, 0.03)) * root + (n - 0.5) * (1.2 + 2.0 * y);
+  d *= smoothstep(0.0, 0.08, y) * smoothstep(1.0, 0.82, y) * smoothstep(0.0, 0.2, env);
+  d = clamp(d, 0.0, 1.0);
+  float T = d * d * (3.0 - 2.0 * d);
+  /* black-body-ish ramp: deep red -> orange -> pale yellow core */
+  vec3 col = vec3(1.3 * T, 0.6 * pow(T, 2.4), 0.3 * pow(T, 5.0)) * smoothstep(0.0, 0.25, d);
+  gl_FragColor = vec4(col * uGain, 1.0);
+}`;
+function addFlame({ w, h, x, y, z, ry = 0, seed, gain, shape = 0 }) {
+  const g = new THREE.PlaneGeometry(w, h);
+  g.translate(0, h / 2, 0);
+  const m = new THREE.ShaderMaterial({
+    vertexShader: FLAME_VERT, fragmentShader: FLAME_FRAG,
+    uniforms: {
+      uNoise: U.uNoise, uT: U.uT, uFire: U.uFire,
+      uSeed: { value: seed }, uAspect: { value: w / h }, uGain: { value: gain }, uShape: { value: shape },
+    },
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  const mesh = new THREE.Mesh(g, m);
+  mesh.position.set(x, y, z);
+  mesh.rotation.y = ry;
+  mesh.renderOrder = 2;
+  scene.add(mesh);
+  return mesh;
+}
+addFlame({ w: 0.95, h: 0.78, x: 0.02, y: 0.22, z: -0.42, ry: 0.04, seed: 1.3, gain: 1.35 });
+addFlame({ w: 0.82, h: 0.66, x: -0.02, y: 0.25, z: -0.21, ry: -0.1, seed: 7.9, gain: 1.6 });
+addFlame({ w: 0.66, h: 0.40, x: 0.0, y: 0.17, z: 0.0, ry: 0.06, seed: 13.1, gain: 0.8 });
+addFlame({ w: 0.30, h: 0.52, x: -0.27, y: 0.26, z: -0.18, ry: 0.35, seed: 21.7, gain: 1.15, shape: 1 });
+addFlame({ w: 0.28, h: 0.48, x: 0.29, y: 0.27, z: -0.24, ry: -0.3, seed: 29.3, gain: 1.15, shape: 1 });
+
+/* ---- sparks: CPU-simulated, drawn as motion-blurred streaks ---- */
+const MAXS = 420;
+const SP = { n: 0 };
+const SP_FIELDS = ['px', 'py', 'pz', 'vx', 'vy', 'vz', 'age', 'life', 'size', 'heat', 'seed', 'kind'];
+for (const f of SP_FIELDS) SP[f] = f === 'kind' ? new Uint8Array(MAXS) : new Float32Array(MAXS);
+function spawnSpark(x, y, z, vx, vy, vz, life, size, heat, kind) {
+  if (SP.n >= MAXS) return;
+  const i = SP.n++;
+  SP.px[i] = x; SP.py[i] = y; SP.pz[i] = z;
+  SP.vx[i] = vx; SP.vy[i] = vy; SP.vz[i] = vz;
+  SP.age[i] = 0; SP.life[i] = life; SP.size[i] = size; SP.heat[i] = heat; SP.seed[i] = rand(); SP.kind[i] = kind;
+}
+function killSpark(i) {
+  const j = --SP.n;
+  if (i !== j) for (const f of SP_FIELDS) SP[f][i] = SP[f][j];
+}
+/* kind 0 = light spark riding the draft, 1 = heavy ember thrown out by a pop, 2 = landed ember */
+function stepSparks(dt, t) {
+  for (let i = 0; i < SP.n; i++) {
+    const kind = SP.kind[i];
+    const age = SP.age[i] + dt;
+    if (age >= SP.life[i] || SP.py[i] > 1.4 || SP.py[i] < -0.05) { killSpark(i); i--; continue; }
+    SP.age[i] = age;
+    if (kind === 2) continue;
+    const k = age / SP.life[i], s = SP.seed[i] * 40;
+    const x = SP.px[i], y = SP.py[i], z = SP.pz[i];
+    let ax = (Math.sin(y * 7.3 + t * 2.9 + s) + 0.6 * Math.sin(z * 11.1 - t * 4.3 + s * 0.7)) * 1.3;
+    let az = (Math.cos(y * 6.1 - t * 3.3 + s * 1.3) + 0.5 * Math.sin(x * 9.7 + t * 2.1)) * 0.8;
+    let ay;
+    if (kind === 1) { ay = -3.0; ax *= 0.15; az *= 0.15; }
+    else {
+      ay = 2.6 * (1 - k) - 0.2;
+      if (y > 0.55) az -= 1.4 * Math.min(1, (y - 0.55) * 4); /* the chimney draws them back */
+      if (z > -0.05) az -= 0.8;
+    }
+    const drag = kind === 1 ? 0.25 : 1.7;
+    SP.vx[i] += (ax - SP.vx[i] * drag) * dt;
+    SP.vy[i] += (ay - SP.vy[i] * (kind === 1 ? 0.15 : 0.9)) * dt;
+    SP.vz[i] += (az - SP.vz[i] * drag) * dt;
+    SP.px[i] = x + SP.vx[i] * dt; SP.py[i] = y + SP.vy[i] * dt; SP.pz[i] = z + SP.vz[i] * dt;
+    if (kind === 1 && SP.vy[i] < 0) {
+      const ground = (Math.abs(SP.px[i]) < 1.15 && SP.pz[i] < 0.56) ? HEARTH_H : 0;
+      if (SP.py[i] <= ground + 0.003) {
+        SP.py[i] = ground + 0.003;
+        SP.vx[i] = 0; SP.vy[i] = 0; SP.vz[i] = 0;
+        SP.kind[i] = 2;
+        SP.life[i] = age + rr(0.6, 2.4);
+        SP.heat[i] *= 0.8;
+      }
+    }
+  }
+}
+function spawnAmbientSpark() {
+  spawnSpark(rr(-0.3, 0.3), rr(0.3, 0.46), rr(-0.32, -0.08), rr(-0.12, 0.12), rr(0.25, 0.9), rr(-0.08, 0.08),
+    rr(0.5, 1.7), rr(0.0022, 0.005), rr(0.55, 1.0), 0);
+}
+function sparkBurst(strength, kind) {
+  const cx = rr(-0.28, 0.28), cy = rr(0.32, 0.44), cz = rr(-0.3, -0.1);
+  const settle = kind === 'settle';
+  const n = Math.round(settle ? 26 + strength * 14 : 6 + strength * 16);
+  for (let i = 0; i < n; i++) {
+    if (!settle && rand() < 0.15) {
+      spawnSpark(cx + rr(-0.03, 0.03), cy, cz + rr(-0.03, 0.03), rr(-0.5, 0.5), rr(0.7, 1.6), rr(0.2, 1.4),
+        rr(1.2, 2.2), rr(0.003, 0.0055), rr(0.75, 1.0), 1);
+    } else {
+      spawnSpark(cx + rr(-0.05, 0.05), cy + rr(-0.03, 0.03), cz + rr(-0.05, 0.05), rr(-0.8, 0.8),
+        rr(0.9, 2.6) * (settle ? 0.6 : 1), rr(-0.5, 0.5), rr(0.35, 1.2), rr(0.002, 0.0045), rr(0.7, 1.15), 0);
+    }
+  }
+}
+
+const sparkGeo = new THREE.InstancedBufferGeometry();
+sparkGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3));
+sparkGeo.setIndex([0, 1, 2, 0, 2, 3]);
+const iPos = new THREE.InstancedBufferAttribute(new Float32Array(MAXS * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const iVel = new THREE.InstancedBufferAttribute(new Float32Array(MAXS * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const iDat = new THREE.InstancedBufferAttribute(new Float32Array(MAXS * 2), 2).setUsage(THREE.DynamicDrawUsage);
+sparkGeo.setAttribute('iPos', iPos);
+sparkGeo.setAttribute('iVel', iVel);
+sparkGeo.setAttribute('iDat', iDat);
+sparkGeo.instanceCount = 0;
+const sparkMat = new THREE.ShaderMaterial({
+  vertexShader: /* glsl */`
+    attribute vec3 iPos; attribute vec3 iVel; attribute vec2 iDat;
+    uniform vec2 uView; uniform float uStreak;
+    varying float vA, vX, vLen, vR, vHeat;
+    void main() {
+      vec4 c0 = projectionMatrix * modelViewMatrix * vec4(iPos, 1.0);
+      vec4 c1 = projectionMatrix * modelViewMatrix * vec4(iPos - iVel * uStreak, 1.0);
+      vec2 s0 = c0.xy / c0.w * 0.5 * uView;
+      vec2 s1 = c1.xy / c1.w * 0.5 * uView;
+      vec2 d = s0 - s1;
+      float len = length(d);
+      vec2 dir = len > 1e-3 ? d / len : vec2(0.0, 1.0);
+      vec2 nrm = vec2(-dir.y, dir.x);
+      float r = max(iDat.x * projectionMatrix[1][1] * 0.5 * uView.y / c0.w, 0.8);
+      float W = r * 2.5;
+      float a = mix(-W, len + W, position.y * 0.5 + 0.5);
+      vec2 sp = s1 + dir * a + nrm * position.x * W;
+      vA = a; vX = position.x * W; vLen = len; vR = r; vHeat = iDat.y;
+      gl_Position = vec4(sp / (0.5 * uView) * c0.w, c0.z, c0.w);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform float uBright;
+    varying float vA, vX, vLen, vR, vHeat;
+    void main() {
+      float dx = max(max(-vA, vA - vLen), 0.0);
+      float core = exp(-(vX * vX + dx * dx) / (vR * vR) * 1.2);
+      float energy = sqrt(vR / (vLen + vR));
+      float h = clamp(vHeat, 0.0, 1.2);
+      vec3 col = mix(vec3(0.9, 0.1, 0.015), vec3(1.0, 0.42, 0.08), smoothstep(0.1, 0.55, h));
+      col = mix(col, vec3(1.0, 0.82, 0.5), smoothstep(0.65, 1.05, h));
+      gl_FragColor = vec4(col * (0.4 + 6.0 * h * h) * core * energy * uBright, 1.0);
+    }`,
+  uniforms: { uView: { value: new THREE.Vector2(1, 1) }, uStreak: { value: 1 / 45 }, uBright: { value: 2.2 } },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+});
+const sparkMesh = new THREE.Mesh(sparkGeo, sparkMat);
+sparkMesh.frustumCulled = false;
+sparkMesh.renderOrder = 3;
+scene.add(sparkMesh);
+
+function uploadSparks() {
+  const P = iPos.array, V = iVel.array, D = iDat.array;
+  let n = 0;
+  for (let i = 0; i < SP.n; i++) {
+    const k = SP.age[i] / SP.life[i];
+    let heat = SP.kind[i] === 2
+      ? SP.heat[i] * 0.55 * (1 - k) * (0.8 + 0.2 * Math.sin(SP.age[i] * 9 + SP.seed[i] * 30))
+      : SP.heat[i] * Math.pow(1 - k, 1.25);
+    heat *= 0.8 + 0.2 * Math.sin(SP.age[i] * 37 + SP.seed[i] * 60);
+    if (heat < 0.02) continue;
+    P[n * 3] = SP.px[i]; P[n * 3 + 1] = SP.py[i]; P[n * 3 + 2] = SP.pz[i];
+    V[n * 3] = SP.vx[i]; V[n * 3 + 1] = SP.vy[i]; V[n * 3 + 2] = SP.vz[i];
+    D[n * 2] = SP.size[i]; D[n * 2 + 1] = heat;
+    n++;
+  }
+  sparkGeo.instanceCount = n;
+  iPos.needsUpdate = true; iVel.needsUpdate = true; iDat.needsUpdate = true;
+}
+
+/* =====================================================================
+   Sound: a synthesized fire. A looping roar bed and a "fizz" texture run
+   inside the audio graph; crackles, sap pops and log settles are scheduled
+   ahead on the audio clock (so it keeps going in a background tab) and the
+   same events drive light flashes and spark bursts on screen.
+   ===================================================================== */
+const VOL = 0.85;
+function normalizeBuf(buf, peak) {
+  let m = 1e-9;
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > m) m = a; }
+  }
+  const k = peak / m;
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) d[i] *= k;
+  }
+}
+/* seamless loop of low, fluttering flame roar */
+function makeRoar(ctx, seconds) {
+  const sr = ctx.sampleRate, N = Math.floor(sr * seconds);
+  const buf = ctx.createBuffer(2, N, sr);
+  const r = mulberry32(99);
+  const slow = Array.from({ length: Math.max(3, Math.round(seconds * 0.4)) }, () => r());
+  const flut = Array.from({ length: Math.round(seconds * 9) }, () => r());
+  const per = (arr, ph) => {
+    const n = arr.length, x = ph * n, i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f);
+    return arr[i % n] * (1 - u) + arr[(i + 1) % n] * u;
+  };
+  const mod = new Float32Array(N);
+  for (let i = 0; i < N; i++) { const ph = i / N; mod[i] = 0.5 + 0.38 * per(slow, ph) + 0.3 * (per(flut, ph) - 0.5); }
+  const a1 = 1 - Math.exp(-2 * Math.PI * 650 / sr), a2 = 1 - Math.exp(-2 * Math.PI * 340 / sr);
+  const a3 = 1 - Math.exp(-2 * Math.PI * 2200 / sr), ah = 1 - Math.exp(-2 * Math.PI * 50 / sr);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    let l1 = 0, l2 = 0, l3 = 0, hp = 0;
+    for (let pass = 0; pass < 2; pass++) { /* first pass settles the filters so the loop point is seamless */
+      const rn = mulberry32(1234 + ch * 77);
+      for (let i = 0; i < N; i++) {
+        const w = rn() * 2 - 1;
+        l1 += (w - l1) * a1; l2 += (l1 - l2) * a2; l3 += (w - l3) * a3;
+        let y = l2 * 3.0 + (l3 - l1) * 0.22;
+        hp += (y - hp) * ah; y -= hp;
+        if (pass) d[i] = y * mod[i];
+      }
+    }
+  }
+  normalizeBuf(buf, 0.5);
+  return buf;
+}
+/* seamless loop of tiny sizzles and a whisper of hiss */
+function makeFizz(ctx, seconds) {
+  const sr = ctx.sampleRate, N = Math.floor(sr * seconds);
+  const buf = ctx.createBuffer(2, N, sr);
+  const L = buf.getChannelData(0), R = buf.getChannelData(1);
+  const r = mulberry32(7);
+  const count = Math.floor(seconds * 34);
+  for (let k = 0; k < count; k++) {
+    const pos = Math.floor(r() * N);
+    const amp = 0.03 + 0.45 * Math.pow(r(), 3);
+    const dec = (0.00012 + r() * 0.0008) * sr;
+    const len = Math.ceil(dec * 6);
+    const pan = r();
+    let prev = 0;
+    for (let j = 0; j < len; j++) {
+      const w = r() * 2 - 1;
+      const v = (w - prev) * amp * Math.exp(-j / dec);
+      prev = w;
+      const idx = (pos + j) % N;
+      L[idx] += v * (1.1 - pan * 0.6); R[idx] += v * (0.5 + pan * 0.6);
+    }
+  }
+  const rn = mulberry32(8);
+  let h1 = 0, h2 = 0;
+  for (let i = 0; i < N; i++) {
+    const w1 = rn() * 2 - 1, w2 = rn() * 2 - 1;
+    h1 += (w1 - h1) * 0.3; h2 += (w2 - h2) * 0.3;
+    L[i] += (w1 - h1) * 0.01; R[i] += (w2 - h2) * 0.01;
+  }
+  normalizeBuf(buf, 0.35);
+  return buf;
+}
+/* decaying noise burst through a resonant band-pass: the atom of every crackle */
+function addBurst(d, sr, start, o, r) {
+  const w0 = 2 * Math.PI * Math.min(o.freq, sr * 0.45) / sr, al = Math.sin(w0) / (2 * o.q), a0 = 1 + al;
+  const b0 = al / a0, b2 = -al / a0, a1 = -2 * Math.cos(w0) / a0, a2 = (1 - al) / a0;
+  const dec = o.decay * sr, len = Math.min(d.length - start, Math.ceil(dec * 8));
+  const lpa = 1 - Math.exp(-2 * Math.PI * (o.lp || 9000) / sr);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0, lp = 0;
+  for (let j = 0; j < len; j++) {
+    const x = (r() * 2 - 1) * Math.exp(-j / dec);
+    const y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = x; y2 = y1; y1 = y;
+    lp += (x * o.click + y * o.body - lp) * lpa;
+    d[start + j] += lp * o.amp;
+  }
+}
+function makeOneShot(ctx, dur, seed, build) {
+  const sr = ctx.sampleRate, N = Math.ceil(dur * sr);
+  const buf = ctx.createBuffer(1, N, sr);
+  const d = buf.getChannelData(0);
+  build(d, sr, mulberry32(seed));
+  const f = Math.min(N, Math.floor(0.004 * sr));
+  for (let i = 0; i < f; i++) d[N - 1 - i] *= i / f;
+  normalizeBuf(buf, 1);
+  return buf;
+}
+function buildBanks(ctx) {
+  const B = { tick: [], crack: [], pop: [], settle: [] };
+  let seed = 300;
+  for (let i = 0; i < 14; i++) B.tick.push(makeOneShot(ctx, 0.025, seed++, (d, sr, r) => {
+    addBurst(d, sr, 0, { amp: 1, decay: 0.0006 + r() * 0.0012, freq: 2500 + r() * 4500, q: 1.2 + r(), click: 0.55, body: 0.9, lp: 12000 }, r);
+  }));
+  for (let i = 0; i < 14; i++) B.crack.push(makeOneShot(ctx, 0.12, seed++, (d, sr, r) => {
+    addBurst(d, sr, 0, { amp: 1, decay: 0.0025 + r() * 0.005, freq: 900 + r() * 1900, q: 2 + r() * 3, click: 0.5, body: 1.3, lp: 8500 }, r);
+    if (r() < 0.45) addBurst(d, sr, Math.floor((0.006 + r() * 0.03) * sr),
+      { amp: 0.3 + r() * 0.4, decay: 0.0015 + r() * 0.003, freq: 1500 + r() * 3000, q: 1.5, click: 0.6, body: 0.9, lp: 10000 }, r);
+  }));
+  for (let i = 0; i < 8; i++) B.pop.push(makeOneShot(ctx, 0.5, seed++, (d, sr, r) => {
+    addBurst(d, sr, 0, { amp: 1, decay: 0.0018 + r() * 0.0015, freq: 1800 + r() * 1500, q: 1.2, click: 0.9, body: 0.8, lp: 9000 }, r);
+    addBurst(d, sr, 0, { amp: 0.9, decay: 0.012 + r() * 0.015, freq: 320 + r() * 500, q: 5 + r() * 4, click: 0, body: 1.6, lp: 4000 }, r);
+    addBurst(d, sr, Math.floor(0.002 * sr), { amp: 0.25, decay: 0.05 + r() * 0.04, freq: 900, q: 0.7, click: 0.3, body: 0.6, lp: 2200 }, r);
+    const m = 3 + Math.floor(r() * 7);
+    for (let k = 0; k < m; k++) addBurst(d, sr, Math.floor((0.02 + Math.pow(r(), 1.5) * 0.4) * sr),
+      { amp: 0.08 + r() * 0.3, decay: 0.0006 + r() * 0.0015, freq: 2000 + r() * 4000, q: 1.5, click: 0.6, body: 0.8, lp: 11000 }, r);
+  }));
+  for (let i = 0; i < 3; i++) B.settle.push(makeOneShot(ctx, 1.8, seed++, (d, sr, r) => {
+    const f0 = 70 + r() * 40, dec = 0.09 * sr, n = Math.min(d.length, Math.floor(0.5 * sr));
+    for (let j = 0; j < n; j++) { const t = j / sr; d[j] += Math.sin(2 * Math.PI * f0 * t * (1 - t * 0.6)) * Math.exp(-j / dec) * 0.8; }
+    addBurst(d, sr, 0, { amp: 0.35, decay: 0.35, freq: 400, q: 0.6, click: 0.05, body: 1, lp: 900 }, r);
+    const m = 26 + Math.floor(r() * 16);
+    for (let k = 0; k < m; k++) addBurst(d, sr, Math.floor(Math.pow(r(), 1.8) * 1.4 * sr),
+      { amp: 0.1 + r() * 0.45, decay: 0.0006 + r() * 0.003, freq: 1200 + r() * 4500, q: 1.5 + r() * 2, click: 0.5, body: 1, lp: 10000 }, r);
+  }));
+  return B;
+}
+/* small-room impulse response for a touch of space */
+function makeIR(ctx, seconds) {
+  const sr = ctx.sampleRate, N = Math.floor(sr * seconds);
+  const b = ctx.createBuffer(2, N, sr);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = b.getChannelData(ch), r = mulberry32(500 + ch);
+    let lp = 0;
+    for (let i = 0; i < N; i++) {
+      const t = i / sr;
+      const a = 1 - Math.exp(-2 * Math.PI * (4800 * Math.exp(-t * 3) + 400) / sr);
+      lp += (r() * 2 - 1 - lp) * a;
+      d[i] = lp * Math.exp(-t * 5.5) * (1 - i / N);
+    }
+    for (let k = 0; k < 10; k++) {
+      const i = Math.floor((0.004 + r() * 0.045) * sr);
+      d[i] += (r() < 0.5 ? -1 : 1) * (0.6 - k * 0.045);
+    }
+  }
+  return b;
+}
+
+const GAIN = { tick: 0.22, crack: 0.5, pop: 0.85, settle: 0.75 };
+const PAN = { tick: 0.55, crack: 0.45, pop: 0.3, settle: 0.2 };
+const audio = {
+  ctx: null, on: false, muted: false, master: null, bus: null, banks: null, canPan: false, timer: 0,
+  ensure() {
+    if (this.ctx) return this.ctx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { this.ctx = new AC({ latencyHint: 'playback' }); } catch (e) {
+      try { this.ctx = new AC(); } catch (e2) { return null; }
+    }
+    STATUS.audio = this.ctx.state;
+    this.ctx.onstatechange = () => {
+      STATUS.audio = this.ctx.state;
+      if (this.ctx.state === 'running') this.start();
+    };
+    return this.ctx;
+  },
+  live() { return this.on && this.ctx.state === 'running'; },
+  start() {
+    if (this.on || !this.ctx || this.ctx.state !== 'running') return;
+    this.on = true;
+    const ctx = this.ctx;
+    try {
+      this.canPan = typeof ctx.createStereoPanner === 'function';
+      const master = (this.master = ctx.createGain());
+      master.gain.value = 0;
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -18; comp.knee.value = 10; comp.ratio.value = 3.5; comp.attack.value = 0.002; comp.release.value = 0.25;
+      master.connect(comp); comp.connect(ctx.destination);
+      const verb = ctx.createConvolver();
+      verb.buffer = makeIR(ctx, 1.5);
+      const verbGain = ctx.createGain(); verbGain.gain.value = 0.28;
+      verb.connect(verbGain); verbGain.connect(master);
+      const bus = (this.bus = ctx.createGain());
+      const busLP = ctx.createBiquadFilter(); busLP.type = 'lowpass'; busLP.frequency.value = 9500; busLP.Q.value = 0.5;
+      bus.connect(busLP); busLP.connect(master); busLP.connect(verb);
+      const roar = ctx.createBufferSource(); roar.buffer = makeRoar(ctx, 19); roar.loop = true;
+      const roarGain = ctx.createGain(); roarGain.gain.value = 0.55;
+      roar.connect(roarGain); roarGain.connect(master);
+      const fizz = ctx.createBufferSource(); fizz.buffer = makeFizz(ctx, 13); fizz.loop = true;
+      const fizzGain = ctx.createGain(); fizzGain.gain.value = 0.32;
+      fizz.connect(fizzGain); fizzGain.connect(master); fizzGain.connect(verb);
+      this.banks = buildBanks(ctx);
+      const t0 = ctx.currentTime + 0.05;
+      roar.start(t0, Math.random() * 19);
+      fizz.start(t0, Math.random() * 13);
+      master.gain.setValueAtTime(0, t0);
+      master.gain.linearRampToValueAtTime(this.muted ? 0 : VOL, t0 + 2.5);
+    } catch (e) {
+      console.error('audio failed', e);
+      this.on = false;
+      return;
+    }
+    STATUS.audio = 'running';
+    onAudioStarted();
+  },
+  play(kind, t, s) {
+    const ctx = this.ctx, bank = this.banks[kind];
+    const src = ctx.createBufferSource();
+    src.buffer = bank[(Math.random() * bank.length) | 0];
+    src.playbackRate.value = kind === 'settle' ? 0.9 + Math.random() * 0.2 : 0.8 + Math.random() * 0.45;
+    const g = ctx.createGain();
+    g.gain.value = GAIN[kind] * s;
+    src.connect(g);
+    let tail = g;
+    if (this.canPan) {
+      const p = ctx.createStereoPanner();
+      p.pan.value = (Math.random() * 2 - 1) * PAN[kind];
+      g.connect(p);
+      tail = p;
+    }
+    tail.connect(this.bus);
+    src.onended = () => { src.disconnect(); g.disconnect(); if (tail !== g) tail.disconnect(); };
+    src.start(Math.max(t, ctx.currentTime));
+  },
+};
+
+/* one event generator, clocked by the audio context when sound is on, else by the animation */
+const crackle = {
+  next: { tick: 0, crack: 0, pop: 0, settle: 0 },
+  act: 1, target: 1, last: 0,
+  reset(t) {
+    this.next.tick = t + Math.random() * 0.2;
+    this.next.crack = t + 0.1 + Math.random() * 0.6;
+    this.next.pop = t + 0.8 + Math.random() * 3;
+    this.next.settle = t + 30 + Math.random() * 40;
+    this.last = t;
+  },
+  interval(k) {
+    const a = this.act, ex = (rate) => -Math.log(1 - Math.random()) / rate;
+    if (k === 'tick') return Math.random() < 0.3 ? 0.012 + Math.random() * 0.05 : ex(6 * a);
+    if (k === 'crack') return Math.random() < 0.22 ? 0.03 + Math.random() * 0.12 : ex(1.1 * a);
+    if (k === 'pop') return 1.2 + ex(0.13 * a);
+    return 30 + Math.random() * 60;
+  },
+  strength(k) {
+    const r = Math.random();
+    if (k === 'tick') return 0.2 + 0.8 * r * r;
+    if (k === 'crack') return 0.35 + 0.65 * r;
+    if (k === 'pop') return 0.6 + 0.4 * r;
+    return 1;
+  },
+  run(now, until, emit) {
+    for (const k in this.next) if (this.next[k] < now - 0.05) this.next[k] = now + this.interval(k) * Math.random();
+    for (let guard = 0; guard < 200; guard++) {
+      let key = null, tmin = until;
+      for (const k in this.next) if (this.next[k] < tmin) { tmin = this.next[k]; key = k; }
+      if (!key) break;
+      const dt = tmin - this.last;
+      this.last = tmin;
+      if (dt > 0) {
+        if (Math.random() < dt / 7) this.target = 0.45 + Math.random() * 1.15;
+        this.act += (this.target - this.act) * Math.min(1, dt / 3);
+      }
+      emit(key, tmin, this.strength(key));
+      this.next[key] = tmin + this.interval(key);
+    }
+  },
+};
+const vq = [];
+let evMode = 'visual';
+function emitEvent(kind, t, s) {
+  if (evMode === 'audio') audio.play(kind, t, s);
+  if (kind !== 'tick' && !document.hidden) {
+    vq.push({ kind, t, s });
+    if (vq.length > 64) vq.shift();
+  }
+}
+function audioTick() {
+  if (!audio.live() || evMode !== 'audio') return;
+  const now = audio.ctx.currentTime;
+  crackle.run(now, now + (document.hidden ? 1.5 : 0.3), emitEvent);
+}
+
+/* =====================================================================
+   Animation
+   ===================================================================== */
+let simTime = 0, flash = 0, surge = 0, emitAcc = 0;
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+function syncEventMode() {
+  const want = audio.live() ? 'audio' : 'visual';
+  if (want === evMode) return;
+  evMode = want;
+  vq.length = 0;
+  crackle.reset(want === 'audio' ? audio.ctx.currentTime + 0.25 : simTime);
+}
+function eventClock() {
+  if (evMode === 'audio') return audio.ctx.currentTime - (audio.ctx.outputLatency || audio.ctx.baseLatency || 0);
+  return simTime;
+}
+function processEvents(clock) {
+  for (let i = 0; i < vq.length; i++) {
+    const e = vq[i];
+    if (e.t > clock) continue;
+    vq.splice(i--, 1);
+    if (clock - e.t > 0.5) continue;
+    if (e.kind === 'crack') {
+      flash += 0.1 * e.s;
+      if (rand() < 0.5) spawnAmbientSpark();
+    } else if (e.kind === 'pop') {
+      flash += 0.45 * e.s;
+      sparkBurst(e.s, 'pop');
+    } else if (e.kind === 'settle') {
+      flash += 0.25;
+      surge = 1;
+      sparkBurst(1, 'settle');
+    }
+  }
+}
+
+function updateFire(dt) {
+  const t = simTime;
+  flash = Math.min(flash * Math.exp(-dt / 0.13), 1.5);
+  surge *= Math.exp(-dt / 1.4);
+  const f = 0.5 * noise1(t * 1.3, 1) + 0.3 * noise1(t * 3.7, 2) + 0.14 * noise1(t * 9.1, 3) + 0.06 * noise1(t * 21, 4);
+  const level = 0.78 + 0.44 * f + flash * 0.7 + surge * 0.35;
+  mainLight.intensity = LIGHT_BASE.main * level;
+  mainLight.color.lerpColors(FIRE_A, FIRE_B, clamp((level - 0.85) * 1.4, 0, 1));
+  mainLight.position.set(
+    (noise1(t * 0.7, 5) - 0.5) * 0.24 + (noise1(t * 4.1, 6) - 0.5) * 0.05,
+    0.58 + (noise1(t * 2.3, 7) - 0.5) * 0.08 + surge * 0.05,
+    0.12 + (noise1(t * 1.1, 8) - 0.5) * 0.04);
+  innerLight.intensity = LIGHT_BASE.inner * (0.8 + 0.35 * noise1(t * 2.9, 9)) * level;
+  innerLight.position.x = (noise1(t * 1.7, 10) - 0.5) * 0.2;
+  bounceLight.intensity = LIGHT_BASE.bounce * (0.82 + 0.25 * f + 0.25 * flash + 0.15 * surge);
+  U.uFire.value = 0.86 + 0.28 * f + flash * 0.35 + surge * 0.3;
+  U.uGlow.value = 0.8 + 0.3 * noise1(t * 0.31, 11) + flash * 0.25 + surge * 0.2;
+  /* scroll offsets wrapped to the noise texture's period: seamless, and precise forever */
+  U.uT.value.set((t * 2.3) % 32, (t * 0.9) % 32, (t * 0.45) % 32, (t * 0.25) % 32);
+}
+function updateCamera(dt) {
+  const t = simTime, k = Math.min(1, dt * 1.5), m = reduceMotion ? 0 : 1;
+  mouse.x += (mouse.tx - mouse.x) * k;
+  mouse.y += (mouse.ty - mouse.y) * k;
+  camera.position.set(
+    camBase.x + m * (0.05 * Math.sin(t * 0.071) + 0.02 * Math.sin(t * 0.13 + 1.0)) + mouse.x * 0.14 * m,
+    camBase.y + m * 0.025 * Math.sin(t * 0.093 + 2.0) + mouse.y * 0.07 * m,
+    camBase.z + m * 0.04 * Math.sin(t * 0.05));
+  camera.lookAt(CAM_TARGET);
+}
+
+/* resolution: start crisp, step down only if the machine struggles */
+let quality = Math.min(window.devicePixelRatio || 1, 1.5);
+const MAX_PIXELS = 2.3e6;
+const dbSize = new THREE.Vector2();
+function resize() {
+  const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
+  let s = quality;
+  if (w * h * s * s > MAX_PIXELS) s = Math.sqrt(MAX_PIXELS / (w * h));
+  renderer.setPixelRatio(s);
+  renderer.setSize(w, h, false);
+  renderer.getDrawingBufferSize(dbSize);
+  setPostSize(dbSize.x, dbSize.y);
+  sparkMat.uniforms.uView.value.copy(dbSize);
+  frameCamera(w / h);
+  STATUS.scale = +s.toFixed(3);
+}
+const perf = { t0: 0, n: 0, acc: 0 };
+let startMs = 0;
+function adaptQuality(now, frameMs) {
+  if (now - startMs < 4000 || frameMs > 250) { perf.t0 = now; perf.n = 0; perf.acc = 0; return; }
+  perf.n++; perf.acc += frameMs;
+  if (now - perf.t0 < 3000) return;
+  const avg = perf.acc / perf.n;
+  STATUS.fps = Math.round(1000 / avg);
+  if (avg > 22 && quality > 0.6) { quality = Math.max(0.6, quality * 0.8); resize(); }
+  perf.t0 = now; perf.n = 0; perf.acc = 0;
+}
+
+function simulate(dt) {
+  simTime += dt;
+  syncEventMode();
+  if (evMode === 'visual') crackle.run(simTime, simTime + 0.05, emitEvent);
+  processEvents(eventClock());
+  emitAcc += dt * (4 + 5 * crackle.act);
+  while (emitAcc >= 1) { emitAcc -= 1; spawnAmbientSpark(); }
+  stepSparks(dt, simTime);
+}
+
+let lastFrame = 0, running = true;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!running) return;
+  if (lastFrame && now - lastFrame < 12.5) return; /* ~60 fps is plenty, even on 120 Hz panels */
+  const rawMs = lastFrame ? now - lastFrame : 16.7;
+  lastFrame = now;
+  const dt = Math.min(rawMs / 1000, 0.1);
+  simulate(dt);
+  uploadSparks();
+  updateFire(dt);
+  updateCamera(dt);
+  renderFrame(scene, camera);
+  adaptQuality(now, rawMs);
+}
+
+/* =====================================================================
+   UI: sound unlock, mute, fullscreen, idle cursor
+   ===================================================================== */
+const hint = $('hint'), snd = $('snd');
+let idleTimer = 0;
+function poke() {
+  document.body.classList.add('ui-on');
+  document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    document.body.classList.remove('ui-on');
+    document.body.classList.add('idle');
+  }, 2600);
+}
+function onAudioStarted() {
+  hint.classList.remove('show');
+  snd.classList.add('ready');
+  syncEventMode();
+  clearInterval(audio.timer);
+  audio.timer = setInterval(audioTick, 100);
+  audioTick();
+}
+function unlockAudio() {
+  const ctx = audio.ensure();
+  if (!ctx) return;
+  if (ctx.state === 'running') audio.start();
+  else ctx.resume().then(() => audio.start()).catch(() => {});
+}
+function toggleMute() {
+  if (!audio.on) { unlockAudio(); return; }
+  audio.muted = !audio.muted;
+  const g = audio.master.gain, t = audio.ctx.currentTime;
+  g.cancelScheduledValues(t);
+  g.setValueAtTime(g.value, t);
+  g.linearRampToValueAtTime(audio.muted ? 0 : VOL, t + 0.4);
+  snd.classList.toggle('muted', audio.muted);
+  snd.setAttribute('aria-label', audio.muted ? 'Unmute sound' : 'Mute sound');
+}
+function toggleFullscreen() {
+  const d = document, el = d.documentElement;
+  let p;
+  if (!(d.fullscreenElement || d.webkitFullscreenElement)) {
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req) p = req.call(el);
+  } else {
+    const exit = d.exitFullscreen || d.webkitExitFullscreen;
+    if (exit) p = exit.call(d);
+  }
+  if (p && p.catch) p.catch(() => {});
+}
+window.addEventListener('pointermove', (e) => {
+  poke();
+  mouse.tx = (e.clientX / window.innerWidth - 0.5) * 2;
+  mouse.ty = -(e.clientY / window.innerHeight - 0.5) * 2;
+}, { passive: true });
+document.documentElement.addEventListener('mouseleave', () => { mouse.tx = 0; mouse.ty = 0; });
+for (const type of ['pointerdown', 'click', 'touchend']) {
+  window.addEventListener(type, () => { if (type === 'pointerdown') poke(); if (!audio.on) unlockAudio(); }, { passive: true });
+}
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = (e.key || '').toLowerCase();
+  if (k === 'm') toggleMute();
+  else if (k === 'f') toggleFullscreen();
+  else if (!audio.on) unlockAudio();
+});
+snd.addEventListener('click', (e) => { e.stopPropagation(); toggleMute(); });
+window.addEventListener('dblclick', toggleFullscreen);
+window.addEventListener('resize', resize);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  lastFrame = 0;
+  if (audio.on && audio.ctx.state !== 'running') audio.ctx.resume().catch(() => {});
+});
+canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); running = false; STATUS.stage = 'context-lost'; }, false);
+canvas.addEventListener('webglcontextrestored', () => {
+  setTimeout(() => {
+    try { renderAllBakes(); resize(); } catch (e) { console.error(e); }
+    lastFrame = 0; running = true; STATUS.stage = 'running';
+  }, 0);
+}, false);
+
+/* =====================================================================
+   Start: compile every shader in parallel, bake the textures, pre-warm
+   the embers so the very first frame is a fire mid-burn, then fade in.
+   ===================================================================== */
+resize();
+crackle.reset(0);
+for (let i = 0; i < 120; i++) simulate(1 / 30);
+flash = 0; surge = 0;
+updateFire(0);
+updateCamera(0);
+STATUS.stage = 'compile';
+if (renderer.compileAsync) {
+  const pre = new THREE.Scene();
+  const passMats = new Set(bakeJobs.map((j) => bakeMaterial(j.kind)));
+  for (const m of [downMat, upMat, compMat]) passMats.add(m);
+  for (const m of passMats) {
+    const o = new THREE.Mesh(fsGeo, m);
+    o.frustumCulled = false;
+    pre.add(o);
+  }
+  try {
+    await Promise.all([renderer.compileAsync(pre, fsCam), renderer.compileAsync(scene, camera)]);
+  } catch (e) { console.warn('shader pre-compile skipped', e); }
+}
+STATUS.stage = 'bake';
+renderAllBakes();
+uploadSparks();
+renderFrame(scene, camera);
+canvas.classList.add('on');
+STATUS.stage = 'running';
+startMs = performance.now();
+requestAnimationFrame(frame);
+
+/* sound starts by itself where autoplay is allowed; otherwise one click anywhere */
+{
+  const ctx = audio.ensure();
+  if (ctx) {
+    if (ctx.state === 'running') audio.start();
+    else {
+      ctx.resume().then(() => audio.start()).catch(() => {});
+      setTimeout(() => { if (!audio.on) hint.classList.add('show'); }, 1400);
+    }
+  }
+}
+
+</script>
+</body>
+</html>

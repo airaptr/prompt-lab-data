@@ -1,0 +1,1499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hearth — Wood Fireplace</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #060403;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #e8d5c0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* Subtle dark room vignette */
+    #vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse 72% 70% at 50% 56%,
+        rgba(0, 0, 0, 0) 35%,
+        rgba(4, 2, 1, 0.42) 74%,
+        rgba(2, 1, 1, 0.86) 100%
+      );
+      z-index: 2;
+    }
+
+    /* Minimal unobtrusive audio toggle */
+    #hud {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      opacity: 0.55;
+      transition: opacity 0.6s ease;
+    }
+
+    #hud:hover {
+      opacity: 0.95;
+    }
+
+    #hud.idle {
+      opacity: 0.16;
+    }
+
+    #hud.idle:hover {
+      opacity: 0.9;
+    }
+
+    #audio-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 185, 115, 0.22);
+      background: rgba(16, 10, 7, 0.55);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      color: rgba(255, 220, 185, 0.88);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: background 0.25s ease, border-color 0.25s ease, transform 0.15s ease;
+    }
+
+    #audio-btn:hover {
+      background: rgba(34, 20, 12, 0.78);
+      border-color: rgba(255, 175, 95, 0.45);
+    }
+
+    #audio-btn:active {
+      transform: scale(0.97);
+    }
+
+    #audio-btn svg {
+      width: 14px;
+      height: 14px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <div id="vignette"></div>
+
+  <div id="hud">
+    <button id="audio-btn" type="button" aria-label="Toggle fireplace audio">
+      <svg id="icon-sound-off" viewBox="0 0 24 24">
+        <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+        <line x1="23" y1="9" x2="17" y2="15"></line>
+        <line x1="17" y1="9" x2="23" y2="15"></line>
+      </svg>
+      <svg id="icon-sound-on" viewBox="0 0 24 24" style="display:none">
+        <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+      </svg>
+      <span id="audio-label">Click for crackle</span>
+    </button>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+    // =========================================================================
+    // 1. DETERMINISTIC PRNG & PROCEDURAL CANVAS TEXTURES
+    // =========================================================================
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function makeCanvas(w, h) {
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      return c;
+    }
+
+    function createStoneTextures(seed = 42, repeatX = 2, repeatY = 2) {
+      const size = 512;
+      const rand = mulberry32(seed);
+
+      const diffCanvas = makeCanvas(size, size);
+      const bumpCanvas = makeCanvas(size, size);
+      const roughCanvas = makeCanvas(size, size);
+
+      const dCtx = diffCanvas.getContext('2d');
+      const bCtx = bumpCanvas.getContext('2d');
+      const rCtx = roughCanvas.getContext('2d');
+
+      // Deep mortar base
+      dCtx.fillStyle = '#1b1815';
+      dCtx.fillRect(0, 0, size, size);
+
+      bCtx.fillStyle = '#141414';
+      bCtx.fillRect(0, 0, size, size);
+
+      rCtx.fillStyle = '#f0f0f0';
+      rCtx.fillRect(0, 0, size, size);
+
+      // Draw coursed irregular fieldstone blocks (tileable across X and Y)
+      const rows = 8;
+      const rowH = size / rows;
+
+      for (let row = 0; row < rows; row++) {
+        const y0 = row * rowH;
+        const cols = 3 + Math.floor(rand() * 3);
+        const offset = (row % 2) * (size / cols) * 0.48 + (rand() - 0.5) * 18;
+
+        // Generate column widths summing to size
+        const widths = [];
+        let sum = 0;
+        for (let c = 0; c < cols; c++) {
+          const w = 0.7 + rand() * 0.65;
+          widths.push(w);
+          sum += w;
+        }
+        let cursorX = offset;
+
+        for (let c = 0; c < cols; c++) {
+          const w = (widths[c] / sum) * size;
+          const mortar = 5 + rand() * 3.5;
+
+          const baseL = 42 + rand() * 30;
+          const warmShift = (rand() - 0.35) * 18;
+          const r = Math.min(130, Math.max(24, baseL + warmShift + 8));
+          const g = Math.min(120, Math.max(22, baseL + warmShift * 0.5 + 2));
+          const b = Math.min(110, Math.max(20, baseL - warmShift * 0.3 - 3));
+
+          const bumpVal = Math.floor(135 + rand() * 85);
+          const roughVal = Math.floor(175 + rand() * 65);
+
+          // Draw wrapped copies for seamless horizontal tiling
+          for (const wrapX of [-size, 0, size]) {
+            const x = cursorX + wrapX + mortar * 0.5;
+            const y = y0 + mortar * 0.5;
+            const bw = w - mortar;
+            const bh = rowH - mortar;
+
+            if (x + bw < -10 || x > size + 10) continue;
+
+            // Slightly irregular polygon for natural chiseled stone
+            const jitter = () => (rand() - 0.5) * 4.5;
+            const pts = [
+              [x + 4 + jitter(), y + 2 + jitter()],
+              [x + bw * 0.5 + jitter(), y + jitter() * 0.6],
+              [x + bw - 4 + jitter(), y + 2 + jitter()],
+              [x + bw - 1 + jitter() * 0.6, y + bh * 0.5 + jitter()],
+              [x + bw - 4 + jitter(), y + bh - 2 + jitter()],
+              [x + bw * 0.5 + jitter(), y + bh + jitter() * 0.6],
+              [x + 4 + jitter(), y + bh - 2 + jitter()],
+              [x + 1 + jitter() * 0.6, y + bh * 0.5 + jitter()],
+            ];
+
+            const tracePoly = (ctx) => {
+              ctx.beginPath();
+              ctx.moveTo(pts[0][0], pts[0][1]);
+              for (let i = 1; i < pts.length; i++) {
+                ctx.lineTo(pts[i][0], pts[i][1]);
+              }
+              ctx.closePath();
+            };
+
+            // Diffuse stone with subtle directional gradient
+            const grad = dCtx.createLinearGradient(x, y, x + bw * 0.4, y + bh);
+            grad.addColorStop(0, `rgb(${r + 12}, ${g + 10}, ${b + 8})`);
+            grad.addColorStop(0.55, `rgb(${r}, ${g}, ${b})`);
+            grad.addColorStop(1, `rgb(${Math.max(12, r - 14)}, ${Math.max(11, g - 13)}, ${Math.max(10, b - 12)})`);
+            tracePoly(dCtx);
+            dCtx.fillStyle = grad;
+            dCtx.fill();
+
+            // Bump with beveled edge
+            const bGrad = bCtx.createRadialGradient(
+              x + bw * 0.5, y + bh * 0.48, Math.min(bw, bh) * 0.1,
+              x + bw * 0.5, y + bh * 0.5, Math.max(bw, bh) * 0.72
+            );
+            bGrad.addColorStop(0, `rgb(${bumpVal + 25}, ${bumpVal + 25}, ${bumpVal + 25})`);
+            bGrad.addColorStop(0.75, `rgb(${bumpVal}, ${bumpVal}, ${bumpVal})`);
+            bGrad.addColorStop(1, `rgb(${Math.max(40, bumpVal - 75)}, ${Math.max(40, bumpVal - 75)}, ${Math.max(40, bumpVal - 75)})`);
+            tracePoly(bCtx);
+            bCtx.fillStyle = bGrad;
+            bCtx.fill();
+
+            // Roughness
+            tracePoly(rCtx);
+            rCtx.fillStyle = `rgb(${roughVal}, ${roughVal}, ${roughVal})`;
+            rCtx.fill();
+          }
+
+          cursorX += w;
+        }
+      }
+
+      // Add mineral speckle & surface pitting
+      for (let i = 0; i < 6500; i++) {
+        const px = rand() * size;
+        const py = rand() * size;
+        const rad = 0.6 + rand() * 2.2;
+        const bright = rand() > 0.5;
+        dCtx.fillStyle = bright
+          ? `rgba(255, 240, 220, ${0.03 + rand() * 0.05})`
+          : `rgba(8, 6, 5, ${0.05 + rand() * 0.09})`;
+        dCtx.fillRect(px, py, rad, rad);
+
+        bCtx.fillStyle = bright
+          ? `rgba(255, 255, 255, ${0.04 + rand() * 0.08})`
+          : `rgba(0, 0, 0, ${0.06 + rand() * 0.1})`;
+        bCtx.fillRect(px, py, rad, rad);
+      }
+
+      const setupTex = (canvas, isColor) => {
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(repeatX, repeatY);
+        if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+        return tex;
+      };
+
+      return {
+        map: setupTex(diffCanvas, true),
+        bumpMap: setupTex(bumpCanvas, false),
+        roughnessMap: setupTex(roughCanvas, false),
+      };
+    }
+
+    function createFirebrickTextures() {
+      const size = 256;
+      const rand = mulberry32(108);
+      const diff = makeCanvas(size, size);
+      const bump = makeCanvas(size, size);
+      const dCtx = diff.getContext('2d');
+      const bCtx = bump.getContext('2d');
+
+      dCtx.fillStyle = '#0e0b09';
+      dCtx.fillRect(0, 0, size, size);
+      bCtx.fillStyle = '#181818';
+      bCtx.fillRect(0, 0, size, size);
+
+      const rows = 8;
+      const cols = 4;
+      const rh = size / rows;
+      const cw = size / cols;
+
+      for (let r = 0; r < rows; r++) {
+        const off = (r % 2) * (cw * 0.5);
+        for (let c = -1; c <= cols; c++) {
+          const x = c * cw + off + 2;
+          const y = r * rh + 2;
+          const v = 22 + rand() * 18;
+          dCtx.fillStyle = `rgb(${v + 8}, ${v + 1}, ${v - 2})`;
+          dCtx.fillRect(x, y, cw - 4, rh - 4);
+          const bv = 120 + Math.floor(rand() * 70);
+          bCtx.fillStyle = `rgb(${bv}, ${bv}, ${bv})`;
+          bCtx.fillRect(x, y, cw - 4, rh - 4);
+        }
+      }
+
+      // Soot gradient (darker toward top)
+      const soot = dCtx.createLinearGradient(0, 0, 0, size);
+      soot.addColorStop(0, 'rgba(3, 2, 2, 0.78)');
+      soot.addColorStop(0.55, 'rgba(6, 4, 3, 0.45)');
+      soot.addColorStop(1, 'rgba(18, 10, 6, 0.12)');
+      dCtx.fillStyle = soot;
+      dCtx.fillRect(0, 0, size, size);
+
+      const map = new THREE.CanvasTexture(diff);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      map.repeat.set(2, 1.6);
+      map.colorSpace = THREE.SRGBColorSpace;
+
+      const bumpMap = new THREE.CanvasTexture(bump);
+      bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+      bumpMap.repeat.set(2, 1.6);
+
+      return { map, bumpMap };
+    }
+
+    function createWoodTextures(seed = 77, dark = true) {
+      const size = 256;
+      const rand = mulberry32(seed);
+      const diff = makeCanvas(size, size);
+      const bump = makeCanvas(size, size);
+      const dCtx = diff.getContext('2d');
+      const bCtx = bump.getContext('2d');
+
+      dCtx.fillStyle = dark ? '#24170f' : '#3d281a';
+      dCtx.fillRect(0, 0, size, size);
+      bCtx.fillStyle = '#808080';
+      bCtx.fillRect(0, 0, size, size);
+
+      for (let i = 0; i < 240; i++) {
+        const y = rand() * size;
+        const h = 1 + rand() * 3.5;
+        const shade = rand();
+        dCtx.fillStyle = shade > 0.5
+          ? `rgba(75, 48, 28, ${0.08 + rand() * 0.14})`
+          : `rgba(8, 5, 3, ${0.12 + rand() * 0.22})`;
+        dCtx.fillRect(0, y, size, h);
+
+        bCtx.fillStyle = shade > 0.5
+          ? `rgba(215, 215, 215, ${0.08 + rand() * 0.14})`
+          : `rgba(25, 25, 25, ${0.1 + rand() * 0.18})`;
+        bCtx.fillRect(0, y, size, h);
+      }
+
+      const map = new THREE.CanvasTexture(diff);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      map.colorSpace = THREE.SRGBColorSpace;
+      const bumpMap = new THREE.CanvasTexture(bump);
+      bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+      return { map, bumpMap };
+    }
+
+    // =========================================================================
+    // 2. THREE.JS RENDERER, SCENE, CAMERA & LIGHTING RIG
+    // =========================================================================
+    const canvas = document.getElementById('stage');
+    const renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x050302);
+    scene.fog = new THREE.FogExp2(0x060403, 0.085);
+
+    const camera = new THREE.PerspectiveCamera(
+      42,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      40
+    );
+    const baseCamPos = new THREE.Vector3(0, 1.38, 4.35);
+    const baseLookAt = new THREE.Vector3(0, 0.98, 0.0);
+    camera.position.copy(baseCamPos);
+    camera.lookAt(baseLookAt);
+
+    // Subtle cool-dark room ambient so shadows have depth
+    const ambientLight = new THREE.AmbientLight(0x141520, 0.28);
+    scene.add(ambientLight);
+
+    // Primary firelight (casts shadows across hearth & stone walls)
+    const fireLightMain = new THREE.PointLight(0xff7722, 16, 14, 1.65);
+    fireLightMain.position.set(0, 0.85, 0.18);
+    fireLightMain.castShadow = true;
+    fireLightMain.shadow.mapSize.set(512, 512);
+    fireLightMain.shadow.bias = -0.002;
+    fireLightMain.shadow.radius = 4;
+    scene.add(fireLightMain);
+
+    // Warm golden upper-flame bounce light (catches mantel & upper stone)
+    const fireLightHigh = new THREE.PointLight(0xffaa3b, 9, 12, 1.7);
+    fireLightHigh.position.set(0.05, 1.22, 0.35);
+    scene.add(fireLightHigh);
+
+    // Deep crimson coal-bed underglow
+    const coalLight = new THREE.PointLight(0xff3408, 6.5, 5.5, 1.8);
+    coalLight.position.set(0, 0.34, 0.05);
+    scene.add(coalLight);
+
+    // =========================================================================
+    // 3. STONE ROOM & FIREPLACE ARCHITECTURE
+    // =========================================================================
+    const stoneWallTex = createStoneTextures(42, 2.6, 2.2);
+    const stoneBreastTex = createStoneTextures(19, 1.6, 2.0);
+    const hearthTex = createStoneTextures(91, 2.2, 1.2);
+    const firebrickTex = createFirebrickTextures();
+    const mantelTex = createWoodTextures(77, true);
+    mantelTex.map.repeat.set(3, 1);
+    mantelTex.bumpMap.repeat.set(3, 1);
+
+    const stoneMat = new THREE.MeshStandardMaterial({
+      map: stoneBreastTex.map,
+      bumpMap: stoneBreastTex.bumpMap,
+      bumpScale: 0.085,
+      roughnessMap: stoneBreastTex.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+
+    const roomStoneMat = new THREE.MeshStandardMaterial({
+      map: stoneWallTex.map,
+      bumpMap: stoneWallTex.bumpMap,
+      bumpScale: 0.095,
+      roughnessMap: stoneWallTex.roughnessMap,
+      roughness: 0.95,
+      metalness: 0.03,
+      color: 0xb8aba0,
+    });
+
+    const hearthMat = new THREE.MeshStandardMaterial({
+      map: hearthTex.map,
+      bumpMap: hearthTex.bumpMap,
+      bumpScale: 0.05,
+      roughnessMap: hearthTex.roughnessMap,
+      roughness: 0.78,
+      metalness: 0.06,
+      color: 0x998e86,
+    });
+
+    const firebrickMat = new THREE.MeshStandardMaterial({
+      map: firebrickTex.map,
+      bumpMap: firebrickTex.bumpMap,
+      bumpScale: 0.045,
+      roughness: 0.96,
+      metalness: 0.02,
+    });
+
+    const mantelMat = new THREE.MeshStandardMaterial({
+      map: mantelTex.map,
+      bumpMap: mantelTex.bumpMap,
+      bumpScale: 0.04,
+      roughness: 0.82,
+      metalness: 0.04,
+    });
+
+    const ironMat = new THREE.MeshStandardMaterial({
+      color: 0x171413,
+      roughness: 0.58,
+      metalness: 0.82,
+    });
+
+    const fireplaceGroup = new THREE.Group();
+    scene.add(fireplaceGroup);
+
+    function addBox(w, h, d, mat, x, y, z, cast = true, receive = true) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+      m.position.set(x, y, z);
+      m.castShadow = cast;
+      m.receiveShadow = receive;
+      fireplaceGroup.add(m);
+      return m;
+    }
+
+    // Dark stone room walls (back wall + angled side walls to catch warm flicker)
+    addBox(14, 7.5, 0.3, roomStoneMat, 0, 3.2, -1.05, false, true);
+
+    const leftWall = new THREE.Mesh(new THREE.BoxGeometry(0.3, 7.5, 9), roomStoneMat);
+    leftWall.position.set(-4.3, 3.2, 2.2);
+    leftWall.rotation.y = 0.14;
+    leftWall.receiveShadow = true;
+    fireplaceGroup.add(leftWall);
+
+    const rightWall = new THREE.Mesh(new THREE.BoxGeometry(0.3, 7.5, 9), roomStoneMat);
+    rightWall.position.set(4.3, 3.2, 2.2);
+    rightWall.rotation.y = -0.14;
+    rightWall.receiveShadow = true;
+    fireplaceGroup.add(rightWall);
+
+    // Dark room floor
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: 0x16110d,
+      roughness: 0.86,
+      metalness: 0.05,
+    });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(16, 12), floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.set(0, 0, 2.5);
+    floor.receiveShadow = true;
+    fireplaceGroup.add(floor);
+
+    // Chimney breast surround around firebox opening (opening: x in [-1.05, 1.05], y in [0.22, 1.72])
+    // Left & right stone piers
+    addBox(1.15, 2.25, 1.08, stoneMat, -1.62, 1.125, -0.32);
+    addBox(1.15, 2.25, 1.08, stoneMat,  1.62, 1.125, -0.32);
+    // Upper chimney breast above firebox
+    addBox(4.38, 3.8, 1.08, stoneMat, 0, 3.62, -0.32);
+    // Stone lintel beam across firebox opening
+    addBox(2.45, 0.34, 1.16, stoneMat, 0, 1.88, -0.28);
+
+    // Heavy rustic timber mantel shelf
+    addBox(4.65, 0.24, 0.56, mantelMat, 0, 2.28, 0.28);
+    // Corbel supports under mantel
+    addBox(0.24, 0.26, 0.36, mantelMat, -1.78, 2.04, 0.24);
+    addBox(0.24, 0.26, 0.36, mantelMat,  1.78, 2.04, 0.24);
+
+    // Raised stone hearth slab extending into the room
+    addBox(4.7, 0.22, 1.75, hearthMat, 0, 0.11, 0.52);
+
+    // Firebox recessed cavity (firebrick back & angled sides + dark flue ceiling)
+    addBox(2.2, 1.65, 0.12, firebrickMat, 0, 1.02, -0.82, false, true);
+
+    const fbLeft = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.65, 1.15), firebrickMat);
+    fbLeft.position.set(-1.04, 1.02, -0.28);
+    fbLeft.rotation.y = -0.14;
+    fbLeft.receiveShadow = true;
+    fireplaceGroup.add(fbLeft);
+
+    const fbRight = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.65, 1.15), firebrickMat);
+    fbRight.position.set(1.04, 1.02, -0.28);
+    fbRight.rotation.y = 0.14;
+    fbRight.receiveShadow = true;
+    fireplaceGroup.add(fbRight);
+
+    // Firebox floor slab
+    addBox(2.2, 0.08, 1.2, firebrickMat, 0, 0.24, -0.24, false, true);
+
+    // Wrought-iron fireplace grate & andirons
+    const grateGroup = new THREE.Group();
+    grateGroup.position.set(0, 0.28, -0.15);
+    fireplaceGroup.add(grateGroup);
+
+    // Support bars & legs
+    for (const sx of [-0.62, 0.62]) {
+      const sideBar = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.68), ironMat);
+      sideBar.position.set(sx, 0.14, 0);
+      sideBar.castShadow = true;
+      grateGroup.add(sideBar);
+
+      for (const sz of [-0.28, 0.28]) {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.16, 0.05), ironMat);
+        leg.position.set(sx, 0.07, sz);
+        grateGroup.add(leg);
+      }
+
+      // Vertical front andiron post with finial ball
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.036, 0.44, 10), ironMat);
+      post.position.set(sx * 1.16, 0.22, 0.34);
+      post.castShadow = true;
+      grateGroup.add(post);
+
+      const finial = new THREE.Mesh(new THREE.SphereGeometry(0.052, 12, 10), ironMat);
+      finial.position.set(sx * 1.16, 0.46, 0.34);
+      grateGroup.add(finial);
+    }
+
+    // Horizontal grate ribs
+    for (let i = -3; i <= 3; i++) {
+      const rib = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.032, 0.036), ironMat);
+      rib.position.set(0, 0.16, i * 0.095);
+      rib.castShadow = true;
+      grateGroup.add(rib);
+    }
+    // Front curved-up retainer tines
+    for (let i = -2; i <= 2; i++) {
+      const tine = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.22, 0.032), ironMat);
+      tine.position.set(i * 0.28, 0.25, 0.31);
+      tine.rotation.x = 0.22;
+      grateGroup.add(tine);
+    }
+
+    // =========================================================================
+    // 4. GLOWING COAL & ASH BED + CHARRED WOOD LOGS (CUSTOM GLSL)
+    // =========================================================================
+    const sharedUniforms = {
+      uTime: { value: 0 },
+      uFlicker: { value: 1.0 },
+    };
+
+    // Coal & ash mound geometry
+    const coalGeo = new THREE.PlaneGeometry(1.65, 0.92, 48, 28);
+    coalGeo.rotateX(-Math.PI / 2);
+    const coalPos = coalGeo.attributes.position;
+    const coalRand = mulberry32(314);
+    for (let i = 0; i < coalPos.count; i++) {
+      const x = coalPos.getX(i);
+      const z = coalPos.getZ(i);
+      const dist = Math.hypot(x / 0.85, z / 0.48);
+      const dome = Math.max(0, 1 - dist * dist);
+      const bump = (coalRand() - 0.5) * 0.045 * dome;
+      coalPos.setY(i, dome * 0.14 + bump);
+    }
+    coalGeo.computeVertexNormals();
+
+    const coalMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uFlicker: sharedUniforms.uFlicker,
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+        void main() {
+          vUv = uv;
+          vLocalPos = position;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uFlicker;
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p *= 2.08;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec2 p = vLocalPos.xz * 7.5;
+          float n1 = fbm(p);
+          float n2 = fbm(p * 2.3 + vec2(uTime * 0.12, -uTime * 0.09));
+          float radial = 1.0 - smoothstep(0.18, 0.95, length(vLocalPos.xz / vec2(0.82, 0.46)));
+
+          float pulse = 0.65 + 0.35 * sin(uTime * 1.4 + n1 * 8.0) * sin(uTime * 0.7 + n2 * 5.0);
+          float heat = smoothstep(0.32, 0.78, n1 * 0.65 + n2 * 0.45) * radial * (0.72 + 0.35 * uFlicker) * pulse;
+
+          vec3 ash = vec3(0.045, 0.038, 0.036);
+          vec3 deepRed = vec3(0.75, 0.07, 0.01);
+          vec3 orange = vec3(1.6, 0.42, 0.04);
+          vec3 hotYellow = vec3(2.4, 1.45, 0.35);
+
+          vec3 col = mix(ash, deepRed, smoothstep(0.08, 0.38, heat));
+          col = mix(col, orange, smoothstep(0.35, 0.72, heat));
+          col = mix(col, hotYellow, smoothstep(0.72, 1.05, heat));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    const coalBed = new THREE.Mesh(coalGeo, coalMat);
+    coalBed.position.set(0, 0.27, -0.14);
+    fireplaceGroup.add(coalBed);
+
+    // Organic charred oak logs with glowing ember fissures
+    const logMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uFlicker: sharedUniforms.uFlicker,
+        uFireCenter: { value: new THREE.Vector3(0, 0.56, -0.12) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vNormal = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uFlicker;
+        uniform vec3 uFireCenter;
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying vec2 vUv;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+
+        void main() {
+          // Longitudinal bark ridges + charred alligator cracks
+          float bark = noise(vec2(vUv.x * 26.0, vUv.y * 5.0)) * 0.65
+                     + noise(vec2(vUv.x * 58.0, vUv.y * 14.0)) * 0.35;
+          float crack = smoothstep(0.62, 0.84, noise(vec2(vUv.x * 16.0, vUv.y * 20.0)));
+
+          vec3 toFire = uFireCenter - vWorldPos;
+          float dist = length(toFire);
+          vec3 lightDir = normalize(toFire + vec3(0.0, 0.25, 0.15));
+          float ndl = max(dot(vNormal, lightDir), 0.0);
+
+          // Proximity to fire core creates glowing charred crevices
+          float charZone = (1.0 - smoothstep(0.15, 0.68, dist));
+          float underGlow = smoothstep(0.35, -0.65, vNormal.y) * 0.55 + 0.45;
+          float breath = 0.72 + 0.28 * sin(uTime * 1.9 + vWorldPos.x * 6.0 + bark * 4.0);
+          float ember = crack * charZone * underGlow * breath * (0.75 + 0.3 * uFlicker);
+
+          vec3 darkWood = mix(vec3(0.04, 0.025, 0.018), vec3(0.13, 0.075, 0.042), bark);
+          vec3 litWood = darkWood * (0.35 + ndl * 2.2 * uFlicker * vec3(1.3, 0.72, 0.35));
+
+          vec3 emberCol = mix(vec3(1.1, 0.14, 0.01), vec3(2.5, 0.95, 0.18), smoothstep(0.25, 0.85, ember));
+          vec3 col = litWood + emberCol * smoothstep(0.06, 0.65, ember) * 1.45;
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    function createLog(radiusTop, radiusBot, length, seed) {
+      const geo = new THREE.CylinderGeometry(radiusTop, radiusBot, length, 16, 12);
+      const pos = geo.attributes.position;
+      const rand = mulberry32(seed);
+      const bend = (rand() - 0.5) * 0.06;
+      for (let i = 0; i < pos.count; i++) {
+        let x = pos.getX(i);
+        let y = pos.getY(i);
+        let z = pos.getZ(i);
+        const angle = Math.atan2(z, x);
+        const rNoise = 1.0 + 0.08 * Math.sin(angle * 5.0 + y * 4.0) + 0.04 * Math.cos(angle * 9.0 - y * 7.0);
+        x = x * rNoise + bend * (y * y);
+        z = z * rNoise;
+        pos.setXYZ(i, x, y, z);
+      }
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, logMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    const logsGroup = new THREE.Group();
+    logsGroup.position.set(0, 0.45, -0.14);
+    fireplaceGroup.add(logsGroup);
+
+    const logSpecs = [
+      // Back base log
+      { rt: 0.105, rb: 0.12, len: 1.18, seed: 11, pos: [0.02, 0.07, -0.16], rot: [0.08, 0.12, Math.PI / 2 - 0.05] },
+      // Front-left base log
+      { rt: 0.095, rb: 0.11, len: 1.05, seed: 22, pos: [-0.14, 0.06, 0.12], rot: [-0.06, -0.22, Math.PI / 2 + 0.07] },
+      // Diagonal leaning log (left-to-center)
+      { rt: 0.082, rb: 0.098, len: 0.96, seed: 33, pos: [-0.18, 0.22, 0.02], rot: [0.24, 0.35, 1.12] },
+      // Diagonal leaning log (right-to-center)
+      { rt: 0.086, rb: 0.102, len: 0.98, seed: 44, pos: [0.22, 0.21, -0.02], rot: [-0.22, -0.32, -1.16] },
+      // Smaller split log across the front-right
+      { rt: 0.068, rb: 0.08, len: 0.78, seed: 55, pos: [0.26, 0.09, 0.16], rot: [0.14, 0.48, Math.PI / 2 - 0.12] },
+    ];
+
+    for (const s of logSpecs) {
+      const log = createLog(s.rt, s.rb, s.len, s.seed);
+      log.position.set(...s.pos);
+      log.rotation.set(...s.rot);
+      logsGroup.add(log);
+    }
+    // =========================================================================
+    // 5. PROCEDURAL VOLUMETRIC FIRE SHADER (MULTI-LAYERED FLAMES)
+    // =========================================================================
+    const fireVertexShader = /* glsl */ `
+      uniform float uTime;
+      uniform float uSeed;
+      varying vec2 vUv;
+
+      void main() {
+        vUv = uv;
+        vec3 pos = position;
+        // Gentle upper flame sway in local X/Z driven by height (uv.y)
+        float sway = sin(uTime * 3.1 + uSeed * 7.0 + uv.y * 4.5) * 0.045
+                   + sin(uTime * 5.7 + uSeed * 13.0 + uv.y * 7.0) * 0.02;
+        pos.x += sway * uv.y * uv.y;
+        pos.z += cos(uTime * 2.6 + uSeed * 5.0 + uv.y * 3.8) * 0.025 * uv.y;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+      }
+    `;
+
+    const fireFragmentShader = /* glsl */ `
+      uniform float uTime;
+      uniform float uSeed;
+      uniform float uIntensity;
+      varying vec2 vUv;
+
+      // 2D Simplex-style value noise
+      vec2 hash2(vec2 p) {
+        p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+        return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
+      }
+
+      float gnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(dot(hash2(i + vec2(0.0, 0.0)), f - vec2(0.0, 0.0)),
+              dot(hash2(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0)), u.x),
+          mix(dot(hash2(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0)),
+              dot(hash2(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0)), u.x),
+          u.y
+        ) * 0.5 + 0.5;
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.52;
+        mat2 rot = mat2(0.82, 0.57, -0.57, 0.82);
+        for (int i = 0; i < 5; i++) {
+          v += a * gnoise(p);
+          p = rot * p * 2.04 + vec2(1.7, 9.2);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec2 uv = vUv;
+        float t = uTime * 1.65 + uSeed * 19.3;
+
+        // Tapered teardrop flame envelope
+        float x = (uv.x - 0.5) * 2.0;
+        float y = uv.y;
+
+        // Domain-warped upward advection
+        vec2 q = vec2(x * 1.45, y * 2.1 - t * 1.15);
+        float warpX = (fbm(q + vec2(uSeed * 3.1, 0.0)) - 0.5) * (0.45 + y * 0.85);
+        float warpY = (fbm(q * 1.3 + vec2(4.2, -t * 0.65)) - 0.5) * 0.35;
+
+        vec2 warped = vec2(x + warpX, y + warpY);
+        float n = fbm(vec2(warped.x * 2.1, warped.y * 3.0 - t * 1.55));
+        float detail = fbm(vec2(warped.x * 4.8, warped.y * 6.2 - t * 2.65));
+
+        // Wider base, tapering smoothly toward pointed licking tips
+        float width = mix(0.88, 0.14, pow(clamp(y, 0.0, 1.0), 0.72));
+        float radial = 1.0 - abs(x + warpX * 0.68) / max(width, 0.05);
+        float vertical = smoothstep(0.0, 0.14, y) * (1.0 - smoothstep(0.28, 1.02, y));
+
+        // Combine shape and turbulence into flame temperature field
+        float flame = radial * vertical + (n * 0.62 + detail * 0.28 - 0.36) * (0.55 + y * 0.55);
+        flame *= smoothstep(0.0, 0.12, y);
+        flame *= 1.0 - smoothstep(0.75, 1.0, y);
+
+        float alpha = smoothstep(0.14, 0.44, flame);
+        if (alpha < 0.004) discard;
+
+        // Blackbody-inspired wood-fire color ramp
+        float temp = clamp((flame - 0.12) * 1.55 + (1.0 - y) * 0.28, 0.0, 1.35);
+        vec3 colRed    = vec3(0.65, 0.06, 0.005);
+        vec3 colOrange = vec3(1.35, 0.34, 0.02);
+        vec3 colGold   = vec3(2.15, 0.96, 0.16);
+        vec3 colWhite  = vec3(2.8,  2.25, 1.15);
+
+        vec3 col = mix(colRed, colOrange, smoothstep(0.05, 0.42, temp));
+        col = mix(col, colGold, smoothstep(0.38, 0.78, temp));
+        col = mix(col, colWhite, smoothstep(0.76, 1.18, temp));
+
+        // Soft edge fade near plane boundaries
+        float edgeFade = smoothstep(1.0, 0.78, abs(x)) * smoothstep(1.0, 0.85, y);
+        float outAlpha = alpha * edgeFade * uIntensity;
+
+        gl_FragColor = vec4(col * outAlpha, outAlpha);
+      }
+    `;
+
+    const fireGroup = new THREE.Group();
+    fireGroup.position.set(0, 0.46, -0.11);
+    fireplaceGroup.add(fireGroup);
+
+    const flameLayers = [
+      // Core tall central flame
+      { w: 0.92, h: 1.08, pos: [0.0,  0.46,  0.0],   rotY: 0.0,   seed: 1.1, intensity: 0.92 },
+      { w: 0.84, h: 1.02, pos: [0.03, 0.44, -0.02],  rotY: 0.48,  seed: 2.7, intensity: 0.78 },
+      { w: 0.82, h: 0.98, pos: [-0.04, 0.43, -0.01], rotY: -0.52, seed: 4.3, intensity: 0.76 },
+      // Left & right licking tongues around logs
+      { w: 0.62, h: 0.82, pos: [-0.28, 0.35, 0.05],  rotY: 0.25,  seed: 6.1, intensity: 0.72 },
+      { w: 0.64, h: 0.86, pos: [0.29,  0.37, 0.03],  rotY: -0.28, seed: 8.4, intensity: 0.74 },
+      // Back & front depth layers
+      { w: 0.76, h: 0.92, pos: [0.05,  0.42, -0.14], rotY: 0.12,  seed: 10.9, intensity: 0.68 },
+      { w: 0.56, h: 0.64, pos: [-0.10, 0.27, 0.14],  rotY: -0.15, seed: 13.2, intensity: 0.64 },
+    ];
+
+    const fireMaterials = [];
+    for (const fl of flameLayers) {
+      const geo = new THREE.PlaneGeometry(fl.w, fl.h, 10, 18);
+      // Slight gentle concave curve for 3D volume
+      const gp = geo.attributes.position;
+      for (let i = 0; i < gp.count; i++) {
+        const px = gp.getX(i);
+        gp.setZ(i, -(px * px) * 0.22);
+      }
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: sharedUniforms.uTime,
+          uSeed: { value: fl.seed },
+          uIntensity: { value: fl.intensity },
+        },
+        vertexShader: fireVertexShader,
+        fragmentShader: fireFragmentShader,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      fireMaterials.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(...fl.pos);
+      mesh.rotation.y = fl.rotY;
+      fireGroup.add(mesh);
+    }
+
+    // Soft warm glow halo behind the flames inside the firebox
+    const glowMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uFlicker: sharedUniforms.uFlicker,
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uFlicker;
+        varying vec2 vUv;
+        void main() {
+          float d = length((vUv - vec2(0.5, 0.42)) * vec2(1.15, 1.25));
+          float g = exp(-d * d * 5.2) * (0.34 + 0.12 * uFlicker);
+          vec3 col = mix(vec3(0.95, 0.25, 0.03), vec3(1.4, 0.65, 0.15), exp(-d * d * 12.0));
+          gl_FragColor = vec4(col * g, g);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const glowPlane = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 1.55), glowMat);
+    glowPlane.position.set(0, 0.92, -0.36);
+    fireplaceGroup.add(glowPlane);
+
+    // =========================================================================
+    // 6. RISING EMBER PARTICLES & SUBTLE CHIMNEY SMOKE WISPS
+    // =========================================================================
+    const EMBER_COUNT = 190;
+    const emberRand = mulberry32(909);
+    const emberGeo = new THREE.BufferGeometry();
+    const emberSeeds = new Float32Array(EMBER_COUNT * 4); // x0, z0, phase, speed
+    const emberPositions = new Float32Array(EMBER_COUNT * 3);
+    const emberSizes = new Float32Array(EMBER_COUNT);
+
+    for (let i = 0; i < EMBER_COUNT; i++) {
+      emberSeeds[i * 4 + 0] = (emberRand() - 0.5) * 0.95; // spawn x
+      emberSeeds[i * 4 + 1] = (emberRand() - 0.5) * 0.42; // spawn z
+      emberSeeds[i * 4 + 2] = emberRand();                // initial life phase
+      emberSeeds[i * 4 + 3] = 0.22 + emberRand() * 0.48;  // rise speed
+
+      emberPositions[i * 3 + 0] = emberSeeds[i * 4 + 0];
+      emberPositions[i * 3 + 1] = 0.42;
+      emberPositions[i * 3 + 2] = -0.12 + emberSeeds[i * 4 + 1];
+
+      emberSizes[i] = 4.0 + emberRand() * 9.5;
+    }
+
+    emberGeo.setAttribute('position', new THREE.BufferAttribute(emberPositions, 3));
+    emberGeo.setAttribute('aSeed', new THREE.BufferAttribute(emberSeeds, 4));
+    emberGeo.setAttribute('aSize', new THREE.BufferAttribute(emberSizes, 1));
+
+    const emberMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      },
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uPixelRatio;
+        attribute vec4 aSeed;
+        attribute float aSize;
+        varying float vLife;
+        varying float vTwinkle;
+
+        void main() {
+          float speed = aSeed.w;
+          float life = fract(aSeed.z + uTime * speed * 0.34);
+          vLife = life;
+
+          // Swirling updraft path
+          float rise = pow(life, 0.88) * 1.48;
+          float swirlPhase = uTime * (1.8 + speed * 2.5) + aSeed.z * 31.4;
+          float swayAmp = 0.08 + life * 0.22;
+
+          vec3 pos = position;
+          pos.x += sin(swirlPhase) * swayAmp + sin(swirlPhase * 2.1 + aSeed.x * 9.0) * 0.04;
+          pos.y += rise;
+          pos.z += cos(swirlPhase * 0.85) * swayAmp * 0.55 - life * 0.14;
+
+          vTwinkle = 0.65 + 0.35 * sin(uTime * (9.0 + speed * 14.0) + aSeed.z * 50.0);
+
+          vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          float sizeFade = smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.65, 1.0, life));
+          gl_PointSize = aSize * uPixelRatio * sizeFade * (2.6 / max(-mvPosition.z, 0.5));
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vLife;
+        varying float vTwinkle;
+
+        void main() {
+          vec2 uv = gl_PointCoord - 0.5;
+          float d = length(uv);
+          if (d > 0.5) discard;
+
+          float core = exp(-d * d * 22.0);
+          float halo = exp(-d * d * 6.5) * 0.55;
+          float alpha = (core + halo) * vTwinkle * (1.0 - smoothstep(0.72, 1.0, vLife));
+
+          // Cooling ember color: bright gold -> fiery orange -> deep crimson
+          vec3 col = mix(vec3(2.8, 1.95, 0.75), vec3(1.9, 0.52, 0.06), smoothstep(0.05, 0.45, vLife));
+          col = mix(col, vec3(0.95, 0.12, 0.01), smoothstep(0.45, 0.9, vLife));
+
+          gl_FragColor = vec4(col * alpha, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    const embers = new THREE.Points(emberGeo, emberMat);
+    fireplaceGroup.add(embers);
+
+    // Subtle rising smoke wisps fading into the dark flue
+    const SMOKE_COUNT = 26;
+    const smokeRand = mulberry32(512);
+    const smokeGeo = new THREE.BufferGeometry();
+    const smokePos = new Float32Array(SMOKE_COUNT * 3);
+    const smokeSeeds = new Float32Array(SMOKE_COUNT * 3);
+    for (let i = 0; i < SMOKE_COUNT; i++) {
+      smokePos[i * 3 + 0] = (smokeRand() - 0.5) * 0.55;
+      smokePos[i * 3 + 1] = 1.02;
+      smokePos[i * 3 + 2] = -0.18 + (smokeRand() - 0.5) * 0.25;
+      smokeSeeds[i * 3 + 0] = smokeRand();
+      smokeSeeds[i * 3 + 1] = 0.12 + smokeRand() * 0.14;
+      smokeSeeds[i * 3 + 2] = 70 + smokeRand() * 90;
+    }
+    smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3));
+    smokeGeo.setAttribute('aSeed', new THREE.BufferAttribute(smokeSeeds, 3));
+
+    const smokeMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      },
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uPixelRatio;
+        attribute vec3 aSeed;
+        varying float vLife;
+        void main() {
+          float life = fract(aSeed.x + uTime * aSeed.y);
+          vLife = life;
+          vec3 pos = position;
+          pos.y += life * 0.9;
+          pos.x += sin(uTime * 0.9 + aSeed.x * 15.0 + life * 3.0) * 0.14 * life;
+          pos.z -= life * 0.18;
+          vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = aSeed.z * uPixelRatio * (0.55 + life * 0.9) * (2.5 / max(-mv.z, 0.5));
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vLife;
+        void main() {
+          float d = length(gl_PointCoord - 0.5);
+          if (d > 0.5) discard;
+          float soft = pow(max(0.0, 1.0 - d * 2.0), 2.2);
+          float alpha = soft * smoothstep(0.0, 0.25, vLife) * (1.0 - smoothstep(0.45, 1.0, vLife)) * 0.055;
+          vec3 col = mix(vec3(0.32, 0.16, 0.08), vec3(0.08, 0.07, 0.07), vLife);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+    const smokeWisps = new THREE.Points(smokeGeo, smokeMat);
+    fireplaceGroup.add(smokeWisps);
+    // =========================================================================
+    // 7. PROCEDURAL WEB AUDIO FIREPLACE CRACKLE & HEARTH RUMBLE
+    // =========================================================================
+    class FireplaceAudio {
+      constructor(onPopCallback) {
+        this.ctx = null;
+        this.masterGain = null;
+        this.isPlaying = false;
+        this.isMuted = false;
+        this.crackleTimer = null;
+        this.onPop = onPopCallback;
+      }
+
+      init() {
+        if (this.ctx) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+
+        this.ctx = new AudioCtx();
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = 0.0001;
+        this.masterGain.connect(this.ctx.destination);
+
+        // 4-second looping brown-ish noise buffer for warm hearth rumble
+        const sr = this.ctx.sampleRate;
+        const rumbleBuf = this.ctx.createBuffer(2, sr * 4, sr);
+        for (let ch = 0; ch < 2; ch++) {
+          const data = rumbleBuf.getChannelData(ch);
+          let last = 0;
+          for (let i = 0; i < data.length; i++) {
+            const white = Math.random() * 2 - 1;
+            last = (last + 0.025 * white) / 1.025;
+            data[i] = last * 3.4;
+          }
+        }
+
+        const rumbleSrc = this.ctx.createBufferSource();
+        rumbleSrc.buffer = rumbleBuf;
+        rumbleSrc.loop = true;
+
+        const rumbleFilter = this.ctx.createBiquadFilter();
+        rumbleFilter.type = 'lowpass';
+        rumbleFilter.frequency.value = 115;
+        rumbleFilter.Q.value = 0.7;
+
+        // Subtle draft LFO modulating the hearth roar
+        const lfo = this.ctx.createOscillator();
+        lfo.frequency.value = 0.28;
+        const lfoGain = this.ctx.createGain();
+        lfoGain.gain.value = 28;
+        lfo.connect(lfoGain);
+        lfoGain.connect(rumbleFilter.frequency);
+        lfo.start();
+
+        const rumbleGain = this.ctx.createGain();
+        rumbleGain.gain.value = 0.42;
+
+        rumbleSrc.connect(rumbleFilter);
+        rumbleFilter.connect(rumbleGain);
+        rumbleGain.connect(this.masterGain);
+        rumbleSrc.start();
+
+        // Mid-frequency soft flame air whoosh / gentle hiss
+        const hissBuf = this.ctx.createBuffer(2, sr * 3, sr);
+        for (let ch = 0; ch < 2; ch++) {
+          const data = hissBuf.getChannelData(ch);
+          let b0 = 0, b1 = 0, b2 = 0;
+          for (let i = 0; i < data.length; i++) {
+            const w = Math.random() * 2 - 1;
+            b0 = 0.997 * b0 + w * 0.029;
+            b1 = 0.985 * b1 + w * 0.032;
+            b2 = 0.950 * b2 + w * 0.048;
+            data[i] = (b0 + b1 + b2 + w * 0.015) * 0.65;
+          }
+        }
+
+        const hissSrc = this.ctx.createBufferSource();
+        hissSrc.buffer = hissBuf;
+        hissSrc.loop = true;
+
+        const hissFilter = this.ctx.createBiquadFilter();
+        hissFilter.type = 'bandpass';
+        hissFilter.frequency.value = 540;
+        hissFilter.Q.value = 0.8;
+
+        const hissGain = this.ctx.createGain();
+        hissGain.gain.value = 0.14;
+
+        hissSrc.connect(hissFilter);
+        hissFilter.connect(hissGain);
+        hissGain.connect(this.masterGain);
+        hissSrc.start();
+
+        // Short reusable white-noise buffer for crisp crackles & snaps
+        this.snapBuf = this.ctx.createBuffer(1, Math.floor(sr * 0.04), sr);
+        const sd = this.snapBuf.getChannelData(0);
+        for (let i = 0; i < sd.length; i++) {
+          const env = Math.exp(-i / (sr * 0.0045));
+          sd[i] = (Math.random() * 2 - 1) * env;
+        }
+      }
+
+      triggerCrackle(loud = false) {
+        if (!this.ctx || this.ctx.state !== 'running' || this.isMuted) return;
+
+        const now = this.ctx.currentTime;
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.snapBuf;
+
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = loud
+          ? 1200 + Math.random() * 2200
+          : 2200 + Math.random() * 3800;
+        filter.Q.value = loud ? 1.8 + Math.random() * 2.5 : 2.5 + Math.random() * 4.0;
+
+        const gain = this.ctx.createGain();
+        const peak = loud
+          ? 0.22 + Math.random() * 0.28
+          : 0.04 + Math.random() * 0.11;
+        const dur = loud ? 0.016 + Math.random() * 0.022 : 0.006 + Math.random() * 0.012;
+
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(peak, now + 0.0012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+        const pan = this.ctx.createStereoPanner ? this.ctx.createStereoPanner() : null;
+        if (pan) {
+          pan.pan.value = (Math.random() - 0.5) * 0.55;
+          src.connect(filter);
+          filter.connect(gain);
+          gain.connect(pan);
+          pan.connect(this.masterGain);
+        } else {
+          src.connect(filter);
+          filter.connect(gain);
+          gain.connect(this.masterGain);
+        }
+
+        src.start(now);
+        src.stop(now + dur + 0.005);
+
+        if (loud && this.onPop) {
+          this.onPop(0.18 + Math.random() * 0.22);
+        }
+      }
+
+      scheduleCrackles() {
+        if (this.crackleTimer) clearTimeout(this.crackleTimer);
+        const loop = () => {
+          if (!this.isPlaying) return;
+          const r = Math.random();
+          if (r < 0.16) {
+            // Crisp wood pop + optional quick echo crackle
+            this.triggerCrackle(true);
+            if (Math.random() < 0.45) {
+              setTimeout(() => this.triggerCrackle(false), 18 + Math.random() * 42);
+            }
+          } else {
+            this.triggerCrackle(false);
+            if (Math.random() < 0.28) {
+              setTimeout(() => this.triggerCrackle(false), 12 + Math.random() * 30);
+            }
+          }
+          const nextDelay = 55 + Math.pow(Math.random(), 1.7) * 420;
+          this.crackleTimer = setTimeout(loop, nextDelay);
+        };
+        loop();
+      }
+
+      async start() {
+        this.init();
+        if (!this.ctx) return false;
+        if (this.ctx.state === 'suspended') {
+          try {
+            await this.ctx.resume();
+          } catch (_) {
+            return false;
+          }
+        }
+        if (this.ctx.state !== 'running') return false;
+
+        this.isPlaying = true;
+        this.isMuted = false;
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(0.65, now, 0.35);
+        this.scheduleCrackles();
+        return true;
+      }
+
+      toggle() {
+        if (!this.isPlaying) {
+          return this.start();
+        }
+        this.isMuted = !this.isMuted;
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(this.isMuted ? 0.0001 : 0.65, now, 0.12);
+        return Promise.resolve(!this.isMuted);
+      }
+    }
+
+    // Audio UI wiring
+    const hud = document.getElementById('hud');
+    const audioBtn = document.getElementById('audio-btn');
+    const audioLabel = document.getElementById('audio-label');
+    const iconOff = document.getElementById('icon-sound-off');
+    const iconOn = document.getElementById('icon-sound-on');
+
+    let popBoost = 0;
+    const fireAudio = new FireplaceAudio((boost) => {
+      popBoost = Math.min(0.45, popBoost + boost);
+    });
+
+    function updateAudioUI(active) {
+      iconOn.style.display = active ? 'block' : 'none';
+      iconOff.style.display = active ? 'none' : 'block';
+      audioLabel.textContent = active ? 'Sound on' : 'Click for crackle';
+    }
+
+    // Try immediate autoplay (works in permissive browsers; falls back cleanly on first gesture)
+    fireAudio.start().then((ok) => {
+      updateAudioUI(ok);
+      if (ok) {
+        setTimeout(() => hud.classList.add('idle'), 2600);
+      }
+    });
+
+    // Unlock audio on first pointer or key interaction anywhere on the page
+    const unlockOnce = async () => {
+      if (!fireAudio.isPlaying) {
+        const ok = await fireAudio.start();
+        updateAudioUI(ok);
+        if (ok) {
+          setTimeout(() => hud.classList.add('idle'), 2200);
+        }
+      }
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('keydown', unlockOnce, { passive: true });
+
+    audioBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const active = await fireAudio.toggle();
+      updateAudioUI(active);
+      if (active) {
+        setTimeout(() => hud.classList.add('idle'), 2200);
+      } else {
+        hud.classList.remove('idle');
+      }
+    });
+
+    // =========================================================================
+    // 8. SUBTLE PARALLAX, WARM FLICKER & RENDER LOOP
+    // =========================================================================
+    const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
+    let idleTimer = null;
+
+    window.addEventListener('pointermove', (e) => {
+      pointer.tx = (e.clientX / window.innerWidth - 0.5) * 2;
+      pointer.ty = (e.clientY / window.innerHeight - 0.5) * 2;
+      if (fireAudio.isPlaying) {
+        hud.classList.remove('idle');
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => hud.classList.add('idle'), 2800);
+      }
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      const pr = Math.min(window.devicePixelRatio || 1, 2);
+      renderer.setPixelRatio(pr);
+      renderer.setSize(w, h);
+      emberMat.uniforms.uPixelRatio.value = pr;
+      smokeMat.uniforms.uPixelRatio.value = pr;
+    });
+
+    let elapsed = 0;
+    let lastTime = performance.now();
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min((now - lastTime) * 0.001, 0.05);
+      lastTime = now;
+      elapsed += dt;
+
+      // Decay pop flare smoothly
+      popBoost *= Math.exp(-dt * 9.5);
+
+      // Multi-octave organic fire flicker
+      const slow = Math.sin(elapsed * 1.35) * 0.11 + Math.sin(elapsed * 2.15 + 1.2) * 0.08;
+      const mid  = Math.sin(elapsed * 5.4) * 0.075 + Math.cos(elapsed * 7.8 + 0.7) * 0.055;
+      const fast = Math.sin(elapsed * 14.3) * 0.035 + Math.sin(elapsed * 21.7 + 2.3) * 0.025;
+      const flicker = Math.max(0.62, 1.0 + slow + mid + fast + popBoost);
+
+      sharedUniforms.uTime.value = elapsed;
+      sharedUniforms.uFlicker.value = flicker;
+
+      // Warm flickering firelight dancing across the stone walls & hearth
+      fireLightMain.intensity = 15.5 * flicker;
+      fireLightMain.position.x = Math.sin(elapsed * 3.8) * 0.085 + Math.cos(elapsed * 6.9) * 0.04;
+      fireLightMain.position.y = 0.86 + Math.sin(elapsed * 4.9 + 0.5) * 0.055 + popBoost * 0.08;
+      fireLightMain.position.z = 0.22 + Math.cos(elapsed * 3.1) * 0.04;
+
+      fireLightHigh.intensity = 8.8 * (0.9 + (flicker - 1.0) * 1.25);
+      fireLightHigh.position.x = 0.04 + Math.cos(elapsed * 4.4) * 0.11;
+      fireLightHigh.position.y = 1.24 + Math.sin(elapsed * 6.1) * 0.06;
+
+      coalLight.intensity = 6.2 * (0.92 + slow * 0.5 + popBoost * 0.6);
+
+      // Subtle living breathing camera drift + gentle mouse parallax
+      pointer.x += (pointer.tx - pointer.x) * Math.min(1, dt * 2.2);
+      pointer.y += (pointer.ty - pointer.y) * Math.min(1, dt * 2.2);
+
+      const breathX = Math.sin(elapsed * 0.17) * 0.07;
+      const breathY = Math.sin(elapsed * 0.23 + 0.8) * 0.035;
+      camera.position.x = baseCamPos.x + breathX + pointer.x * 0.22;
+      camera.position.y = baseCamPos.y + breathY - pointer.y * 0.11;
+      camera.position.z = baseCamPos.z + Math.cos(elapsed * 0.14) * 0.05;
+      camera.lookAt(baseLookAt);
+
+      renderer.render(scene, camera);
+    }
+
+    // Render first frame immediately so it looks finished instantly on load
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

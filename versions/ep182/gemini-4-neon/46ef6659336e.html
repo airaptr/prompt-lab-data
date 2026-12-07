@@ -1,0 +1,2178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>New York Voxel Diorama — Procedural Pixel Art Animation</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #181715;
+    color: #F1ECE2;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #display {
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    background: #F1ECE2;
+    display: block;
+  }
+  #hud {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: rgba(24, 22, 20, 0.84);
+    border: 1px solid rgba(241, 236, 226, 0.18);
+    border-radius: 8px;
+    backdrop-filter: blur(6px);
+    font-size: 12px;
+    z-index: 20;
+    user-select: none;
+    transition: opacity 0.25s;
+  }
+  #hud button {
+    background: #2C2926;
+    color: #F1ECE2;
+    border: 1px solid rgba(241, 236, 226, 0.22);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #hud button:hover { background: #3D3833; }
+  #hud button.recording {
+    background: #B83227;
+    border-color: #FF6B5E;
+    color: #FFF;
+  }
+  #scrubber {
+    width: 220px;
+    accent-color: #E8B931;
+    cursor: pointer;
+  }
+  #timeLabel {
+    min-width: 96px;
+    text-align: center;
+    color: #D8D1C4;
+  }
+  #partLabel {
+    min-width: 148px;
+    color: #E8B931;
+    font-weight: 600;
+  }
+  #recStatus {
+    color: #FF8E84;
+    font-size: 11px;
+    display: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="display" width="1920" height="1080"></canvas>
+</div>
+<div id="hud">
+  <button id="btnPlay" title="Play / Pause">Pause</button>
+  <button id="btnRestart" title="Restart">Restart</button>
+  <input id="scrubber" type="range" min="0" max="25" step="0.0333" value="0" />
+  <span id="timeLabel">00.0s / 25.0s</span>
+  <span id="partLabel">PART 1 · LIBERTY</span>
+  <button id="btnMute" title="Toggle Sound">Sound: On</button>
+  <button id="btnRecord" title="Record full 25s loop to WebM">Record WebM</button>
+  <span id="recStatus">REC</span>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. CONSTANTS & DISPLAY SETUP (1920x1080 = 3x nearest-neighbor of 640x360)
+  // =========================================================================
+  const OUT_W = 1920;
+  const OUT_H = 1080;
+  const W = 640;
+  const H = 360;
+  const FPS = 30;
+  const TOTAL_DUR = 25.0;
+  const TOTAL_FRAMES = Math.round(TOTAL_DUR * FPS);
+
+  const displayCanvas = document.getElementById('display');
+  const displayCtx = displayCanvas.getContext('2d', { alpha: false });
+  displayCtx.imageSmoothingEnabled = false;
+
+  const lowCanvas = document.createElement('canvas');
+  lowCanvas.width = W;
+  lowCanvas.height = H;
+  const lowCtx = lowCanvas.getContext('2d', { alpha: false });
+  const imgData = lowCtx.createImageData(W, H);
+  const colorBuf = new Uint32Array(imgData.data.buffer);
+  const depthBuf = new Float32Array(W * H);
+  const objBuf = new Uint16Array(W * H);
+
+  // =========================================================================
+  // 2. MATH, PRNG & COLOR HELPERS
+  // =========================================================================
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (a, b, x) => {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInOutCubic = (t) => {
+    t = clamp(t, 0, 1);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  };
+  const easeOutBack = (t) => {
+    t = clamp(t, 0, 1);
+    const c1 = 2.0;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+  const easeOutBounce = (t) => {
+    t = clamp(t, 0, 1);
+    const n1 = 7.5625, d1 = 2.75;
+    if (t < 1 / d1) return n1 * t * t;
+    if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+    if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+    return n1 * (t -= 2.625 / d1) * t + 0.984375;
+  };
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function hash2(x, y) {
+    let n = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+    n = (n ^ (n >>> 13)) * 1274126177;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // Pack RGB (0..255) into little-endian ABGR Uint32
+  function packRGB(r, g, b) {
+    return (0xFF000000 | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)) >>> 0;
+  }
+
+  function hexToRGB(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  // Precomputed shaded face triad [top 100%, left 85%, right 60%]
+  const shadeCache = new Map();
+  function getShades(hex) {
+    let s = shadeCache.get(hex);
+    if (s) return s;
+    const [r, g, b] = hexToRGB(hex);
+    s = [
+      packRGB(r, g, b),
+      packRGB(Math.round(r * 0.85), Math.round(g * 0.85), Math.round(b * 0.85)),
+      packRGB(Math.round(r * 0.60), Math.round(g * 0.60), Math.round(b * 0.60)),
+    ];
+    shadeCache.set(hex, s);
+    return s;
+  }
+
+  const OUTLINE_COL = packRGB(34, 30, 27); // #221E1B dark warm silhouette outline
+  const CREAM_RGB = [241, 236, 226]; // #F1ECE2
+  const SKY_TOP_RGB = [146, 198, 232]; // soft sky blue top
+  const SKY_BOT_RGB = [223, 238, 248]; // soft sky blue horizon
+
+  // =========================================================================
+  // 3. PROCEDURAL WEB AUDIO ENGINE
+  // =========================================================================
+  let audioCtx = null;
+  let audioDest = null;
+  let audioMuted = false;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+      audioDest = audioCtx.createMediaStreamDestination();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function playPop(pitch = 440, vol = 0.16) {
+    if (audioMuted) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(pitch * 1.45, now);
+    osc.frequency.exponentialRampToValueAtTime(pitch * 0.68, now + 0.055);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    if (audioDest) gain.connect(audioDest);
+    osc.start(now);
+    osc.stop(now + 0.075);
+  }
+
+  function playThud(strength = 0.5) {
+    if (audioMuted) return;
+    const ctx = ensureAudio();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(110 + strength * 35, now);
+    osc.frequency.exponentialRampToValueAtTime(36, now + 0.14 + strength * 0.12);
+    const v = clamp(0.10 + strength * 0.16, 0.05, 0.30);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(v, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16 + strength * 0.14);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    if (audioDest) gain.connect(audioDest);
+    osc.start(now);
+    osc.stop(now + 0.32);
+  }
+
+  window.addEventListener('pointerdown', () => ensureAudio(), { once: true });
+
+  // =========================================================================
+  // 4. CORE 3D ORTHOGRAPHIC VOXEL / BOX SOFTWARE RASTERIZER
+  // =========================================================================
+  const cam = {
+    yaw: Math.PI / 4,     // 45 deg
+    elev: Math.PI / 6,    // 30 deg
+    scale: 3.0,           // pixels per world unit
+    cx: W * 0.5,
+    cy: H * 0.5,
+    cosY: Math.SQRT1_2,
+    sinY: Math.SQRT1_2,
+    cosE: Math.cos(Math.PI / 6),
+    sinE: 0.5,
+    // Precomputed screen-space basis vectors for +X, +Y, +Z
+    xx: 0, xy: 0, xd: 0,
+    yx: 0, yy: 0, yd: 0,
+    zx: 0, zy: 0, zd: 0,
+  };
+
+  function setCamera(yaw, elev, scale, cx, cy) {
+    cam.yaw = yaw;
+    cam.elev = elev;
+    cam.scale = scale;
+    cam.cx = cx;
+    cam.cy = cy;
+    const cyw = Math.cos(yaw), syw = Math.sin(yaw);
+    const cel = Math.cos(elev), sel = Math.sin(elev);
+    cam.cosY = cyw; cam.sinY = syw;
+    cam.cosE = cel; cam.sinE = sel;
+
+    // World (x,y,z) -> rotated (rx, ry, z):
+    // rx = x*cosY - y*sinY
+    // ry = x*sinY + y*cosY
+    // sx = cx + rx * scale
+    // sy = cy + (ry * sinE - z * cosE) * scale
+    // depth = ry * cosE + z * sinE
+    cam.xx = cyw * scale;
+    cam.xy = syw * sel * scale;
+    cam.xd = syw * cel;
+
+    cam.yx = -syw * scale;
+    cam.yy = cyw * sel * scale;
+    cam.yd = cyw * cel;
+
+    cam.zx = 0;
+    cam.zy = -cel * scale;
+    cam.zd = sel;
+  }
+
+  function project(x, y, z) {
+    return [
+      cam.cx + x * cam.xx + y * cam.yx,
+      cam.cy + x * cam.xy + y * cam.yy + z * cam.zy,
+      x * cam.xd + y * cam.yd + z * cam.zd,
+    ];
+  }
+
+  function clearBuffers(skyMix = 0) {
+    depthBuf.fill(-1e9);
+    objBuf.fill(0);
+    if (skyMix <= 0.001) {
+      colorBuf.fill(packRGB(CREAM_RGB[0], CREAM_RGB[1], CREAM_RGB[2]));
+      return;
+    }
+    for (let y = 0; y < H; y++) {
+      const gy = y / (H - 1);
+      const sr = lerp(SKY_TOP_RGB[0], SKY_BOT_RGB[0], gy);
+      const sg = lerp(SKY_TOP_RGB[1], SKY_BOT_RGB[1], gy);
+      const sb = lerp(SKY_TOP_RGB[2], SKY_BOT_RGB[2], gy);
+      const r = Math.round(lerp(CREAM_RGB[0], sr, skyMix));
+      const g = Math.round(lerp(CREAM_RGB[1], sg, skyMix));
+      const b = Math.round(lerp(CREAM_RGB[2], sb, skyMix));
+      const c = packRGB(r, g, b);
+      colorBuf.fill(c, y * W, (y + 1) * W);
+    }
+  }
+
+  // Blend a soft round grey shadow onto the ground plane (or screen ellipse)
+  function drawGroundShadow(wx, wy, wz, rx, ry, alpha = 0.22) {
+    const [sx, sy, sd] = project(wx, wy, wz);
+    const prx = Math.max(1, rx * cam.scale);
+    const pry = Math.max(1, ry * cam.scale * Math.max(0.18, cam.sinE));
+    const x0 = Math.max(0, Math.floor(sx - prx - 1));
+    const x1 = Math.min(W - 1, Math.ceil(sx + prx + 1));
+    const y0 = Math.max(0, Math.floor(sy - pry - 1));
+    const y1 = Math.min(H - 1, Math.ceil(sy + pry + 1));
+    const invRx2 = 1 / (prx * prx);
+    const invRy2 = 1 / (pry * pry);
+    const sr = 110, sg = 106, sb = 100;
+
+    for (let py = y0; py <= y1; py++) {
+      const dy = py - sy;
+      const dy2 = dy * dy * invRy2;
+      if (dy2 > 1) continue;
+      const row = py * W;
+      for (let px = x0; px <= x1; px++) {
+        const dx = px - sx;
+        const d2 = dx * dx * invRx2 + dy2;
+        if (d2 >= 1) continue;
+        const idx = row + px;
+        if (depthBuf[idx] > sd + 0.08) continue;
+        // Soft stepped falloff for pixel-art feel
+        const a = d2 < 0.55 ? alpha : alpha * (1 - (d2 - 0.55) / 0.45);
+        const bg = colorBuf[idx];
+        const br = bg & 255;
+        const bgc = (bg >> 8) & 255;
+        const bb = (bg >> 16) & 255;
+        const nr = Math.round(br + (sr - br) * a);
+        const ng = Math.round(bgc + (sg - bgc) * a);
+        const nb = Math.round(bb + (sb - bb) * a);
+        colorBuf[idx] = packRGB(nr, ng, nb);
+      }
+    }
+  }
+
+  // Fast scanline triangle rasterizer with exact linear depth interpolation
+  function fillTri(x0, y0, d0, x1, y1, d1, x2, y2, d2, col, objId) {
+    const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+    const maxX = Math.min(W - 1, Math.ceil(Math.max(x0, x1, x2)));
+    const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+    const maxY = Math.min(H - 1, Math.ceil(Math.max(y0, y1, y2)));
+    if (minX > maxX || minY > maxY) return;
+
+    const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (Math.abs(area) < 1e-4) return;
+    const invA = 1 / area;
+
+    // Edge equation increments
+    const a12 = (y1 - y2), b12 = (x2 - x1);
+    const a20 = (y2 - y0), b20 = (x0 - x2);
+    const a01 = (y0 - y1), b01 = (x1 - x0);
+    const sign = area > 0 ? 1 : -1;
+
+    // Precompute depth plane gradients
+    const ddDx = ((d0 * a12 + d1 * a20 + d2 * a01) * invA);
+    const ddDy = ((d0 * b12 + d1 * b20 + d2 * b01) * invA);
+
+    const sx0 = minX + 0.5;
+    const sy0 = minY + 0.5;
+    let w0Row = ((x2 - x1) * (sy0 - y1) - (y2 - y1) * (sx0 - x1)) * sign;
+    let w1Row = ((x0 - x2) * (sy0 - y2) - (y0 - y2) * (sx0 - x2)) * sign;
+    let w2Row = ((x1 - x0) * (sy0 - y0) - (y1 - y0) * (sx0 - x0)) * sign;
+
+    const dw0x = -(y2 - y1) * sign, dw0y = (x2 - x1) * sign;
+    const dw1x = -(y0 - y2) * sign, dw1y = (x0 - x2) * sign;
+    const dw2x = -(y1 - y0) * sign, dw2y = (x1 - x0) * sign;
+
+    const dStart = d0 + (sx0 - x0) * ddDx + (sy0 - y0) * ddDy;
+
+    for (let py = minY; py <= maxY; py++) {
+      let w0 = w0Row, w1 = w1Row, w2 = w2Row;
+      let d = dStart + (py - minY) * ddDy;
+      const row = py * W;
+      for (let px = minX; px <= maxX; px++) {
+        if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+          const idx = row + px;
+          if (d > depthBuf[idx]) {
+            depthBuf[idx] = d;
+            colorBuf[idx] = col;
+            objBuf[idx] = objId;
+          }
+        }
+        w0 += dw0x; w1 += dw1x; w2 += dw2x;
+        d += ddDx;
+      }
+      w0Row += dw0y; w1Row += dw1y; w2Row += dw2y;
+    }
+  }
+
+  function fillQuad(x0, y0, d0, x1, y1, d1, x2, y2, d2, x3, y3, d3, col, objId) {
+    fillTri(x0, y0, d0, x1, y1, d1, x2, y2, d2, col, objId);
+    fillTri(x0, y0, d0, x2, y2, d2, x3, y3, d3, col, objId);
+  }
+
+  // Draw an axis-aligned 3D box [x..x+dx, y..y+dy, z..z+dz] with flat lighting:
+  // Top (+Z): 100%, Left (+Y or -X): 85%, Right (+X or -Y): 60%
+  function drawBox(x, y, z, dx, dy, dz, hex, objId = 0) {
+    if (dx <= 0 || dy <= 0 || dz <= 0) return;
+    const [cTop, cLeft, cRight] = typeof hex === 'string' ? getShades(hex) : hex;
+
+    // Quick frustum cull on center
+    const mx = x + dx * 0.5, my = y + dy * 0.5, mz = z + dz * 0.5;
+    const [csx, csy] = project(mx, my, mz);
+    const maxR = (dx + dy + dz) * cam.scale + 4;
+    if (csx + maxR < 0 || csx - maxR > W || csy + maxR < 0 || csy - maxR > H) return;
+
+    const x0 = x, x1 = x + dx;
+    const y0 = y, y1 = y + dy;
+    const z0 = z, z1 = z + dz;
+
+    // 8 corners projected (only compute what's needed)
+    const bx = cam.xx, by = cam.xy, bd = cam.xd;
+    const yx = cam.yx, yy = cam.yy, yd = cam.yd;
+    const zy = cam.zy, zd = cam.zd;
+
+    const p = (px, py, pz) => [
+      cam.cx + px * bx + py * yx,
+      cam.cy + px * by + py * yy + pz * zy,
+      px * bd + py * yd + pz * zd,
+    ];
+
+    // Visible X face: whichever has larger depth along cam.xd
+    if (cam.xd > 0.001) {
+      // +X face (right side at yaw=45 -> 60% brightness)
+      const a = p(x1, y0, z0), b = p(x1, y1, z0), c = p(x1, y1, z1), d = p(x1, y0, z1);
+      fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cRight, objId);
+    } else if (cam.xd < -0.001) {
+      // -X face
+      const a = p(x0, y0, z0), b = p(x0, y1, z0), c = p(x0, y1, z1), d = p(x0, y0, z1);
+      fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cLeft, objId);
+    }
+
+    // Visible Y face: whichever has larger depth along cam.yd
+    if (cam.yd > 0.001) {
+      // +Y face (left side at yaw=45 -> 85% brightness)
+      const a = p(x0, y1, z0), b = p(x1, y1, z0), c = p(x1, y1, z1), d = p(x0, y1, z1);
+      fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cLeft, objId);
+    } else if (cam.yd < -0.001) {
+      // -Y face
+      const a = p(x0, y0, z0), b = p(x1, y0, z0), c = p(x1, y0, z1), d = p(x0, y0, z1);
+      fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cRight, objId);
+    }
+
+    // Top (+Z) face (always visible when elev > 0 -> 100% brightness)
+    if (cam.zd > 0.001) {
+      const a = p(x0, y0, z1), b = p(x1, y0, z1), c = p(x1, y1, z1), d = p(x0, y1, z1);
+      fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cTop, objId);
+    }
+  }
+
+  // Draw a flat horizontal tile on Z plane (for roads, sidewalks, water, stripes)
+  function drawTile(x, y, z, dx, dy, hex, objId = 0) {
+    const cTop = typeof hex === 'string' ? getShades(hex)[0] : hex;
+    const x0 = x, x1 = x + dx, y0 = y, y1 = y + dy;
+    const a = project(x0, y0, z), b = project(x1, y0, z), c = project(x1, y1, z), d = project(x0, y1, z);
+    fillQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], cTop, objId);
+  }
+
+  // Draw a small pixel/voxel particle (steam, dust, waterfall droplet)
+  function drawParticle(wx, wy, wz, sizePx, hex, objId = 0) {
+    const [sx, sy, sd] = project(wx, wy, wz);
+    const r = Math.max(0.5, sizePx * 0.5);
+    const x0 = Math.max(0, Math.floor(sx - r));
+    const x1 = Math.min(W - 1, Math.floor(sx + r));
+    const y0 = Math.max(0, Math.floor(sy - r));
+    const y1 = Math.min(H - 1, Math.floor(sy + r));
+    const col = typeof hex === 'string' ? getShades(hex)[0] : hex;
+    for (let py = y0; py <= y1; py++) {
+      const row = py * W;
+      for (let px = x0; px <= x1; px++) {
+        const idx = row + px;
+        if (sd > depthBuf[idx]) {
+          depthBuf[idx] = sd;
+          colorBuf[idx] = col;
+          objBuf[idx] = objId;
+        }
+      }
+    }
+  }
+
+  // Draw a single 1px-outlined silhouette pass over the 640x360 buffer
+  // Objects with objId in [1..59999] cast a 1px dark outline onto adjacent pixels behind them.
+  const outlineScratch = new Uint8Array(W * H);
+  function applyOutlines() {
+    outlineScratch.fill(0);
+    for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
+      for (let x = 1; x < W - 1; x++) {
+        const idx = row + x;
+        const id = objBuf[idx];
+        const d = depthBuf[idx];
+        // Check 4 neighbors: if a neighbor has a valid outline-casting objId != id and is closer,
+        // mark THIS pixel as outline!
+        const n1 = idx - 1, n2 = idx + 1, n3 = idx - W, n4 = idx + W;
+        const id1 = objBuf[n1], id2 = objBuf[n2], id3 = objBuf[n3], id4 = objBuf[n4];
+        if (
+          (id1 > 0 && id1 < 60000 && id1 !== id && depthBuf[n1] > d + 0.05) ||
+          (id2 > 0 && id2 < 60000 && id2 !== id && depthBuf[n2] > d + 0.05) ||
+          (id3 > 0 && id3 < 60000 && id3 !== id && depthBuf[n3] > d + 0.05) ||
+          (id4 > 0 && id4 < 60000 && id4 !== id && depthBuf[n4] > d + 0.05)
+        ) {
+          outlineScratch[idx] = 1;
+        }
+      }
+    }
+    for (let i = 0; i < W * H; i++) {
+      if (outlineScratch[i]) colorBuf[i] = OUTLINE_COL;
+    }
+  }
+
+  function presentFrame() {
+    lowCtx.putImageData(imgData, 0, 0);
+    displayCtx.imageSmoothingEnabled = false;
+    displayCtx.drawImage(lowCanvas, 0, 0, OUT_W, OUT_H);
+  }
+
+  // =========================================================================
+  // 5. PART 1 — HERO VOXEL MODELS & LADDER-STEP BUILD CHOREOGRAPHY (0-5s)
+  // =========================================================================
+
+  function createLibertyModel() {
+    const boxes = [];
+    const add = (x, y, z, dx, dy, dz, col, tag = null) =>
+      boxes.push({ x, y, z, dx, dy, dz, col, tag });
+
+    const GR1 = '#B8B0A3'; // granite light
+    const GR2 = '#9E9689'; // granite mid
+    const GR3 = '#857E72'; // granite dark
+    const CP1 = '#73AA93'; // copper green bright
+    const CP2 = '#5E937D'; // copper green mid
+    const CP3 = '#4B7B67'; // copper green fold shadow
+    const GLD = '#DFB03E'; // torch gold
+
+    // Granite pedestal (z: 0..11)
+    add(-5.5, -5.5, 0, 11, 11, 1.5, GR2);
+    add(-4.8, -4.8, 1.5, 9.6, 9.6, 1.5, GR1);
+    add(-4.2, -4.2, 3.0, 8.4, 8.4, 1.0, GR3);
+    // Pedestal shaft with corner pilasters
+    add(-3.6, -3.6, 4.0, 7.2, 7.2, 5.2, GR1);
+    add(-3.9, -3.9, 4.0, 1.2, 1.2, 5.2, GR2);
+    add(2.7, -3.9, 4.0, 1.2, 1.2, 5.2, GR2);
+    add(-3.9, 2.7, 4.0, 1.2, 1.2, 5.2, GR2);
+    add(2.7, 2.7, 4.0, 1.2, 1.2, 5.2, GR2);
+    // Pedestal dark archway/plaque accents on sides
+    add(-1.4, 3.5, 5.2, 2.8, 0.3, 2.6, GR3);
+    add(3.5, -1.4, 5.2, 0.3, 2.8, 2.6, GR3);
+    // Pedestal cornice
+    add(-4.2, -4.2, 9.2, 8.4, 8.4, 0.9, GR2);
+    add(-3.8, -3.8, 10.1, 7.6, 7.6, 0.9, GR1);
+
+    // Copper Statue base & robe with folds (z: 11..22.5)
+    add(-2.8, -2.5, 11.0, 5.6, 5.0, 2.4, CP2);
+    add(-2.5, -2.2, 13.4, 5.0, 4.4, 2.6, CP1);
+    // Sculpted vertical robe folds
+    add(-2.2, 2.0, 11.2, 0.9, 0.6, 5.2, CP3);
+    add(-0.6, 2.1, 11.2, 1.0, 0.6, 6.4, CP2);
+    add(1.1, 2.0, 11.2, 0.9, 0.6, 5.8, CP3);
+    add(2.1, -1.6, 11.2, 0.6, 1.0, 5.0, CP3);
+    add(2.1, 0.4, 11.2, 0.6, 1.0, 5.6, CP2);
+
+    // Upper robe & torso (z: 16..22)
+    add(-2.2, -1.9, 16.0, 4.4, 3.8, 3.2, CP1);
+    add(-2.0, -1.7, 19.2, 4.0, 3.4, 2.8, CP1);
+    // Draped toga sash fold across chest
+    add(-1.8, 1.5, 17.6, 1.4, 0.5, 2.6, CP2);
+    add(-0.4, 1.5, 18.8, 1.4, 0.5, 2.4, CP3);
+
+    // Left arm & Tablet (on -X/+Y front-left side)
+    add(-3.2, 0.2, 17.6, 1.4, 1.8, 3.0, CP2);
+    add(-3.7, 0.9, 17.2, 1.1, 1.6, 3.4, '#84BA9F'); // tablet face
+    add(-3.8, 1.2, 17.8, 0.3, 1.0, 2.2, CP3);      // tablet inscription hint
+
+    // Neck & Head (z: 22..25.4)
+    add(-0.9, -0.9, 22.0, 1.8, 1.8, 0.9, CP2);
+    add(-1.3, -1.3, 22.9, 2.6, 2.6, 2.5, CP1);
+    add(-0.4, 1.2, 23.6, 0.8, 0.4, 0.9, CP2); // nose/face contour
+
+    // Crown band + 7 distinct radiating rays (z: 25.0..28.2)
+    add(-1.5, -1.5, 25.1, 3.0, 3.0, 0.8, CP2);
+    const rayAngles = [-1.26, -0.84, -0.42, 0, 0.42, 0.84, 1.26];
+    for (let i = 0; i < rayAngles.length; i++) {
+      const a = rayAngles[i];
+      const rx = Math.sin(a) * 2.4;
+      const rz = Math.cos(a) * 1.9;
+      add(rx - 0.22, -0.22, 25.6 + rz * 0.45, 0.44, 0.44, 1.35, CP1);
+      add(rx * 1.42 - 0.18, -0.18, 26.2 + rz * 0.95, 0.36, 0.36, 0.95, '#86BD9F');
+    }
+
+    // Raised right arm (+X side, z: 20.5..28.5)
+    add(1.8, -0.6, 20.5, 1.4, 1.4, 2.6, CP2);
+    add(2.3, -0.5, 23.0, 1.2, 1.2, 3.0, CP1);
+    add(2.5, -0.5, 25.9, 1.1, 1.1, 2.4, CP2);
+
+    // Torch handle, balcony & flickering flame (z: 28.2..32.6)
+    add(2.4, -0.6, 28.2, 1.3, 1.3, 1.1, CP1);
+    add(2.0, -1.0, 29.2, 2.1, 2.1, 0.8, GLD);
+    add(2.35, -0.65, 30.0, 1.4, 1.4, 1.3, '#F29A2E', 'flameA');
+    add(2.6, -0.4, 31.2, 0.9, 0.9, 1.2, '#FFE059', 'flameB');
+
+    return {
+      name: 'LIBERTY',
+      boxes,
+      height: 32.5,
+      cuts: [0, 4.0, 11.0, 16.0, 22.0, 26.5, 32.6], // 6 ladder steps
+      shadowR: 7.2,
+      baseScale: 6.4,
+    };
+  }
+
+  function createTaxiModel() {
+    const boxes = [];
+    const add = (x, y, z, dx, dy, dz, col, tag = null) =>
+      boxes.push({ x, y, z, dx, dy, dz, col, tag });
+
+    const YEL = '#E8B931'; // NYC cab yellow
+    const YEL2 = '#D4A322';
+    const BLK = '#26272A';
+    const WHT = '#F2EFE8';
+    const WIN = '#2B3A46';
+    const WINH = '#486070';
+    const SLV = '#B8BDC4';
+
+    // 4 Black wheels with silver hubcaps (z: 0..2.4)
+    const wx = [-6.2, 3.6];
+    const wy = [-4.6, 3.2];
+    for (const x of wx) {
+      for (const y of wy) {
+        add(x, y, 0.0, 2.6, 1.4, 2.4, BLK);
+        add(x + 0.65, y + (y < 0 ? -0.15 : 1.15), 0.65, 1.3, 0.4, 1.1, SLV);
+      }
+    }
+
+    // Undercarriage & bumpers (z: 1.0..2.2)
+    add(-8.2, -4.0, 1.1, 16.4, 8.0, 1.1, BLK);
+    add(8.0, -4.2, 1.3, 0.9, 8.4, 1.1, SLV);  // front bumper
+    add(-8.9, -4.2, 1.3, 0.9, 8.4, 1.1, SLV); // rear bumper
+
+    // Main lower yellow body (z: 2.0..4.5)
+    add(-8.4, -4.3, 2.0, 16.8, 8.6, 2.5, YEL);
+
+    // Iconic Black & White Checker stripe along both sides (z: 2.5..3.5)
+    for (let i = 0; i < 14; i++) {
+      const cx = -7.0 + i * 1.0;
+      const c1 = i % 2 === 0 ? BLK : WHT;
+      const c2 = i % 2 === 0 ? WHT : BLK;
+      add(cx, 4.15, 2.55, 1.0, 0.3, 0.55, c1);
+      add(cx, 4.15, 3.10, 1.0, 0.3, 0.55, c2);
+      add(cx, -4.45, 2.55, 1.0, 0.3, 0.55, c1);
+      add(cx, -4.45, 3.10, 1.0, 0.3, 0.55, c2);
+    }
+
+    // Front grille, headlights (+X) & taillights (-X)
+    add(8.25, -2.2, 2.3, 0.35, 4.4, 1.3, '#3B3D42');
+    add(8.25, -3.8, 2.6, 0.35, 1.3, 1.1, '#FFF3B0'); // headlight L
+    add(8.25, 2.5, 2.6, 0.35, 1.3, 1.1, '#FFF3B0');  // headlight R
+    add(-8.6, -3.8, 2.6, 0.35, 1.5, 1.1, '#C93A2B'); // taillight L
+    add(-8.6, 2.3, 2.6, 0.35, 1.5, 1.1, '#C93A2B');  // taillight R
+
+    // Cabin / Greenhouse (z: 4.5..7.2)
+    add(-5.2, -3.9, 4.5, 9.6, 7.8, 2.7, YEL2);
+    // Dark windows (windshield, rear, side)
+    add(4.15, -3.2, 4.8, 0.4, 6.4, 2.0, WIN);
+    add(4.2, -2.6, 5.2, 0.42, 1.4, 1.2, WINH); // subtle glass highlight
+    add(-5.45, -3.2, 4.8, 0.4, 6.4, 2.0, WIN);
+    // Side windows with center B-pillar
+    add(-4.2, 3.65, 4.8, 3.4, 0.4, 2.0, WIN);
+    add(0.2, 3.65, 4.8, 3.4, 0.4, 2.0, WIN);
+    add(-4.2, -4.05, 4.8, 3.4, 0.4, 2.0, WIN);
+    add(0.2, -4.05, 4.8, 3.4, 0.4, 2.0, WIN);
+
+    // Roof cap & iconic illuminated TAXI roof sign (z: 7.2..8.9)
+    add(-4.8, -3.6, 7.2, 8.8, 7.2, 0.55, YEL);
+    add(-1.1, -1.9, 7.75, 2.0, 3.8, 0.35, BLK);
+    add(-0.9, -1.65, 8.05, 1.6, 3.3, 0.9, '#FFF0A8');
+    add(-0.95, -0.8, 8.3, 1.7, 1.6, 0.4, '#3A3220'); // "TAXI" lettering band
+
+    return {
+      name: 'NYC TAXI',
+      boxes,
+      height: 9.0,
+      cuts: [0, 2.0, 3.6, 5.5, 7.2, 9.1], // 5 ladder steps
+      shadowR: 8.8,
+      baseScale: 10.5,
+    };
+  }
+
+  function createBankModel() {
+    const boxes = [];
+    const add = (x, y, z, dx, dy, dz, col, tag = null) =>
+      boxes.push({ x, y, z, dx, dy, dz, col, tag });
+
+    const ST1 = '#DDD6C9'; // limestone bright
+    const ST2 = '#C5BEB0'; // limestone mid
+    const ST3 = '#ABA496'; // limestone shadow
+    const DRK = '#39322D'; // recessed doors
+    const WIN = '#394B57';
+    const GLD = '#E0AF3A'; // pediment gold emblem
+
+    // Wide granite front stairs (y: 4.5..8.8, z: 0..3.0)
+    add(-10.5, -7.2, 0.0, 21.0, 16.0, 0.8, ST3);
+    add(-10.2, -7.0, 0.8, 20.4, 14.8, 0.75, ST2);
+    add(-9.9, -6.8, 1.55, 19.8, 13.6, 0.75, ST1);
+    add(-9.6, -6.6, 2.3, 19.2, 12.4, 0.7, ST2);
+
+    // Main building body (recessed behind front portico) (z: 3.0..12.2)
+    add(-9.0, -6.4, 3.0, 18.0, 9.6, 9.2, ST2);
+    // Dark classical entrance doors on front wall
+    add(-2.8, 3.0, 3.0, 5.6, 0.5, 5.4, DRK);
+    add(-0.2, 3.1, 3.0, 0.4, 0.5, 5.4, GLD); // brass center door trim
+    add(-2.4, 3.05, 8.4, 4.8, 0.45, 1.0, ST3); // door lintel
+    // Side windows
+    for (let i = 0; i < 3; i++) {
+      const wy = -4.8 + i * 2.8;
+      add(8.8, wy, 4.8, 0.4, 1.6, 4.6, WIN);
+      add(-9.2, wy, 4.8, 0.4, 1.6, 4.6, WIN);
+    }
+
+    // 6 Fluted Columns across the front portico (y = 4.3, z: 3.0..12.0)
+    const colXs = [-8.1, -4.86, -1.62, 1.62, 4.86, 8.1];
+    for (const cx of colXs) {
+      add(cx - 0.85, 3.55, 3.0, 1.7, 1.7, 0.7, ST3);      // column base
+      add(cx - 0.65, 3.75, 3.7, 1.3, 1.3, 7.6, ST1);      // shaft
+      // Subtle vertical fluting groove
+      add(cx - 0.18, 4.9, 4.0, 0.36, 0.22, 7.0, ST3);
+      add(cx - 0.9, 3.5, 11.3, 1.8, 1.8, 0.7, ST2);       // capital
+    }
+
+    // Entablature / Architrave / Cornice (z: 12.0..13.8)
+    add(-9.5, -6.7, 12.0, 19.0, 12.4, 1.0, ST1);
+    add(-10.0, -7.1, 13.0, 20.0, 13.2, 0.8, ST2);
+
+    // Triangular Pediment & Gable Roof (z: 13.8..18.2)
+    const layers = 7;
+    for (let i = 0; i < layers; i++) {
+      const t = i / layers;
+      const halfW = lerp(9.8, 1.2, t);
+      const lz = 13.8 + i * 0.64;
+      // Roof mass
+      add(-halfW, -6.8, lz, halfW * 2, 12.4, 0.66, i === layers - 1 ? ST1 : ST2);
+      // Recessed front tympanum
+      if (i > 0 && i < layers - 1) {
+        const innerW = Math.max(0.6, halfW - 1.3);
+        add(-innerW, 5.2, lz, innerW * 2, 0.55, 0.66, ST3);
+      }
+    }
+
+    // Gold emblem centered in triangular pediment
+    add(-1.5, 5.45, 14.9, 3.0, 0.55, 1.7, GLD);
+    add(-0.8, 5.55, 14.4, 1.6, 0.55, 2.6, '#F2C955');
+
+    // Small flag on the roof (z: 18.2..22.2)
+    add(-0.22, 1.8, 18.2, 0.44, 0.44, 4.1, '#7D7972'); // flagpole
+    add(0.15, 1.85, 20.6, 2.5, 0.35, 1.4, '#C44237', 'flag'); // fluttering flag
+
+    return {
+      name: 'CLASSICAL BANK',
+      boxes,
+      height: 22.3,
+      cuts: [0, 3.0, 6.2, 9.4, 12.0, 15.2, 22.4], // 6 ladder steps
+      shadowR: 11.2,
+      baseScale: 7.4,
+    };
+  }
+
+  const HERO_MODELS = [
+    createLibertyModel(),
+    createTaxiModel(),
+    createBankModel(),
+  ];
+
+  // Track last triggered ladder step per hero so pop sound fires exactly once per step
+  let lastHeroSoundKey = '';
+
+  function renderHeroModelBoxes(model, t, ox, oy, oz, scaleMul, objId, zMinClip, zMaxClip, zShift) {
+    const flicker = Math.sin(t * 26) * 0.5 + 0.5;
+    const flagWave = Math.sin(t * 9.5) * 0.45;
+    for (let i = 0; i < model.boxes.length; i++) {
+      const b = model.boxes[i];
+      const bz0 = b.z;
+      const bz1 = b.z + b.dz;
+      if (bz1 <= zMinClip || bz0 >= zMaxClip) continue;
+      const cz0 = Math.max(bz0, zMinClip);
+      const cz1 = Math.min(bz1, zMaxClip);
+      const dz = cz1 - cz0;
+      if (dz <= 0.01) continue;
+
+      let col = b.col;
+      let bx = b.x, by = b.y, bdx = b.dx, bdy = b.dy, bdz = dz;
+      let zOff = 0;
+      if (b.tag === 'flameA') {
+        col = flicker > 0.5 ? '#F59B2A' : '#E36624';
+        bdz = dz * (0.88 + flicker * 0.26);
+      } else if (b.tag === 'flameB') {
+        col = flicker > 0.4 ? '#FFE46B' : '#FFB83B';
+        zOff = flicker * 0.35;
+        bdz = dz * (0.8 + (1 - flicker) * 0.35);
+      } else if (b.tag === 'flag') {
+        by += flagWave * 0.5;
+        bdx = b.dx * (0.92 + Math.sin(t * 14) * 0.1);
+      }
+
+      drawBox(
+        ox + bx * scaleMul,
+        oy + by * scaleMul,
+        oz + (cz0 + zShift + zOff) * scaleMul,
+        bdx * scaleMul,
+        bdy * scaleMul,
+        bdz * scaleMul,
+        col,
+        objId
+      );
+    }
+  }
+
+  function renderPart1(t, allowSound) {
+    clearBuffers(0); // Warm cream #F1ECE2
+
+    const slotDur = 5.0 / 3.0; // 1.6667s each
+    const heroIdx = clamp(Math.floor(t / slotDur), 0, 2);
+    const localT = t - heroIdx * slotDur;
+    const u = clamp(localT / slotDur, 0, 1);
+    const model = HERO_MODELS[heroIdx];
+
+    // Camera choreography:
+    // 0.00 -> 0.72: lowers from straight top-down (86 deg) to almost front view (11 deg), yaw = 0
+    // 0.72 -> 0.94: turns into 3/4 isometric (yaw 0 -> 45 deg, elev 11 -> 30 deg)
+    // 0.94 -> 1.00: settle hold at isometric 30 deg, 45 deg yaw
+    const buildEnd = 0.72;
+    const turnEnd = 0.94;
+    let elevDeg, yawDeg;
+    if (u < buildEnd) {
+      const p = easeInOutCubic(u / buildEnd);
+      elevDeg = lerp(86, 11, p);
+      yawDeg = lerp(0, 8, p);
+    } else if (u < turnEnd) {
+      const p = easeInOutCubic((u - buildEnd) / (turnEnd - buildEnd));
+      elevDeg = lerp(11, 30, p);
+      yawDeg = lerp(8, 45, p);
+    } else {
+      elevDeg = 30;
+      yawDeg = 45;
+    }
+
+    const elev = (elevDeg * Math.PI) / 180;
+    const yaw = (yawDeg * Math.PI) / 180;
+    const scale = model.baseScale;
+
+    // Ladder build state:
+    // Cuts define N chunks: chunk 0 = bottom, chunk N-1 = top.
+    const cuts = model.cuts;
+    const numChunks = cuts.length - 1;
+    const numSteps = numChunks - 1; // N-1 insertions below the top piece
+    const stepStartU = 0.06;
+    const stepSpanU = buildEnd - stepStartU;
+
+    let currentHeight = cuts[numChunks] - cuts[numChunks - 1];
+    let topStackMinZ = cuts[numChunks - 1];
+    let topStackShift = -topStackMinZ; // resting on ground
+    let insertingIdx = -1;
+    let insertAlpha = 0;
+
+    if (u >= stepStartU && u < buildEnd) {
+      const fStep = ((u - stepStartU) / stepSpanU) * numSteps;
+      const k = Math.min(numSteps - 1, Math.floor(fStep));
+      const p = fStep - k; // 0..1 within this discrete ladder step
+
+      // Trigger pop sound once per step
+      const soundKey = `${heroIdx}-${k}`;
+      if (allowSound && p >= 0.22 && lastHeroSoundKey !== soundKey) {
+        lastHeroSoundKey = soundKey;
+        playPop(340 + k * 52 + heroIdx * 35, 0.16);
+      }
+
+      const insertIdx = numChunks - 2 - k; // chunk being inserted underneath
+      const chunkBot = cuts[insertIdx];
+      const chunkTop = cuts[insertIdx + 1];
+      const chunkH = chunkTop - chunkBot;
+      const gapExtra = Math.max(1.8, chunkH * 0.55);
+
+      topStackMinZ = chunkTop;
+      // Upper stack pops up, opens gap, then drops back onto the inserted chunk
+      let lift;
+      if (p < 0.32) {
+        lift = easeOutCubic(p / 0.32) * (chunkH + gapExtra);
+      } else if (p < 0.66) {
+        lift = chunkH + gapExtra;
+      } else {
+        const dp = (p - 0.66) / 0.34;
+        lift = lerp(chunkH + gapExtra, chunkH, easeOutBounce(dp));
+      }
+      topStackShift = -chunkTop + lift;
+
+      if (p >= 0.22) {
+        insertingIdx = insertIdx;
+        insertAlpha = easeOutBack(clamp((p - 0.22) / 0.36, 0, 1));
+      }
+      currentHeight = (model.height - chunkTop) + lift;
+    } else if (u >= buildEnd) {
+      topStackMinZ = 0;
+      topStackShift = 0;
+      currentHeight = model.height;
+    }
+
+    // Center camera vertically around the growing object's midpoint
+    const centerZ = currentHeight * 0.45;
+    const cy = H * 0.52 + centerZ * Math.cos(elev) * scale;
+    setCamera(yaw, elev, scale, W * 0.5, cy);
+
+    // Soft round grey shadow on the ground under the centered hero object
+    const shScale = 0.72 + 0.28 * clamp(currentHeight / model.height, 0, 1);
+    drawGroundShadow(0, 0, 0, model.shadowR * shScale, model.shadowR * shScale, 0.22);
+
+    // Render upper stack (already assembled chunks)
+    renderHeroModelBoxes(model, t, 0, 0, 0, 1.0, 10 + heroIdx, topStackMinZ, model.height + 1, topStackShift);
+
+    // Render newly inserting chunk underneath in the opened gap
+    if (insertingIdx >= 0) {
+      const cBot = cuts[insertingIdx];
+      const cTop = cuts[insertingIdx + 1];
+      const slideX = (1 - clamp(insertAlpha, 0, 1.08)) * 5.5;
+      renderHeroModelBoxes(
+        model,
+        t,
+        slideX,
+        0,
+        0,
+        1.0,
+        20 + heroIdx,
+        cBot,
+        cTop,
+        -cBot
+      );
+    }
+
+    applyOutlines();
+  }
+
+  // =========================================================================
+  // 6. PART 2 — CITY DIORAMA, BUILDINGS, VEHICLES, PEDESTRIANS & HARBOR (5-14s)
+  // =========================================================================
+
+  // Helper: draw a box clipped to ground z >= 0 (for slice-by-slice building rises)
+  function drawClippedBox(x, y, z, dx, dy, dz, col, objId, zFloor = 0) {
+    const z0 = Math.max(z, zFloor);
+    const z1 = z + dz;
+    if (z1 <= z0 + 0.02) return;
+    drawBox(x, y, z0, dx, dy, z1 - z0, col, objId);
+  }
+
+  // Helper: draw a building block with procedural crisp pixel windows on +X and +Y faces
+  function drawWindowedBlock(x, y, z, dx, dy, dz, wallCol, winCol, winStepXY, winStepZ, objId, zFloor = 0, glassMode = false) {
+    drawClippedBox(x, y, z, dx, dy, dz, wallCol, objId, zFloor);
+    const zTop = z + dz;
+    if (zTop <= zFloor + 1.2) return;
+
+    const wSize = glassMode ? Math.max(1.2, winStepXY - 0.8) : 1.1;
+    const hSize = glassMode ? Math.max(1.2, winStepZ - 0.9) : 1.4;
+
+    // +Y face (front-left)
+    for (let wz = z + 1.8; wz + hSize < zTop - 0.8; wz += winStepZ) {
+      if (wz + hSize <= zFloor) continue;
+      for (let wx = x + 1.2; wx + wSize < x + dx - 0.8; wx += winStepXY) {
+        const lit = hash2(Math.floor(wx * 3), Math.floor(wz * 3)) > 0.86;
+        const c = lit ? '#E8D298' : winCol;
+        drawClippedBox(wx, y + dy - 0.15, wz, wSize, 0.25, hSize, c, objId, zFloor);
+      }
+    }
+    // +X face (front-right)
+    for (let wz = z + 1.8; wz + hSize < zTop - 0.8; wz += winStepZ) {
+      if (wz + hSize <= zFloor) continue;
+      for (let wy = y + 1.2; wy + wSize < y + dy - 0.8; wy += winStepXY) {
+        const lit = hash2(Math.floor(wy * 3) + 71, Math.floor(wz * 3)) > 0.88;
+        const c = lit ? '#D9C286' : winCol;
+        drawClippedBox(x + dx - 0.15, wy, wz, 0.25, wSize, hSize, c, objId, zFloor);
+      }
+    }
+  }
+
+  // Rooftop wooden NYC water tower on stilts
+  function drawWaterTower(x, y, z, objId, zFloor = 0) {
+    const legCol = '#47433E';
+    const woodCol = '#8E6B4F';
+    const roofCol = '#6A6E73';
+    // 4 stilts
+    drawClippedBox(x - 1.4, y - 1.4, z, 0.45, 0.45, 2.2, legCol, objId, zFloor);
+    drawClippedBox(x + 0.95, y - 1.4, z, 0.45, 0.45, 2.2, legCol, objId, zFloor);
+    drawClippedBox(x - 1.4, y + 0.95, z, 0.45, 0.45, 2.2, legCol, objId, zFloor);
+    drawClippedBox(x + 0.95, y + 0.95, z, 0.45, 0.45, 2.2, legCol, objId, zFloor);
+    // Wooden barrel
+    drawClippedBox(x - 1.8, y - 1.8, z + 2.2, 3.6, 3.6, 3.4, woodCol, objId, zFloor);
+    // Iron hoop band
+    drawClippedBox(x - 1.9, y - 1.9, z + 3.4, 3.8, 3.8, 0.4, legCol, objId, zFloor);
+    // Conical stepped roof
+    drawClippedBox(x - 2.0, y - 2.0, z + 5.6, 4.0, 4.0, 0.7, roofCol, objId, zFloor);
+    drawClippedBox(x - 1.3, y - 1.3, z + 6.3, 2.6, 2.6, 0.7, roofCol, objId, zFloor);
+    drawClippedBox(x - 0.55, y - 0.55, z + 7.0, 1.1, 1.1, 0.7, roofCol, objId, zFloor);
+  }
+
+  // Iron fire escape balconies & diagonal ladders on +Y facade
+  function drawFireEscape(x, y, z, floors, floorH, objId, zFloor = 0) {
+    const ir = '#2E3136';
+    for (let f = 1; f <= floors; f++) {
+      const fz = z + f * floorH;
+      drawClippedBox(x, y, fz, 4.4, 1.1, 0.35, ir, objId, zFloor);
+      drawClippedBox(x, y + 0.85, fz + 0.35, 4.4, 0.25, 0.75, ir, objId, zFloor);
+      if (f < floors) {
+        // Slanted ladder rungs between balconies
+        drawClippedBox(x + 1.0, y + 0.45, fz + 0.9, 0.4, 0.35, floorH * 0.45, ir, objId, zFloor);
+        drawClippedBox(x + 2.2, y + 0.45, fz + floorH * 0.45, 0.4, 0.35, floorH * 0.5, ir, objId, zFloor);
+      }
+    }
+  }
+
+  // City Building Definitions (assembled slice-by-slice in Part 2)
+  // Coordinates keep roads clear: Road X is y in [-8,8], Road Y is x in [-8,8], Sidewalks extend +/-5 (to +/-13)
+  // Harbor is y > 26 (for x in [-46..62])
+  const CITY_BUILDINGS = [
+    // 1. Classical Bank (already standing at t=5.0s right next to the 4-way intersection!)
+    { id: 101, kind: 'bank', x: -25, y: -23, w: 20, d: 16, h: 22, start: 4.5, dur: 0.1, shake: 0 },
+
+    // 2. Corner Bodega with green awning (across the intersection from the bank)
+    { id: 102, kind: 'bodega', x: 14, y: -26, w: 14, d: 12, h: 12, start: 5.5, dur: 0.85, shake: 0.9 },
+
+    // 3. Brownstone rows with stoops
+    { id: 103, kind: 'brownstone', x: -26, y: 14, w: 11, d: 10, h: 14, col: '#7E5947', start: 5.9, dur: 0.85, shake: 0.8 },
+    { id: 104, kind: 'brownstone', x: -38, y: 14, w: 11, d: 10, h: 15, col: '#6F4E3F', start: 6.2, dur: 0.85, shake: 0.8 },
+    { id: 105, kind: 'brownstone', x: -50, y: 14, w: 11, d: 10, h: 13.5, col: '#896350', start: 6.5, dur: 0.85, shake: 0.8 },
+    { id: 106, kind: 'brownstone', x: -50, y: -26, w: 11, d: 12, h: 14, col: '#7C5746', start: 6.7, dur: 0.85, shake: 0.8 },
+
+    // 4. Brick walk-ups with fire escapes & rooftop water towers
+    { id: 107, kind: 'walkup', x: 30, y: -26, w: 14, d: 12, h: 20, col: '#9B5140', tower: true, start: 6.9, dur: 1.0, shake: 1.1 },
+    { id: 108, kind: 'walkup', x: 14, y: 14, w: 13, d: 10, h: 18, col: '#8D4839', tower: true, start: 7.2, dur: 1.0, shake: 1.0 },
+    { id: 109, kind: 'walkup', x: 29, y: 14, w: 13, d: 10, h: 16, col: '#A45B49', tower: false, start: 7.5, dur: 0.95, shake: 1.0 },
+    { id: 110, kind: 'walkup', x: -52, y: -44, w: 14, d: 14, h: 22, col: '#944C3D', tower: true, start: 7.8, dur: 1.05, shake: 1.1 },
+
+    // 5. Art-deco mid-rises
+    { id: 111, kind: 'artdeco', x: -34, y: -48, w: 15, d: 14, h: 32, col: '#C9BEA8', start: 8.1, dur: 1.15, shake: 1.3 },
+    { id: 112, kind: 'artdeco', x: 14, y: -46, w: 14, d: 14, h: 30, col: '#BDB19A', start: 8.5, dur: 1.15, shake: 1.3 },
+    { id: 113, kind: 'artdeco', x: 46, y: -26, w: 12, d: 12, h: 26, col: '#C4B8A2', start: 8.9, dur: 1.1, shake: 1.2 },
+
+    // 6. Glass towers
+    { id: 114, kind: 'glass', x: -52, y: -12, w: 14, d: 12, h: 36, col: '#698699', start: 9.2, dur: 1.2, shake: 1.4 },
+    { id: 115, kind: 'glass', x: 44, y: 13, w: 13, d: 11, h: 28, col: '#5C798C', start: 9.5, dur: 1.1, shake: 1.3 },
+    { id: 116, kind: 'glass', x: 46, y: -44, w: 12, d: 14, h: 38, col: '#638094', start: 9.8, dur: 1.2, shake: 1.4 },
+
+    // 7. Chrysler Building (terraced silver-grey sunburst crown + spire)
+    { id: 117, kind: 'chrysler', x: 30, y: -48, w: 14, d: 14, h: 56, start: 10.1, dur: 1.35, shake: 1.8 },
+
+    // 8. Empire State Building — LAST & BIGGEST, with strongest camera shake!
+    { id: 118, kind: 'empire', x: -16, y: -52, w: 20, d: 18, h: 72, start: 11.2, dur: 1.45, shake: 3.4 },
+  ];
+
+  // Street Props (drop in with easeOutBack bounce 5.2s - 7.6s)
+  const STREET_PROPS = [
+    // 4 Traffic lights at the 4-way intersection corners
+    { id: 301, kind: 'traffic', x: -10.5, y: -10.5, start: 5.25 },
+    { id: 302, kind: 'traffic', x: 10.5, y: -10.5, start: 5.38 },
+    { id: 303, kind: 'traffic', x: -10.5, y: 10.5, start: 5.50 },
+    { id: 304, kind: 'traffic', x: 10.5, y: 10.5, start: 5.62 },
+    // Fire hydrants
+    { id: 305, kind: 'hydrant', x: -12.0, y: -12.2, start: 5.72 },
+    { id: 306, kind: 'hydrant', x: 12.2, y: 12.0, start: 5.85 },
+    { id: 307, kind: 'hydrant', x: -34.0, y: 11.5, start: 6.10 },
+    { id: 308, kind: 'hydrant', x: 32.0, y: -11.5, start: 6.30 },
+    // Street lamps
+    { id: 309, kind: 'lamp', x: -24, y: -10.5, start: 5.80 },
+    { id: 310, kind: 'lamp', x: 24, y: -10.5, start: 5.95 },
+    { id: 311, kind: 'lamp', x: -24, y: 10.5, start: 6.15 },
+    { id: 312, kind: 'lamp', x: 24, y: 10.5, start: 6.35 },
+    { id: 313, kind: 'lamp', x: -10.5, y: -32, start: 6.50 },
+    { id: 314, kind: 'lamp', x: 10.5, y: -32, start: 6.65 },
+    { id: 315, kind: 'lamp', x: -42, y: 10.5, start: 6.80 },
+    { id: 316, kind: 'lamp', x: 42, y: -10.5, start: 6.95 },
+    // Voxel Trees lining sidewalks & promenade
+    { id: 317, kind: 'tree', x: -36, y: -11.5, start: 6.00 },
+    { id: 318, kind: 'tree', x: -17, y: 11.5, start: 6.20 },
+    { id: 319, kind: 'tree', x: 18, y: 11.5, start: 6.40 },
+    { id: 320, kind: 'tree', x: 36, y: 11.5, start: 6.60 },
+    { id: 321, kind: 'tree', x: 38, y: -11.5, start: 6.75 },
+    { id: 322, kind: 'tree', x: -46, y: -30, start: 6.90 },
+    { id: 323, kind: 'tree', x: -32, y: 26, start: 7.05 },
+    { id: 324, kind: 'tree', x: -16, y: 26, start: 7.15 },
+    { id: 325, kind: 'tree', x: 24, y: 26, start: 7.25 },
+    { id: 326, kind: 'tree', x: 44, y: 26, start: 7.35 },
+    { id: 327, kind: 'tree', x: -56, y: 2, start: 7.45 },
+    // ConEd orange/white street steam stack near intersection
+    { id: 328, kind: 'steamstack', x: 11.5, y: 9.2, start: 5.45 },
+  ];
+
+  // Vehicles: Yellow Taxis & MTA Buses
+  const VEHICLES = [
+    // Hero taxi driving through the 4-way intersection right at t=5.0s!
+    { id: 401, kind: 'taxi', axis: 'x', dir: 1, lane: 3.5, offset: -5.0, speed: 12.5, min: -56, max: 54 },
+    { id: 402, kind: 'taxi', axis: 'x', dir: -1, lane: -3.5, offset: 26.0, speed: 11.0, min: -56, max: 54 },
+    { id: 403, kind: 'taxi', axis: 'y', dir: 1, lane: -3.5, offset: -28.0, speed: 10.5, min: -56, max: 22 },
+    { id: 404, kind: 'taxi', axis: 'y', dir: -1, lane: 3.5, offset: 8.0, speed: 11.5, min: -56, max: 22 },
+    { id: 405, kind: 'taxi', axis: 'x', dir: 1, lane: 3.5, offset: -42.0, speed: 12.0, min: -56, max: 54 },
+    { id: 406, kind: 'taxi', axis: 'x', dir: -1, lane: -3.5, offset: -18.0, speed: 10.8, min: -56, max: 54 },
+    // MTA Buses
+    { id: 407, kind: 'bus', axis: 'x', dir: 1, lane: 3.8, offset: 24.0, speed: 7.8, min: -56, max: 54 },
+    { id: 408, kind: 'bus', axis: 'x', dir: -1, lane: -3.8, offset: -40.0, speed: 7.5, min: -56, max: 54 },
+    { id: 409, kind: 'bus', axis: 'y', dir: 1, lane: -3.8, offset: -50.0, speed: 7.2, min: -56, max: 20 },
+  ];
+
+  // ~60 Walking Pedestrians on sidewalks & crosswalks
+  const PEDESTRIANS = (() => {
+    const rng = mulberry32(20261202);
+    const coats = ['#C45242', '#44688A', '#5E7C52', '#D1A03B', '#7B5E82', '#C97B48', '#4A4E54', '#A84A5E', '#4F7A7A', '#B8A894'];
+    const skins = ['#E6C2A3', '#C99772', '#8D5E42', '#F0D2B8'];
+    const list = [];
+    // Sidewalk corridors: [x0, y0, x1, y1]
+    const paths = [
+      [-52, -11.2, -12, -11.2],
+      [12, -11.2, 52, -11.2],
+      [-52, 11.2, -12, 11.2],
+      [12, 11.2, 52, 11.2],
+      [-11.2, -52, -11.2, -12],
+      [11.2, -52, 11.2, -12],
+      [-11.2, 12, -11.2, 24],
+      [11.2, 12, 11.2, 24],
+      [-48, 25.5, 48, 25.5], // harbor promenade
+      [-11.5, -10, -11.5, 10], // crosswalk W
+      [11.5, -10, 11.5, 10],   // crosswalk E
+      [-10, -11.5, 10, -11.5], // crosswalk N
+      [-10, 11.5, 10, 11.5],   // crosswalk S
+    ];
+    for (let i = 0; i < 62; i++) {
+      const p = paths[i % paths.length];
+      list.push({
+        id: 500 + i,
+        x0: p[0], y0: p[1], x1: p[2], y1: p[3],
+        phase: rng(),
+        speed: 0.045 + rng() * 0.055,
+        coat: coats[Math.floor(rng() * coats.length)],
+        skin: skins[Math.floor(rng() * skins.length)],
+        jitter: (rng() - 0.5) * 1.4,
+      });
+    }
+    return list;
+  })();
+
+  // Harbor tile grid (fills in tile by tile from t=10.5s to 13.3s)
+  const HARBOR_TILES = (() => {
+    const tiles = [];
+    const rng = mulberry32(88421);
+    const step = 6;
+    for (let gx = -48; gx < 54; gx += step) {
+      for (let gy = 28; gy < 70; gy += step) {
+        const distCorner = Math.hypot((gx - 4) / 56, (gy - 42) / 32);
+        if (distCorner > 1.16 && rng() > 0.35) continue;
+        const order = ((gy - 28) / 42) * 0.65 + ((gx + 48) / 102) * 0.35 + (rng() - 0.5) * 0.14;
+        tiles.push({
+          x: gx, y: gy, size: step,
+          start: 10.5 + clamp(order, 0, 1) * 2.4,
+          shade: rng() > 0.5 ? '#588BA4' : '#51839C',
+        });
+      }
+    }
+    return tiles;
+  })();
+
+  // Track which building thuds / prop pops have played
+  const playedCitySounds = new Set();
+
+  // Compute combined camera shake from recently risen buildings
+  function getCityCameraShake(t) {
+    let sx = 0, sy = 0;
+    for (let i = 0; i < CITY_BUILDINGS.length; i++) {
+      const b = CITY_BUILDINGS[i];
+      if (b.shake <= 0) continue;
+      const landT = b.start + b.dur;
+      const dt = t - landT;
+      if (dt >= 0 && dt < 0.38) {
+        const decay = Math.pow(1 - dt / 0.38, 2) * b.shake;
+        sx += Math.sin(dt * 95 + b.id) * decay;
+        sy += Math.cos(dt * 82 + b.id * 1.7) * decay * 0.85;
+      }
+    }
+    return [sx, sy];
+  }
+
+  function drawCityBuilding(b, t, zOff, allowSound) {
+    if (t < b.start) return;
+    const p = clamp((t - b.start) / b.dur, 0, 1);
+    const rise = easeOutCubic(p);
+
+    // Sound trigger on landing
+    if (allowSound && p >= 0.96 && b.shake > 0) {
+      const key = `bld-${b.id}`;
+      if (!playedCitySounds.has(key)) {
+        playedCitySounds.add(key);
+        playThud(b.kind === 'empire' ? 1.0 : b.kind === 'chrysler' ? 0.7 : 0.35);
+      }
+    }
+
+    // Slice-by-slice quantized emergence out of the ground (zFloor = zOff)
+    const sliceStep = b.kind === 'empire' ? 2.0 : 1.5;
+    const visibleH = p >= 1 ? b.h : Math.ceil((rise * b.h) / sliceStep) * sliceStep;
+    const baseZ = zOff - (b.h - visibleH);
+    const zFloor = zOff;
+
+    const { x, y, w, d, h, id } = b;
+
+    // Dust puffs around the base while rising & just after landing
+    const dtRise = t - b.start;
+    if (dtRise > 0 && dtRise < b.dur + 0.55) {
+      const dustFade = dtRise < b.dur ? 1 : 1 - (dtRise - b.dur) / 0.55;
+      const count = b.kind === 'empire' ? 16 : 8;
+      for (let k = 0; k < count; k++) {
+        const ang = (k / count) * Math.PI * 2 + b.id;
+        const spread = (1 - dustFade * 0.45) * (b.kind === 'empire' ? 6.5 : 3.6);
+        const px = x + w * 0.5 + Math.cos(ang) * (w * 0.52 + spread);
+        const py = y + d * 0.5 + Math.sin(ang) * (d * 0.52 + spread);
+        const pz = zOff + 0.8 + ((dtRise * 5 + k * 0.7) % 3.2);
+        const sz = (b.kind === 'empire' ? 4.2 : 2.8) * dustFade;
+        if (sz > 0.7) drawParticle(px, py, pz, sz, k % 2 === 0 ? '#DDD6C9' : '#C9C0B2', 62000);
+      }
+    }
+
+    if (b.kind === 'bank') {
+      // Reuse hero Classical Bank model at scale 0.85!
+      renderHeroModelBoxes(HERO_MODELS[2], t, x + w * 0.5, y + d * 0.5, zOff, 0.86, id, 0, 25, 0);
+      return;
+    }
+
+    if (b.kind === 'bodega') {
+      drawWindowedBlock(x, y, baseZ, w, d, h, '#B88464', '#31424E', 3.0, 3.4, id, zFloor);
+      // Roof parapet
+      drawClippedBox(x - 0.3, y - 0.3, baseZ + h, w + 0.6, d + 0.6, 0.9, '#8E624A', id, zFloor);
+      // Bright corner storefront window
+      drawClippedBox(x + 1.5, y + d - 0.2, baseZ + 0.6, w - 3.0, 0.4, 3.4, '#F5E4A8', id, zFloor);
+      // Iconic GREEN AWNING over the sidewalk!
+      drawClippedBox(x + 0.8, y + d, baseZ + 3.8, w - 1.6, 2.6, 1.3, '#3B7A4B', id, zFloor);
+      drawClippedBox(x + 0.8, y + d + 2.2, baseZ + 3.2, w - 1.6, 0.5, 0.8, '#2D613A', id, zFloor);
+      // Side green awning
+      drawClippedBox(x - 2.0, y + 1.5, baseZ + 3.8, 2.1, d - 3.0, 1.2, '#3B7A4B', id, zFloor);
+      // Rooftop AC unit
+      drawClippedBox(x + 3, y + 3, baseZ + h + 0.9, 3.2, 2.4, 1.8, '#9DA3A8', id, zFloor);
+      return;
+    }
+
+    if (b.kind === 'brownstone') {
+      drawWindowedBlock(x, y, baseZ, w, d, h, b.col, '#2E3A44', 2.8, 3.2, id, zFloor);
+      // Roof cornice
+      drawClippedBox(x - 0.4, y - 0.4, baseZ + h, w + 0.8, d + 0.8, 1.0, '#543D32', id, zFloor);
+      // Front stoop (steps leading up to front door on -Y or +Y side)
+      const stoopY = y < 0 ? y + d : y - 2.6;
+      drawClippedBox(x + w * 0.32, stoopY, baseZ, 3.6, 2.6, 0.8, '#A99F92', id, zFloor);
+      drawClippedBox(x + w * 0.32, stoopY + (y < 0 ? 0 : 0.7), baseZ + 0.8, 3.6, 1.8, 0.8, '#9A9083', id, zFloor);
+      drawClippedBox(x + w * 0.36, y < 0 ? y + d - 0.2 : y - 0.2, baseZ + 1.6, 2.6, 0.4, 3.0, '#362A24', id, zFloor);
+      return;
+    }
+
+    if (b.kind === 'walkup') {
+      drawWindowedBlock(x, y, baseZ, w, d, h, b.col, '#2E3A44', 3.0, 3.5, id, zFloor);
+      // Stone cornice & roof rim
+      drawClippedBox(x - 0.4, y - 0.4, baseZ + h, w + 0.8, d + 0.8, 1.0, '#734136', id, zFloor);
+      drawClippedBox(x + 0.8, y + 0.8, baseZ + h + 0.6, w - 1.6, d - 1.6, 0.5, '#595855', id, zFloor);
+      // Fire escape on front +Y wall
+      drawFireEscape(x + w * 0.3, y + d, baseZ + 1.2, Math.floor(h / 4.2) - 1, 4.0, id, zFloor);
+      // Rooftop wooden water tower
+      if (b.tower) {
+        drawWaterTower(x + w * 0.68, y + d * 0.38, baseZ + h + 1.0, id, zFloor);
+      }
+      return;
+    }
+
+    if (b.kind === 'artdeco') {
+      const h1 = h * 0.58, h2 = h * 0.26, h3 = h * 0.16;
+      drawWindowedBlock(x, y, baseZ, w, d, h1, b.col, '#374652', 2.8, 3.2, id, zFloor);
+      drawWindowedBlock(x + 1.5, y + 1.5, baseZ + h1, w - 3, d - 3, h2, '#D3C9B4', '#374652', 2.6, 3.0, id, zFloor);
+      drawWindowedBlock(x + 3.2, y + 3.2, baseZ + h1 + h2, w - 6.4, d - 6.4, h3, '#DED5C1', '#374652', 2.4, 2.8, id, zFloor);
+      // Decorative crown cap
+      drawClippedBox(x + 4.4, y + 4.4, baseZ + h, w - 8.8, d - 8.8, 1.8, '#A69A84', id, zFloor);
+      return;
+    }
+
+    if (b.kind === 'glass') {
+      drawWindowedBlock(x, y, baseZ, w, d, h, b.col, '#425E70', 2.6, 3.0, id, zFloor, true);
+      // Crisp light blue glass reflection bands
+      drawClippedBox(x + 0.6, y + d - 0.12, baseZ + h * 0.3, w - 1.2, 0.2, 1.2, '#8EB0C4', id, zFloor);
+      drawClippedBox(x + 0.6, y + d - 0.12, baseZ + h * 0.68, w - 1.2, 0.2, 1.2, '#8EB0C4', id, zFloor);
+      // Mechanical penthouse
+      drawClippedBox(x + 2, y + 2, baseZ + h, w - 4, d - 4, 2.2, '#4A6373', id, zFloor);
+      return;
+    }
+
+    if (b.kind === 'chrysler') {
+      // Base & main limestone shaft
+      drawWindowedBlock(x, y, baseZ, w, d, 14, '#CFC7B8', '#3B4A54', 2.8, 3.2, id, zFloor);
+      drawWindowedBlock(x + 1.5, y + 1.5, baseZ + 14, w - 3, d - 3, 24, '#D9D2C5', '#3B4A54', 2.6, 3.0, id, zFloor);
+      // Iconic terraced silver-grey Art Deco sunburst crown (6 tapering tiers)
+      const crownZ = baseZ + 38;
+      const tiers = [
+        [10.2, 3.2, '#C0C7CE'],
+        [8.4, 3.0, '#CDD4DB'],
+        [6.6, 2.8, '#BAC2C9'],
+        [4.8, 2.6, '#CDD4DB'],
+        [3.2, 2.4, '#B5BEC7'],
+        [1.8, 2.2, '#D7DEE6'],
+      ];
+      let cz = crownZ;
+      for (const [tw, th, tc] of tiers) {
+        drawClippedBox(x + (w - tw) * 0.5, y + (d - tw) * 0.5, cz, tw, tw, th, tc, id, zFloor);
+        // Dark triangular arch window accents
+        if (tw >= 4.8) {
+          drawClippedBox(x + w * 0.5 - 1.1, y + (d + tw) * 0.5 - 0.15, cz + 0.7, 2.2, 0.3, 1.2, '#3D4852', id, zFloor);
+          drawClippedBox(x + (w + tw) * 0.5 - 0.15, y + d * 0.5 - 1.1, cz + 0.7, 0.3, 2.2, 1.2, '#3D4852', id, zFloor);
+        }
+        cz += th;
+      }
+      // Tall Chrysler needle spire
+      drawClippedBox(x + w * 0.5 - 0.45, y + d * 0.5 - 0.45, cz, 0.9, 0.9, 7.5, '#E2E7EC', id, zFloor);
+      return;
+    }
+
+    if (b.kind === 'empire') {
+      // Iconic Empire State Building: wide podium -> main shaft -> stepped Art Deco setbacks -> crown -> spire
+      const L1 = '#CBC3B6', L2 = '#BEB6A8', L3 = '#D7D0C4', W1 = '#3B4852';
+      drawWindowedBlock(x, y, baseZ, w, d, 11, L2, W1, 3.0, 3.0, id, zFloor);
+      drawWindowedBlock(x + 2.0, y + 2.0, baseZ + 11, w - 4.0, d - 4.0, 34, L1, W1, 2.8, 3.0, id, zFloor);
+      // Side wings on main shaft
+      drawClippedBox(x + 1.0, y + 4.5, baseZ + 11, w - 2.0, d - 9.0, 26, L2, id, zFloor);
+      // Setback 1
+      drawWindowedBlock(x + 3.8, y + 3.8, baseZ + 45, w - 7.6, d - 7.6, 10, L3, W1, 2.5, 2.8, id, zFloor);
+      // Setback 2
+      drawWindowedBlock(x + 5.2, y + 5.2, baseZ + 55, w - 10.4, d - 10.4, 6.5, L1, W1, 2.2, 2.5, id, zFloor);
+      // Observation deck & Mooring Mast
+      drawClippedBox(x + 6.4, y + 6.4, baseZ + 61.5, w - 12.8, d - 12.8, 5.2, '#C6CCD2', id, zFloor);
+      drawClippedBox(x + 7.4, y + 7.4, baseZ + 66.7, w - 14.8, d - 14.8, 3.5, '#D7DCE0', id, zFloor);
+      // Tall antenna spire
+      drawClippedBox(x + w * 0.5 - 0.5, y + d * 0.5 - 0.5, baseZ + 70.2, 1.0, 1.0, 10.5, '#E4E8EC', id, zFloor);
+      // Red aviation beacon at tip
+      const blink = Math.sin(t * 7) > 0 ? '#E84A3C' : '#9E3228';
+      drawClippedBox(x + w * 0.5 - 0.65, y + d * 0.5 - 0.65, baseZ + 80.5, 1.3, 1.3, 1.2, blink, id, zFloor);
+    }
+  }
+
+  function drawStreetProp(prop, t, zOff, allowSound) {
+    if (t < prop.start) return;
+    const p = clamp((t - prop.start) / 0.42, 0, 1);
+    const bounce = easeOutBack(p);
+
+    if (allowSound && p > 0.15 && p < 0.35) {
+      const key = `prop-${prop.id}`;
+      if (!playedCitySounds.has(key)) {
+        playedCitySounds.add(key);
+        if (prop.id % 3 === 0) playPop(540 + (prop.id % 5) * 40, 0.06);
+      }
+    }
+
+    // Drop in from above with ease-back bounce
+    const dropZ = (1 - bounce) * 14.0;
+    const z = zOff + 0.6 + dropZ;
+    const { x, y, id } = prop;
+
+    if (prop.kind === 'tree') {
+      drawGroundShadow(x, y, zOff + 0.62, 3.2, 3.2, 0.22 * clamp(p, 0, 1));
+      drawBox(x - 0.6, y - 0.6, z, 1.2, 1.2, 3.0, '#6E503B', id);
+      drawBox(x - 2.4, y - 2.4, z + 2.6, 4.8, 4.8, 2.6, '#5D8547', id);
+      drawBox(x - 1.8, y - 1.8, z + 5.0, 3.6, 3.6, 2.0, '#729B59', id);
+      return;
+    }
+    if (prop.kind === 'hydrant') {
+      drawGroundShadow(x, y, zOff + 0.62, 1.2, 1.2, 0.18 * clamp(p, 0, 1));
+      drawBox(x - 0.55, y - 0.55, z, 1.1, 1.1, 1.8, '#C84234', id);
+      drawBox(x - 0.75, y - 0.25, z + 1.0, 1.5, 0.5, 0.45, '#C84234', id);
+      drawBox(x - 0.45, y - 0.45, z + 1.8, 0.9, 0.9, 0.4, '#DF5C4E', id);
+      return;
+    }
+    if (prop.kind === 'lamp') {
+      drawGroundShadow(x, y, zOff + 0.62, 1.2, 1.2, 0.16 * clamp(p, 0, 1));
+      drawBox(x - 0.35, y - 0.35, z, 0.7, 0.7, 5.8, '#3B3F44', id);
+      drawBox(x - 0.65, y - 0.65, z + 5.8, 1.3, 1.3, 1.1, '#FFF0B2', id);
+      return;
+    }
+    if (prop.kind === 'traffic') {
+      drawGroundShadow(x, y, zOff + 0.62, 1.4, 1.4, 0.18 * clamp(p, 0, 1));
+      drawBox(x - 0.4, y - 0.4, z, 0.8, 0.8, 6.2, '#3B3F44', id);
+      const armX = x < 0 ? x : x - 2.6;
+      drawBox(armX, y - 0.3, z + 5.6, 3.0, 0.6, 0.5, '#3B3F44', id);
+      const boxX = x < 0 ? x + 2.0 : x - 2.8;
+      drawBox(boxX, y - 0.55, z + 4.3, 1.1, 1.1, 2.3, '#E0AC2B', id);
+      const cycle = Math.floor(t * 0.7 + (x > 0 ? 1 : 0)) % 3;
+      const sigCol = cycle === 0 ? '#49C462' : cycle === 1 ? '#F2C94C' : '#E04B3E';
+      drawBox(boxX + 0.2, y + 0.45, z + 4.8 + cycle * 0.4, 0.6, 0.3, 0.6, sigCol, id);
+      return;
+    }
+    if (prop.kind === 'steamstack') {
+      // Iconic NYC orange-and-white striped ConEd street steam stack!
+      drawGroundShadow(x, y, zOff + 0.62, 1.5, 1.5, 0.20 * clamp(p, 0, 1));
+      drawBox(x - 0.9, y - 0.9, z, 1.8, 1.8, 1.3, '#E06824', id);
+      drawBox(x - 0.8, y - 0.8, z + 1.3, 1.6, 1.6, 1.3, '#F2EFE8', id);
+      drawBox(x - 0.8, y - 0.8, z + 2.6, 1.6, 1.6, 1.3, '#E06824', id);
+      drawBox(x - 0.8, y - 0.8, z + 3.9, 1.6, 1.6, 1.2, '#F2EFE8', id);
+      // Rising steam puffs!
+      if (p >= 0.8) {
+        for (let k = 0; k < 9; k++) {
+          const age = ((t * 0.9 + k / 9) % 1);
+          const sx = x + Math.sin(age * 6 + k) * (0.6 + age * 2.2) + age * 1.4;
+          const sy = y + Math.cos(age * 5 + k) * (0.4 + age * 1.5) - age * 0.8;
+          const sz = z + 5.2 + age * 13.0;
+          const szPx = (2.6 + age * 3.8) * (1 - age * 0.78) * (cam.scale / 2.2);
+          if (szPx > 0.7) {
+            drawParticle(sx, sy, sz, szPx, age < 0.5 ? '#F5F2EB' : '#DCD7CE', 62000);
+          }
+        }
+      }
+    }
+  }
+
+  function drawCityVehicle(v, t, zOff) {
+    const dt = t - 5.0;
+    const span = v.max - v.min;
+    const raw = (v.offset - v.min) + v.dir * v.speed * dt;
+    const pos = v.min + (((raw % span) + span) % span);
+    const vx = v.axis === 'x' ? pos : v.lane;
+    const vy = v.axis === 'x' ? v.lane : pos;
+    const z = zOff + 0.1;
+
+    if (v.kind === 'taxi') {
+      const len = 5.4, wid = 2.8;
+      const dx = v.axis === 'x' ? len : wid;
+      const dy = v.axis === 'x' ? wid : len;
+      drawGroundShadow(vx, vy, zOff + 0.06, dx * 0.58, dy * 0.58, 0.24);
+      // Wheels
+      drawBox(vx - dx * 0.45, vy - dy * 0.45, z, dx * 0.9, dy * 0.9, 0.65, '#252629', v.id);
+      // Yellow cab body
+      drawBox(vx - dx * 0.5, vy - dy * 0.5, z + 0.55, dx, dy, 1.1, '#E8B931', v.id);
+      // Checker accent stripe
+      drawBox(vx - dx * 0.35, vy - dy * 0.52, z + 0.9, dx * 0.7, dy * 1.04, 0.35, '#26272A', v.id);
+      // Dark cabin windows
+      drawBox(vx - dx * 0.32, vy - dy * 0.42, z + 1.65, dx * 0.64, dy * 0.84, 0.95, '#2D3C48', v.id);
+      // Yellow roof & glowing sign
+      drawBox(vx - dx * 0.28, vy - dy * 0.38, z + 2.55, dx * 0.56, dy * 0.76, 0.3, '#E8B931', v.id);
+      drawBox(vx - 0.55, vy - 0.55, z + 2.85, 1.1, 1.1, 0.45, '#FFF3B0', v.id);
+    } else {
+      // MTA Bus (white upper, iconic MTA blue stripe, dark windows)
+      const len = 10.2, wid = 3.4;
+      const dx = v.axis === 'x' ? len : wid;
+      const dy = v.axis === 'x' ? wid : len;
+      drawGroundShadow(vx, vy, zOff + 0.06, dx * 0.56, dy * 0.56, 0.26);
+      drawBox(vx - dx * 0.48, vy - dy * 0.48, z, dx * 0.96, dy * 0.96, 0.7, '#252629', v.id);
+      drawBox(vx - dx * 0.5, vy - dy * 0.5, z + 0.65, dx, dy, 1.1, '#2D629C', v.id); // MTA blue lower stripe
+      drawBox(vx - dx * 0.5, vy - dy * 0.5, z + 1.75, dx, dy, 1.25, '#2B3A46', v.id); // dark bus windows
+      drawBox(vx - dx * 0.5, vy - dy * 0.5, z + 3.0, dx, dy, 0.75, '#ECEAE2', v.id);  // white bus roof
+    }
+  }
+
+  function drawPedestrian(ped, t, zOff) {
+    // Ping-pong walk along sidewalk path
+    const u = (ped.phase + t * ped.speed) % 2;
+    const f = u < 1 ? u : 2 - u;
+    const px = lerp(ped.x0, ped.x1, f) + (ped.x0 === ped.x1 ? ped.jitter : 0);
+    const py = lerp(ped.y0, ped.y1, f) + (ped.y0 === ped.y1 ? ped.jitter : 0);
+    const bob = Math.abs(Math.sin(t * 11 + ped.id)) * 0.28;
+    const z = zOff + 0.6 + bob;
+
+    drawGroundShadow(px, py, zOff + 0.62, 0.75, 0.75, 0.18);
+    // Legs/torso
+    drawBox(px - 0.35, py - 0.35, z, 0.7, 0.7, 1.15, ped.coat, ped.id);
+    // Head
+    drawBox(px - 0.3, py - 0.3, z + 1.15, 0.6, 0.6, 0.6, ped.skin, ped.id);
+  }
+
+  // Harbor, Star-Shaped Fort Island with Statue of Liberty, and Staten Island Ferry with Wake
+  function drawHarborAndFerry(t, zOff) {
+    // 1. Tile-by-tile Harbor Bay water fill (10.5s - 13.3s)
+    const waterZ = zOff - 0.7;
+    for (let i = 0; i < HARBOR_TILES.length; i++) {
+      const tile = HARBOR_TILES[i];
+      if (t < tile.start) continue;
+      const p = clamp((t - tile.start) / 0.28, 0, 1);
+      const s = tile.size * easeOutBack(p);
+      const off = (tile.size - s) * 0.5;
+      // Subtle animated wave shimmer
+      const wave = Math.sin(t * 2.6 + tile.x * 0.25 + tile.y * 0.2) > 0.65;
+      drawTile(tile.x + off, tile.y + off, waterZ, s, s, wave ? '#6C9DB5' : tile.shade, 61000);
+    }
+
+    // 2. Star-shaped Fort Wood Island & Statue of Liberty rising in harbor (11.4s - 13.3s)
+    if (t >= 11.4) {
+      const fp = clamp((t - 11.4) / 1.4, 0, 1);
+      const rise = easeOutCubic(fp);
+      const fx = 20, fy = 50;
+      const fortId = 480;
+      const fortZ = waterZ - (1 - rise) * 4.5;
+      // 8-pointed star-fort approximation (overlapping rotated/offset granite bastions)
+      drawClippedBox(fx - 6.5, fy - 6.5, fortZ, 13, 13, 2.2, '#9A9284', fortId, waterZ);
+      drawClippedBox(fx - 8.2, fy - 3.2, fortZ, 16.4, 6.4, 2.0, '#A8A092', fortId, waterZ);
+      drawClippedBox(fx - 3.2, fy - 8.2, fortZ, 6.4, 16.4, 2.0, '#A8A092', fortId, waterZ);
+      drawClippedBox(fx - 5.0, fy - 5.0, fortZ + 2.0, 10, 10, 0.8, '#6B8F52', fortId, waterZ); // grassy courtyard
+
+      // Statue of Liberty rising on top of the star fort
+      if (t >= 11.8) {
+        const lp = clamp((t - 11.8) / 1.35, 0, 1);
+        const lRise = easeOutCubic(lp);
+        const lScale = 0.62;
+        const lH = HERO_MODELS[0].height;
+        const visH = lRise * lH;
+        renderHeroModelBoxes(
+          HERO_MODELS[0],
+          t,
+          fx,
+          fy,
+          waterZ + 2.8,
+          lScale,
+          481,
+          lH - visH,
+          lH + 1,
+          -(lH - visH)
+        );
+      }
+    }
+
+    // 3. Staten Island Ferry crossing the harbor with a V-shaped white wake (12.0s+)
+    if (t >= 12.0) {
+      const ferryAlpha = clamp((t - 12.0) / 0.5, 0, 1);
+      const ferryX = -42 + (((t - 12.0) * 6.8) % 92);
+      const ferryY = 36 + Math.sin(t * 1.4) * 0.6;
+      const fz = waterZ + 0.1 + Math.sin(t * 3.8) * 0.15;
+      const fid = 485;
+
+      // V-shaped white wake trailing behind the ferry (-X)
+      for (let k = 1; k <= 8; k++) {
+        const wx = ferryX - 5.0 - k * 2.2;
+        if (wx < -44) continue;
+        const spread = 0.8 + k * 0.55;
+        const sz = Math.max(1.2, (3.2 - k * 0.25) * (cam.scale / 1.6)) * ferryAlpha;
+        drawParticle(wx, ferryY - spread, waterZ + 0.12, sz, '#EBF3F7', 62000);
+        drawParticle(wx, ferryY + spread, waterZ + 0.12, sz, '#EBF3F7', 62000);
+      }
+
+      // Ferry hull (iconic Staten Island orange #DE6C26)
+      drawBox(ferryX - 5.5, ferryY - 2.3, fz, 11.0, 4.6, 1.35, '#DE6C26', fid);
+      // Lower white passenger deck
+      drawBox(ferryX - 4.8, ferryY - 2.0, fz + 1.35, 9.6, 4.0, 1.15, '#EFECE4', fid);
+      // Window stripe
+      drawBox(ferryX - 4.4, ferryY - 2.05, fz + 1.65, 8.8, 4.1, 0.55, '#2E3D49', fid);
+      // Upper orange/white deck & pilothouse
+      drawBox(ferryX - 3.6, ferryY - 1.65, fz + 2.5, 7.2, 3.3, 0.9, '#DE6C26', fid);
+      drawBox(ferryX - 1.6, ferryY - 1.2, fz + 3.4, 3.2, 2.4, 0.95, '#EFECE4', fid);
+      // Smokestack
+      drawBox(ferryX - 0.45, ferryY - 0.45, fz + 4.35, 0.9, 0.9, 1.1, '#3A3D42', fid);
+    }
+  }
+
+  // Draw the smooth flat 4-way intersection roads, lane dashes, double yellow lines, zebra crossings & tiled sidewalks
+  function drawRoadsAndSidewalks(zOff) {
+    const ROAD = '#4A4D52';
+    const WALK1 = '#CFC9BE';
+    const WALK2 = '#C4BEB2';
+    const YEL = '#DFB63A';
+    const WHT = '#EAE6DC';
+
+    // City ground base slab (covers city blocks x in [-60..60], y in [-58..28])
+    drawBox(-60, -58, zOff - 1.4, 120, 86, 1.4, '#8A857C', 50);
+
+    // Tiled Sidewalks (raised +0.6 above road surface)
+    // 4 main quadrants + harbor promenade
+    const quadrants = [
+      [-58, -56, 50, 48], // NW
+      [8, -56, 50, 48],   // NE
+      [-58, 8, 50, 20],   // SW
+      [8, 8, 50, 20],     // SE
+    ];
+    for (const [qx, qy, qw, qd] of quadrants) {
+      drawBox(qx, qy, zOff, qw, qd, 0.6, WALK1, 51);
+    }
+
+    // Subtle sidewalk tile grid checker along the avenue edges
+    for (let tx = -56; tx < 56; tx += 4) {
+      if (tx >= -8 && tx < 8) continue;
+      if ((Math.floor(tx / 4) & 1) === 0) {
+        drawTile(tx, -12, zOff + 0.61, 4, 4, WALK2, 51);
+        drawTile(tx, 8, zOff + 0.61, 4, 4, WALK2, 51);
+        drawTile(tx, 24, zOff + 0.61, 4, 4, WALK2, 51);
+      }
+    }
+    for (let ty = -56; ty < 24; ty += 4) {
+      if (ty >= -8 && ty < 8) continue;
+      if ((Math.floor(ty / 4) & 1) === 0) {
+        drawTile(-12, ty, zOff + 0.61, 4, 4, WALK2, 51);
+        drawTile(8, ty, zOff + 0.61, 4, 4, WALK2, 51);
+      }
+    }
+
+    // Smooth flat asphalt roads (4-way intersection)
+    drawTile(-60, -8, zOff + 0.05, 120, 16, ROAD, 60001);
+    drawTile(-8, -58, zOff + 0.05, 16, 84, ROAD, 60001);
+
+    // Double yellow center lines
+    drawTile(-60, -0.55, zOff + 0.08, 46, 0.4, YEL, 60001);
+    drawTile(-60, 0.15, zOff + 0.08, 46, 0.4, YEL, 60001);
+    drawTile(14, -0.55, zOff + 0.08, 46, 0.4, YEL, 60001);
+    drawTile(14, 0.15, zOff + 0.08, 46, 0.4, YEL, 60001);
+
+    drawTile(-0.55, -58, zOff + 0.08, 0.4, 44, YEL, 60001);
+    drawTile(0.15, -58, zOff + 0.08, 0.4, 44, YEL, 60001);
+    drawTile(-0.55, 14, zOff + 0.08, 0.4, 12, YEL, 60001);
+    drawTile(0.15, 14, zOff + 0.08, 0.4, 12, YEL, 60001);
+
+    // White lane dashes
+    for (let lx = -56; lx <= 52; lx += 7) {
+      if (lx > -16 && lx < 12) continue;
+      drawTile(lx, -4.1, zOff + 0.08, 3.6, 0.35, WHT, 60001);
+      drawTile(lx, 3.75, zOff + 0.08, 3.6, 0.35, WHT, 60001);
+    }
+    for (let ly = -54; ly <= 22; ly += 7) {
+      if (ly > -16 && ly < 12) continue;
+      drawTile(-4.1, ly, zOff + 0.08, 0.35, 3.6, WHT, 60001);
+      drawTile(3.75, ly, zOff + 0.08, 0.35, 3.6, WHT, 60001);
+    }
+
+    // Zebra Crosswalks on all 4 sides of the intersection!
+    for (let s = -6.8; s <= 5.8; s += 2.2) {
+      drawTile(-13.2, s, zOff + 0.09, 3.8, 1.15, WHT, 60001); // West crosswalk
+      drawTile(9.4, s, zOff + 0.09, 3.8, 1.15, WHT, 60001);   // East crosswalk
+      drawTile(s, -13.2, zOff + 0.09, 1.15, 3.8, WHT, 60001); // North crosswalk
+      drawTile(s, 9.4, zOff + 0.09, 1.15, 3.8, WHT, 60001);   // South crosswalk
+    }
+
+    // Stone seawall promenade edge along the harbor (y = 26..28)
+    drawBox(-58, 26.2, zOff - 1.2, 116, 2.0, 2.0, '#A59E92', 52);
+  }
+
+  // =========================================================================
+  // 7. PART 3 — FLOATING ISLAND UNDERSIDE, WATERFALLS, ISLETS & CLOUDS (14-25s)
+  // =========================================================================
+
+  // Pre-generate irregular blocky island rim, layered strata & chunky stalactites
+  const ISLAND_CHUNKS = (() => {
+    const rng = mulberry32(99173);
+    const chunks = [];
+    const step = 12;
+
+    // Cover city + harbor footprint (x: -64..62, y: -62..68) with irregular jagged perimeter
+    for (let gx = -64; gx < 60; gx += step) {
+      for (let gy = -62; gy < 68; gy += step) {
+        const nx = (gx + 2) / 64;
+        const ny = (gy - 3) / 66;
+        const r = Math.hypot(nx, ny);
+        // Keep interior solid, make outer rim irregular & blocky
+        if (r > 1.18) continue;
+        if (r > 0.98 && rng() > 0.62) continue;
+
+        const isEdge = r > 0.78 || gx <= -56 || gx >= 48 || gy <= -54 || gy >= 56;
+        const isHarbor = gy >= 26 && gx >= -48 && gx <= 56;
+        const onRoad = (Math.abs(gy + step * 0.5) < 11) || (Math.abs(gx + step * 0.5) < 11 && gy < 24);
+        const jitterW = step + (rng() > 0.5 ? 2 : 0);
+        const jitterD = step + (rng() > 0.5 ? 2 : 0);
+
+        // Strata depths vary organically toward the center (deeper in middle, tapered at edges)
+        const depthFactor = clamp(1.26 - r * 0.72, 0.38, 1.2);
+        const dirtH = 3.4 + rng() * 2.2;
+        const clayH = (3.8 + rng() * 2.6) * depthFactor;
+        const rockH = (9.5 + rng() * 8.5) * depthFactor;
+
+        chunks.push({
+          x: gx, y: gy, w: jitterW, d: jitterD,
+          dirtH, clayH, rockH,
+          isEdge, isHarbor, onRoad,
+          grassDrip: isEdge && !isHarbor && !onRoad && rng() > 0.22 ? (2.2 + rng() * 3.0) : 0,
+          hasStalactite: r < 0.94 && rng() > 0.36,
+          stalLen: (11.0 + rng() * 19.0) * depthFactor,
+          stalW: 4.2 + rng() * 4.4,
+        });
+      }
+    }
+    return chunks;
+  })();
+
+  // Three waterfall anchor positions along the visible front harbor rim
+  const WATERFALLS = [
+    { x: -24, y: 69.5, width: 6.0, dir: 'y' },
+    { x: -1,  y: 70.0, width: 7.0, dir: 'y' },
+    { x: 26,  y: 69.5, width: 6.0, dir: 'y' },
+  ];
+
+  // Small floating islets with single voxel trees rising around the main island
+  const FLOATING_ISLETS = [
+    { id: 701, x: -86, y: 8,   z: 6,  size: 11, start: 15.2, phase: 0.4, treeCol: '#699452' },
+    { id: 702, x: 84,  y: -16, z: 12, size: 12, start: 15.9, phase: 1.7, treeCol: '#5B8646' },
+    { id: 703, x: -74, y: 62,  z: -4, size: 10, start: 16.5, phase: 2.9, treeCol: '#749E5A' },
+    { id: 704, x: 78,  y: 44,  z: -2, size: 10, start: 17.1, phase: 4.1, treeCol: '#648E4D' },
+    { id: 705, x: -20, y: -88, z: 18, size: 10, start: 17.6, phase: 5.3, treeCol: '#5E8848' },
+  ];
+
+  // Voxel clouds drifting in during Part 3 (kept clear of buildings)
+  const VOXEL_CLOUDS = [
+    { id: 801, x0: -135, y: -74, z: 58, w: 22, d: 11, h: 6.5, speed: 5.2, start: 15.4 },
+    { id: 802, x0: 105,  y: -86, z: 72, w: 26, d: 12, h: 7.5, speed: -4.6, start: 15.8 },
+    { id: 803, x0: -115, y: 52,  z: 24, w: 18, d: 9,  h: 5.5, speed: 3.8, start: 16.3 },
+    { id: 804, x0: 118,  y: 26,  z: 48, w: 24, d: 11, h: 6.5, speed: -4.4, start: 16.8 },
+    { id: 805, x0: -88,  y: -102,z: 84, w: 26, d: 12, h: 7.0, speed: 3.6, start: 17.2 },
+    { id: 806, x0: 82,   y: 86,  z: -10,w: 20, d: 10, h: 5.5, speed: -3.8, start: 17.8 },
+  ];
+
+  function drawFloatingIslandUnderside(zOff) {
+    const DIRT = '#7A563B';
+    const CLAY = '#B66B3E';
+    const ROCK1 = '#73767A';
+    const ROCK2 = '#5D6065';
+    const GRASS1 = '#6B9452';
+    const GRASS2 = '#598043';
+
+    for (let i = 0; i < ISLAND_CHUNKS.length; i++) {
+      const c = ISLAND_CHUNKS[i];
+      const topZ = zOff - 1.4;
+      const objId = 60; // single island silhouette group
+
+      // Grass rim cap & blocky grass drips hanging over the edge (never overlapping roads)
+      if (c.isEdge && !c.isHarbor && !c.onRoad) {
+        drawBox(c.x, c.y, topZ, c.w, c.d, 1.25, GRASS1, objId);
+        if (c.grassDrip > 0) {
+          drawBox(c.x + 1.5, c.y + c.d - 1.6, topZ - c.grassDrip + 0.3, c.w * 0.48, 2.0, c.grassDrip, GRASS2, objId);
+          drawBox(c.x + c.w - 1.6, c.y + 1.5, topZ - c.grassDrip * 0.75 + 0.3, 2.0, c.d * 0.48, c.grassDrip * 0.75, GRASS2, objId);
+        }
+      }
+
+      // Layer 1: Brown dirt
+      const z1 = topZ - c.dirtH;
+      drawBox(c.x, c.y, z1, c.w, c.d, c.dirtH, DIRT, objId);
+
+      // Layer 2: Orange clay (slightly inset for terraced strata look)
+      const z2 = z1 - c.clayH;
+      drawBox(c.x + 0.7, c.y + 0.7, z2, c.w - 1.4, c.d - 1.4, c.clayH, CLAY, objId);
+
+      // Layer 3: Grey rock
+      const z3 = z2 - c.rockH;
+      drawBox(c.x + 1.5, c.y + 1.5, z3, c.w - 3.0, c.d - 3.0, c.rockH, i % 2 === 0 ? ROCK1 : ROCK2, objId);
+
+      // Chunky stalactites hanging underneath
+      if (c.hasStalactite) {
+        const sx = c.x + (c.w - c.stalW) * 0.5;
+        const sy = c.y + (c.d - c.stalW) * 0.5;
+        const s1 = c.stalLen * 0.55;
+        const s2 = c.stalLen * 0.45;
+        drawBox(sx, sy, z3 - s1, c.stalW, c.stalW, s1, ROCK2, objId);
+        const tipW = Math.max(1.6, c.stalW * 0.52);
+        drawBox(sx + (c.stalW - tipW) * 0.5, sy + (c.stalW - tipW) * 0.5, z3 - s1 - s2, tipW, tipW, s2, '#4F5257', objId);
+      }
+    }
+  }
+
+  function drawWaterfalls(t, zOff) {
+    if (t < 13.6) return;
+    const alpha = clamp((t - 13.6) / 1.0, 0, 1);
+    const waterTopZ = zOff - 0.8;
+
+    for (let wIdx = 0; wIdx < WATERFALLS.length; wIdx++) {
+      const wf = WATERFALLS[wIdx];
+      const maxDrop = 46 * alpha;
+      const numParticles = 34;
+
+      // Frothy white lip at the harbor edge
+      for (let f = 0; f < 5; f++) {
+        const u = (f / 4 - 0.5) * wf.width;
+        const fx = wf.dir === 'y' ? wf.x + u : wf.x;
+        const fy = wf.dir === 'y' ? wf.y : wf.y + u;
+        const pulse = Math.sin(t * 10 + f * 1.7 + wIdx) * 0.4;
+        drawParticle(fx, fy, waterTopZ + 0.3 + pulse, 2.8 * (cam.scale / 1.3), '#EDF6FA', 62000);
+      }
+
+      // Falling particle stream
+      for (let i = 0; i < numParticles; i++) {
+        const phase = ((t * 1.15 + i / numParticles + wIdx * 0.23) % 1);
+        const drop = phase * phase * maxDrop; // accelerating gravity fall!
+        const lane = ((hash2(i * 13 + wIdx * 97, 7) - 0.5) * wf.width);
+        const outPush = phase * 3.2;
+        const px = wf.dir === 'y' ? wf.x + lane : wf.x + outPush;
+        const py = wf.dir === 'y' ? wf.y + outPush : wf.y + lane;
+        const pz = waterTopZ - drop;
+
+        const isFoam = (i % 4 === 0) || phase > 0.82;
+        const col = isFoam ? '#E6F4FA' : (i % 2 === 0 ? '#68A8C4' : '#85C0D9');
+        const sz = (phase > 0.8 ? (1 - (phase - 0.8) / 0.2) * 3.2 : 2.6) * (cam.scale / 1.3);
+        if (sz > 0.65) {
+          drawParticle(px, py, pz, sz, col, 62000);
+        }
+      }
+    }
+  }
+
+  function drawFloatingIslets(t) {
+    if (t < 15.0) return;
+    for (let i = 0; i < FLOATING_ISLETS.length; i++) {
+      const isl = FLOATING_ISLETS[i];
+      if (t < isl.start) continue;
+      const p = clamp((t - isl.start) / 1.4, 0, 1);
+      const rise = easeOutBack(p);
+      const bob = Math.sin(t * 1.35 + isl.phase) * 1.8 * p;
+      const z = isl.z - (1 - rise) * 34 + bob;
+      const s = isl.size;
+      const id = isl.id;
+
+      // Grass top
+      drawBox(isl.x - s * 0.5, isl.y - s * 0.5, z, s, s, 1.6, '#6B9452', id);
+      // Brown dirt
+      drawBox(isl.x - s * 0.44, isl.y - s * 0.44, z - 2.4, s * 0.88, s * 0.88, 2.4, '#7A563B', id);
+      // Orange clay
+      drawBox(isl.x - s * 0.36, isl.y - s * 0.36, z - 4.4, s * 0.72, s * 0.72, 2.0, '#B66B3E', id);
+      // Grey rock point underneath
+      drawBox(isl.x - s * 0.25, isl.y - s * 0.25, z - 7.8, s * 0.5, s * 0.5, 3.4, '#6E7176', id);
+      drawBox(isl.x - s * 0.13, isl.y - s * 0.13, z - 10.6, s * 0.26, s * 0.26, 2.8, '#585B60', id);
+
+      // Single voxel tree on top of the islet
+      drawGroundShadow(isl.x, isl.y, z + 1.62, 2.8, 2.8, 0.2);
+      drawBox(isl.x - 0.7, isl.y - 0.7, z + 1.6, 1.4, 1.4, 3.6, '#6E503B', id + 50);
+      drawBox(isl.x - 2.6, isl.y - 2.6, z + 4.8, 5.2, 5.2, 2.8, isl.treeCol, id + 50);
+      drawBox(isl.x - 1.9, isl.y - 1.9, z + 7.4, 3.8, 3.8, 2.2, '#7AA660', id + 50);
+    }
+  }
+
+  function drawVoxelClouds(t) {
+    if (t < 15.2) return;
+    for (let i = 0; i < VOXEL_CLOUDS.length; i++) {
+      const c = VOXEL_CLOUDS[i];
+      if (t < c.start) continue;
+      const dt = t - c.start;
+      const p = clamp(dt / 1.2, 0, 1);
+      const scale = easeOutCubic(p);
+      const cx = c.x0 + dt * c.speed;
+      const cy = c.y;
+      const cz = c.z + Math.sin(t * 0.7 + i) * 1.1;
+      const w = c.w * scale, d = c.d * scale, h = c.h * scale;
+      if (w < 1) continue;
+
+      const col1 = '#F7F9FC';
+      const col2 = '#E6EEF5';
+      // Multi-puff voxel cloud silhouette
+      drawBox(cx - w * 0.52, cy - d * 0.45, cz, w * 1.04, d * 0.9, h * 0.55, col2, c.id);
+      drawBox(cx - w * 0.36, cy - d * 0.4, cz + h * 0.45, w * 0.52, d * 0.8, h * 0.85, col1, c.id);
+      drawBox(cx + w * 0.04, cy - d * 0.34, cz + h * 0.32, w * 0.38, d * 0.68, h * 0.72, col1, c.id);
+      drawBox(cx - w * 0.14, cy - d * 0.28, cz + h * 0.95, w * 0.28, d * 0.56, h * 0.45, col1, c.id);
+    }
+  }
+
+  // Unified renderer for Part 2 (5-14s) and Part 3 (14-25s)
+  function renderCityAndIsland(t, allowSound) {
+    // Background fades from warm cream #F1ECE2 to soft sky-blue gradient during Part 3 (14.4s -> 19.2s)
+    const skyMix = smoothstep(14.4, 19.2, t);
+    clearBuffers(skyMix);
+
+    // Camera pullback curve:
+    // 5.0 -> 14.0s: continuous zoom out from tight 4-way intersection close-up (scale 4.65) to city block (1.72)
+    // 14.0 -> 23.2s: slow zoom out to full floating island hero view (scale 1.26)
+    let scale, focusX, focusY, focusZ;
+    if (t < 14.0) {
+      const p = easeInOutCubic((t - 5.0) / 9.0);
+      scale = lerp(4.65, 1.72, p);
+      focusX = lerp(-8, 0, p);
+      focusY = lerp(-8, 4, p);
+      focusZ = lerp(3, 10, p);
+    } else {
+      const p = easeInOutCubic(clamp((t - 14.0) / 9.2, 0, 1));
+      scale = lerp(1.72, 1.26, p);
+      focusX = lerp(0, 0, p);
+      focusY = lerp(4, 3, p);
+      focusZ = lerp(10, 2, p);
+    }
+
+    // Gentle island bobbing in Part 3
+    const bobAmp = smoothstep(14.0, 16.5, t) * 2.4;
+    const islandZOff = Math.sin((t - 14.0) * 1.15) * bobAmp;
+
+    // Camera shake from rising buildings
+    const [shakeX, shakeY] = getCityCameraShake(t);
+
+    const yaw = Math.PI / 4;   // 45 deg isometric
+    const elev = Math.PI / 6;  // 30 deg elevation
+    setCamera(yaw, elev, scale, W * 0.5 + shakeX, H * 0.54 + shakeY);
+
+    // Recenter camera onto (focusX, focusY, focusZ)
+    const [fx, fy] = project(focusX, focusY, focusZ);
+    cam.cx += (W * 0.5 - fx);
+    cam.cy += (H * 0.54 - fy);
+
+    // 1. Floating island underside (strata + grass drips + stalactites)
+    drawFloatingIslandUnderside(islandZOff);
+
+    // 2. Roads, double yellow lines, lane dashes, zebra crossings, tiled sidewalks
+    drawRoadsAndSidewalks(islandZOff);
+
+    // 3. Harbor bay (tile-by-tile), Star-fort Statue of Liberty, Staten Island Ferry & wake
+    drawHarborAndFerry(t, islandZOff);
+
+    // 4. Three waterfalls pouring off harbor edge (Part 3)
+    drawWaterfalls(t, islandZOff);
+
+    // 5. All City Buildings (slice-by-slice rise with dust puffs & shakes)
+    for (let i = 0; i < CITY_BUILDINGS.length; i++) {
+      drawCityBuilding(CITY_BUILDINGS[i], t, islandZOff, allowSound);
+    }
+
+    // 6. Street Props (traffic lights, lamps, hydrants, trees, ConEd steam stack)
+    for (let i = 0; i < STREET_PROPS.length; i++) {
+      drawStreetProp(STREET_PROPS[i], t, islandZOff, allowSound);
+    }
+
+    // 7. Moving Taxis & MTA Buses
+    for (let i = 0; i < VEHICLES.length; i++) {
+      drawCityVehicle(VEHICLES[i], t, islandZOff);
+    }
+
+    // 8. ~60 Walking Pedestrians
+    for (let i = 0; i < PEDESTRIANS.length; i++) {
+      drawPedestrian(PEDESTRIANS[i], t, islandZOff);
+    }
+
+    // 9. Small floating islets with single trees & drifting voxel clouds (Part 3)
+    drawFloatingIslets(t);
+    drawVoxelClouds(t);
+
+    // Crisp 1px dark silhouette outline around every distinct object
+    applyOutlines();
+  }
+
+  // =========================================================================
+  // 8. MAIN 30FPS ANIMATION LOOP, HUD & WEBM MEDIARECORDER
+  // =========================================================================
+  const btnPlay = document.getElementById('btnPlay');
+  const btnRestart = document.getElementById('btnRestart');
+  const btnMute = document.getElementById('btnMute');
+  const btnRecord = document.getElementById('btnRecord');
+  const scrubber = document.getElementById('scrubber');
+  const timeLabel = document.getElementById('timeLabel');
+  const partLabel = document.getElementById('partLabel');
+  const recStatus = document.getElementById('recStatus');
+
+  let playing = true;
+  let currentFrame = 0;
+  let lastWallTime = performance.now();
+  let accumulator = 0;
+  const frameStepMs = 1000 / FPS;
+
+  // MediaRecorder state
+  let recorder = null;
+  let recordedChunks = [];
+  let isRecording = false;
+  let recordStartFrame = 0;
+
+  function getPartText(t) {
+    if (t < 5.0 / 3.0) return 'PART 1 · LIBERTY';
+    if (t < 10.0 / 3.0) return 'PART 1 · NYC TAXI';
+    if (t < 5.0) return 'PART 1 · BANK';
+    if (t < 14.0) return 'PART 2 · CITY ASSEMBLY';
+    return 'PART 3 · FLOATING ISLAND';
+  }
+
+  function resetSoundTrackers() {
+    lastHeroSoundKey = '';
+    playedCitySounds.clear();
+  }
+
+  function renderAtTime(t, allowSound) {
+    if (t < 5.0) {
+      renderPart1(t, allowSound);
+    } else {
+      renderCityAndIsland(t, allowSound);
+    }
+    presentFrame();
+
+    // Update HUD
+    scrubber.value = t.toFixed(3);
+    timeLabel.textContent = `${t.toFixed(1).padStart(4, '0')}s / ${TOTAL_DUR.toFixed(1)}s`;
+    partLabel.textContent = getPartText(t);
+  }
+
+  function tick(now) {
+    const dt = Math.min(100, now - lastWallTime);
+    lastWallTime = now;
+
+    if (playing) {
+      accumulator += dt;
+      let stepped = false;
+      while (accumulator >= frameStepMs) {
+        accumulator -= frameStepMs;
+        currentFrame++;
+        stepped = true;
+
+        if (isRecording && currentFrame >= TOTAL_FRAMES) {
+          stopRecording();
+          currentFrame = 0;
+          resetSoundTrackers();
+          break;
+        }
+        if (currentFrame >= TOTAL_FRAMES) {
+          currentFrame = 0;
+          resetSoundTrackers();
+        }
+      }
+      if (stepped) {
+        renderAtTime(currentFrame / FPS, true);
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // Expose deterministic frame render hook for inspection / debugging
+  window.__renderFrameAt = (seconds) => {
+    playing = false;
+    btnPlay.textContent = 'Play';
+    const t = clamp(seconds, 0, TOTAL_DUR - 0.001);
+    currentFrame = Math.round(t * FPS);
+    renderAtTime(t, false);
+  };
+
+  btnPlay.addEventListener('click', () => {
+    playing = !playing;
+    btnPlay.textContent = playing ? 'Pause' : 'Play';
+    lastWallTime = performance.now();
+    accumulator = 0;
+  });
+
+  btnRestart.addEventListener('click', () => {
+    currentFrame = 0;
+    accumulator = 0;
+    resetSoundTrackers();
+    renderAtTime(0, true);
+    playing = true;
+    btnPlay.textContent = 'Pause';
+  });
+
+  btnMute.addEventListener('click', () => {
+    audioMuted = !audioMuted;
+    btnMute.textContent = audioMuted ? 'Sound: Off' : 'Sound: On';
+    if (!audioMuted) ensureAudio();
+  });
+
+  scrubber.addEventListener('input', () => {
+    const t = parseFloat(scrubber.value);
+    currentFrame = Math.round(t * FPS);
+    resetSoundTrackers();
+    renderAtTime(t, false);
+  });
+
+  function startRecording() {
+    if (!window.MediaRecorder || !displayCanvas.captureStream) {
+      alert('MediaRecorder is not supported in this browser.');
+      return;
+    }
+    ensureAudio();
+    const videoStream = displayCanvas.captureStream(FPS);
+    const tracks = [...videoStream.getVideoTracks()];
+    if (audioDest && audioDest.stream) {
+      tracks.push(...audioDest.stream.getAudioTracks());
+    }
+    const combinedStream = new MediaStream(tracks);
+
+    const mimeCandidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    let mimeType = '';
+    for (const m of mimeCandidates) {
+      if (MediaRecorder.isTypeSupported(m)) {
+        mimeType = m;
+        break;
+      }
+    }
+
+    recordedChunks = [];
+    recorder = new MediaRecorder(
+      combinedStream,
+      mimeType ? { mimeType, videoBitsPerSecond: 12_000_000 } : { videoBitsPerSecond: 12_000_000 }
+    );
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+    };
+    recorder.onstop = () => {
+      const blob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'new-york-voxel-diorama.webm';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+
+    // Restart from t=0 to capture the full clean 25s loop
+    currentFrame = 0;
+    accumulator = 0;
+    resetSoundTrackers();
+    playing = true;
+    btnPlay.textContent = 'Pause';
+    isRecording = true;
+    recordStartFrame = 0;
+    btnRecord.textContent = 'Stop Recording';
+    btnRecord.classList.add('recording');
+    recStatus.style.display = 'inline';
+
+    renderAtTime(0, true);
+    recorder.start(250);
+  }
+
+  function stopRecording() {
+    if (!isRecording) return;
+    isRecording = false;
+    btnRecord.textContent = 'Record WebM';
+    btnRecord.classList.remove('recording');
+    recStatus.style.display = 'none';
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+  }
+
+  btnRecord.addEventListener('click', () => {
+    if (isRecording) stopRecording();
+    else startRecording();
+  });
+
+  // Render first frame immediately & start 30fps loop
+  renderAtTime(0, false);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

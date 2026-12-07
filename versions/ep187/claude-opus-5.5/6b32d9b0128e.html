@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Real-Time Black Hole — Three.js</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; color: #dde; }
+  canvas { display: block; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  #hud { position: fixed; top: 16px; left: 16px; padding: 14px 16px; width: 230px; background: rgba(10,10,20,.55); border: 1px solid rgba(255,255,255,.08); border-radius: 10px; backdrop-filter: blur(8px); font-size: 12px; user-select: none; }
+  #hud h1 { font-size: 13px; margin: 0 0 10px; letter-spacing: .12em; text-transform: uppercase; color: #ffcf9a; }
+  #hud label { display: flex; justify-content: space-between; align-items: center; margin: 7px 0; gap: 8px; }
+  #hud input[type=range] { width: 110px; accent-color: #ff9a3c; }
+  #hud input[type=checkbox] { accent-color: #ff9a3c; }
+  #hud .hint { margin-top: 10px; opacity: .55; line-height: 1.5; }
+  #fps { position: fixed; bottom: 12px; right: 14px; font-size: 11px; opacity: .5; font-variant-numeric: tabular-nums; }
+  #toggle { position: fixed; top: 16px; right: 16px; background: rgba(10,10,20,.55); color: #dde; border: 1px solid rgba(255,255,255,.1); border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>Schwarzschild Black Hole</h1>
+  <label>Disk brightness <input id="diskBright" type="range" min="0" max="3" step="0.05" value="1.2"></label>
+  <label>Disk outer radius <input id="diskOuter" type="range" min="5" max="20" step="0.5" value="12"></label>
+  <label>Disk spin speed <input id="diskSpeed" type="range" min="0" max="3" step="0.05" value="1"></label>
+  <label>Doppler beaming <input id="doppler" type="checkbox" checked></label>
+  <label>Gravitational lensing <input id="lensing" type="checkbox" checked></label>
+  <label>Auto orbit <input id="autoOrbit" type="checkbox" checked></label>
+  <label>Render quality <input id="quality" type="range" min="0.35" max="1" step="0.05" value="0.75"></label>
+  <div class="hint">Drag to orbit · Scroll / pinch to zoom<br>H to hide panel</div>
+</div>
+<button id="toggle">Panel</button>
+<div id="fps"></div>
+
+<script id="vs" type="x-shader/x-vertex">
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+</script>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+varying vec2 vUv;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform mat3  uCamBasis;
+uniform float uFov;
+uniform float uDiskInner;
+uniform float uDiskOuter;
+uniform float uDiskBright;
+uniform float uDiskSpeed;
+uniform float uDoppler;
+uniform float uLensing;
+
+// Units: Schwarzschild radius rs = 1 (so M = 0.5). Photon sphere at r = 1.5, ISCO at r = 3.
+#define MAX_STEPS 360
+#define ESCAPE_R 80.0
+
+// ---------- noise ----------
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+vec3 hash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float vnoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
+  return s;
+}
+
+// ---------- blackbody (approx., T in Kelvin) ----------
+vec3 blackbody(float T) {
+  T = clamp(T, 1000.0, 40000.0) / 100.0;
+  vec3 c;
+  c.r = T <= 66.0 ? 1.0 : clamp(1.292936 * pow(T - 60.0, -0.1332047), 0.0, 1.0);
+  c.g = T <= 66.0 ? clamp(0.3900816 * log(T) - 0.6318414, 0.0, 1.0)
+                  : clamp(1.1298909 * pow(T - 60.0, -0.0755148), 0.0, 1.0);
+  c.b = T >= 66.0 ? 1.0 : (T <= 19.0 ? 0.0 : clamp(0.5432068 * log(T - 10.0) - 1.1962541, 0.0, 1.0));
+  return c * c; // to linear-ish
+}
+
+// ---------- background sky ----------
+vec3 starLayer(vec3 d, float scale, float density, float size) {
+  vec3 p = d * scale;
+  vec3 cell = floor(p);
+  vec3 col = vec3(0.0);
+  for (int x = -1; x <= 1; x++)
+  for (int y = -1; y <= 1; y++)
+  for (int z = -1; z <= 1; z++) {
+    vec3 c = cell + vec3(x, y, z);
+    vec3 h = hash33(c);
+    if (h.x > density) continue;
+    vec3 sp = c + hash33(c + 7.3);
+    float dist = length(p - sp);
+    float b = smoothstep(size, 0.0, dist);
+    float temp = mix(3000.0, 14000.0, pow(h.y, 1.5));
+    float tw = 0.75 + 0.25 * sin(uTime * (1.0 + 3.0 * h.z) + h.y * 40.0);
+    col += blackbody(temp) * b * b * (0.4 + 2.5 * h.z) * tw;
+  }
+  return col;
+}
+
+vec3 sky(vec3 d) {
+  vec3 col = vec3(0.0);
+  col += starLayer(d, 90.0, 0.08, 0.10);
+  col += starLayer(d, 220.0, 0.05, 0.12) * 0.6;
+  // galactic band
+  vec3 n = normalize(vec3(0.25, 1.0, 0.35));
+  float band = exp(-pow(dot(d, n) * 3.2, 2.0));
+  float neb = fbm(d * 4.0 + 3.0);
+  float neb2 = fbm(d * 9.0 - 5.0);
+  col += band * (vec3(0.30, 0.22, 0.45) * neb * 0.35 + vec3(0.55, 0.35, 0.25) * pow(neb2, 3.0) * 0.6);
+  col += vec3(0.02, 0.025, 0.05) * neb; // faint dust everywhere
+  return col;
+}
+
+// ---------- accretion disk ----------
+// returns rgb emission and opacity at a disk hit point
+vec4 diskSample(vec3 p, vec3 rayDir) {
+  float r = length(p.xz);
+  if (r < uDiskInner || r > uDiskOuter) return vec4(0.0);
+
+  float phi = atan(p.z, p.x);
+  // Keplerian angular velocity (rs = 1, M = 0.5)
+  float omega = sqrt(0.5) / pow(r, 1.5) * uDiskSpeed * 2.5;
+
+  // two-phase flow map to avoid infinite winding of differential rotation
+  float period = 6.0;
+  float t1 = fract(uTime / period);
+  float t2 = fract(uTime / period + 0.5);
+  float w1 = 1.0 - abs(2.0 * t1 - 1.0);
+  float a1 = phi - omega * t1 * period;
+  float a2 = phi - omega * t2 * period + 1.7;
+  vec3 q1 = vec3(cos(a1) * r, sin(a1) * r, r * 0.6) ;
+  vec3 q2 = vec3(cos(a2) * r, sin(a2) * r, r * 0.6) ;
+  float lr = log(r);
+  float n1 = fbm(vec3(q1.xy * 0.9, lr * 6.0));
+  float n2 = fbm(vec3(q2.xy * 0.9, lr * 6.0));
+  float n = mix(n2, n1, w1);
+  float streaks = 0.55 + 0.9 * pow(n, 1.6);
+  // fine rings
+  streaks *= 0.8 + 0.2 * sin(r * 9.0 + n * 6.0);
+
+  // Novikov-Thorne-like temperature profile
+  float x = uDiskInner / r;
+  float tprof = pow(x, 0.75) * pow(max(1.0 - sqrt(x), 0.0), 0.25);
+  float T = 22000.0 * tprof / 0.488 * 0.55;
+
+  // relativistic shifts
+  float vOrb = sqrt(0.5 / max(r - 1.0, 0.05));
+  vec3 vel = normalize(vec3(-p.z, 0.0, p.x)) * vOrb * sign(uDiskSpeed + 1e-4);
+  float gamma = 1.0 / sqrt(max(1.0 - vOrb * vOrb, 1e-3));
+  float D = 1.0 / (gamma * (1.0 + dot(vel, rayDir)));
+  float gGrav = sqrt(max(1.0 - 1.0 / r, 0.0));
+  float g = mix(1.0, D, uDoppler) * gGrav;
+
+  float Tobs = T * g;
+  float I = pow(g, mix(2.0, 4.0, uDoppler));
+  vec3 col = blackbody(Tobs) * I * streaks * tprof * 6.0;
+
+  // soft edges
+  float edge = smoothstep(uDiskInner, uDiskInner + 0.6, r) * smoothstep(uDiskOuter, uDiskOuter - 3.5, r);
+  float alpha = clamp(edge * (0.35 + 0.75 * n), 0.0, 1.0);
+  return vec4(col * edge * uDiskBright, alpha);
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  vec3 dir = normalize(uCamBasis * vec3(uv * uFov, -1.0));
+  vec3 pos = uCamPos;
+
+  vec3 h = cross(pos, dir);
+  float h2 = dot(h, h);
+
+  vec3 col = vec3(0.0);
+  float trans = 1.0;
+  float minR = 1e9;
+  bool captured = false;
+  float jitter = hash13(vec3(gl_FragCoord.xy, fract(uTime) * 100.0));
+
+  for (int i = 0; i < MAX_STEPS; i++) {
+    float r = length(pos);
+    minR = min(minR, r);
+    if (r < 1.0) { captured = true; break; }
+    if (r > ESCAPE_R && dot(pos, dir) > 0.0) break;
+
+    // adaptive step: smaller near the hole and near the disk plane
+    float dt = clamp(0.06 * r * r / (r + 2.0), 0.015, 2.5);
+    float yNear = abs(pos.y);
+    if (r < uDiskOuter + 2.0) dt = min(dt, max(yNear * 0.6, 0.04) + 0.05 * r);
+    if (i == 0) dt *= jitter;
+
+    // velocity-Verlet style integration of photon geodesic: a = -1.5 h^2 x / r^5
+    vec3 acc = -1.5 * h2 * pos / pow(r, 5.0) * uLensing;
+    vec3 prev = pos;
+    pos += dir * dt + 0.5 * acc * dt * dt;
+    float rn = length(pos);
+    vec3 acc2 = -1.5 * h2 * pos / pow(rn, 5.0) * uLensing;
+    dir = normalize(dir + 0.5 * (acc + acc2) * dt);
+
+    // disk-plane crossing
+    if (prev.y * pos.y < 0.0) {
+      float t = prev.y / (prev.y - pos.y);
+      vec3 hit = mix(prev, pos, t);
+      vec4 d = diskSample(hit, dir);
+      col += trans * d.rgb * d.a;
+      trans *= 1.0 - d.a;
+      if (trans < 0.01) break;
+    }
+
+    // faint volumetric corona haze above the disk
+    float rc = length(pos.xz);
+    if (rc > uDiskInner && rc < uDiskOuter) {
+      float haze = exp(-pos.y * pos.y * 6.0) * pow(uDiskInner / rc, 2.0);
+      col += trans * vec3(1.0, 0.55, 0.25) * haze * dt * 0.012 * uDiskBright;
+    }
+  }
+
+  if (!captured && trans > 0.01) col += trans * sky(dir);
+
+  // photon ring glow near r = 1.5
+  col += vec3(1.0, 0.7, 0.45) * exp(-max(minR - 1.5, 0.0) * 14.0) * 0.08 * uDiskBright * uLensing * (captured ? 0.0 : 1.0);
+
+  col = aces(col * 1.1);
+  col = pow(col, vec3(1.0 / 2.2));
+  // vignette
+  vec2 q = gl_FragCoord.xy / uRes;
+  col *= 0.6 + 0.4 * pow(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), 0.2);
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const uniforms = {
+  uRes:        { value: new THREE.Vector2() },
+  uTime:       { value: 0 },
+  uCamPos:     { value: new THREE.Vector3() },
+  uCamBasis:   { value: new THREE.Matrix3() },
+  uFov:        { value: 2 * Math.tan(THREE.MathUtils.degToRad(60) / 2) },
+  uDiskInner:  { value: 3.0 },
+  uDiskOuter:  { value: 12.0 },
+  uDiskBright: { value: 1.2 },
+  uDiskSpeed:  { value: 1.0 },
+  uDoppler:    { value: 1.0 },
+  uLensing:    { value: 1.0 },
+};
+
+const material = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: document.getElementById('vs').textContent,
+  fragmentShader: document.getElementById('fs').textContent,
+  depthTest: false, depthWrite: false,
+});
+scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material));
+
+// ---------- resolution / quality ----------
+const $ = id => document.getElementById(id);
+let quality = parseFloat($('quality').value);
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2) * quality;
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.getDrawingBufferSize(uniforms.uRes.value);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- orbit camera ----------
+const orbit = { azimuth: 0.6, elevation: 0.16, distance: 26, tAz: 0.6, tEl: 0.16, tDist: 26 };
+let dragging = false, lastX = 0, lastY = 0, lastInteract = -10;
+const pointers = new Map();
+let pinchStart = 0, pinchDist0 = 0;
+const canvas = renderer.domElement;
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinchStart = Math.hypot(a.x - b.x, a.y - b.y);
+    pinchDist0 = orbit.tDist;
+  }
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+});
+canvas.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lastInteract = performance.now() / 1000;
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    orbit.tDist = THREE.MathUtils.clamp(pinchDist0 * pinchStart / Math.max(d, 1), 4, 70);
+    return;
+  }
+  if (!dragging) return;
+  orbit.tAz -= (e.clientX - lastX) * 0.005;
+  orbit.tEl = THREE.MathUtils.clamp(orbit.tEl + (e.clientY - lastY) * 0.004, -1.45, 1.45);
+  lastX = e.clientX; lastY = e.clientY;
+});
+const endPointer = e => { pointers.delete(e.pointerId); if (pointers.size === 0) dragging = false; };
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  orbit.tDist = THREE.MathUtils.clamp(orbit.tDist * Math.exp(e.deltaY * 0.001), 4, 70);
+  lastInteract = performance.now() / 1000;
+}, { passive: false });
+
+// ---------- UI ----------
+const bind = (id, fn) => { const el = $(id); el.addEventListener('input', () => fn(el)); fn(el); };
+bind('diskBright', el => uniforms.uDiskBright.value = parseFloat(el.value));
+bind('diskOuter',  el => uniforms.uDiskOuter.value  = parseFloat(el.value));
+bind('diskSpeed',  el => uniforms.uDiskSpeed.value  = parseFloat(el.value));
+bind('doppler',    el => uniforms.uDoppler.value    = el.checked ? 1 : 0);
+bind('lensing',    el => uniforms.uLensing.value    = el.checked ? 1 : 0);
+bind('quality',    el => { quality = parseFloat(el.value); resize(); });
+const togglePanel = () => { const h = $('hud'); h.style.display = h.style.display === 'none' ? '' : 'none'; };
+$('toggle').addEventListener('click', togglePanel);
+window.addEventListener('keydown', e => { if (e.key === 'h' || e.key === 'H') togglePanel(); });
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3();
+const worldUp = new THREE.Vector3(0, 1, 0);
+const m4 = new THREE.Matrix4();
+let frames = 0, fpsTime = 0, simTime = 0;
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  const now = performance.now() / 1000;
+  simTime += dt;
+
+  if ($('autoOrbit').checked && now - lastInteract > 2.5) {
+    orbit.tAz += dt * 0.05;
+    orbit.tEl += (0.16 + 0.12 * Math.sin(simTime * 0.07) - orbit.tEl) * dt * 0.2;
+  }
+  const k = 1 - Math.exp(-dt * 6);
+  orbit.azimuth   += (orbit.tAz - orbit.azimuth) * k;
+  orbit.elevation += (orbit.tEl - orbit.elevation) * k;
+  orbit.distance  += (orbit.tDist - orbit.distance) * k;
+
+  const ce = Math.cos(orbit.elevation);
+  const pos = uniforms.uCamPos.value.set(
+    orbit.distance * ce * Math.sin(orbit.azimuth),
+    orbit.distance * Math.sin(orbit.elevation),
+    orbit.distance * ce * Math.cos(orbit.azimuth));
+  fwd.copy(pos).negate().normalize();
+  right.crossVectors(fwd, worldUp).normalize();
+  up.crossVectors(right, fwd);
+  m4.makeBasis(right, up, fwd.clone().negate());
+  uniforms.uCamBasis.value.setFromMatrix4(m4);
+  uniforms.uTime.value = simTime;
+
+  renderer.render(scene, camera);
+
+  frames++; fpsTime += dt;
+  if (fpsTime > 0.5) {
+    $('fps').textContent = `${Math.round(frames / fpsTime)} fps · ${uniforms.uRes.value.x}×${uniforms.uRes.value.y}`;
+    frames = 0; fpsTime = 0;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

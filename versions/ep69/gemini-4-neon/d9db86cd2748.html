@@ -1,0 +1,2152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dawn of the Ancient Alpine Sanctuary — Procedural Landscape</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #080a0f;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: Georgia, "Times New Roman", serif;
+    color: #e8dcc8;
+  }
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #scene {
+    max-width: 100vw;
+    max-height: 100vh;
+    width: auto;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    display: block;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.85);
+    background: #0d1220;
+  }
+  #hud {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: rgba(12, 16, 26, 0.72);
+    border: 1px solid rgba(240, 206, 150, 0.25);
+    border-radius: 8px;
+    backdrop-filter: blur(8px);
+    font-size: 13px;
+    letter-spacing: 0.03em;
+    opacity: 0;
+    transition: opacity 0.35s ease;
+    z-index: 10;
+  }
+  body:hover #hud, #hud:focus-within, #hud.rendering {
+    opacity: 1;
+  }
+  #hud label {
+    color: #c8b89d;
+    font-style: italic;
+  }
+  #seedInput {
+    width: 78px;
+    background: rgba(255, 248, 232, 0.08);
+    border: 1px solid rgba(240, 206, 150, 0.3);
+    border-radius: 4px;
+    color: #f5e6cc;
+    padding: 4px 7px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  #hud button {
+    background: rgba(235, 184, 110, 0.16);
+    border: 1px solid rgba(240, 206, 150, 0.35);
+    color: #f5e6cc;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-family: Georgia, serif;
+    font-size: 12px;
+    transition: background 0.2s ease;
+  }
+  #hud button:hover {
+    background: rgba(235, 184, 110, 0.32);
+  }
+  #status {
+    color: #e6c68a;
+    font-size: 12px;
+    min-width: 110px;
+    text-align: right;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="scene" width="1920" height="1080"></canvas>
+</div>
+<div id="hud">
+  <label for="seedInput">Seed</label>
+  <input id="seedInput" type="number" value="1867" step="1">
+  <button id="renderBtn" type="button">Render</button>
+  <button id="randomBtn" type="button">New Seed</button>
+  <button id="saveBtn" type="button">Save PNG</button>
+  <span id="status">Initializing…</span>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const W = 1920;
+  const H = 1080;
+  const HORIZON_Y = 656;
+  const SUN_X = 772;
+  const SUN_Y = 318;
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const hud = document.getElementById('hud');
+  const statusEl = document.getElementById('status');
+  const seedInput = document.getElementById('seedInput');
+  const renderBtn = document.getElementById('renderBtn');
+  const randomBtn = document.getElementById('randomBtn');
+  const saveBtn = document.getElementById('saveBtn');
+
+  // =========================================================================
+  // 1. SEEDED PRNG & MATH / COLOR UTILITIES
+  // =========================================================================
+  class SeededRNG {
+    constructor(seed) {
+      this.seed = (seed >>> 0) || 1867;
+      this.state = this.seed;
+    }
+    next() {
+      let t = (this.state += 0x6D2B79F5);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+    range(min, max) {
+      return min + (max - min) * this.next();
+    }
+    int(min, max) {
+      return Math.floor(this.range(min, max + 1));
+    }
+    gauss(mean = 0, std = 1) {
+      const u1 = Math.max(1e-7, this.next());
+      const u2 = this.next();
+      return mean + std * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    }
+    pick(arr) {
+      return arr[Math.floor(this.next() * arr.length)];
+    }
+    chance(p) {
+      return this.next() < p;
+    }
+  }
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const mixRGB = (c1, c2, t) => [
+    c1[0] + (c2[0] - c1[0]) * t,
+    c1[1] + (c2[1] - c1[1]) * t,
+    c1[2] + (c2[2] - c1[2]) * t
+  ];
+  const rgbStr = (r, g, b, a = 1) =>
+    a >= 0.999
+      ? `rgb(${r | 0},${g | 0},${b | 0})`
+      : `rgba(${r | 0},${g | 0},${b | 0},${a.toFixed(3)})`;
+
+  // =========================================================================
+  // 2. LAYERED PERLIN / FBM / RIDGED MULTIFRACTAL NOISE
+  // =========================================================================
+  class Noise2D {
+    constructor(rng) {
+      this.perm = new Uint8Array(512);
+      const p = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) p[i] = i;
+      for (let i = 255; i > 0; i--) {
+        const j = Math.floor(rng.next() * (i + 1));
+        const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+      }
+      for (let i = 0; i < 512; i++) this.perm[i] = p[i & 255];
+      this.gx = new Float32Array(256);
+      this.gy = new Float32Array(256);
+      for (let i = 0; i < 256; i++) {
+        const a = rng.next() * Math.PI * 2;
+        this.gx[i] = Math.cos(a);
+        this.gy[i] = Math.sin(a);
+      }
+    }
+    noise(x, y) {
+      const X = Math.floor(x) & 255;
+      const Y = Math.floor(y) & 255;
+      const xf = x - Math.floor(x);
+      const yf = y - Math.floor(y);
+      const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+      const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+
+      const perm = this.perm;
+      const aa = perm[perm[X] + Y];
+      const ab = perm[perm[X] + Y + 1];
+      const ba = perm[perm[X + 1] + Y];
+      const bb = perm[perm[X + 1] + Y + 1];
+
+      const gx = this.gx, gy = this.gy;
+      const d00 = gx[aa] * xf + gy[aa] * yf;
+      const d10 = gx[ba] * (xf - 1) + gy[ba] * yf;
+      const d01 = gx[ab] * xf + gy[ab] * (yf - 1);
+      const d11 = gx[bb] * (xf - 1) + gy[bb] * (yf - 1);
+
+      const nx0 = d00 + u * (d10 - d00);
+      const nx1 = d01 + u * (d11 - d01);
+      return nx0 + v * (nx1 - nx0);
+    }
+    fbm(x, y, octaves = 5, lacunarity = 2.02, gain = 0.5) {
+      let sum = 0, amp = 0.5, freq = 1, norm = 0;
+      for (let i = 0; i < octaves; i++) {
+        sum += amp * this.noise(x * freq, y * freq);
+        norm += amp;
+        freq *= lacunarity;
+        amp *= gain;
+      }
+      return sum / norm;
+    }
+    ridged(x, y, octaves = 5, lacunarity = 2.1, gain = 0.52) {
+      let sum = 0, amp = 0.5, freq = 1, weight = 1, norm = 0;
+      for (let i = 0; i < octaves; i++) {
+        let n = 1 - Math.abs(this.noise(x * freq, y * freq));
+        n = n * n * weight;
+        weight = clamp(n * 1.8, 0.15, 1);
+        sum += n * amp;
+        norm += amp;
+        freq *= lacunarity;
+        amp *= gain;
+      }
+      return sum / norm;
+    }
+    warpedFbm(x, y, octaves = 5, warpScale = 0.75) {
+      const qx = this.fbm(x + 1.7, y + 9.2, 3);
+      const qy = this.fbm(x + 8.3, y + 2.8, 3);
+      return this.fbm(x + warpScale * qx, y + warpScale * qy, octaves);
+    }
+  }
+
+  // =========================================================================
+  // MODULE PLACEHOLDERS (FILLED IN SUBSEQUENT STEPS)
+  // =========================================================================
+  // =========================================================================
+  // 3. LAYER 1: SUNRISE SKY, RAYLEIGH/MIE SCATTERING & VOLUMETRIC CLOUDS
+  // =========================================================================
+  function renderSkyAndClouds(ctx, noise, noise2, rng) {
+    const skyH = HORIZON_Y + 8;
+    const img = ctx.createImageData(W, skyH);
+    const data = img.data;
+
+    const cZenith = [18, 31, 64];
+    const cUpper  = [48, 76, 126];
+    const cMid    = [136, 108, 134];
+    const cWarm   = [236, 152, 98];
+    const cHoriz  = [255, 218, 154];
+
+    for (let y = 0; y < skyH; y++) {
+      const ny = y / HORIZON_Y; // 0 at top, 1 at horizon
+      const elev = Math.max(0, 1 - ny);
+
+      // Base Rayleigh vertical sky gradient
+      let baseR, baseG, baseB;
+      if (ny < 0.32) {
+        const t = smoothstep(0, 0.32, ny);
+        baseR = lerp(cZenith[0], cUpper[0], t);
+        baseG = lerp(cZenith[1], cUpper[1], t);
+        baseB = lerp(cZenith[2], cUpper[2], t);
+      } else if (ny < 0.62) {
+        const t = smoothstep(0.32, 0.62, ny);
+        baseR = lerp(cUpper[0], cMid[0], t);
+        baseG = lerp(cUpper[1], cMid[1], t);
+        baseB = lerp(cUpper[2], cMid[2], t);
+      } else if (ny < 0.86) {
+        const t = smoothstep(0.62, 0.86, ny);
+        baseR = lerp(cMid[0], cWarm[0], t);
+        baseG = lerp(cMid[1], cWarm[1], t);
+        baseB = lerp(cMid[2], cWarm[2], t);
+      } else {
+        const t = smoothstep(0.86, 1.0, ny);
+        baseR = lerp(cWarm[0], cHoriz[0], t);
+        baseG = lerp(cWarm[1], cHoriz[1], t);
+        baseB = lerp(cWarm[2], cHoriz[2], t);
+      }
+
+      // Perspective cloud plane projection
+      const persp = 1.0 / (0.14 + elev * 1.65);
+      const cyBase = persp * 0.72;
+
+      for (let x = 0; x < W; x++) {
+        const dx = (x - SUN_X) / W;
+        const dy = (y - SUN_Y) / W;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        // Mie forward scattering aureole & horizon warmth
+        const mieBroad = Math.exp(-dist * 2.65);
+        const mieTight = Math.exp(-dist * 10.5);
+        const sunCore  = Math.exp(-dist * 46.0);
+        const sunDisc  = smoothstep(0.022, 0.014, dist);
+
+        let r = baseR + mieBroad * 62 + mieTight * 92 + sunCore * 80;
+        let g = baseG + mieBroad * 42 + mieTight * 74 + sunCore * 75;
+        let b = baseB + mieBroad * 14 + mieTight * 38 + sunCore * 60;
+
+        // Subtle warm glow spread along horizon near sun azimuth
+        const horizBand = Math.pow(clamp(ny, 0, 1), 3.0) * Math.exp(-Math.abs(dx) * 2.1);
+        r += horizBand * 32;
+        g += horizBand * 22;
+        b += horizBand * 8;
+
+        // High-altitude wispy cirrus clouds
+        if (y < HORIZON_Y * 0.78) {
+          const cx = (x - W * 0.5) * 0.00095 * persp + 2.4;
+          const cy = cyBase * 0.55 + 1.1;
+          const cirrusRaw = noise2.warpedFbm(cx * 2.4, cy * 5.2, 4, 0.65);
+          const cirrusMask = smoothstep(0.14, 0.46, cirrusRaw) * smoothstep(0.78, 0.12, ny) * smoothstep(0.0, 0.08, ny);
+          if (cirrusMask > 0.005) {
+            const cLit = clamp(0.35 + mieBroad * 0.85, 0, 1);
+            const cr = lerp(188, 255, cLit);
+            const cg = lerp(164, 228, cLit);
+            const cb = lerp(182, 182, cLit);
+            const a = cirrusMask * 0.34;
+            r = lerp(r, cr, a);
+            g = lerp(g, cg, a);
+            b = lerp(b, cb, a);
+          }
+        }
+
+        // Volumetric cumulus / Romantic stratus cloud banks
+        if (y > 24 && y < HORIZON_Y * 0.92) {
+          const cx = (x - W * 0.5) * 0.0014 * (0.42 + persp * 0.35) + 4.1;
+          const cy = ny * 3.15 + 1.3;
+          const nCloud = noise.warpedFbm(cx * 1.45, cy * 1.35, 5, 0.82);
+          const bandWeight = Math.sin(clamp((ny - 0.04) / 0.84, 0, 1) * Math.PI);
+          // Clear a slight dramatic opening around the sun itself
+          const sunOpening = 1.0 - 0.38 * Math.exp(-dist * 7.0);
+          const density = smoothstep(0.06, 0.44, nCloud * bandWeight * sunOpening);
+
+          if (density > 0.004) {
+            // Directional light-marching step toward the sun for golden rim lighting
+            const stepLen = 0.085;
+            const lenD = Math.max(0.001, dist);
+            const sx = cx - (dx / lenD) * stepLen;
+            const sy = cy - (dy / lenD) * stepLen * 1.6;
+            const nSunSide = noise.warpedFbm(sx * 1.45, sy * 1.35, 3, 0.7);
+            const rimLight = clamp((nCloud - nSunSide) * 2.6 + 0.42 + mieBroad * 0.65, 0, 1);
+
+            // Cloud shadow color (cool Romantic slate-lavender) vs sunlit gold-peach
+            const shR = lerp(74, 138, ny);
+            const shG = lerp(76, 110, ny);
+            const shB = lerp(112, 128, ny);
+
+            const hiR = lerp(248, 255, mieBroad);
+            const hiG = lerp(190, 232, mieBroad);
+            const hiB = lerp(152, 180, mieBroad);
+
+            const cr = lerp(shR, hiR, smoothstep(0.15, 0.92, rimLight));
+            const cg = lerp(shG, hiG, smoothstep(0.15, 0.92, rimLight));
+            const cb = lerp(shB, hiB, smoothstep(0.15, 0.92, rimLight));
+
+            // Silver-gold lining near sun
+            const lining = Math.pow(clamp(1 - density, 0, 1), 1.6) * mieBroad * 0.7;
+            const alpha = clamp(density * 0.86 * smoothstep(0.92, 0.68, ny), 0, 0.92);
+
+            r = lerp(r, cr + lining * 65, alpha);
+            g = lerp(g, cg + lining * 52, alpha);
+            b = lerp(b, cb + lining * 24, alpha);
+          }
+        }
+
+        // Crisp radiant solar disc
+        if (sunDisc > 0.001) {
+          r = lerp(r, 255, sunDisc);
+          g = lerp(g, 250, sunDisc);
+          b = lerp(b, 232, sunDisc);
+        }
+
+        // Micro-dithering to eliminate 8-bit banding
+        const dither = (rng.next() - 0.5) * 1.1;
+        const idx = (y * W + x) * 4;
+        data[idx]     = clamp(r + dither, 0, 255);
+        data[idx + 1] = clamp(g + dither, 0, 255);
+        data[idx + 2] = clamp(b + dither, 0, 255);
+        data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    // Subtle twilight stars near the zenith
+    ctx.save();
+    for (let i = 0; i < 65; i++) {
+      const sx = rng.range(40, W - 40);
+      const sy = rng.range(10, 145);
+      const alpha = (1 - sy / 150) * rng.range(0.15, 0.55);
+      const rad = rng.range(0.6, 1.35);
+      ctx.fillStyle = `rgba(245, 240, 255, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 4. LAYER 2: PROCEDURAL ALPINE MOUNTAIN RANGES & DISTANT WATERFALL
+  // =========================================================================
+  function drawAlpineRange(ctx, noise, noise2, opts) {
+    const {
+      baseY, peakScale, freq, seedOffset,
+      hazeColor, hazeAmount,
+      rockDark, rockLit, snowDark, snowLit,
+      snowLine, passCenter, passWidth, passDepth,
+      ridgeBoostLeft, ridgeBoostRight, valleyDip
+    } = opts;
+
+    const heights = new Float32Array(W);
+    let minY = HORIZON_Y;
+
+    for (let x = 0; x < W; x++) {
+      const nx = x / W;
+      const u = nx * freq + seedOffset;
+      const primary = noise.ridged(u, seedOffset * 0.37, 6, 2.08, 0.52);
+      const secondary = noise2.ridged(u * 2.3 + 4.1, seedOffset * 0.8, 4, 2.0, 0.5);
+      const detail = noise.fbm(u * 6.5, seedOffset + 2.3, 3) * 0.08;
+
+      // Sculpt composition: soaring peaks framing a central sunrise pass
+      const passDist = (nx - passCenter) / passWidth;
+      const passCarve = Math.exp(-passDist * passDist) * passDepth;
+
+      // Left & right massif boosts for heroic Bierstadt framing
+      const leftMassif = Math.exp(-Math.pow((nx - 0.24) / 0.20, 2)) * ridgeBoostLeft;
+      const rightMassif = Math.exp(-Math.pow((nx - 0.72) / 0.23, 2)) * ridgeBoostRight;
+      const centerDip = Math.exp(-Math.pow((nx - 0.42) / 0.14, 2)) * (valleyDip || 0);
+
+      let h = (primary * 0.74 + secondary * 0.26 + detail) * peakScale;
+      h += leftMassif + rightMassif - passCarve - centerDip;
+      const y = clamp(baseY - Math.max(8, h), 85, HORIZON_Y + 4);
+      heights[x] = y;
+      if (y < minY) minY = y;
+    }
+
+    const startY = Math.max(0, Math.floor(minY) - 2);
+    const endY = HORIZON_Y + 4;
+    const bandH = endY - startY;
+    const img = ctx.getImageData(0, startY, W, bandH);
+    const data = img.data;
+
+    // Normalized sun direction vector in mountain relief space
+    const sdx = -0.68, sdy = -0.46, sdz = 0.56;
+
+    for (let x = 0; x < W; x++) {
+      const ridgeY = heights[x];
+      const ridgeTop = Math.floor(ridgeY);
+      if (ridgeTop >= endY) continue;
+
+      const nx = x / W;
+      // Macro slope from ridge silhouette
+      const hL = heights[Math.max(0, x - 3)];
+      const hR = heights[Math.min(W - 1, x + 3)];
+      const silhouetteSlope = (hR - hL) * 0.14;
+
+      // Sun proximity for warm rim atmospheric scattering
+      const sunProx = Math.exp(-Math.pow((x - SUN_X) / 480, 2));
+
+      for (let y = Math.max(startY, ridgeTop); y < endY; y++) {
+        const dyFromRidge = y - ridgeY;
+        const elevFrac = clamp(1 - (y - 110) / (HORIZON_Y - 110), 0, 1);
+
+        // 3D faceted crag normal from ridged noise derivatives
+        const fx = nx * freq * 3.1 + seedOffset * 1.7;
+        const fy = (y / H) * freq * 3.8 + seedOffset * 0.9;
+        const eps = 0.018;
+        const nC = noise.ridged(fx, fy, 4, 2.15, 0.52);
+        const nX = noise.ridged(fx + eps, fy, 4, 2.15, 0.52);
+        const nY = noise.ridged(fx, fy + eps, 4, 2.15, 0.52);
+
+        const gx = (nX - nC) / eps + silhouetteSlope * 0.38;
+        const gy = (nY - nC) / eps;
+        const gz = 0.95;
+        const invLen = 1 / Math.sqrt(gx * gx + gy * gy + gz * gz);
+        const nrmX = -gx * invLen;
+        const nrmY = -gy * invLen;
+        const nrmZ = gz * invLen;
+
+        // Directional illumination (sun is to the left-center, so faces toward sun catch gold)
+        const localSunX = (SUN_X - x) / 600;
+        const sunDirX = clamp(sdx + localSunX * 0.45, -0.95, 0.95);
+        const ndl = clamp(nrmX * sunDirX + nrmY * sdy + nrmZ * sdz, 0, 1);
+        const lit = smoothstep(0.12, 0.78, ndl);
+
+        // Snow & glacier accumulation in high altitudes & gentler/crevice slopes
+        const crevice = noise2.fbm(fx * 1.6, fy * 2.2, 4);
+        const slopeSteepness = Math.abs(nrmX);
+        const snowThresh = snowLine - elevFrac * 0.52 + slopeSteepness * 0.24 - crevice * 0.16;
+        const snowAmt = smoothstep(0.14, -0.05, snowThresh) * smoothstep(0.18, 0.42, elevFrac);
+
+        // Micro-rock strata variation
+        const strata = noise2.noise(fx * 5.0, fy * 14.0) * 0.12;
+        const rr = lerp(rockDark[0], rockLit[0], lit) * (1 + strata);
+        const rg = lerp(rockDark[1], rockLit[1], lit) * (1 + strata * 0.9);
+        const rb = lerp(rockDark[2], rockLit[2], lit) * (1 + strata * 0.7);
+
+        const sr = lerp(snowDark[0], snowLit[0], lit);
+        const sg = lerp(snowDark[1], snowLit[1], lit);
+        const sb = lerp(snowDark[2], snowLit[2], lit);
+
+        let r = lerp(rr, sr, snowAmt);
+        let g = lerp(rg, sg, snowAmt);
+        let b = lerp(rb, sb, snowAmt);
+
+        // Golden rim light along sun-facing ridge crest
+        if (dyFromRidge < 7) {
+          const rim = (1 - dyFromRidge / 7) * (0.28 + sunProx * 0.55) * (0.4 + lit * 0.6);
+          r = lerp(r, 255, rim * 0.65);
+          g = lerp(g, 224, rim * 0.58);
+          b = lerp(b, 165, rim * 0.35);
+        }
+
+        // Exponential aerial perspective + valley floor mist pooling
+        const valleyMist = Math.pow(clamp((y - (HORIZON_Y - 190)) / 190, 0, 1), 1.85) * 0.58;
+        const totalHaze = clamp(hazeAmount + valleyMist * (1 - hazeAmount * 0.5), 0, 0.92);
+        const hzR = lerp(hazeColor[0], 252, sunProx * 0.45);
+        const hzG = lerp(hazeColor[1], 208, sunProx * 0.42);
+        const hzB = lerp(hazeColor[2], 155, sunProx * 0.32);
+
+        r = lerp(r, hzR, totalHaze);
+        g = lerp(g, hzG, totalHaze);
+        b = lerp(b, hzB, totalHaze);
+
+        // Anti-aliased ridge edge
+        const edgeAlpha = clamp(dyFromRidge + 0.5, 0, 1);
+        const idx = ((y - startY) * W + x) * 4;
+        data[idx]     = lerp(data[idx],     clamp(r, 0, 255), edgeAlpha);
+        data[idx + 1] = lerp(data[idx + 1], clamp(g, 0, 255), edgeAlpha);
+        data[idx + 2] = lerp(data[idx + 2], clamp(b, 0, 255), edgeAlpha);
+        data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, startY);
+    return heights;
+  }
+
+  function renderMountainRanges(ctx, noise, noise2, rng) {
+    // 1. Far majestic snow-capped alpine spires (Bierstadt-style dramatic summits)
+    drawAlpineRange(ctx, noise, noise2, {
+      baseY: HORIZON_Y - 78,
+      peakScale: 265,
+      freq: 3.1,
+      seedOffset: 1.4,
+      hazeColor: [188, 162, 174],
+      hazeAmount: 0.46,
+      rockDark: [66, 74, 112],
+      rockLit:  [196, 152, 138],
+      snowDark: [152, 166, 206],
+      snowLit:  [255, 236, 206],
+      snowLine: 0.20,
+      passCenter: 0.405,
+      passWidth: 0.14,
+      passDepth: 155,
+      ridgeBoostLeft: 135,
+      ridgeBoostRight: 175,
+      valleyDip: 35
+    });
+
+    // Soft atmospheric veil between far & mid-far ranges
+    const veil1 = ctx.createLinearGradient(0, 340, 0, HORIZON_Y);
+    veil1.addColorStop(0, 'rgba(248, 198, 150, 0)');
+    veil1.addColorStop(0.55, 'rgba(246, 192, 142, 0.14)');
+    veil1.addColorStop(1, 'rgba(255, 214, 162, 0.32)');
+    ctx.fillStyle = veil1;
+    ctx.fillRect(0, 340, W, HORIZON_Y - 340);
+
+    // 2. Mid-far rugged granite crags
+    const midRidge = drawAlpineRange(ctx, noise, noise2, {
+      baseY: HORIZON_Y - 34,
+      peakScale: 185,
+      freq: 3.9,
+      seedOffset: 7.2,
+      hazeColor: [164, 146, 160],
+      hazeAmount: 0.30,
+      rockDark: [44, 54, 84],
+      rockLit:  [156, 124, 108],
+      snowDark: [136, 154, 188],
+      snowLit:  [254, 232, 196],
+      snowLine: 0.30,
+      passCenter: 0.415,
+      passWidth: 0.19,
+      passDepth: 140,
+      ridgeBoostLeft: 95,
+      ridgeBoostRight: 130,
+      valleyDip: 45
+    });
+
+    // Distant sunlit alpine waterfall cascading from the right-center massif
+    const wfX = 1242;
+    const wfTop = Math.max(430, midRidge[wfX] + 44);
+    const wfBot = HORIZON_Y - 22;
+    ctx.save();
+    for (let i = 0; i < 38; i++) {
+      const t = i / 38;
+      const y = lerp(wfTop, wfBot, t);
+      const sway = Math.sin(t * 14 + 1.2) * (1.2 + t * 2.5);
+      const w = lerp(2.2, 6.8, t);
+      const alpha = lerp(0.55, 0.22, t);
+      ctx.fillStyle = `rgba(255, 238, 212, ${alpha.toFixed(3)})`;
+      ctx.fillRect(wfX + sway - w * 0.5, y, w, (wfBot - wfTop) / 34);
+    }
+    // Plunge-pool mist puff at waterfall base
+    const wfMist = ctx.createRadialGradient(wfX, wfBot, 2, wfX, wfBot, 48);
+    wfMist.addColorStop(0, 'rgba(255, 236, 206, 0.52)');
+    wfMist.addColorStop(0.5, 'rgba(235, 214, 196, 0.22)');
+    wfMist.addColorStop(1, 'rgba(235, 214, 196, 0)');
+    ctx.fillStyle = wfMist;
+    ctx.beginPath();
+    ctx.arc(wfX, wfBot, 48, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 3. Lower forested foothills hugging the lake valley
+    drawAlpineRange(ctx, noise, noise2, {
+      baseY: HORIZON_Y - 6,
+      peakScale: 92,
+      freq: 5.2,
+      seedOffset: 14.8,
+      hazeColor: [132, 134, 146],
+      hazeAmount: 0.24,
+      rockDark: [26, 44, 52],
+      rockLit:  [72, 92, 74],
+      snowDark: [120, 140, 150],
+      snowLit:  [225, 210, 180],
+      snowLine: 0.72,
+      passCenter: 0.42,
+      passWidth: 0.26,
+      passDepth: 88,
+      ridgeBoostLeft: 56,
+      ridgeBoostRight: 64,
+      valleyDip: 38
+    });
+  }
+
+  // =========================================================================
+  // 5. LAYER 3: DISTANT LAKESIDE CONIFERS & ATMOSPHERIC VALLEY MIST
+  // =========================================================================
+  function renderFarShoreAndMist(ctx, noise, noise2, rng) {
+    // Distant pine-lined shoreline along HORIZON_Y
+    ctx.save();
+    for (let x = 0; x < W; x += 3) {
+      const nx = x / W;
+      // Leave a gentle open beach/meadow glimpse near the sun pass
+      const shoreHeight = 14 + (noise.fbm(nx * 14, 3.3, 3) + 0.5) * 26;
+      const sunProx = Math.exp(-Math.pow((x - SUN_X) / 420, 2));
+      const h = shoreHeight * (0.55 + rng.next() * 0.75);
+      const yBase = HORIZON_Y + 1;
+
+      const r = lerp(24, 118, sunProx * 0.75);
+      const g = lerp(40, 102, sunProx * 0.65);
+      const b = lerp(48, 92,  sunProx * 0.45);
+      ctx.fillStyle = rgbStr(r, g, b, 0.88);
+
+      // Tiny tapered spruce spire
+      ctx.beginPath();
+      ctx.moveTo(x, yBase - h);
+      ctx.lineTo(x - 2.6 - h * 0.11, yBase);
+      ctx.lineTo(x + 2.6 + h * 0.11, yBase);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Multi-layered procedural fBm atmospheric mist banks drifting across the valley & waterline
+    const mistLayers = [
+      { yCenter: HORIZON_Y - 38, height: 110, alpha: 0.34, warm: 0.82 },
+      { yCenter: HORIZON_Y - 12, height: 68,  alpha: 0.42, warm: 0.92 },
+      { yCenter: HORIZON_Y - 95, height: 130, alpha: 0.18, warm: 0.65 }
+    ];
+    for (let m = 0; m < mistLayers.length; m++) {
+      const ml = mistLayers[m];
+      for (let i = 0; i < 42; i++) {
+        const px = rng.range(-120, W + 120);
+        const py = ml.yCenter + rng.gauss(0, ml.height * 0.24);
+        const rx = rng.range(140, 420);
+        const ry = rng.range(18, ml.height * 0.52);
+        const sunProx = Math.exp(-Math.pow((px - SUN_X) / 520, 2));
+        const r = lerp(176, 255, sunProx * ml.warm);
+        const g = lerp(186, 224, sunProx * ml.warm);
+        const b = lerp(208, 172, sunProx * ml.warm);
+        const a = ml.alpha * (0.4 + sunProx * 0.6) * rng.range(0.5, 1.0);
+
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.scale(1, ry / rx);
+        const grad = ctx.createRadialGradient(0, 0, 4, 0, 0, rx);
+        grad.addColorStop(0, rgbStr(r, g, b, a));
+        grad.addColorStop(0.55, rgbStr(r, g, b, a * 0.42));
+        grad.addColorStop(1, rgbStr(r, g, b, 0));
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+  // =========================================================================
+  // 6. LAYER 4: MIDGROUND ALPINE CONIFER FORESTS & PENINSULAS
+  // =========================================================================
+  function drawConiferTree(ctx, x, baseY, height, depthHaze, rng) {
+    const sunDir = x < SUN_X ? 1 : -1; // +1 means sun is to the right of tree
+    const trunkW = Math.max(2, height * 0.048);
+
+    // Subtle trunk
+    ctx.strokeStyle = rgbStr(
+      lerp(30, 128, depthHaze),
+      lerp(24, 114, depthHaze),
+      lerp(22, 116, depthHaze),
+      0.95
+    );
+    ctx.lineWidth = trunkW;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x, baseY);
+    ctx.lineTo(x + rng.range(-height * 0.02, height * 0.02), baseY - height * 0.92);
+    ctx.stroke();
+
+    // Tiered drooping spruce boughs from top to bottom
+    const tiers = Math.floor(clamp(height / 7.5, 9, 34));
+    for (let t = 0; t < tiers; t++) {
+      const frac = t / (tiers - 1); // 0 at apex, 1 at base
+      const ty = baseY - height * (0.98 - frac * 0.86);
+      const maxSpread = height * (0.04 + Math.pow(frac, 0.82) * 0.25) * rng.range(0.84, 1.16);
+      const boughCount = Math.floor(lerp(3, 9, frac));
+
+      for (let b = 0; b < boughCount; b++) {
+        const side = (b / Math.max(1, boughCount - 1)) * 2 - 1; // -1..+1
+        const bx = x + side * maxSpread * rng.range(0.55, 1.05);
+        const droop = Math.abs(side) * maxSpread * 0.28 + frac * 5;
+        const by = ty + droop + rng.range(-3, 4);
+
+        // Directional lighting: side facing sun gets warm golden-olive rim
+        const facingSun = clamp((side * sunDir) * 0.5 + 0.5, 0, 1);
+        const topBias = 1 - frac * 0.55;
+        const lit = clamp(facingSun * 0.72 + topBias * 0.28, 0, 1);
+
+        const darkC = [15, 34, 30];
+        const midC  = [32, 62, 42];
+        const litC  = [96, 118, 58];
+        let col = lit < 0.55
+          ? mixRGB(darkC, midC, lit / 0.55)
+          : mixRGB(midC, litC, (lit - 0.55) / 0.45);
+
+        // Aerial perspective haze blend
+        const hazeC = [156, 148, 152];
+        col = mixRGB(col, hazeC, depthHaze);
+
+        ctx.fillStyle = rgbStr(col[0], col[1], col[2], 0.94);
+        const tuftW = lerp(3.5, 11.5, frac) * (height / 210);
+        const tuftH = lerp(2.8, 7.2, frac) * (height / 210);
+
+        ctx.beginPath();
+        ctx.moveTo(x + side * maxSpread * 0.15, ty - tuftH * 0.35);
+        ctx.quadraticCurveTo(
+          lerp(x, bx, 0.55), by - tuftH * 0.65,
+          bx + side * tuftW * 0.5, by + tuftH * 0.45
+        );
+        ctx.quadraticCurveTo(
+          lerp(x, bx, 0.5), by + tuftH * 0.9,
+          x + side * maxSpread * 0.1, ty + tuftH * 0.75
+        );
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  function renderMidgroundForest(ctx, noise, rng) {
+    // Soft earthen peninsulas at far-mid shoreline (left and right)
+    const drawPeninsula = (startX, endX, peakY, haze) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(startX, HORIZON_Y + 6);
+      const steps = 40;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = lerp(startX, endX, t);
+        const arch = Math.sin(t * Math.PI);
+        const n = (noise.fbm(x * 0.008, 4.2, 3) + 0.5) * 16;
+        const y = HORIZON_Y + 2 - arch * (HORIZON_Y - peakY) - n * arch;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(endX, HORIZON_Y + 6);
+      ctx.closePath();
+      ctx.fillStyle = rgbStr(lerp(24, 96, haze), lerp(38, 96, haze), lerp(34, 98, haze), 0.96);
+      ctx.fill();
+      ctx.restore();
+    };
+
+    drawPeninsula(-40, 560, HORIZON_Y - 26, 0.28);
+    drawPeninsula(1330, W + 40, HORIZON_Y - 30, 0.26);
+
+    // Collect & depth-sort midground conifers on both banks
+    const trees = [];
+    // Left bank conifers
+    for (let i = 0; i < 34; i++) {
+      const tx = rng.range(-20, 535);
+      const edgeT = clamp(tx / 535, 0, 1); // 0 near left edge, 1 near lake tip
+      const depth = rng.range(0.08, 0.48) + edgeT * 0.14;
+      const baseY = HORIZON_Y - rng.range(2, 22) * (1 - edgeT * 0.65);
+      const h = rng.range(95, 275) * (1.12 - edgeT * 0.52);
+      trees.push({ x: tx, baseY, h, depth: clamp(depth, 0.05, 0.52) });
+    }
+    // Right bank conifers
+    for (let i = 0; i < 36; i++) {
+      const tx = rng.range(1355, W + 30);
+      const edgeT = clamp((W - tx) / (W - 1355), 0, 1);
+      const depth = rng.range(0.06, 0.46) + edgeT * 0.14;
+      const baseY = HORIZON_Y - rng.range(2, 24) * (1 - edgeT * 0.6);
+      const h = rng.range(105, 290) * (1.15 - edgeT * 0.55);
+      trees.push({ x: tx, baseY, h, depth: clamp(depth, 0.05, 0.52) });
+    }
+
+    // Sort back-to-front (higher depthHaze drawn first)
+    trees.sort((a, b) => b.depth - a.depth);
+    for (const tr of trees) {
+      drawConiferTree(ctx, tr.x, tr.baseY, tr.h, tr.depth, rng);
+    }
+
+    // Subtle mist weaving through the midground conifer bases
+    for (let i = 0; i < 18; i++) {
+      const isLeft = i < 9;
+      const mx = isLeft ? rng.range(60, 580) : rng.range(1300, 1860);
+      const my = HORIZON_Y - rng.range(0, 34);
+      const rx = rng.range(90, 240);
+      const ry = rng.range(14, 34);
+      const sunProx = Math.exp(-Math.pow((mx - SUN_X) / 560, 2));
+      const r = lerp(172, 250, sunProx * 0.75);
+      const g = lerp(182, 218, sunProx * 0.75);
+      const b = lerp(198, 168, sunProx * 0.75);
+      ctx.save();
+      ctx.translate(mx, my);
+      ctx.scale(1, ry / rx);
+      const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, rx);
+      grad.addColorStop(0, rgbStr(r, g, b, 0.24));
+      grad.addColorStop(1, rgbStr(r, g, b, 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // 7. LAYER 5: HERO ANCIENT FRACTAL TREES & THOUSANDS OF INDIVIDUAL LEAVES
+  // =========================================================================
+  function generateFractalTree(opts, rng) {
+    const {
+      baseX, baseY, trunkLen, trunkRadius, startAngle,
+      maxDepth, leanTargetX, spreadScale, leafDensity
+    } = opts;
+
+    const branches = [];
+    const leafAnchors = [];
+    const mossDrapeAnchors = [];
+
+    function growBranch(x0, y0, angle, length, radius, depth) {
+      const segs = depth <= 2 ? 7 : depth <= 4 ? 5 : 3;
+      const pts = [{ x: x0, y: y0, r: radius }];
+      let cx = x0, cy = y0, curA = angle;
+      const segLen = length / segs;
+
+      for (let s = 1; s <= segs; s++) {
+        const t = s / segs;
+        // Organic gnarliness + gentle reach toward the lake canopy space
+        const bias = (leanTargetX - cx) * 0.00018 * (depth >= 1 ? 1.4 : 0.45);
+        curA += rng.range(-0.14, 0.14) + bias;
+        // Upper branches gently spread outward like ancient oaks
+        if (depth >= 2 && cy < 260) {
+          curA += (leanTargetX > baseX ? 0.045 : -0.045);
+        }
+        cx += Math.cos(curA) * segLen;
+        cy += Math.sin(curA) * segLen;
+        const rHere = lerp(radius, radius * 0.67, t);
+        pts.push({ x: cx, y: cy, r: rHere });
+
+        // Spawn occasional mossy drape anchors on thick horizontal-ish limbs
+        if (depth >= 1 && depth <= 3 && s >= 2 && Math.abs(Math.cos(curA)) > 0.45 && rng.chance(0.28)) {
+          mossDrapeAnchors.push({ x: cx, y: cy + rHere * 0.5, len: rng.range(24, 68) });
+        }
+      }
+
+      branches.push({ pts, depth, radius });
+
+      const endR = pts[pts.length - 1].r;
+      if (depth >= maxDepth || endR < 1.35) {
+        leafAnchors.push({ x: cx, y: cy, r: Math.max(22, length * 0.72), depth, density: leafDensity });
+        return;
+      }
+
+      // Add foliage clusters on outer sub-branches as well for rich canopy fullness
+      if (depth >= maxDepth - 2) {
+        leafAnchors.push({ x: cx, y: cy, r: Math.max(28, length * 0.68), depth, density: leafDensity * 0.85 });
+      }
+
+      // Recursive branching: 2 to 3 child boughs with Murray's-law radius conservation
+      const childCount = depth === 0 ? 3 : (depth <= 2 ? (rng.chance(0.55) ? 3 : 2) : 2);
+      for (let c = 0; c < childCount; c++) {
+        const spawnIdx = (c === 0 && depth >= 1 && rng.chance(0.55))
+          ? Math.max(1, pts.length - 2)
+          : pts.length - 1;
+        const origin = pts[spawnIdx];
+        const spread = (c - (childCount - 1) * 0.5) * rng.range(0.46, 0.74) * spreadScale;
+        const childAngle = curA + spread + rng.range(-0.18, 0.18);
+        const childLen = length * rng.range(0.68, 0.84);
+        const childRad = origin.r * rng.range(0.62, 0.74);
+        growBranch(origin.x, origin.y, childAngle, childLen, childRad, depth + 1);
+      }
+
+      // Occasional mid-trunk lateral bough reaching dramatically across the view
+      if (depth === 1 && rng.chance(0.85)) {
+        const midPt = pts[Math.floor(pts.length * 0.58)];
+        const sideDir = leanTargetX > baseX ? 0.48 : -0.48;
+        growBranch(
+          midPt.x, midPt.y,
+          curA + sideDir + rng.range(-0.14, 0.14),
+          length * 0.82,
+          midPt.r * 0.64,
+          depth + 1
+        );
+      }
+    }
+
+    growBranch(baseX, baseY, startAngle, trunkLen, trunkRadius, 0);
+
+    // Generate gnarled gripping buttress roots at base
+    const roots = [];
+    const rootCount = 6;
+    for (let i = 0; i < rootCount; i++) {
+      const side = (i / (rootCount - 1)) * 2 - 1;
+      const rx0 = baseX + side * trunkRadius * 0.65;
+      const ry0 = baseY - rng.range(8, 28);
+      const rLen = trunkRadius * rng.range(2.2, 4.2);
+      const rAngle = Math.PI * 0.5 + side * rng.range(0.45, 1.05);
+      const rPts = [{ x: rx0, y: ry0, r: trunkRadius * rng.range(0.28, 0.46) }];
+      let rcx = rx0, rcy = ry0, ra = rAngle;
+      for (let s = 1; s <= 5; s++) {
+        ra += rng.range(-0.18, 0.18) + side * 0.08;
+        rcx += Math.cos(ra) * (rLen / 5);
+        rcy += Math.sin(ra) * (rLen / 5);
+        rPts.push({ x: rcx, y: rcy, r: lerp(rPts[0].r, 2.5, s / 5) });
+      }
+      roots.push({ pts: rPts, depth: 0, radius: rPts[0].r });
+    }
+
+    return { branches, roots, leafAnchors, mossDrapeAnchors };
+  }
+
+  function drawBranchTapered(ctx, pts, rng) {
+    if (pts.length < 2) return;
+    const leftEdge = [];
+    const rightEdge = [];
+
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const pPrev = pts[Math.max(0, i - 1)];
+      const pNext = pts[Math.min(pts.length - 1, i + 1)];
+      const tx = pNext.x - pPrev.x;
+      const ty = pNext.y - pPrev.y;
+      const len = Math.max(0.001, Math.hypot(tx, ty));
+      const nx = -ty / len;
+      const ny = tx / len;
+      leftEdge.push({ x: p.x + nx * p.r, y: p.y + ny * p.r });
+      rightEdge.push({ x: p.x - nx * p.r, y: p.y - ny * p.r });
+    }
+
+    // Core dark ancient bark polygon
+    ctx.beginPath();
+    ctx.moveTo(leftEdge[0].x, leftEdge[0].y);
+    for (let i = 1; i < leftEdge.length; i++) ctx.lineTo(leftEdge[i].x, leftEdge[i].y);
+    for (let i = rightEdge.length - 1; i >= 0; i--) ctx.lineTo(rightEdge[i].x, rightEdge[i].y);
+    ctx.closePath();
+
+    // Directional gradient across trunk width toward SUN_X
+    const pMid = pts[Math.floor(pts.length / 2)];
+    const sunIsRight = SUN_X > pMid.x;
+    const rad = Math.max(3, pMid.r);
+    const grad = ctx.createLinearGradient(
+      pMid.x - rad, pMid.y,
+      pMid.x + rad, pMid.y
+    );
+    if (sunIsRight) {
+      grad.addColorStop(0, '#17120e');
+      grad.addColorStop(0.55, '#2c221a');
+      grad.addColorStop(0.84, '#54402b');
+      grad.addColorStop(1, '#a97b43');
+    } else {
+      grad.addColorStop(0, '#a97b43');
+      grad.addColorStop(0.16, '#54402b');
+      grad.addColorStop(0.45, '#2c221a');
+      grad.addColorStop(1, '#17120e');
+    }
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Procedural bark ridges & mossy sheen on thicker trunks/boughs
+    if (pts[0].r > 7) {
+      const furrowCount = Math.min(10, Math.floor(pts[0].r * 0.42));
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let f = 0; f < furrowCount; f++) {
+        const lane = lerp(-0.78, 0.78, f / Math.max(1, furrowCount - 1));
+        const isSunSide = sunIsRight ? lane > 0.3 : lane < -0.3;
+        ctx.strokeStyle = isSunSide
+          ? `rgba(176, 134, 78, ${rng.range(0.16, 0.34).toFixed(3)})`
+          : `rgba(12, 9, 7, ${rng.range(0.28, 0.52).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.8, pts[0].r * 0.055);
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i++) {
+          const lx = lerp(leftEdge[i].x, rightEdge[i].x, (lane + 1) * 0.5);
+          const ly = lerp(leftEdge[i].y, rightEdge[i].y, (lane + 1) * 0.5);
+          if (i === 0) ctx.moveTo(lx, ly);
+          else ctx.lineTo(lx + rng.range(-1.4, 1.4), ly + rng.range(-1.4, 1.4));
+        }
+        ctx.stroke();
+      }
+
+      // Velvety emerald moss patches on upper/damp bark faces
+      const mossPatches = Math.floor(pts[0].r * 0.25);
+      for (let m = 0; m < mossPatches; m++) {
+        const idx = rng.int(0, pts.length - 1);
+        const pt = pts[idx];
+        const mx = pt.x + rng.range(-pt.r * 0.5, pt.r * 0.5);
+        const my = pt.y + rng.range(-pt.r * 0.5, pt.r * 0.5);
+        ctx.fillStyle = `rgba(68, 108, 44, ${rng.range(0.18, 0.42).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(mx, my, rng.range(3, pt.r * 0.48), rng.range(2, pt.r * 0.28), rng.range(0, Math.PI), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawIndividualLeaves(ctx, leafAnchors, rng, passMode) {
+    // passMode: 'shadow' (behind branches) or 'lit' (in front of branches)
+    for (let a = 0; a < leafAnchors.length; a++) {
+      const anc = leafAnchors[a];
+      const count = Math.floor(anc.density * (passMode === 'shadow' ? 0.55 : 0.95));
+
+      for (let i = 0; i < count; i++) {
+        // Organic elliptical cluster distribution
+        const ang = rng.next() * Math.PI * 2;
+        const dist = Math.sqrt(rng.next()) * anc.r * rng.range(0.75, 1.28);
+        const lx = anc.x + Math.cos(ang) * dist * 1.18;
+        const ly = anc.y + Math.sin(ang) * dist * 0.74;
+
+        // Skip way offscreen
+        if (lx < -30 || lx > W + 30 || ly < -30 || ly > HORIZON_Y + 80) continue;
+
+        // Distance to sun determines translucent golden backlighting
+        const dSun = Math.hypot(lx - SUN_X, ly - SUN_Y);
+        const sunHeat = Math.exp(-dSun / 460);
+
+        // Local sun-facing side within the cluster
+        const toSunX = (SUN_X - anc.x) / Math.max(1, Math.hypot(SUN_X - anc.x, SUN_Y - anc.y));
+        const toSunY = (SUN_Y - anc.y) / Math.max(1, Math.hypot(SUN_X - anc.x, SUN_Y - anc.y));
+        const clusterDot = (Math.cos(ang) * toSunX + Math.sin(ang) * toSunY) * 0.5 + 0.5;
+        const rimFactor = clamp((dist / (anc.r * 1.1)) * 0.55 + clusterDot * 0.45, 0, 1);
+
+        let r, g, b, alpha;
+        if (passMode === 'shadow') {
+          const v = rng.next();
+          r = lerp(10, 26, v);
+          g = lerp(26, 52, v);
+          b = lerp(22, 34, v);
+          alpha = rng.range(0.72, 0.94);
+        } else {
+          const litScore = clamp(rimFactor * 0.62 + sunHeat * 0.55 + rng.range(-0.18, 0.18), 0, 1);
+          if (litScore < 0.42) {
+            // Deep rich forest foliage
+            const t = litScore / 0.42;
+            r = lerp(16, 36, t);
+            g = lerp(42, 74, t);
+            b = lerp(28, 36, t);
+            alpha = rng.range(0.82, 0.96);
+          } else if (litScore < 0.74) {
+            // Sunlit emerald & olive canopy
+            const t = (litScore - 0.42) / 0.32;
+            r = lerp(36, 118, t);
+            g = lerp(74, 134, t);
+            b = lerp(36, 46, t);
+            alpha = rng.range(0.84, 0.98);
+          } else {
+            // Subsurface backlit chartreuse & molten sunrise gold leaves
+            const t = (litScore - 0.74) / 0.26;
+            r = lerp(146, 250, t);
+            g = lerp(168, 218, t);
+            b = lerp(52, 98, t);
+            alpha = rng.range(0.76, 0.96);
+          }
+        }
+
+        const leafLen = rng.range(5.2, 12.8);
+        const leafWid = leafLen * rng.range(0.36, 0.54);
+        const rot = ang + rng.range(-0.9, 0.9);
+        const cosR = Math.cos(rot);
+        const sinR = Math.sin(rot);
+
+        // Individually drawn pointed botanical leaf (two quadratic curves)
+        const tipX = lx + cosR * leafLen;
+        const tipY = ly + sinR * leafLen;
+        const midX = lx + cosR * leafLen * 0.5;
+        const midY = ly + sinR * leafLen * 0.5;
+        const perpX = -sinR * leafWid;
+        const perpY = cosR * leafWid;
+
+        ctx.fillStyle = rgbStr(r, g, b, alpha);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly);
+        ctx.quadraticCurveTo(midX + perpX, midY + perpY, tipX, tipY);
+        ctx.quadraticCurveTo(midX - perpX, midY - perpY, lx, ly);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawHangingMoss(ctx, anchors, rng) {
+    ctx.save();
+    for (const a of anchors) {
+      const strands = rng.int(3, 7);
+      for (let s = 0; s < strands; s++) {
+        const ox = a.x + rng.range(-12, 12);
+        const oy = a.y + rng.range(-3, 4);
+        const len = a.len * rng.range(0.55, 1.15);
+        const sunProx = Math.exp(-Math.hypot(ox - SUN_X, oy - SUN_Y) / 550);
+        const r = lerp(52, 168, sunProx * 0.75);
+        const g = lerp(84, 158, sunProx * 0.75);
+        const b = lerp(42, 74,  sunProx * 0.75);
+        ctx.strokeStyle = rgbStr(r, g, b, rng.range(0.28, 0.56));
+        ctx.lineWidth = rng.range(0.9, 1.9);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.bezierCurveTo(
+          ox + rng.range(-6, 6), oy + len * 0.35,
+          ox + rng.range(-8, 8), oy + len * 0.7,
+          ox + rng.range(-5, 5), oy + len
+        );
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function renderHeroTrees(ctx, noise, rng) {
+    // Render hero trees to an offscreen layer so they reflect in the lake AND
+    // their lower trunks/roots can be cleanly composited in front of the water.
+    const heroCanvas = document.createElement('canvas');
+    heroCanvas.width = W;
+    heroCanvas.height = H;
+    const hctx = heroCanvas.getContext('2d');
+
+    const heroSpecs = [
+      // Mid-right ancient companion tree (slightly deeper)
+      {
+        baseX: 1585, baseY: 815,
+        trunkLen: 235, trunkRadius: 26, startAngle: -Math.PI * 0.54,
+        maxDepth: 5, leanTargetX: 1320, spreadScale: 1.02, leafDensity: 56
+      },
+      // Left cathedral ancient oak/cedar (primary left hero)
+      {
+        baseX: 196, baseY: 875,
+        trunkLen: 292, trunkRadius: 44, startAngle: -Math.PI * 0.46,
+        maxDepth: 5, leanTargetX: 640, spreadScale: 1.08, leafDensity: 78
+      },
+      // Far-left edge guardian trunk framing the painting
+      {
+        baseX: 28, baseY: 845,
+        trunkLen: 252, trunkRadius: 36, startAngle: -Math.PI * 0.43,
+        maxDepth: 4, leanTargetX: 390, spreadScale: 0.96, leafDensity: 68
+      },
+      // Right foreground towering leaning ancient tree (primary right hero)
+      {
+        baseX: 1756, baseY: 882,
+        trunkLen: 298, trunkRadius: 46, startAngle: -Math.PI * 0.55,
+        maxDepth: 5, leanTargetX: 1220, spreadScale: 1.12, leafDensity: 82
+      }
+    ];
+
+    for (const spec of heroSpecs) {
+      const tree = generateFractalTree(spec, rng);
+
+      // 1. Back-layer deep shadow leaves (behind branches for 3D canopy depth)
+      drawIndividualLeaves(hctx, tree.leafAnchors, rng, 'shadow');
+
+      // 2. Buttress roots & fractal branching skeleton
+      for (const root of tree.roots) {
+        drawBranchTapered(hctx, root.pts, rng);
+      }
+      tree.branches.sort((a, b) => a.depth - b.depth);
+      for (const br of tree.branches) {
+        drawBranchTapered(hctx, br.pts, rng);
+      }
+
+      // 3. Hanging mossy tendrils on ancient limbs
+      drawHangingMoss(hctx, tree.mossDrapeAnchors, rng);
+
+      // 4. Front-layer sunlit & backlit translucent leaves (thousands of individual leaves)
+      drawIndividualLeaves(hctx, tree.leafAnchors, rng, 'lit');
+    }
+
+    ctx.drawImage(heroCanvas, 0, 0);
+    return heroCanvas;
+  }
+  // =========================================================================
+  // 8. LAYER 6: VOLUMETRIC-LOOKING LIGHT SHAFTS (CREPUSCULAR GOD RAYS)
+  // =========================================================================
+  function renderVolumetricLightShafts(ctx, noise, rng) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    // Soft atmospheric sunrise bloom around the solar origin & mountain pass
+    const sunBloom = ctx.createRadialGradient(SUN_X, SUN_Y, 12, SUN_X, SUN_Y, 440);
+    sunBloom.addColorStop(0, 'rgba(255, 240, 198, 0.42)');
+    sunBloom.addColorStop(0.28, 'rgba(255, 206, 134, 0.22)');
+    sunBloom.addColorStop(0.62, 'rgba(240, 158, 92, 0.08)');
+    sunBloom.addColorStop(1, 'rgba(240, 158, 92, 0)');
+    ctx.fillStyle = sunBloom;
+    ctx.beginPath();
+    ctx.arc(SUN_X, SUN_Y, 440, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Structured volumetric light shafts slicing through the canopy & mountain pass
+    const shaftSpecs = [
+      // Left-sweeping shafts piercing through the left ancient tree canopy
+      { angle: 2.38, spread: 0.095, len: 860, alpha: 0.14 },
+      { angle: 2.16, spread: 0.070, len: 820, alpha: 0.11 },
+      { angle: 1.94, spread: 0.085, len: 780, alpha: 0.13 },
+      { angle: 1.72, spread: 0.065, len: 700, alpha: 0.10 },
+      // Central golden shafts pouring down onto the alpine lake
+      { angle: 1.54, spread: 0.110, len: 680, alpha: 0.15 },
+      { angle: 1.32, spread: 0.080, len: 720, alpha: 0.12 },
+      // Right-sweeping shafts reaching toward the right mossy forest & waterfall
+      { angle: 1.06, spread: 0.095, len: 860, alpha: 0.14 },
+      { angle: 0.84, spread: 0.075, len: 920, alpha: 0.12 },
+      { angle: 0.62, spread: 0.088, len: 960, alpha: 0.11 },
+      { angle: 0.42, spread: 0.068, len: 900, alpha: 0.08 }
+    ];
+
+    for (const s of shaftSpecs) {
+      // Draw each beam as 3 nested soft layers for smooth penumbra edges
+      for (let layer = 0; layer < 3; layer++) {
+        const wMul = layer === 0 ? 1.55 : layer === 1 ? 1.0 : 0.48;
+        const aMul = layer === 0 ? 0.36 : layer === 1 ? 0.48 : 0.44;
+        const halfSpread = s.spread * wMul;
+        const a1 = s.angle - halfSpread;
+        const a2 = s.angle + halfSpread;
+        const rStart = 28;
+        const rEnd = s.len;
+
+        const x0 = SUN_X + Math.cos(s.angle) * rStart;
+        const y0 = SUN_Y + Math.sin(s.angle) * rStart;
+        const xEnd = SUN_X + Math.cos(s.angle) * rEnd;
+        const yEnd = SUN_Y + Math.sin(s.angle) * rEnd;
+
+        const grad = ctx.createLinearGradient(x0, y0, xEnd, yEnd);
+        const peakA = s.alpha * aMul;
+        grad.addColorStop(0, `rgba(255, 240, 195, ${(peakA * 1.25).toFixed(4)})`);
+        grad.addColorStop(0.28, `rgba(255, 214, 146, ${peakA.toFixed(4)})`);
+        grad.addColorStop(0.68, `rgba(248, 186, 114, ${(peakA * 0.42).toFixed(4)})`);
+        grad.addColorStop(1, 'rgba(248, 186, 114, 0)');
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(SUN_X + Math.cos(a1) * rStart, SUN_Y + Math.sin(a1) * rStart);
+        ctx.lineTo(SUN_X + Math.cos(a1) * rEnd,   SUN_Y + Math.sin(a1) * rEnd);
+        ctx.lineTo(SUN_X + Math.cos(a2) * rEnd,   SUN_Y + Math.sin(a2) * rEnd);
+        ctx.lineTo(SUN_X + Math.cos(a2) * rStart, SUN_Y + Math.sin(a2) * rStart);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // Subtle upward rays through the upper canopy leaves
+    for (let i = 0; i < 6; i++) {
+      const ang = rng.range(-2.6, -0.55);
+      const halfSpread = rng.range(0.04, 0.08);
+      const len = rng.range(320, 560);
+      const grad = ctx.createLinearGradient(
+        SUN_X, SUN_Y,
+        SUN_X + Math.cos(ang) * len,
+        SUN_Y + Math.sin(ang) * len
+      );
+      grad.addColorStop(0, 'rgba(255, 232, 178, 0.11)');
+      grad.addColorStop(0.55, 'rgba(255, 204, 132, 0.04)');
+      grad.addColorStop(1, 'rgba(255, 204, 132, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(SUN_X, SUN_Y);
+      ctx.lineTo(SUN_X + Math.cos(ang - halfSpread) * len, SUN_Y + Math.sin(ang - halfSpread) * len);
+      ctx.lineTo(SUN_X + Math.cos(ang + halfSpread) * len, SUN_Y + Math.sin(ang + halfSpread) * len);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 9. LAYER 7: CRYSTAL-CLEAR ALPINE LAKE WITH PHYSICALLY INSPIRED REFLECTIONS
+  // =========================================================================
+  function renderAlpineLake(ctx, noise, noise2, rng) {
+    // Capture the entire upper landscape (sky, clouds, mountains, mist, trees, god rays)
+    const upperImg = ctx.getImageData(0, 0, W, HORIZON_Y);
+    const src = upperImg.data;
+
+    const lakeH = H - HORIZON_Y;
+    const lakeImg = ctx.createImageData(W, lakeH);
+    const dst = lakeImg.data;
+
+    // Precompute gentle horizontal ripple phases
+    const sunColX = SUN_X;
+
+    for (let ly = 0; ly < lakeH; ly++) {
+      const y = HORIZON_Y + ly;
+      const v = ly / lakeH; // 0 at far shoreline, 1 at bottom foreground
+      const perspZ = 1.0 / (0.048 + v * 1.48);
+
+      // Physically inspired Schlick Fresnel reflectance:
+      // Grazing angles near horizon reflect ~95%, steeper foreground angles reveal clear shallows
+      const cosTheta = clamp(0.03 + 0.72 * Math.pow(v, 1.12), 0.02, 0.85);
+      const F0 = 0.028;
+      const fresnel = clamp(F0 + (1 - F0) * Math.pow(1 - cosTheta, 4.4), 0.30, 0.96);
+
+      // Subtle mirror vertical compression (slightly foreshortened reflections)
+      const baseRefY = HORIZON_Y - 1 - ly * 1.04;
+
+      // Amplitude of capillary ripples: glassy near shore, gentle swells across open water
+      const rippleAmpX = (1.6 + v * 7.8) * smoothstep(0.0, 0.06, v);
+      const rippleAmpY = (0.7 + v * 4.4) * smoothstep(0.0, 0.05, v);
+
+      for (let x = 0; x < W; x++) {
+        const nx = x / W;
+
+        // Multi-frequency water surface wave normal field
+        const wx = x * 0.0115;
+        const wy = perspZ * 1.65;
+        const w1 = noise.noise(wx * 1.6, wy * 2.2);
+        const w2 = noise2.noise(wx * 4.2 + 3.1, wy * 5.8);
+        const swell = Math.sin(wy * 5.4 + w1 * 2.8) * 0.45 + Math.sin(wy * 13.5 + wx * 0.8) * 0.22;
+
+        const dNx = (w1 * 0.58 + w2 * 0.28) * rippleAmpX;
+        const dNy = (swell + w2 * 0.42) * rippleAmpY;
+
+        // Sample reflected pixel from upper scene with bilinear-like softness
+        const sx = clamp(Math.round(x + dNx), 0, W - 1);
+        const sy = clamp(Math.round(baseRefY + dNy), 0, HORIZON_Y - 1);
+        const sIdx = (sy * W + sx) * 4;
+
+        // Slight horizontal micro-blur on ripples for silky water reflection
+        const sx2 = clamp(sx + (dNx >= 0 ? 1 : -1), 0, W - 1);
+        const sIdx2 = (sy * W + sx2) * 4;
+
+        let refR = (src[sIdx]     * 0.65 + src[sIdx2]     * 0.35) * 0.90;
+        let refG = (src[sIdx + 1] * 0.65 + src[sIdx2 + 1] * 0.35) * 0.92;
+        let refB = (src[sIdx + 2] * 0.65 + src[sIdx2 + 2] * 0.35) * 0.95;
+
+        // Crystal-clear submerged alpine lakebed (visible through foreground shallows)
+        const bedX = nx * 18.0;
+        const bedY = perspZ * 0.42 + v * 6.5;
+        const pebbles = noise.ridged(bedX * 2.8, bedY * 3.4, 3);
+        const sandVar = noise2.fbm(bedX * 0.9, bedY * 1.1, 3) * 0.5 + 0.5;
+
+        // Shallow near left/right banks & bottom edge; deeper glacial emerald-teal in center
+        const bankProx = Math.max(
+          smoothstep(0.36, 0.04, nx),
+          smoothstep(0.64, 0.96, nx),
+          smoothstep(0.45, 1.0, v)
+        );
+        const shallow = clamp(bankProx * 0.72 + v * 0.48, 0, 1);
+
+        // Submerged stone & sand color
+        const stoneR = lerp(24, 86, pebbles * 0.65 + sandVar * 0.35);
+        const stoneG = lerp(42, 92, pebbles * 0.55 + sandVar * 0.45);
+        const stoneB = lerp(44, 72, pebbles * 0.45 + sandVar * 0.55);
+
+        // Golden underwater light caustics dancing in the clear shallows
+        const caustRaw = 1 - Math.abs(noise2.noise(bedX * 3.2 + w1 * 0.6, bedY * 4.1 + w2 * 0.6));
+        const caustic = Math.pow(clamp(caustRaw, 0, 1), 5.0) * shallow * (0.45 + 0.55 * Math.exp(-Math.pow((x - sunColX) / 560, 2)));
+
+        // Glacial emerald-teal water volume absorption
+        const deepR = 12, deepG = 38, deepB = 46;
+        const transR = lerp(deepR, stoneR + caustic * 125, shallow * 0.78);
+        const transG = lerp(deepG, stoneG + caustic * 112, shallow * 0.80);
+        const transB = lerp(deepB, stoneB + caustic * 62,  shallow * 0.72);
+
+        // Combine Fresnel reflection + refracted lakebed
+        const effFresnel = clamp(fresnel * (1 - shallow * 0.24), 0.28, 0.96);
+        let r = lerp(transR, refR, effFresnel);
+        let g = lerp(transG, refG, effFresnel);
+        let b = lerp(transB, refB, effFresnel);
+
+        // Specular sunrise glitter path shimmering along the sun azimuth
+        const dxSun = (x - sunColX) / (115 + v * 290);
+        const sunCorridor = Math.exp(-dxSun * dxSun * 1.65);
+        if (sunCorridor > 0.02) {
+          const glintWave = Math.abs(swell + w2 * 0.65);
+          const sparkle = Math.pow(clamp(1 - glintWave * 1.45, 0, 1), 7.5) * sunCorridor;
+          const sheen = sunCorridor * 0.14 * (0.5 + 0.5 * smoothstep(0.0, 0.35, v));
+          r += sparkle * 220 + sheen * 255;
+          g += sparkle * 182 + sheen * 204;
+          b += sparkle * 105 + sheen * 124;
+        }
+
+        // Soft misty horizon blend right along the distant shoreline (first 16px)
+        if (ly < 18) {
+          const shoreBlend = 1 - ly / 18;
+          const sunProx = Math.exp(-Math.pow((x - sunColX) / 500, 2));
+          const mistR = lerp(154, 244, sunProx * 0.72);
+          const mistG = lerp(164, 206, sunProx * 0.72);
+          const mistB = lerp(180, 158, sunProx * 0.65);
+          r = lerp(r, mistR, shoreBlend * 0.34);
+          g = lerp(g, mistG, shoreBlend * 0.34);
+          b = lerp(b, mistB, shoreBlend * 0.34);
+        }
+
+        // Micro-dither
+        const dither = (rng.next() - 0.5) * 0.9;
+        const dIdx = (ly * W + x) * 4;
+        dst[dIdx]     = clamp(r + dither, 0, 255);
+        dst[dIdx + 1] = clamp(g + dither, 0, 255);
+        dst[dIdx + 2] = clamp(b + dither, 0, 255);
+        dst[dIdx + 3] = 255;
+      }
+    }
+    ctx.putImageData(lakeImg, 0, HORIZON_Y);
+
+    // Subtle concentric capillary shimmer arcs on the calm lake surface
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    for (let i = 0; i < 48; i++) {
+      const rx = rng.range(180, W - 180);
+      const ry = rng.range(HORIZON_Y + 24, H - 55);
+      const v = (ry - HORIZON_Y) / lakeH;
+      const len = rng.range(24, 95) * (0.4 + v * 0.9);
+      const sunProx = Math.exp(-Math.pow((rx - SUN_X) / 380, 2));
+      const alpha = (0.04 + sunProx * 0.14) * rng.range(0.5, 1.0);
+      ctx.strokeStyle = `rgba(255, 226, 174, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = rng.range(0.6, 1.3);
+      ctx.beginPath();
+      ctx.moveTo(rx - len * 0.5, ry);
+      ctx.quadraticCurveTo(rx, ry + rng.range(-1.2, 1.2), rx + len * 0.5, ry);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // =========================================================================
+  // 10. LAYER 8: INTRICATE MOSS-COVERED ROCKS, FERNS & GLOWING WILDFLOWERS
+  // =========================================================================
+  function drawWaterRipplesAround(ctx, cx, cy, rx, ry, rng) {
+    ctx.save();
+    for (let r = 0; r < 3; r++) {
+      const scale = 1.06 + r * 0.14;
+      const alpha = (0.24 - r * 0.065) * rng.range(0.8, 1.1);
+      ctx.strokeStyle = `rgba(235, 224, 198, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.7, 1.5 - r * 0.35);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx * scale, ry * scale, 0, 0.08 * Math.PI, 0.92 * Math.PI);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawMossyBoulder(ctx, cx, cy, rx, ry, noise, rng, inWater = false) {
+    // Build craggy organic rock polygon
+    const verts = 28;
+    const pts = [];
+    const phase = rng.range(0, 100);
+    for (let i = 0; i < verts; i++) {
+      const a = (i / verts) * Math.PI * 2;
+      const flatBottom = Math.sin(a) > 0.25 ? 0.72 : 1.0;
+      const n1 = noise.noise(Math.cos(a) * 1.8 + phase, Math.sin(a) * 1.8 + phase);
+      const n2 = noise.noise(Math.cos(a) * 4.2 + phase * 1.7, Math.sin(a) * 4.2);
+      const radMul = 0.86 + n1 * 0.18 + n2 * 0.07;
+      pts.push({
+        x: cx + Math.cos(a) * rx * radMul,
+        y: cy + Math.sin(a) * ry * radMul * flatBottom
+      });
+    }
+
+    // Contact shadow & reflection in water
+    if (inWater) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(8, 18, 22, 0.42)';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + ry * 0.56, rx * 1.04, ry * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      drawWaterRipplesAround(ctx, cx, cy + ry * 0.48, rx * 1.02, ry * 0.26, rng);
+    } else {
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 10, 8, 0.48)';
+      ctx.beginPath();
+      ctx.ellipse(cx + (cx < SUN_X ? -8 : 8), cy + ry * 0.58, rx * 1.06, ry * 0.34, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Clip to boulder body for rich internal granite shading & moss
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
+    }
+    ctx.closePath();
+    ctx.clip();
+
+    // Base directional granite gradient toward SUN_X
+    const sunDir = SUN_X > cx ? 1 : -1;
+    const baseGrad = ctx.createLinearGradient(
+      cx + sunDir * rx * 0.85, cy - ry * 0.9,
+      cx - sunDir * rx * 0.85, cy + ry * 0.85
+    );
+    baseGrad.addColorStop(0, '#9c8b74');
+    baseGrad.addColorStop(0.32, '#5e5c56');
+    baseGrad.addColorStop(0.72, '#2d3234');
+    baseGrad.addColorStop(1, '#151a1d');
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(cx - rx * 1.3, cy - ry * 1.3, rx * 2.6, ry * 2.6);
+
+    // Sculpted angular rock facets & craggy crevices
+    const facetCount = Math.floor(clamp(rx * 0.35, 8, 26));
+    for (let f = 0; f < facetCount; f++) {
+      const fx = cx + rng.range(-rx * 0.85, rx * 0.85);
+      const fy = cy + rng.range(-ry * 0.7, ry * 0.65);
+      const fw = rng.range(rx * 0.18, rx * 0.52);
+      const fh = rng.range(ry * 0.14, ry * 0.42);
+      const isLit = (fx - cx) * sunDir > -rx * 0.1 && fy < cy + ry * 0.15;
+      ctx.fillStyle = isLit
+        ? `rgba(182, 158, 122, ${rng.range(0.08, 0.22).toFixed(3)})`
+        : `rgba(10, 14, 18, ${rng.range(0.14, 0.34).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(fx, fy - fh * 0.5);
+      ctx.lineTo(fx + fw * 0.6, fy + fh * 0.1);
+      ctx.lineTo(fx + fw * 0.1, fy + fh * 0.55);
+      ctx.lineTo(fx - fw * 0.55, fy + fh * 0.2);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Crisp hairline rock fractures
+    const crackCount = rng.int(3, 7);
+    ctx.strokeStyle = 'rgba(10, 12, 14, 0.52)';
+    for (let c = 0; c < crackCount; c++) {
+      let kx = cx + rng.range(-rx * 0.65, rx * 0.65);
+      let ky = cy + rng.range(-ry * 0.55, ry * 0.35);
+      ctx.lineWidth = rng.range(0.7, 1.8);
+      ctx.beginPath();
+      ctx.moveTo(kx, ky);
+      for (let s = 0; s < 4; s++) {
+        kx += rng.range(-rx * 0.16, rx * 0.16);
+        ky += rng.range(ry * 0.04, ry * 0.18);
+        ctx.lineTo(kx, ky);
+      }
+      ctx.stroke();
+    }
+
+    // Fine mineral granite grain speckles
+    const grainCount = Math.floor(clamp(rx * ry * 0.06, 40, 260));
+    for (let g = 0; g < grainCount; g++) {
+      const gx = cx + rng.range(-rx, rx);
+      const gy = cy + rng.range(-ry, ry);
+      const bright = rng.chance(0.45);
+      ctx.fillStyle = bright
+        ? `rgba(215, 200, 175, ${rng.range(0.08, 0.22).toFixed(3)})`
+        : `rgba(12, 16, 18, ${rng.range(0.12, 0.28).toFixed(3)})`;
+      ctx.fillRect(gx, gy, rng.range(1, 2.2), rng.range(1, 2.2));
+    }
+
+    // Darkened wet mineral band near waterline
+    if (inWater) {
+      const wetGrad = ctx.createLinearGradient(0, cy + ry * 0.12, 0, cy + ry * 0.8);
+      wetGrad.addColorStop(0, 'rgba(8, 16, 18, 0)');
+      wetGrad.addColorStop(1, 'rgba(6, 14, 16, 0.65)');
+      ctx.fillStyle = wetGrad;
+      ctx.fillRect(cx - rx * 1.2, cy + ry * 0.12, rx * 2.4, ry * 0.85);
+    }
+
+    // Intricate velvety moss cap hugging the upper & damp rock shoulders
+    const mossCapY = cy - ry * 0.12;
+    const mossGrad = ctx.createRadialGradient(
+      cx + sunDir * rx * 0.25, cy - ry * 0.65, rx * 0.08,
+      cx, mossCapY, rx * 1.05
+    );
+    mossGrad.addColorStop(0, 'rgba(138, 166, 62, 0.88)');
+    mossGrad.addColorStop(0.42, 'rgba(66, 108, 42, 0.84)');
+    mossGrad.addColorStop(0.76, 'rgba(32, 64, 28, 0.68)');
+    mossGrad.addColorStop(1, 'rgba(22, 46, 22, 0)');
+    ctx.fillStyle = mossGrad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - ry * 0.54, rx * 0.96, ry * 0.62, sunDir * 0.08, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hundreds of individual velvety moss tufts along the rock top
+    const tuftCount = Math.floor(clamp(rx * 2.8, 70, 320));
+    for (let m = 0; m < tuftCount; m++) {
+      const u = rng.range(-0.92, 0.92);
+      const v = rng.range(-0.92, -0.05) + Math.abs(u) * 0.26;
+      const mx = cx + u * rx;
+      const my = cy + v * ry;
+      const litMoss = clamp(((mx - cx) * sunDir / rx) * 0.55 + (1 - (v + 0.92)) * 0.55, 0, 1);
+      const r = lerp(24, 174, litMoss);
+      const g = lerp(56, 186, litMoss);
+      const b = lerp(24, 62,  litMoss);
+      ctx.fillStyle = rgbStr(r, g, b, rng.range(0.55, 0.92));
+      ctx.beginPath();
+      ctx.ellipse(mx, my, rng.range(1.6, 5.2), rng.range(1.1, 3.2), rng.range(0, Math.PI), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Crisp sunlit golden rim highlight on top edge facing sun
+    ctx.strokeStyle = 'rgba(252, 222, 152, 0.38)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(cx + sunDir * rx * 0.14, cy - ry * 0.56, rx * 0.72, ry * 0.34, sunDir * 0.12, Math.PI * 1.1, Math.PI * 1.9);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawFernFrond(ctx, x, y, len, angle, rng) {
+    ctx.save();
+    const sunProx = Math.exp(-Math.hypot(x - SUN_X, y - SUN_Y) / 760);
+    const segs = 14;
+    let cx = x, cy = y, curA = angle;
+    const step = len / segs;
+
+    // Rachis (central stem)
+    const spine = [{ x: cx, y: cy, a: curA }];
+    for (let s = 1; s <= segs; s++) {
+      const t = s / segs;
+      curA += (Math.cos(angle) >= 0 ? 0.045 : -0.045) * (0.5 + t); // natural graceful droop
+      cx += Math.cos(curA) * step;
+      cy += Math.sin(curA) * step;
+      spine.push({ x: cx, y: cy, a: curA });
+    }
+
+    ctx.strokeStyle = rgbStr(lerp(28, 72, sunProx), lerp(58, 104, sunProx), lerp(26, 36, sunProx), 0.9);
+    ctx.lineWidth = Math.max(1.1, len * 0.022);
+    ctx.beginPath();
+    ctx.moveTo(spine[0].x, spine[0].y);
+    for (let i = 1; i < spine.length; i++) ctx.lineTo(spine[i].x, spine[i].y);
+    ctx.stroke();
+
+    // Opposing tapered pinnae leaflets
+    for (let i = 2; i < spine.length; i++) {
+      const t = i / spine.length;
+      const p = spine[i];
+      const pinnaLen = Math.sin(t * Math.PI) * len * 0.24 * rng.range(0.85, 1.12);
+      const pinnaW = Math.max(1.6, pinnaLen * 0.26);
+
+      for (const side of [-1, 1]) {
+        const pa = p.a + side * 1.18;
+        const tx = p.x + Math.cos(pa) * pinnaLen;
+        const ty = p.y + Math.sin(pa) * pinnaLen;
+        const mx = (p.x + tx) * 0.5 - Math.sin(pa) * pinnaW * side;
+        const my = (p.y + ty) * 0.5 + Math.cos(pa) * pinnaW * side;
+
+        const lit = clamp(sunProx * 0.65 + (1 - t) * 0.25 + (side === 1 ? 0.12 : 0), 0, 1);
+        const r = lerp(22, 118, lit);
+        const g = lerp(54, 148, lit);
+        const b = lerp(24, 48,  lit);
+        ctx.fillStyle = rgbStr(r, g, b, 0.92);
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.quadraticCurveTo(mx, my, tx, ty);
+        ctx.quadraticCurveTo((p.x + tx) * 0.5, (p.y + ty) * 0.5, p.x, p.y);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawGlowingWildflower(ctx, x, y, scale, palette, rng) {
+    ctx.save();
+    const stemH = rng.range(24, 58) * scale;
+    const lean = rng.range(-16, 16) * scale;
+    const bx = x + lean;
+    const by = y - stemH;
+
+    // Slender stem
+    ctx.strokeStyle = 'rgba(38, 82, 42, 0.88)';
+    ctx.lineWidth = Math.max(1.0, 1.7 * scale);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + lean * 0.3, y - stemH * 0.55, bx, by);
+    ctx.stroke();
+
+    // Small basal leaves
+    ctx.fillStyle = 'rgba(42, 92, 44, 0.85)';
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(
+        x + lean * 0.25 + side * 6 * scale,
+        y - stemH * 0.35,
+        7 * scale, 2.6 * scale,
+        side * 0.5, 0, Math.PI * 2
+      );
+      ctx.fill();
+    }
+
+    // Bioluminescent radial halo illuminating surrounding moss
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const glowR = (26 + rng.range(6, 18)) * scale;
+    const halo = ctx.createRadialGradient(bx, by, 1, bx, by, glowR);
+    halo.addColorStop(0, rgbStr(palette.core[0], palette.core[1], palette.core[2], 0.72));
+    halo.addColorStop(0.35, rgbStr(palette.glow[0], palette.glow[1], palette.glow[2], 0.36));
+    halo.addColorStop(1, rgbStr(palette.glow[0], palette.glow[1], palette.glow[2], 0));
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(bx, by, glowR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 5-6 individually rendered glowing petals
+    const petals = rng.int(5, 6);
+    const pLen = rng.range(5.5, 9.5) * scale;
+    const pWid = pLen * 0.44;
+    const rotOffset = rng.next() * Math.PI * 2;
+    for (let p = 0; p < petals; p++) {
+      const a = rotOffset + (p / petals) * Math.PI * 2;
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(a);
+      const pGrad = ctx.createLinearGradient(0, 0, pLen, 0);
+      pGrad.addColorStop(0, rgbStr(palette.core[0], palette.core[1], palette.core[2], 0.98));
+      pGrad.addColorStop(1, rgbStr(palette.petal[0], palette.petal[1], palette.petal[2], 0.88));
+      ctx.fillStyle = pGrad;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(pLen * 0.55, -pWid, pLen, 0);
+      ctx.quadraticCurveTo(pLen * 0.55, pWid, 0, 0);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Radiant stamen core
+    ctx.fillStyle = '#fffef2';
+    ctx.beginPath();
+    ctx.arc(bx, by, 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function renderForegroundBanks(ctx, noise, noise2, rng, heroCanvas) {
+    // 1. Sculpted mossy foreground shoreline banks (left and right)
+    const drawShoreBank = (isLeft) => {
+      ctx.save();
+      ctx.beginPath();
+      if (isLeft) {
+        ctx.moveTo(0, H);
+        ctx.lineTo(0, 770);
+        for (let i = 0; i <= 36; i++) {
+          const t = i / 36;
+          const x = lerp(0, 610, t);
+          const curve = Math.pow(t, 1.38) * 315;
+          const bump = noise.fbm(x * 0.014, 8.2, 3) * 26;
+          ctx.lineTo(x, 774 + curve + bump);
+        }
+        ctx.lineTo(630, H);
+      } else {
+        ctx.moveTo(W, H);
+        ctx.lineTo(W, 782);
+        for (let i = 0; i <= 36; i++) {
+          const t = i / 36;
+          const x = lerp(W, 1295, t);
+          const curve = Math.pow(t, 1.42) * 305;
+          const bump = noise.fbm(x * 0.014, 12.6, 3) * 26;
+          ctx.lineTo(x, 784 + curve + bump);
+        }
+        ctx.lineTo(1275, H);
+      }
+      ctx.closePath();
+
+      const grad = ctx.createLinearGradient(0, 775, 0, H);
+      grad.addColorStop(0, '#2a4624');
+      grad.addColorStop(0.35, '#193018');
+      grad.addColorStop(1, '#0b160d');
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Rich mossy floor texture inside bank
+      ctx.clip();
+      const xMin = isLeft ? 0 : 1270;
+      const xMax = isLeft ? 635 : W;
+      for (let i = 0; i < 650; i++) {
+        const mx = rng.range(xMin, xMax);
+        const my = rng.range(770, H);
+        const sunProx = Math.exp(-Math.hypot(mx - SUN_X, my - SUN_Y) / 880);
+        const r = lerp(18, 96, sunProx * rng.next());
+        const g = lerp(42, 126, sunProx * rng.next());
+        const b = lerp(20, 42, sunProx * rng.next());
+        ctx.fillStyle = rgbStr(r, g, b, rng.range(0.28, 0.68));
+        ctx.beginPath();
+        ctx.ellipse(mx, my, rng.range(6, 26), rng.range(3, 11), rng.range(-0.3, 0.3), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    drawShoreBank(true);
+    drawShoreBank(false);
+
+    // 1b. Composite the lower hero tree trunks & gripping roots in front of the lake & shore
+    if (heroCanvas) {
+      ctx.drawImage(
+        heroCanvas,
+        0, HORIZON_Y - 2, W, H - (HORIZON_Y - 2),
+        0, HORIZON_Y - 2, W, H - (HORIZON_Y - 2)
+      );
+    }
+
+    // 2. Partially submerged mossy boulders in the crystal-clear lake shallows
+    const shallowRocks = [
+      { x: 545,  y: 912, rx: 58, ry: 30 },
+      { x: 642,  y: 948, rx: 34, ry: 18 },
+      { x: 468,  y: 868, rx: 46, ry: 25 },
+      { x: 1335, y: 924, rx: 64, ry: 32 },
+      { x: 1234, y: 966, rx: 38, ry: 20 },
+      { x: 1418, y: 882, rx: 44, ry: 24 },
+      { x: 755,  y: 1018, rx: 32, ry: 16 },
+      { x: 1120, y: 1028, rx: 42, ry: 20 }
+    ];
+    for (const rk of shallowRocks) {
+      drawMossyBoulder(ctx, rk.x, rk.y, rk.rx, rk.ry, noise, rng, true);
+    }
+
+    // 3. Large intricate foreground moss-covered boulders anchoring both banks
+    const bankBoulders = [
+      // Left promontory boulders
+      { x: 98,   y: 878, rx: 118, ry: 66 },
+      { x: 268,  y: 912, rx: 105, ry: 58 },
+      { x: 410,  y: 962, rx: 94,  ry: 52 },
+      { x: 155,  y: 998, rx: 138, ry: 74 },
+      { x: 342,  y: 1044, rx: 112, ry: 62 },
+      { x: 526,  y: 1048, rx: 86,  ry: 46 },
+      // Right promontory boulders
+      { x: 1815, y: 885, rx: 126, ry: 70 },
+      { x: 1640, y: 922, rx: 108, ry: 60 },
+      { x: 1495, y: 968, rx: 92,  ry: 52 },
+      { x: 1742, y: 1012, rx: 142, ry: 76 },
+      { x: 1545, y: 1052, rx: 115, ry: 60 },
+      { x: 1385, y: 1056, rx: 82,  ry: 44 }
+    ];
+    for (const rk of bankBoulders) {
+      drawMossyBoulder(ctx, rk.x, rk.y, rk.rx, rk.ry, noise, rng, false);
+    }
+
+    // 4. Lush procedural fern clusters emerging from mossy rock crevices
+    const fernClusters = [
+      { x: 64, y: 928, n: 6, s: 1.15 },
+      { x: 218, y: 948, n: 7, s: 1.05 },
+      { x: 378, y: 995, n: 6, s: 0.95 },
+      { x: 492, y: 1042, n: 5, s: 0.85 },
+      { x: 1850, y: 940, n: 6, s: 1.15 },
+      { x: 1690, y: 958, n: 7, s: 1.05 },
+      { x: 1528, y: 1005, n: 6, s: 0.95 },
+      { x: 1412, y: 1048, n: 5, s: 0.85 }
+    ];
+    for (const fc of fernClusters) {
+      for (let i = 0; i < fc.n; i++) {
+        const ang = -Math.PI * 0.5 + rng.range(-1.15, 1.15);
+        const len = rng.range(52, 108) * fc.s;
+        drawFernFrond(ctx, fc.x + rng.range(-14, 14), fc.y + rng.range(-8, 10), len, ang, rng);
+      }
+    }
+
+    // 5. Hundreds of delicate shoreline meadow grasses & sunlit reeds
+    ctx.save();
+    for (let i = 0; i < 520; i++) {
+      const isLeft = i < 260;
+      const gx = isLeft ? rng.range(-10, 615) : rng.range(1305, W + 10);
+      const tBank = isLeft ? clamp(gx / 615, 0, 1) : clamp((W - gx) / 615, 0, 1);
+      const minY = 785 + Math.pow(tBank, 1.35) * 245;
+      const gy = rng.range(minY, H + 12);
+      const gh = rng.range(24, 78) * (0.7 + (gy - 780) / 360);
+      const sway = rng.range(-18, 18);
+      const sunProx = Math.exp(-Math.hypot(gx - SUN_X, gy - SUN_Y) / 760);
+      const lit = clamp(sunProx * 0.72 + rng.range(-0.15, 0.25), 0, 1);
+      const r = lerp(22, 148, lit);
+      const g = lerp(52, 152, lit);
+      const b = lerp(24, 58,  lit);
+      ctx.strokeStyle = rgbStr(r, g, b, rng.range(0.55, 0.92));
+      ctx.lineWidth = rng.range(1.0, 2.2);
+      ctx.beginPath();
+      ctx.moveTo(gx, gy);
+      ctx.quadraticCurveTo(gx + sway * 0.35, gy - gh * 0.55, gx + sway, gy - gh);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 6. Glowing fantasy wildflowers nestled across both mossy foreground banks
+    const flowerPalettes = [
+      { core: [232, 255, 255], petal: [96, 226, 255],  glow: [72, 218, 255] },  // Star-Cyan
+      { core: [255, 244, 255], petal: [216, 146, 255], glow: [192, 118, 255] }, // Moon-Violet
+      { core: [255, 252, 224], petal: [255, 210, 102], glow: [255, 194, 78] }   // Sun-Amber
+    ];
+
+    const flowerBeds = [
+      // Left bank glowing clusters
+      { x: 112, y: 924, count: 11, spread: 64, scale: 1.05 },
+      { x: 252, y: 956, count: 13, spread: 72, scale: 1.00 },
+      { x: 392, y: 994, count: 10, spread: 58, scale: 0.92 },
+      { x: 184, y: 1042, count: 12, spread: 80, scale: 1.12 },
+      { x: 486, y: 1044, count: 8,  spread: 46, scale: 0.85 },
+      // Right bank glowing clusters
+      { x: 1805, y: 932, count: 11, spread: 68, scale: 1.05 },
+      { x: 1656, y: 964, count: 13, spread: 74, scale: 1.00 },
+      { x: 1512, y: 1004, count: 10, spread: 60, scale: 0.92 },
+      { x: 1718, y: 1046, count: 12, spread: 78, scale: 1.12 },
+      { x: 1418, y: 1048, count: 8,  spread: 46, scale: 0.85 }
+    ];
+
+    for (const bed of flowerBeds) {
+      for (let i = 0; i < bed.count; i++) {
+        const fx = bed.x + rng.gauss(0, bed.spread * 0.48);
+        const fy = bed.y + rng.gauss(0, bed.spread * 0.24);
+        const pal = rng.pick(flowerPalettes);
+        const sc = bed.scale * rng.range(0.75, 1.25);
+        drawGlowingWildflower(ctx, fx, fy, sc, pal, rng);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 11. LAYER 9: PARTICLE SYSTEMS, SOARING BIRDS & ROMANTIC PAINTING FINISH
+  // =========================================================================
+  function renderParticlesAndBirds(ctx, noise, rng) {
+    // 1. Distant silhouetted birds soaring across the sunlit mountain pass
+    ctx.save();
+    const birdFlockX = 875, birdFlockY = 262;
+    const birdCount = 8;
+    for (let i = 0; i < birdCount; i++) {
+      const bx = birdFlockX + rng.gauss(0, 78);
+      const by = birdFlockY + rng.gauss(0, 34);
+      const span = rng.range(6.5, 13.5);
+      const lift = rng.range(2.2, 5.2);
+      const tilt = rng.range(-0.22, 0.22);
+
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(tilt);
+      ctx.strokeStyle = 'rgba(54, 42, 48, 0.72)';
+      ctx.lineWidth = Math.max(1.1, span * 0.14);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-span, -lift * 0.4);
+      ctx.quadraticCurveTo(-span * 0.45, -lift, 0, 0);
+      ctx.quadraticCurveTo(span * 0.45, -lift, span, -lift * 0.35);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 2. Floating golden pollen & sunlit dust motes illuminated in the air
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    for (let i = 0; i < 420; i++) {
+      const px = rng.range(0, W);
+      const py = rng.range(60, H - 20);
+      const dSun = Math.hypot(px - SUN_X, py - SUN_Y);
+      const sunBoost = Math.exp(-dSun / 680);
+      const rad = rng.range(0.9, 3.2) * (0.7 + sunBoost * 0.7);
+      const alpha = (0.12 + sunBoost * 0.46) * rng.range(0.45, 1.0);
+
+      const grad = ctx.createRadialGradient(px, py, 0, px, py, rad * 2.8);
+      grad.addColorStop(0, `rgba(255, 246, 206, ${alpha.toFixed(3)})`);
+      grad.addColorStop(0.45, `rgba(255, 214, 134, ${(alpha * 0.45).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(255, 204, 120, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(px, py, rad * 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Ethereal glowing fantasy fireflies / forest wisps near mossy banks & lake edge
+    for (let i = 0; i < 64; i++) {
+      const side = rng.next();
+      let fx, fy;
+      if (side < 0.42) {
+        fx = rng.range(40, 650);
+        fy = rng.range(620, H - 30);
+      } else if (side < 0.84) {
+        fx = rng.range(1260, W - 40);
+        fy = rng.range(620, H - 30);
+      } else {
+        fx = rng.range(520, 1400);
+        fy = rng.range(560, 880);
+      }
+      const isCyan = rng.chance(0.38);
+      const rCore = isCyan ? [210, 255, 255] : [255, 250, 212];
+      const rGlow = isCyan ? [92, 232, 255]  : [255, 202, 88];
+      const size = rng.range(9, 24);
+
+      const grad = ctx.createRadialGradient(fx, fy, 0.5, fx, fy, size);
+      grad.addColorStop(0, rgbStr(rCore[0], rCore[1], rCore[2], 0.92));
+      grad.addColorStop(0.25, rgbStr(rGlow[0], rGlow[1], rGlow[2], 0.48));
+      grad.addColorStop(1, rgbStr(rGlow[0], rGlow[1], rGlow[2], 0));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(fx, fy, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function applyRomanticFinish(ctx, noise, rng) {
+    // 1. Subtle warm sunrise atmosphere bloom over the entire valley center
+    ctx.save();
+    ctx.globalCompositeOperation = 'soft-light';
+    const warmWash = ctx.createRadialGradient(SUN_X, SUN_Y + 90, 40, SUN_X, SUN_Y + 120, 1150);
+    warmWash.addColorStop(0, 'rgba(255, 224, 162, 0.24)');
+    warmWash.addColorStop(0.55, 'rgba(235, 178, 128, 0.08)');
+    warmWash.addColorStop(1, 'rgba(24, 38, 72, 0.18)');
+    ctx.fillStyle = warmWash;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+
+    // 2. Gentle 19th-century Romantic gallery vignette
+    ctx.save();
+    const vig = ctx.createRadialGradient(W * 0.5, H * 0.48, H * 0.42, W * 0.5, H * 0.5, W * 0.72);
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(0.75, 'rgba(6, 8, 14, 0.14)');
+    vig.addColorStop(1, 'rgba(4, 6, 12, 0.44)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // MASTER RENDER PIPELINE
+  // =========================================================================
+  let activeRenderToken = 0;
+  const nextFrame = () => new Promise(r => requestAnimationFrame(r));
+
+  async function renderLandscape(seed) {
+    const token = ++activeRenderToken;
+    window.__RENDER_COMPLETE__ = false;
+    hud.classList.add('rendering');
+    const t0 = performance.now();
+
+    const rng = new SeededRNG(seed);
+    const noise = new Noise2D(rng);
+    const noise2 = new Noise2D(rng);
+
+    const setStatus = (msg) => {
+      if (token === activeRenderToken) statusEl.textContent = msg;
+    };
+
+    try {
+      setStatus('1/8 Sunrise sky & clouds…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderSkyAndClouds(ctx, noise, noise2, rng);
+
+      setStatus('2/8 Alpine peaks & waterfall…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderMountainRanges(ctx, noise, noise2, rng);
+
+      setStatus('3/8 Valley mist & far shore…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderFarShoreAndMist(ctx, noise, noise2, rng);
+
+      setStatus('4/8 Ancient forest & canopy…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderMidgroundForest(ctx, noise, rng);
+      const heroCanvas = renderHeroTrees(ctx, noise, rng);
+
+      setStatus('5/8 Volumetric light shafts…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderVolumetricLightShafts(ctx, noise, rng);
+
+      setStatus('6/8 Alpine lake reflections…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderAlpineLake(ctx, noise, noise2, rng);
+
+      setStatus('7/8 Mossy rocks & wildflowers…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderForegroundBanks(ctx, noise, noise2, rng, heroCanvas);
+
+      // Subtle foreground volumetric sunbeams sweeping down across the lake & mossy banks
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      renderVolumetricLightShafts(ctx, noise, rng);
+      ctx.restore();
+
+      setStatus('8/8 Particles & painting finish…');
+      await nextFrame();
+      if (token !== activeRenderToken) return;
+      renderParticlesAndBirds(ctx, noise, rng);
+      applyRomanticFinish(ctx, noise, rng);
+
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+      setStatus(`Seed ${seed} · ${elapsed}s`);
+      hud.classList.remove('rendering');
+      window.__RENDER_COMPLETE__ = true;
+    } catch (err) {
+      console.error(err);
+      setStatus('Render error');
+      window.__RENDER_ERROR__ = String(err);
+    }
+  }
+
+  renderBtn.addEventListener('click', () => {
+    const s = parseInt(seedInput.value, 10) || 1867;
+    renderLandscape(s);
+  });
+  randomBtn.addEventListener('click', () => {
+    const s = Math.floor(Math.random() * 999999) + 1;
+    seedInput.value = s;
+    renderLandscape(s);
+  });
+  saveBtn.addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.download = `alpine-sanctuary-seed-${seedInput.value}.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+  });
+
+  renderLandscape(parseInt(seedInput.value, 10) || 1867);
+})();
+</script>
+</body>
+</html>

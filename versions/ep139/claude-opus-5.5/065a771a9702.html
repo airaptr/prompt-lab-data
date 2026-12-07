@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neural Cellular Automata</title>
+<style>
+  :root { --fg:#e9eef5; --muted:#8b96a8; --accent:#7cf0c8; --panel:rgba(12,15,22,.72); --line:rgba(255,255,255,.09); }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#05070b; color:var(--fg); overflow:hidden;
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, sans-serif; }
+  #gl { position:fixed; inset:0; width:100%; height:100%; display:block; cursor:crosshair; }
+  .panel { position:fixed; top:20px; left:20px; width:300px; padding:18px 18px 16px;
+    background:var(--panel); border:1px solid var(--line); border-radius:14px;
+    backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: 0 20px 60px rgba(0,0,0,.45); user-select:none; animation: rise .8s cubic-bezier(.2,.8,.2,1) both; }
+  @keyframes rise { from { opacity:0; transform: translateY(8px); } to { opacity:1; transform:none; } }
+  h1 { margin:0 0 6px; font-size:19px; font-weight:650; letter-spacing:-.01em; }
+  h1 span { background: linear-gradient(90deg, #7cf0c8, #8fb6ff 55%, #f39bd8); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  p.sub { margin:0 0 14px; font-size:12.5px; line-height:1.45; color:var(--muted); }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:7px; margin-bottom:12px; }
+  button { font:inherit; font-size:12.5px; font-weight:550; color:var(--fg); background:rgba(255,255,255,.06);
+    border:1px solid var(--line); border-radius:8px; padding:8px 10px; cursor:pointer;
+    transition: background .15s, border-color .15s, transform .08s; }
+  button:hover { background:rgba(255,255,255,.12); border-color:rgba(255,255,255,.18); }
+  button:active { transform: scale(.97); }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:8px 0; font-size:12.5px; }
+  .toggle { display:flex; align-items:center; gap:9px; cursor:pointer; }
+  .toggle input { display:none; }
+  .sw { width:32px; height:18px; border-radius:9px; background:rgba(255,255,255,.14); position:relative; transition:background .2s; }
+  .sw::after { content:""; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:50%; background:#fff; transition:transform .2s; }
+  .toggle input:checked + .sw { background:var(--accent); }
+  .toggle input:checked + .sw::after { transform: translateX(14px); }
+  input[type=range] { -webkit-appearance:none; appearance:none; width:130px; height:4px; border-radius:2px; background:rgba(255,255,255,.15); outline:none; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px; border-radius:50%; background:var(--accent); cursor:pointer; }
+  input[type=range]::-moz-range-thumb { width:14px; height:14px; border:none; border-radius:50%; background:var(--accent); cursor:pointer; }
+  .val { color:var(--muted); font-variant-numeric: tabular-nums; width:34px; text-align:right; }
+  .stats { display:flex; justify-content:space-between; margin-top:12px; padding-top:11px; border-top:1px solid var(--line);
+    font-size:12px; color:var(--muted); font-variant-numeric: tabular-nums; }
+  .stats b { color:var(--fg); font-weight:600; }
+  #net { display:block; width:100%; height:92px; margin-top:10px; border-radius:8px; background:rgba(0,0,0,.25); }
+  .pulse { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:6px; box-shadow:0 0 8px var(--accent); animation: blink 1.6s infinite; }
+  @keyframes blink { 50% { opacity:.3; } }
+  .hint { position:fixed; right:20px; bottom:18px; font-size:11.5px; color:rgba(255,255,255,.45); pointer-events:none; }
+  #err { display:none; position:fixed; inset:0; place-items:center; text-align:center; color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="panel">
+  <h1><span>Neural Cellular Automata</span></h1>
+  <p class="sub">A "Game of Life" where the rules are decided by a neural network that evolves over time.</p>
+  <div class="grid">
+    <button id="bRand">Randomize</button>
+    <button id="bMut">Mutate</button>
+    <button id="bSeed">Seed</button>
+    <button id="bClear">Clear World</button>
+  </div>
+  <div class="row">
+    <label class="toggle"><input type="checkbox" id="auto" checked><span class="sw"></span>Auto-Evolve</label>
+  </div>
+  <div class="row">
+    <span>Mutation Rate</span>
+    <span style="display:flex;align-items:center;gap:8px"><input type="range" id="rate" min="0.02" max="1" step="0.01" value="0.3"><span class="val" id="rateV">0.30</span></span>
+  </div>
+  <canvas id="net" width="528" height="184"></canvas>
+  <div class="stats">
+    <span><span class="pulse"></span>Generation: <b id="gen">0</b></span>
+    <span>Fitness: <b id="fit">–</b></span>
+  </div>
+</div>
+<div class="hint">Drag to paint life · Shift-drag to erase</div>
+<div id="err">WebGL2 is required to run this simulation.</div>
+<script>
+(() => {
+'use strict';
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias:false, alpha:false, preserveDrawingBuffer:false, powerPreference:'high-performance' });
+if (!gl) { document.getElementById('err').style.display = 'grid'; return; }
+const hasFloatRT = !!gl.getExtension('EXT_color_buffer_float') || !!gl.getExtension('EXT_color_buffer_half_float');
+const FMT = hasFloatRT ? { internal: gl.RGBA16F, type: gl.HALF_FLOAT } : { internal: gl.RGBA8, type: gl.UNSIGNED_BYTE };
+
+// ---------- network shape: 12 perception inputs -> 16 hidden -> 4 state deltas ----------
+const NI = 12, NH = 16, NO = 4;
+const OFF_W1 = 0, OFF_B1 = NI*NH, OFF_W2 = OFF_B1 + NH, OFF_B2 = OFF_W2 + NH*NO, NPARAM = OFF_B2 + NO;
+
+const VS = `#version 300 es
+in vec2 p; out vec2 uv;
+void main(){ uv = p*0.5+0.5; gl_Position = vec4(p,0.,1.); }`;
+
+const SIM_FS = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 uv; out vec4 o;
+uniform sampler2D uState;
+uniform vec2 uRes;
+uniform vec4 W1[48];
+uniform vec4 B1[4];
+uniform vec4 W2[16];
+uniform vec4 B2;
+uniform float uRate, uFire;
+uniform uint uFrame;
+uniform vec4 uBrush;   // xy: cell pos, z: radius (cells), w: 1 paint / -1 erase / 0 none
+uvec3 pcg(uvec3 v){ v=v*1664525u+1013904223u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; v^=v>>16u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; return v; }
+vec4 S(vec2 d){ return texture(uState, (gl_FragCoord.xy + d) / uRes); }
+void main(){
+  vec4 c=S(vec2(0));
+  vec4 n=S(vec2(0,1)), s=S(vec2(0,-1)), e=S(vec2(1,0)), w=S(vec2(-1,0));
+  vec4 ne=S(vec2(1,1)), nw=S(vec2(-1,1)), se=S(vec2(1,-1)), sw=S(vec2(-1,-1));
+  vec4 avg=(n+s+e+w + 0.5*(ne+nw+se+sw)) / 6.0;
+  vec4 gx=(ne+2.*e+se)-(nw+2.*w+sw);
+  vec4 gy=(nw+2.*n+ne)-(sw+2.*s+se);
+  vec4 x0=c*2.-1.;
+  vec4 x1=(avg-c)*6.;
+  vec4 x2=sqrt(gx*gx+gy*gy)*0.5;
+  vec4 h[4];
+  for(int i=0;i<4;i++){
+    vec4 z;
+    for(int k=0;k<4;k++){
+      int j=(i*4+k)*3;
+      z[k]=dot(W1[j],x0)+dot(W1[j+1],x1)+dot(W1[j+2],x2);
+    }
+    z=clamp(z+B1[i],-9.,9.);
+    // half the hidden units are sigmoidal, half are bell-shaped (Lenia-like growth)
+    h[i] = i<2 ? tanh(z) : exp(-z*z)*2.-1.;
+  }
+  vec4 y;
+  for(int k=0;k<4;k++) y[k]=dot(W2[k*4],h[0])+dot(W2[k*4+1],h[1])+dot(W2[k*4+2],h[2])+dot(W2[k*4+3],h[3]);
+  y=clamp(y+B2,-9.,9.);
+  uvec3 r=pcg(uvec3(uvec2(gl_FragCoord.xy),uFrame));
+  float fire=step(float(r.x & 0xffffu)/65535., uFire);   // stochastic, asynchronous updates
+  vec4 ns=clamp(c+uRate*tanh(y)*fire,0.,1.);
+  if(uBrush.w!=0.){
+    vec2 d=gl_FragCoord.xy-uBrush.xy;
+    d-=uRes*round(d/uRes);
+    float m=smoothstep(uBrush.z,uBrush.z*0.6,length(d));
+    vec4 rnd=vec4(pcg(uvec3(uvec2(gl_FragCoord.xy),uFrame+7u)).xyz & 0xffffu, 0.)/65535.;
+    rnd.w=fract(rnd.x*7.31+rnd.y*3.17);
+    ns = uBrush.w>0. ? mix(ns, rnd, m*step(0.35,rnd.z)) : mix(ns, vec4(0), m);
+  }
+  o=ns;
+}`;
+
+const SEED_FS = `#version 300 es
+precision highp float; precision highp int;
+in vec2 uv; out vec4 o;
+uniform sampler2D uState; uniform vec2 uRes; uniform uint uSeed; uniform vec4 uBlobs[24]; uniform int uN; uniform float uKeep;
+uvec3 pcg(uvec3 v){ v=v*1664525u+1013904223u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; v^=v>>16u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; return v; }
+void main(){
+  vec4 cur = texture(uState, uv) * uKeep;
+  vec2 p = gl_FragCoord.xy;
+  float m = 0.;
+  for(int i=0;i<24;i++){ if(i>=uN) break;
+    vec2 d = p - uBlobs[i].xy*uRes; d -= uRes*round(d/uRes);
+    m = max(m, smoothstep(uBlobs[i].z, uBlobs[i].z*0.5, length(d)) * uBlobs[i].w);
+  }
+  uvec3 r = pcg(uvec3(uvec2(p), uSeed));
+  uvec3 r2 = pcg(r);
+  vec4 rnd = vec4(vec3(r & 0xffffu), float(r2.x & 0xffffu)) / 65535.;
+  o = mix(cur, rnd * step(0.3, fract(rnd.w*13.7)), m);
+}`;
+
+const STATS_FS = `#version 300 es
+precision highp float;
+out vec4 o; uniform sampler2D uState; uniform ivec2 uSize;
+void main(){
+  ivec2 f = ivec2(gl_FragCoord.xy);
+  ivec2 q = f / 32, l = f % 32;
+  ivec2 centre = ivec2(vec2(uSize) * (vec2(q) * 0.5 + 0.25));
+  ivec2 cell = (centre + l - 16 + uSize) % uSize;
+  o = texelFetch(uState, cell, 0);
+}`;
+
+const DISP_FS = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D uState; uniform vec2 uRes; uniform vec2 uView;
+uniform vec3 uBg, uC0, uC1, uC2, uC3;
+const vec4 HW = vec4(.35,.35,.35,.55);
+float H(vec2 q){ return dot(texture(uState,q),HW); }
+void main(){
+  vec2 px = 1.0/uRes;
+  vec4 c = texture(uState, uv);
+  vec3 col = uBg + c.r*uC0 + c.g*uC1 + c.b*uC2;
+  float hl=H(uv-vec2(px.x,0)), hr=H(uv+vec2(px.x,0)), hd=H(uv-vec2(0,px.y)), hu=H(uv+vec2(0,px.y));
+  vec3 N = normalize(vec3((hl-hr)*2.2, (hd-hu)*2.2, 1.0));
+  vec3 L = normalize(vec3(-.45,.55,.75));
+  float dif = max(dot(N,L),0.);
+  float spec = pow(max(dot(reflect(-L,N),vec3(0,0,1)),0.),28.);
+  col *= 0.45 + 0.75*dif;
+  col += spec*0.35*(0.4+c.a);
+  col += c.a*c.a*uC3*0.55;
+  col = col/(1.0+col*0.55);
+  vec2 v = gl_FragCoord.xy/uView - 0.5;
+  col *= 1.0 - dot(v,v)*0.9;
+  col = pow(max(col,0.), vec3(0.92));
+  o = vec4(col,1.);
+}`;
+
+function compile(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'p');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i=0;i<n;i++){ const name = gl.getActiveUniform(p,i).name.replace(/\[0\]$/,''); u[name] = gl.getUniformLocation(p, name); }
+  return { p, u };
+}
+const simP = program(SIM_FS), seedP = program(SEED_FS), statsP = program(STATS_FS), dispP = program(DISP_FS);
+
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+function makeTarget(w, h, internal, type, filter){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
+  return { t, f, w, h };
+}
+function makeWorld(w, h){
+  const a = makeTarget(w,h,FMT.internal,FMT.type,gl.LINEAR), b = makeTarget(w,h,FMT.internal,FMT.type,gl.LINEAR);
+  return { w, h, src:a, dst:b, swap(){ const t=this.src; this.src=this.dst; this.dst=t; } };
+}
+function freeWorld(W){ for (const x of [W.src, W.dst]) { gl.deleteTexture(x.t); gl.deleteFramebuffer(x.f); } }
+const statsRT = makeTarget(64, 64, gl.RGBA8, gl.UNSIGNED_BYTE, gl.NEAREST);
+const statsBuf = new Uint8Array(64*64*4);
+// ---------- random helpers ----------
+let rs = (Math.random()*2**31)|0;
+const rnd = () => { rs = (rs + 0x6D2B79F5)|0; let t = Math.imul(rs ^ rs>>>15, 1|rs); t = t + Math.imul(t ^ t>>>7, 61|t) ^ t; return ((t ^ t>>>14)>>>0)/4294967296; };
+const gauss = () => { let u=0; while(!u) u=rnd(); return Math.sqrt(-2*Math.log(u))*Math.cos(6.283185*rnd()); };
+const SCALE = new Float32Array(NPARAM);
+SCALE.fill(1.6/Math.sqrt(NI), OFF_W1, OFF_B1); SCALE.fill(0.7, OFF_B1, OFF_W2);
+SCALE.fill(0.5, OFF_W2, OFF_B2); SCALE.fill(0.3, OFF_B2, NPARAM);
+function randomNet(){ const w = new Float32Array(NPARAM); for (let i=0;i<NPARAM;i++) w[i] = gauss()*SCALE[i]; return w; }
+function mutateNet(src, rate){
+  const w = new Float32Array(src);
+  for (let i=0;i<NPARAM;i++) if (rnd() < 0.6) w[i] += gauss()*SCALE[i]*rate*0.6;
+  return w;
+}
+
+// ---------- GPU passes ----------
+const SIM_RATE = 0.13, SIM_FIRE = 0.6;
+let frameNo = 1;
+function uploadNet(w){
+  gl.uniform4fv(simP.u.W1, w.subarray(OFF_W1, OFF_B1));
+  gl.uniform4fv(simP.u.B1, w.subarray(OFF_B1, OFF_W2));
+  gl.uniform4fv(simP.u.W2, w.subarray(OFF_W2, OFF_B2));
+  gl.uniform4fv(simP.u.B2, w.subarray(OFF_B2, NPARAM));
+}
+function simulate(W, net, steps, brush){
+  gl.useProgram(simP.p); uploadNet(net);
+  gl.uniform2f(simP.u.uRes, W.w, W.h);
+  gl.uniform1f(simP.u.uRate, SIM_RATE); gl.uniform1f(simP.u.uFire, SIM_FIRE);
+  gl.viewport(0, 0, W.w, W.h); gl.activeTexture(gl.TEXTURE0);
+  for (let i=0;i<steps;i++){
+    gl.uniform1ui(simP.u.uFrame, frameNo++);
+    gl.uniform4fv(simP.u.uBrush, i===0 && brush ? brush : [0,0,0,0]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, W.dst.f);
+    gl.bindTexture(gl.TEXTURE_2D, W.src.t);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    W.swap();
+  }
+}
+function seedWorld(W, keep, count){
+  const n = Math.min(24, count), blobs = new Float32Array(96);
+  const big = Math.min(W.w, W.h);
+  for (let i=0;i<n;i++){ blobs[i*4]=rnd(); blobs[i*4+1]=rnd(); blobs[i*4+2]=big*(0.06+rnd()*0.14); blobs[i*4+3]=0.7+0.3*rnd(); }
+  gl.useProgram(seedP.p);
+  gl.uniform2f(seedP.u.uRes, W.w, W.h); gl.uniform1ui(seedP.u.uSeed, (rnd()*1e9)>>>0);
+  gl.uniform4fv(seedP.u.uBlobs, blobs); gl.uniform1i(seedP.u.uN, n); gl.uniform1f(seedP.u.uKeep, keep);
+  gl.viewport(0,0,W.w,W.h); gl.bindFramebuffer(gl.FRAMEBUFFER, W.dst.f);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, W.src.t);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); W.swap();
+}
+function clearWorld(W){ for (const x of [W.src, W.dst]) { gl.bindFramebuffer(gl.FRAMEBUFFER, x.f); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); } }
+function snapshot(W){
+  gl.useProgram(statsP.p); gl.uniform2i(statsP.u.uSize, W.w, W.h);
+  gl.viewport(0,0,64,64); gl.bindFramebuffer(gl.FRAMEBUFFER, statsRT.f);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, W.src.t);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.readPixels(0,0,64,64,gl.RGBA,gl.UNSIGNED_BYTE,statsBuf);
+  return new Uint8Array(statsBuf);
+}
+
+// ---------- fitness: reward structured, varied, moving patterns ----------
+const sstep = (a,b,x) => { const t = Math.min(1, Math.max(0, (x-a)/(b-a))); return t*t*(3-2*t); };
+function fitness(A, B){
+  const N = 4096; let total = 0, alive = 0, act = 0;
+  for (let ch=0; ch<4; ch++){
+    let m=0, sat=0;
+    for (let i=ch;i<N*4;i+=4){ const v=B[i]; m+=v; if (v<6||v>249) sat++; }
+    m/=N; let vr=0, cov=0, cn=0, d=0;
+    for (let i=0;i<N;i++){
+      const v=B[i*4+ch]-m; vr+=v*v; d+=Math.abs(B[i*4+ch]-A[i*4+ch]);
+      if ((i&31)!==31){ cov += v*(B[(i+1)*4+ch]-m); cn++; }
+    }
+    vr/=N; cov/=cn; d/=N*255;
+    const sd = Math.sqrt(vr)/255, corr = vr>1 ? cov/vr : 0;
+    const smooth = Math.max(0, Math.min(1, corr));
+    const satF = sat/N;
+    alive += sd; act += d;
+    total += sd * (0.25 + smooth) * (1 - 0.8*satF);
+  }
+  act /= 4;
+  const motion = 0.35 + 0.65*sstep(0.002, 0.02, act) * (1 - 0.6*sstep(0.12, 0.3, act));
+  return { score: total*motion*10, alive, act };
+}
+function searchNet(count){
+  const lab = makeWorld(128, 128);
+  let best = null, bestS = -1;
+  for (let i=0;i<count;i++){
+    const net = randomNet();
+    clearWorld(lab); seedWorld(lab, 0, 14);
+    simulate(lab, net, 80); const A = snapshot(lab);
+    simulate(lab, net, 24); const B = snapshot(lab);
+    const f = fitness(A, B).score;
+    if (f > bestS){ bestS = f; best = net; }
+  }
+  freeWorld(lab);
+  return { net: best, score: bestS };
+}
+
+// ---------- palette ----------
+function hsl(h,s,l){ h = ((h%1)+1)%1; const k=n=>(n+h*12)%12, a=s*Math.min(l,1-l); return [0,8,4].map(n=>l-a*Math.max(-1,Math.min(k(n)-3,9-k(n),1))); }
+function randomPalette(){
+  const h = rnd(), spread = 0.12 + rnd()*0.22;
+  return [hsl(h+0.5, 0.5, 0.035), hsl(h, 0.85, 0.42), hsl(h+spread, 0.8, 0.40), hsl(h-spread*1.4, 0.75, 0.38), hsl(h+spread*0.5, 0.9, 0.6)].flat();
+}
+let pal = randomPalette(), palTarget = pal.slice();
+
+// ---------- state ----------
+const ui = { gen: document.getElementById('gen'), fit: document.getElementById('fit'), auto: document.getElementById('auto'),
+  rate: document.getElementById('rate'), rateV: document.getElementById('rateV') };
+let world = null, generation = 0;
+let net = null, fromNet = null, toNet = null, lerpT = 1;
+let champion = null, champScore = 0;
+let snapPrev = null, snapLast = null, snapTimer = 0, evalTimer = 0, lastFit = null;
+const TRANSITION = 1.0, EVAL_EVERY = 3.6;
+
+function transitionTo(target){ fromNet = new Float32Array(net); toNet = target; lerpT = 0; }
+function setGeneration(n){ generation = n; ui.gen.textContent = n; }
+function mutate(){ transitionTo(mutateNet(champion || net, +ui.rate.value)); setGeneration(generation+1); evalTimer = 0; drawNet(); }
+function randomize(){
+  const r = searchNet(10);
+  champion = r.net; champScore = r.score; transitionTo(new Float32Array(r.net));
+  palTarget = randomPalette(); setGeneration(0); evalTimer = 0;
+  seedWorld(world, 0.0, 18); snapPrev = snapLast = null; drawNet();
+}
+
+function evolveStep(){
+  if (!snapPrev || !snapLast) return;
+  const f = fitness(snapPrev, snapLast);
+  lastFit = f.score; ui.fit.textContent = f.score.toFixed(2);
+  if (f.alive < 0.04 || f.act < 0.0005 && f.alive < 0.1) seedWorld(world, 1, 6);
+  if (!ui.auto.checked) return;
+  if (!champion || f.score >= champScore*0.88){ champion = new Float32Array(net); champScore = f.score; }
+  else champScore *= 0.96;            // slowly forget, so evolution never freezes on one champion
+  transitionTo(mutateNet(champion, +ui.rate.value));
+  setGeneration(generation+1);
+  drawNet();
+}
+
+// ---------- network visualisation ----------
+const nc = document.getElementById('net'), nx = nc.getContext('2d');
+function drawNet(){
+  const W = nc.width, H = nc.height, w = toNet || net;
+  nx.clearRect(0,0,W,H);
+  const col = (x, n, i) => [x, H*(i+0.5)/n];
+  const L0 = Array.from({length:NI},(_,i)=>col(W*0.08,NI,i)), L1 = Array.from({length:NH},(_,i)=>col(W*0.5,NH,i)), L2 = Array.from({length:NO},(_,i)=>col(W*0.92,NO,i));
+  const line = (a, b, v) => { const m = Math.min(1, Math.abs(v)); nx.strokeStyle = v>0 ? `rgba(124,240,200,${m*0.55})` : `rgba(243,155,216,${m*0.55})`; nx.lineWidth = 0.6+m*1.6; nx.beginPath(); nx.moveTo(a[0],a[1]); nx.lineTo(b[0],b[1]); nx.stroke(); };
+  for (let j=0;j<NH;j++) for (let g=0;g<3;g++) for (let c=0;c<4;c++) line(L0[g*4+c], L1[j], w[OFF_W1 + j*12 + g*4 + c]);
+  for (let k=0;k<NO;k++) for (let j=0;j<NH;j++) line(L1[j], L2[k], w[OFF_W2 + k*16 + j]);
+  const dot = (p, r, c) => { nx.fillStyle = c; nx.beginPath(); nx.arc(p[0],p[1],r,0,7); nx.fill(); };
+  L0.forEach((p,i)=>dot(p,4,['#ff8f8f','#8fffb0','#8fb6ff','#ffe08f'][i%4]));
+  L1.forEach((p,j)=>dot(p,4.5,j<8?'#e9eef5':'#c9b3ff'));
+  L2.forEach((p,k)=>dot(p,6,['#ff8f8f','#8fffb0','#8fb6ff','#ffe08f'][k]));
+}
+
+// ---------- sizing ----------
+let resizeTimer = 0;
+function setup(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth*dpr); canvas.height = Math.round(innerHeight*dpr);
+  const cs = Math.max(2, Math.sqrt(innerWidth*innerHeight/240000));
+  const w = Math.max(64, Math.round(innerWidth/cs)), h = Math.max(64, Math.round(innerHeight/cs));
+  if (world && world.w === w && world.h === h) return;
+  if (world) freeWorld(world);
+  world = makeWorld(w, h);
+  seedWorld(world, 0, 24);
+  simulate(world, net, 90);   // pre-warm so the first visible frame is already textured
+  snapPrev = snapLast = null;
+}
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(setup, 200); });
+
+// ---------- input ----------
+let brush = null;
+function brushAt(e){
+  const r = Math.max(6, Math.min(world.w, world.h)*0.035);
+  brush = [e.clientX/innerWidth*world.w, (1 - e.clientY/innerHeight)*world.h, r, e.shiftKey || e.button===2 ? -1 : 1];
+}
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); brushAt(e); });
+canvas.addEventListener('pointermove', e => { if (brush) brushAt(e); });
+addEventListener('pointerup', () => { brush = null; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+document.getElementById('bRand').onclick = randomize;
+document.getElementById('bMut').onclick = mutate;
+document.getElementById('bSeed').onclick = () => seedWorld(world, 1, 10);
+document.getElementById('bClear').onclick = () => { clearWorld(world); evalTimer = -4; };
+ui.rate.oninput = () => ui.rateV.textContent = (+ui.rate.value).toFixed(2);
+
+// ---------- boot ----------
+{
+  const r = searchNet(16);
+  net = new Float32Array(r.net); champion = new Float32Array(r.net); champScore = r.score;
+  ui.fit.textContent = r.score.toFixed(2);
+}
+setup(); drawNet();
+
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.1, (now - last)/1000); last = now;
+  if (lerpT < 1){
+    lerpT = Math.min(1, lerpT + dt/TRANSITION);
+    const e = lerpT*lerpT*(3-2*lerpT);
+    for (let i=0;i<NPARAM;i++) net[i] = fromNet[i] + (toNet[i]-fromNet[i])*e;
+  }
+  simulate(world, net, 2, brush && brush.slice());
+  snapTimer += dt;
+  if (snapTimer > 0.6){ snapTimer = 0; snapPrev = snapLast; snapLast = snapshot(world); }
+  evalTimer += dt;
+  if (evalTimer > EVAL_EVERY && lerpT >= 1){ evalTimer = 0; evolveStep(); }
+  for (let i=0;i<pal.length;i++) pal[i] += (palTarget[i]-pal[i])*Math.min(1, dt*1.5);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.useProgram(dispP.p);
+  gl.uniform2f(dispP.u.uRes, world.w, world.h);
+  gl.uniform2f(dispP.u.uView, canvas.width, canvas.height);
+  gl.uniform3fv(dispP.u.uBg, pal.slice(0,3)); gl.uniform3fv(dispP.u.uC0, pal.slice(3,6));
+  gl.uniform3fv(dispP.u.uC1, pal.slice(6,9)); gl.uniform3fv(dispP.u.uC2, pal.slice(9,12)); gl.uniform3fv(dispP.u.uC3, pal.slice(12,15));
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, world.src.t);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

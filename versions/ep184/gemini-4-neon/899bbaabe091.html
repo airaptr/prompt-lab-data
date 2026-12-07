@@ -1,0 +1,2377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>London Floating Island — Voxel Diorama</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1a5fb4;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ============================================================================
+// DETERMINISTIC PRNG & NOISE
+// ============================================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(20261202);
+
+function hash2(x, z) {
+  let n = Math.sin(x * 127.1 + z * 311.7) * 43758.5453123;
+  return n - Math.floor(n);
+}
+function smoothNoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz);
+  const b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1);
+  const d = hash2(ix + 1, iz + 1);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+function fbm(x, z) {
+  return smoothNoise(x, z) * 0.55 + smoothNoise(x * 2.1, z * 2.1) * 0.3 + smoothNoise(x * 4.3, z * 4.3) * 0.15;
+}
+
+// ============================================================================
+// RENDERER, SCENE, CAMERA, POST-PROCESSING
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance'
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 1, 900);
+camera.position.set(-72, 54, 112);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.target.set(0, 1, 0);
+controls.maxDistance = 260;
+controls.minDistance = 40;
+let userInteracting = false;
+controls.addEventListener('start', () => { userInteracting = true; });
+
+// Post-processing with subtle bloom & ACES output
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.22, // subtle bloom strength
+  0.55, // radius
+  0.84  // threshold
+);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+// ============================================================================
+// DEEP BLUE GRADIENT SKY DOME + SUN DISC
+// ============================================================================
+function createSkyDome() {
+  const skyGeo = new THREE.SphereGeometry(420, 48, 32);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uTopColor:     { value: new THREE.Color(0x053485) },
+      uMidColor:     { value: new THREE.Color(0x1668cc) },
+      uHorizonColor: { value: new THREE.Color(0x69b8f7) },
+      uBottomColor:  { value: new THREE.Color(0x1d5db0) },
+      uSunDir:       { value: new THREE.Vector3(-0.62, 0.42, 0.66).normalize() },
+      uSunColor:     { value: new THREE.Color(0xfff4d6) }
+    },
+    vertexShader: `
+      varying vec3 vWorldDir;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldDir = normalize(wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uTopColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uHorizonColor;
+      uniform vec3 uBottomColor;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      varying vec3 vWorldDir;
+      void main() {
+        vec3 d = normalize(vWorldDir);
+        float y = d.y;
+        vec3 col;
+        if (y >= 0.0) {
+          vec3 lowMix = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.34, y));
+          col = mix(lowMix, uTopColor, smoothstep(0.28, 0.88, y));
+        } else {
+          col = mix(uHorizonColor, uBottomColor, smoothstep(0.0, -0.45, y));
+        }
+        float sunDot = max(dot(d, uSunDir), 0.0);
+        col += uSunColor * pow(sunDot, 10.0) * 0.28;
+        col += uSunColor * pow(sunDot, 220.0) * 1.1;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  scene.add(new THREE.Mesh(skyGeo, skyMat));
+}
+createSkyDome();
+
+// Subtle atmospheric depth haze matching deep blue sky
+scene.fog = new THREE.FogExp2(0x52a4eb, 0.00065);
+
+// ============================================================================
+// SUNNY LATE MORNING LIGHTING
+// ============================================================================
+const sunLight = new THREE.DirectionalLight(0xfff1d2, 2.75);
+sunLight.position.set(-85, 62, 88);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(4096, 4096);
+sunLight.shadow.camera.near = 25;
+sunLight.shadow.camera.far = 260;
+const shadowExtent = 74;
+sunLight.shadow.camera.left = -shadowExtent;
+sunLight.shadow.camera.right = shadowExtent;
+sunLight.shadow.camera.top = shadowExtent;
+sunLight.shadow.camera.bottom = -shadowExtent;
+sunLight.shadow.bias = -0.00035;
+sunLight.shadow.normalBias = 0.04;
+scene.add(sunLight);
+
+const hemiLight = new THREE.HemisphereLight(0x8fd0ff, 0x5c7244, 0.92);
+scene.add(hemiLight);
+
+// Warm bounce fill from opposite low angle to illuminate cliff underside & shadows
+const bounceLight = new THREE.DirectionalLight(0xffe0b2, 0.55);
+bounceLight.position.set(70, -28, -65);
+scene.add(bounceLight);
+
+// ============================================================================
+// PROCEDURAL VOXEL BEVEL TEXTURE & MATERIALS
+// ============================================================================
+function createVoxelFaceTexture() {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, size, size);
+  // Subtle micro-bevel border for tactile voxel edge definition
+  ctx.strokeStyle = 'rgba(0,0,0,0.13)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(1.5, 1.5, size - 3, size - 3);
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(4, 4, size - 8, size - 8);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+const voxelTex = createVoxelFaceTexture();
+
+const MAT_MATTE = new THREE.MeshStandardMaterial({
+  map: voxelTex,
+  roughness: 0.78,
+  metalness: 0.04
+});
+const MAT_GLASS = new THREE.MeshPhysicalMaterial({
+  map: voxelTex,
+  roughness: 0.12,
+  metalness: 0.18,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.08,
+  reflectivity: 0.95
+});
+const MAT_GOLD = new THREE.MeshStandardMaterial({
+  map: voxelTex,
+  roughness: 0.24,
+  metalness: 0.86
+});
+const MAT_WATER = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff,
+  roughness: 0.16,
+  metalness: 0.08,
+  clearcoat: 0.85,
+  clearcoatRoughness: 0.12,
+  transparent: true,
+  opacity: 0.88
+});
+const MAT_EMISSIVE = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  emissive: 0xffd580,
+  emissiveIntensity: 0.85,
+  roughness: 0.3
+});
+
+// ============================================================================
+// VOXEL BUILDER WITH BAKED NEIGHBOR AMBIENT OCCLUSION
+// ============================================================================
+class VoxelWorld {
+  constructor() {
+    this.map = new Map(); // key -> {x, y, z, color, mat, sx, sy, sz}
+    this.grid = new Set(); // integer occupancy for fast AO
+    this.extras = []; // non-integer or scaled voxels
+  }
+  key(x, y, z) {
+    return `${x},${y},${z}`;
+  }
+  set(x, y, z, color, mat = 'matte') {
+    const rx = Math.round(x), ry = Math.round(y), rz = Math.round(z);
+    const k = this.key(rx, ry, rz);
+    this.map.set(k, { x: rx, y: ry, z: rz, color, mat });
+    if (mat === 'matte' || mat === 'gold') this.grid.add(k);
+  }
+  del(x, y, z) {
+    const rx = Math.round(x), ry = Math.round(y), rz = Math.round(z);
+    const k = this.key(rx, ry, rz);
+    this.map.delete(k);
+    this.grid.delete(k);
+  }
+  has(x, y, z) {
+    return this.grid.has(this.key(x, y, z));
+  }
+  box(x0, y0, z0, x1, y1, z1, color, mat = 'matte') {
+    const minX = Math.round(Math.min(x0, x1)), maxX = Math.round(Math.max(x0, x1));
+    const minY = Math.round(Math.min(y0, y1)), maxY = Math.round(Math.max(y0, y1));
+    const minZ = Math.round(Math.min(z0, z1)), maxZ = Math.round(Math.max(z0, z1));
+    for (let x = minX; x <= maxX; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        for (let z = minZ; z <= maxZ; z++) {
+          this.set(x, y, z, color, mat);
+        }
+      }
+    }
+  }
+  addScaled(x, y, z, sx, sy, sz, color, mat = 'matte') {
+    this.extras.push({ x, y, z, sx, sy, sz, color, mat });
+  }
+  build(parent) {
+    // Cull fully hidden interior matte voxels & bake neighbor AO
+    const buckets = { matte: [], glass: [], gold: [], water: [], emissive: [] };
+    for (const v of this.map.values()) {
+      const { x, y, z, mat } = v;
+      if (mat === 'matte') {
+        // Hidden if all 6 orthogonal neighbors are solid
+        if (
+          this.has(x + 1, y, z) && this.has(x - 1, y, z) &&
+          this.has(x, y + 1, z) && this.has(x, y - 1, z) &&
+          this.has(x, y, z + 1) && this.has(x, y, z - 1)
+        ) {
+          continue;
+        }
+      }
+      // Compute soft baked AO from upper/side neighbors
+      let occ = 0;
+      if (mat === 'matte') {
+        if (this.has(x + 1, y + 1, z)) occ++;
+        if (this.has(x - 1, y + 1, z)) occ++;
+        if (this.has(x, y + 1, z + 1)) occ++;
+        if (this.has(x, y + 1, z - 1)) occ++;
+        if (this.has(x + 1, y, z + 1)) occ += 0.5;
+        if (this.has(x - 1, y, z + 1)) occ += 0.5;
+        if (this.has(x + 1, y, z - 1)) occ += 0.5;
+        if (this.has(x - 1, y, z - 1)) occ += 0.5;
+      }
+      const ao = 1.0 - Math.min(occ * 0.048, 0.28);
+      buckets[mat].push({ x, y, z, sx: 1, sy: 1, sz: 1, color: v.color, ao });
+    }
+    for (const e of this.extras) {
+      buckets[e.mat].push({ ...e, ao: 1.0 });
+    }
+
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const matMap = {
+      matte: MAT_MATTE,
+      glass: MAT_GLASS,
+      gold: MAT_GOLD,
+      water: MAT_WATER,
+      emissive: MAT_EMISSIVE
+    };
+    const dummy = new THREE.Object3D();
+    const col = new THREE.Color();
+
+    for (const [matName, list] of Object.entries(buckets)) {
+      if (list.length === 0) continue;
+      const mesh = new THREE.InstancedMesh(geo, matMap[matName], list.length);
+      mesh.castShadow = matName !== 'water';
+      mesh.receiveShadow = true;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        dummy.position.set(item.x, item.y, item.z);
+        dummy.scale.set(item.sx, item.sy, item.sz);
+        dummy.rotation.set(0, 0, 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+        col.setHex(item.color);
+        if (item.ao < 1.0) col.multiplyScalar(item.ao);
+        mesh.setColorAt(i, col);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      parent.add(mesh);
+    }
+  }
+}
+
+const world = new VoxelWorld();
+const dioramaGroup = new THREE.Group();
+scene.add(dioramaGroup);
+
+// ============================================================================
+// ISLAND SHAPE & THAMES GEOMETRY FUNCTIONS
+// ============================================================================
+function islandContour(x, z) {
+  // Irregular oval with wavy organic coastline
+  const angle = Math.atan2(z, x);
+  const wave =
+    1.0 +
+    0.075 * Math.sin(angle * 3.0 + 0.6) +
+    0.055 * Math.cos(angle * 5.0 - 1.1) +
+    0.032 * Math.sin(angle * 7.0 + 2.3) +
+    0.022 * Math.cos(angle * 11.0 + 0.4);
+  const rx = 44.5 * wave;
+  const rz = 31.5 * wave;
+  return (x * x) / (rx * rx) + (z * z) / (rz * rz);
+}
+
+function riverCenterZ(x) {
+  // Graceful S-curve across the island from West to East
+  return Math.sin(x * 0.068 + 0.35) * 4.2 + Math.cos(x * 0.032) * 1.4;
+}
+
+function riverHalfWidth(x) {
+  return 5.4 + Math.sin(x * 0.09) * 0.6;
+}
+
+function isInsideIsland(x, z) {
+  return islandContour(x, z) <= 1.0;
+}
+
+function isRiver(x, z) {
+  const cz = riverCenterZ(x);
+  const hw = riverHalfWidth(x);
+  return Math.abs(z - cz) <= hw;
+}
+
+function isEmbankment(x, z) {
+  const cz = riverCenterZ(x);
+  const hw = riverHalfWidth(x);
+  const d = Math.abs(z - cz);
+  return d > hw && d <= hw + 2.3;
+}
+
+// Track cliff rim points for vines, roots, and mini waterfalls
+const rimPoints = [];
+const waterTiles = []; // Animated Thames surface tiles
+
+// ============================================================================
+// BUILD FLOATING ISLAND, ROCK STRATA, STALACTITES, VINES & THAMES
+// ============================================================================
+function buildIsland() {
+  const grassA = 0x56b847;
+  const grassB = 0x67cc52;
+  const grassRim = 0x4aa33c;
+  const mossColors = [0x3d8f38, 0x4fa842, 0x61b84c];
+  const soilColor = 0x6b4a2f;
+  const strataColors = {
+    orange: [0xd97d3a, 0xcf6e2e, 0xe28d48],
+    tan:    [0xd2aa72, 0xc79c63, 0xdcb680],
+    brown:  [0x8f5d38, 0x7d4e2d, 0x9c6943],
+    grey:   [0x767c84, 0x666c74, 0x868d96, 0x565c64]
+  };
+
+  for (let x = -49; x <= 49; x++) {
+    for (let z = -36; z <= 36; z++) {
+      const distSq = islandContour(x, z);
+      if (distSq > 1.0) continue;
+
+      const edgeDist = Math.max(0, 1.0 - Math.sqrt(distSq));
+      const inRiver = isRiver(x, z);
+      const onEmbank = isEmbankment(x, z);
+
+      // Detect outer rim
+      const isRim = !isInsideIsland(x + 1, z) || !isInsideIsland(x - 1, z) ||
+                    !isInsideIsland(x, z + 1) || !isInsideIsland(x, z - 1);
+      if (isRim && !inRiver) {
+        rimPoints.push({ x, z });
+      }
+
+      // Surface layer (y = 0)
+      if (inRiver) {
+        // Riverbed at y = -3, stone banks at -2..-1
+        world.set(x, -3, z, 0x206f85);
+        world.set(x, -4, z, 0x5c646d);
+        waterTiles.push({ x, z, phase: x * 0.28 + z * 0.35 });
+      } else if (onEmbank) {
+        // Cream stone embankment walkway
+        const pave = ((x + z) & 1) === 0 ? 0xd9d2c3 : 0xcfc7b6;
+        world.set(x, 0, z, pave);
+        world.set(x, -1, z, 0x9e9788);
+        world.set(x, -2, z, 0x868073);
+      } else {
+        // Striped lush parkland grass!
+        const stripe = ((Math.floor((x + z * 0.35) / 2.6)) & 1) === 0;
+        const n = hash2(x * 1.7, z * 1.7);
+        let gCol = stripe ? grassA : grassB;
+        if (isRim) gCol = grassRim;
+        else if (n > 0.88) gCol = 0x4ca940;
+        world.set(x, 0, z, gCol);
+      }
+
+      // Compute jagged stalactite cliff depth
+      const nBig = fbm(x * 0.09 + 12.4, z * 0.09 + 5.1);
+      const nSpike = fbm(x * 0.24 + 3.1, z * 0.24 + 8.7);
+      const radialTaper = Math.pow(edgeDist, 0.52);
+      const spikeBoost = Math.pow(Math.max(0, nSpike - 0.38), 1.55) * 26;
+      let maxDepth = Math.round(3 + radialTaper * (16 + nBig * 9) + spikeBoost * (0.35 + radialTaper * 0.9));
+      if (inRiver) maxDepth = Math.max(maxDepth, 6);
+
+      // Start depth below surface
+      const startY = inRiver ? -4 : -1;
+      for (let y = startY; y >= -maxDepth; y--) {
+        // Carve slight cliff ledges & jagged tapering
+        const bandNoise = (fbm(x * 0.11, z * 0.11) - 0.5) * 2.4;
+        const yBand = y + bandNoise;
+        let col;
+        if (y === -1 && !inRiver) {
+          col = (isRim && hash2(x, z) > 0.55) ? mossColors[Math.floor(hash2(x + 3, z) * 3)] : soilColor;
+        } else if (yBand > -4.2) {
+          col = strataColors.orange[Math.floor(hash2(x + y, z) * 3)];
+        } else if (yBand > -7.5) {
+          col = strataColors.tan[Math.floor(hash2(x, z + y) * 3)];
+        } else if (yBand > -11.5) {
+          col = strataColors.brown[Math.floor(hash2(x - y, z) * 3)];
+        } else {
+          col = strataColors.grey[Math.floor(hash2(x, z - y) * 4)];
+        }
+        // Mossy rock outcrops on upper cliff ledges
+        if (y >= -6 && y <= -2 && edgeDist < 0.14 && hash2(x * 3.1, z * 3.1 + y) > 0.82) {
+          col = mossColors[Math.floor(hash2(x, y + z) * 3)];
+        }
+        world.set(x, y, z, col);
+      }
+    }
+  }
+
+  // Add hanging roots and flowering green vines dripping off the rim
+  const flowerCols = [0xff4f7b, 0xffd54f, 0xffffff, 0xff7043, 0xe066ff];
+  for (const p of rimPoints) {
+    const r = hash2(p.x * 2.3, p.z * 2.3);
+    if (r > 0.72) {
+      // Green vine with occasional tiny flowers
+      const len = 3 + Math.floor(hash2(p.x, p.z * 5.1) * 7);
+      const outX = p.x + Math.sign(p.x) * (Math.abs(p.x) > 10 ? 1 : 0);
+      const outZ = p.z + Math.sign(p.z) * (Math.abs(p.z) > 8 ? 1 : 0);
+      const vx = !isInsideIsland(p.x + 1, p.z) ? p.x + 1 :
+                 !isInsideIsland(p.x - 1, p.z) ? p.x - 1 : p.x;
+      const vz = !isInsideIsland(p.x, p.z + 1) ? p.z + 1 :
+                 !isInsideIsland(p.x, p.z - 1) ? p.z - 1 : p.z;
+      for (let i = 0; i < len; i++) {
+        const isFlower = (i > 0 && hash2(p.x + i * 7, p.z - i * 3) > 0.76);
+        const col = isFlower
+          ? flowerCols[Math.floor(hash2(p.x * i, p.z) * flowerCols.length)]
+          : (i % 2 === 0 ? 0x3b9c36 : 0x52b846);
+        world.addScaled(vx, -i - 0.3, vz, 0.45, 0.9, 0.45, col, 'matte');
+      }
+    } else if (r < 0.13) {
+      // Hanging dark brown roots beneath overhang
+      const len = 3 + Math.floor(hash2(p.x * 4.1, p.z) * 6);
+      for (let i = 0; i < len; i++) {
+        world.addScaled(p.x, -4 - i * 0.95, p.z, 0.32, 0.95, 0.32, 0x5a3a22, 'matte');
+      }
+    }
+  }
+}
+buildIsland();
+
+// ============================================================================
+// ANIMATED THAMES WATER SURFACE
+// ============================================================================
+const waterGeo = new THREE.BoxGeometry(1.02, 0.65, 1.02);
+const waterMesh = new THREE.InstancedMesh(waterGeo, MAT_WATER, waterTiles.length);
+waterMesh.receiveShadow = true;
+const waterDummy = new THREE.Object3D();
+const waterCol = new THREE.Color();
+for (let i = 0; i < waterTiles.length; i++) {
+  const t = waterTiles[i];
+  waterDummy.position.set(t.x, -1.6, t.z);
+  waterDummy.updateMatrix();
+  waterMesh.setMatrixAt(i, waterDummy.matrix);
+  const c = ((t.x + t.z) & 1) === 0 ? 0x1eb8d4 : 0x26c6e0;
+  waterCol.setHex(c);
+  waterMesh.setColorAt(i, waterCol);
+}
+waterMesh.instanceMatrix.needsUpdate = true;
+waterMesh.instanceColor.needsUpdate = true;
+dioramaGroup.add(waterMesh);
+
+// ============================================================================
+// WATERFALLS (2 MAIN THAMES ENDS + 4 SMALLER RIM WATERFALLS) + MIST
+// ============================================================================
+const waterfallDrops = [];
+const mistPuffs = [];
+
+function registerWaterfall(x, z, width, dirX, dirZ, fallHeight, density = 1, parentGroup = dioramaGroup, isletIndex = -1) {
+  // Carve a tiny lip/channel at rim if needed
+  const count = Math.round(width * fallHeight * 1.15 * density);
+  for (let i = 0; i < count; i++) {
+    const spread = (rand() - 0.5) * width;
+    const ox = x + (-dirZ) * spread + dirX * (0.4 + rand() * 0.5);
+    const oz = z + (dirX) * spread + dirZ * (0.4 + rand() * 0.5);
+    const isFoam = rand() > 0.62;
+    waterfallDrops.push({
+      baseX: ox,
+      baseZ: oz,
+      dirX, dirZ,
+      fallHeight,
+      phase: rand(),
+      speed: 0.75 + rand() * 0.45,
+      size: isFoam ? (0.45 + rand() * 0.4) : (0.55 + rand() * 0.45),
+      color: isFoam ? 0xe8fbff : (rand() > 0.5 ? 0x28cbe6 : 0x4ae0f5),
+      isletIndex
+    });
+  }
+  // Mist puffs at bottom of waterfall
+  const mistCount = Math.max(8, Math.round(width * 2.4));
+  for (let i = 0; i < mistCount; i++) {
+    const spread = (rand() - 0.5) * (width + 2.2);
+    mistPuffs.push({
+      baseX: x + (-dirZ) * spread + dirX * (1.2 + rand() * 1.6),
+      baseY: -fallHeight - 0.5 + (rand() - 0.5) * 2.2,
+      baseZ: z + (dirX) * spread + dirZ * (1.2 + rand() * 1.6),
+      phase: rand(),
+      radius: 0.9 + rand() * 1.35,
+      isletIndex
+    });
+  }
+}
+
+// Find exact West & East Thames exit points
+function findThamesEdge(signX) {
+  let edgeX = signX * 38;
+  for (let x = signX * 25; Math.abs(x) <= 49; x += signX) {
+    const cz = Math.round(riverCenterZ(x));
+    if (isInsideIsland(x, cz)) edgeX = x;
+  }
+  return { x: edgeX, z: riverCenterZ(edgeX) };
+}
+const westThames = findThamesEdge(-1);
+const eastThames = findThamesEdge(1);
+registerWaterfall(westThames.x - 0.5, westThames.z, 11.5, -1, 0, 23, 1.35);
+registerWaterfall(eastThames.x + 0.5, eastThames.z, 11.5, 1, 0, 23, 1.35);
+
+// 4 smaller scenic waterfalls pouring off the rim (with tiny feeder streams)
+const miniFallsSpec = [
+  { angle: -2.2, width: 2.2, height: 17 },
+  { angle: -0.78, width: 2.0, height: 18 },
+  { angle: 1.05, width: 2.2, height: 17 },
+  { angle: 2.38, width: 2.0, height: 16 }
+];
+for (const mf of miniFallsSpec) {
+  // Raycast outward to find rim
+  let rx = 0, rz = 0;
+  for (let r = 10; r < 50; r += 0.5) {
+    const tx = Math.cos(mf.angle) * r;
+    const tz = Math.sin(mf.angle) * r;
+    if (isInsideIsland(tx, tz)) { rx = tx; rz = tz; }
+    else break;
+  }
+  const dx = Math.cos(mf.angle), dz = Math.sin(mf.angle);
+  // Small turquoise feeder stream & rock pool at the rim
+  for (let s = 0; s < 5; s++) {
+    const sx = Math.round(rx - dx * s);
+    const sz = Math.round(rz - dz * s);
+    if (!isRiver(sx, sz)) {
+      world.set(sx, 0, sz, 0x26c6e0, 'water');
+      if (s < 3) world.set(sx + 1, 0, sz, 0x35d4ec, 'water');
+    }
+  }
+  registerWaterfall(rx, rz, mf.width, dx, dz, mf.height, 1.15);
+}
+
+// ============================================================================
+// 6 FLOATING ISLETS AROUND THE MAIN ISLAND
+// ============================================================================
+const islets = [];
+const isletSpecs = [
+  { x: -53, y: 2,  z: -16, r: 4.5, prop: 'phonebox', phase: 0.0 },
+  { x: -46, y: -3, z: 22,  r: 4.2, prop: 'lamp',     phase: 1.1 },
+  { x: -12, y: 4,  z: 40,  r: 5.0, prop: 'pond',     phase: 2.2 }, // has mini waterfall!
+  { x: 34,  y: 1,  z: 34,  r: 5.2, prop: 'cottage',  phase: 3.3 },
+  { x: 54,  y: 3,  z: 10,  r: 4.4, prop: 'flowers',  phase: 4.4 },
+  { x: 46,  y: 5,  z: -24, r: 4.6, prop: 'flowers2', phase: 5.2 }
+];
+
+function buildIslets() {
+  isletSpecs.forEach((spec, idx) => {
+    const g = new THREE.Group();
+    g.position.set(spec.x, spec.y, spec.z);
+    const iw = new VoxelWorld();
+    const R = Math.ceil(spec.r);
+
+    // Organic mini island body with layered strata & tapered point
+    for (let x = -R; x <= R; x++) {
+      for (let z = -R; z <= R; z++) {
+        const ang = Math.atan2(z, x);
+        const rad = spec.r * (0.88 + 0.14 * Math.sin(ang * 3 + idx));
+        const d = Math.hypot(x, z);
+        if (d > rad) continue;
+        const edge = 1 - d / rad;
+        iw.set(x, 0, z, ((x + z) & 1) === 0 ? 0x58ba48 : 0x69cd54);
+        const depth = Math.max(2, Math.round(2 + Math.pow(edge, 0.7) * 7 + hash2(x + idx * 7, z) * 2));
+        for (let y = -1; y >= -depth; y--) {
+          let c = 0x6b4a2f;
+          if (y === -2) c = 0xd97d3a;
+          else if (y === -3 || y === -4) c = 0xd2aa72;
+          else if (y === -5 || y === -6) c = 0x8f5d38;
+          else if (y <= -7) c = 0x707780;
+          iw.set(x, y, z, c);
+        }
+        // Occasional hanging vine
+        if (d > rad - 1.1 && hash2(x * 3 + idx, z * 3) > 0.72) {
+          for (let v = 1; v <= 3; v++) {
+            iw.addScaled(x, -v, z, 0.4, 0.9, 0.4, v === 3 ? 0xff6e96 : 0x43a83e);
+          }
+        }
+      }
+    }
+
+    // Tiny prop on each islet
+    if (spec.prop === 'phonebox') {
+      // Classic red K6 telephone box + small bush
+      iw.box(-1, 1, -1, 0, 3, 0, 0xd91e2a);
+      iw.addScaled(-0.5, 2.1, -0.5, 1.35, 1.4, 1.35, 0x9be6ff, 'glass');
+      iw.box(-1, 4, -1, 0, 4, 0, 0xb81620);
+      iw.set(2, 1, 1, 0x3f9c37); iw.set(2, 2, 1, 0x56b847);
+    } else if (spec.prop === 'lamp') {
+      // Victorian street lamp + wooden bench
+      iw.addScaled(0, 2.2, 0, 0.35, 3.6, 0.35, 0x22262c);
+      iw.addScaled(0, 4.2, 0, 0.75, 0.85, 0.75, 0xfff0b0, 'emissive');
+      iw.addScaled(0, 4.8, 0, 0.85, 0.25, 0.85, 0x22262c);
+      iw.addScaled(-1.8, 0.8, 0.5, 1.4, 0.45, 0.6, 0x8b5a2b);
+    } else if (spec.prop === 'pond') {
+      // Mini turquoise pond + mini waterfall pouring off the South rim!
+      for (let x = -2; x <= 2; x++) {
+        for (let z = -1; z <= 4; z++) {
+          if (Math.hypot(x, z - 0.5) <= 2.4 || (Math.abs(x) <= 0 && z >= 1 && z <= 4)) {
+            iw.set(x, 0, z, 0x26c6e0, 'water');
+          }
+        }
+      }
+      // Rocks & reeds around pond
+      iw.set(-2, 1, -2, 0x8a9099); iw.set(2, 1, -1, 0x7b828b);
+      iw.addScaled(-2.4, 1.2, 0.5, 0.3, 1.2, 0.3, 0x3b8f36);
+      registerWaterfall(spec.x, spec.z + 4.3, 1.6, 0, 1, 13, 1.25, dioramaGroup, idx);
+    } else if (spec.prop === 'cottage') {
+      // Cute English cottage with cream walls & red pitched roof
+      iw.box(-2, 1, -1, 1, 3, 2, 0xf2e8d5);
+      iw.set(-1, 2, 2, 0x7ed6ff, 'glass');
+      iw.set(1, 2, 2, 0x7ed6ff, 'glass');
+      iw.set(0, 1, 2, 0x7a4424);
+      // Red pitched roof
+      iw.box(-2, 4, -1, 1, 4, 2, 0xc9302c);
+      iw.box(-1, 5, -1, 0, 5, 2, 0xd93b36);
+      // Chimney
+      iw.set(-2, 5, 0, 0x8b4c39);
+      iw.set(-2, 6, 0, 0x8b4c39);
+    } else if (spec.prop === 'flowers') {
+      // Vibrant flower bed + pink blossom tree
+      const fCols = [0xff3b6b, 0xffd23f, 0x9b5de5, 0xff6b35, 0xffffff];
+      for (let x = -2; x <= 2; x++) {
+        for (let z = -2; z <= 2; z++) {
+          if (Math.hypot(x, z) <= 2.3) {
+            iw.addScaled(x, 0.75, z, 0.55, 0.55, 0.55, fCols[Math.abs(x * 3 + z * 5) % fCols.length]);
+          }
+        }
+      }
+      iw.box(2, 1, -1, 2, 3, -1, 0x6b4226);
+      iw.box(1, 4, -2, 3, 5, 0, 0xff9ec7);
+      iw.set(2, 6, -1, 0xffb8d9);
+    } else {
+      // Flower bed + tiny red phone box + tree
+      const fCols = [0xff4d6d, 0xffca3a, 0x8ac926, 0xff8fa3];
+      for (let x = -2; x <= 1; x++) {
+        for (let z = -1; z <= 2; z++) {
+          iw.addScaled(x, 0.75, z, 0.55, 0.55, 0.55, fCols[Math.abs(x + z * 2) % fCols.length]);
+        }
+      }
+      iw.box(2, 1, -1, 2, 3, -1, 0x6b4226);
+      iw.box(1, 4, -2, 3, 5, 0, 0x4fb844);
+    }
+
+    iw.build(g);
+    dioramaGroup.add(g);
+    islets.push({ group: g, baseY: spec.y, phase: spec.phase });
+  });
+}
+buildIslets();
+
+// ============================================================================
+// PLACEHOLDER HOOKS FOR NEXT STEPS
+// ============================================================================
+// ============================================================================
+// STEP 2: LONDON LANDMARKS
+// ============================================================================
+const landmarkZones = []; // {x0, z0, x1, z1} exclusion zones for park trees
+function reserveZone(x0, z0, x1, z1) {
+  landmarkZones.push({
+    x0: Math.min(x0, x1) - 1.5,
+    z0: Math.min(z0, z1) - 1.5,
+    x1: Math.max(x0, x1) + 1.5,
+    z1: Math.max(z0, z1) + 1.5
+  });
+}
+
+// Animated landmark references
+let unionJackGroup = null;
+const unionJackSlices = [];
+const bigBenHands = []; // {hourHand, minHand} for all 4 faces
+let londonEyeWheel = null;
+const londonEyePods = [];
+let towerBasculeN = null;
+let towerBasculeS = null;
+const fountainDrops = [];
+const marchingGuards = [];
+
+// ----------------------------------------------------------------------------
+// 1. PALACE OF WESTMINSTER + VICTORIA TOWER + BIG BEN (ELIZABETH TOWER)
+// ----------------------------------------------------------------------------
+function buildWestminster() {
+  const bx0 = -21, bx1 = -8, bz0 = -12, bz1 = -8;
+  reserveZone(bx0 - 1, bz0 - 1, bx1 + 3, bz1 + 1);
+
+  const stoneA = 0xe3c383;
+  const stoneB = 0xd6b370;
+  const stoneDark = 0xb89352;
+  const roofSlate = 0x4b5563;
+  const winGlass = 0x456982;
+
+  // Riverfront stone terrace
+  world.box(bx0, 1, bz0, bx1, 1, bz1 + 1, 0xcfc4ad);
+
+  // Main Gothic Revival facade
+  for (let x = bx0; x <= bx1; x++) {
+    for (let z = bz0; z <= bz1; z++) {
+      for (let y = 2; y <= 6; y++) {
+        const isEdge = (x === bx0 || x === bx1 || z === bz0 || z === bz1);
+        if (!isEdge) {
+          if (y === 6) world.set(x, y, z, roofSlate);
+          continue;
+        }
+        const isButtress = ((x - bx0) % 2 === 0);
+        const isWindow = !isButtress && (y === 3 || y === 5);
+        if (isWindow) {
+          world.set(x, y, z, winGlass, 'glass');
+        } else {
+          world.set(x, y, z, (y === 2 || y === 6) ? stoneDark : (isButtress ? stoneA : stoneB));
+        }
+      }
+    }
+  }
+  // Pitched dark roof & ornate gothic spires/pinnacles along the roofline
+  world.box(bx0 + 1, 7, bz0 + 1, bx1 - 1, 7, bz1 - 1, roofSlate);
+  for (let x = bx0; x <= bx1; x += 2) {
+    world.addScaled(x, 7.6, bz1, 0.35, 1.8, 0.35, stoneA);
+    world.addScaled(x, 8.8, bz1, 0.22, 0.8, 0.22, 0xf2c94c, 'gold');
+    world.addScaled(x, 7.6, bz0, 0.35, 1.6, 0.35, stoneA);
+  }
+  // Central Lobby octagonal gothic spire
+  const cx = -14, cz = -10;
+  world.box(cx - 1, 7, cz - 1, cx + 1, 9, cz + 1, stoneB);
+  world.addScaled(cx, 11.2, cz, 1.2, 3.2, 1.2, roofSlate);
+  world.addScaled(cx, 13.5, cz, 0.45, 2.2, 0.45, 0xe8b931, 'gold');
+
+  // VICTORIA TOWER (West end: x = -21..-19, z = -11..-9)
+  world.box(-21, 2, -11, -19, 14, -9, stoneA);
+  // Vertical gothic recessed windows on Victoria Tower
+  for (let y = 5; y <= 12; y += 2) {
+    world.set(-20, y, -9, winGlass, 'glass');
+    world.set(-20, y, -11, winGlass, 'glass');
+    world.set(-21, y, -10, winGlass, 'glass');
+  }
+  // 4 corner pinnacles on Victoria Tower
+  for (const px of [-21, -19]) {
+    for (const pz of [-11, -9]) {
+      world.addScaled(px, 15.5, pz, 0.45, 2.4, 0.45, stoneA);
+      world.addScaled(px, 17.0, pz, 0.25, 0.8, 0.25, 0xf5c842, 'gold');
+    }
+  }
+  world.box(-20, 15, -10, -20, 15, -10, roofSlate);
+
+  // Flagpole + Waving Union Jack on Victoria Tower
+  world.addScaled(-20, 17.5, -10, 0.18, 4.5, 0.18, 0xdedede);
+  unionJackGroup = new THREE.Group();
+  unionJackGroup.position.set(-20, 19.2, -10);
+  const flagCols = [
+    [0x012169, 0xffffff, 0xc8102e, 0xffffff, 0x012169],
+    [0xffffff, 0xc8102e, 0xc8102e, 0xc8102e, 0xffffff],
+    [0xc8102e, 0xc8102e, 0xc8102e, 0xc8102e, 0xc8102e],
+    [0xffffff, 0xc8102e, 0xc8102e, 0xc8102e, 0xffffff],
+    [0x012169, 0xffffff, 0xc8102e, 0xffffff, 0x012169]
+  ];
+  const sliceGeo = new THREE.BoxGeometry(0.42, 0.34, 0.12);
+  for (let col = 0; col < 7; col++) {
+    const slice = new THREE.Group();
+    slice.position.x = col * 0.40 + 0.25;
+    for (let row = 0; row < 5; row++) {
+      let c = flagCols[row][Math.min(4, Math.floor(col * 5 / 7))];
+      if (col === 3) c = 0xc8102e;
+      else if ((col === 2 || col === 4) && row !== 2) c = 0xffffff;
+      const m = new THREE.Mesh(sliceGeo, new THREE.MeshStandardMaterial({ color: c, roughness: 0.7 }));
+      m.position.y = (2 - row) * 0.32;
+      m.castShadow = true;
+      slice.add(m);
+    }
+    unionJackGroup.add(slice);
+    unionJackSlices.push({ mesh: slice, idx: col });
+  }
+  dioramaGroup.add(unionJackGroup);
+
+  // BIG BEN — ELIZABETH TOWER (East end: x = -8..-6, z = -10..-8)
+  const bbx = -7, bbz = -9;
+  // Shaft (y = 2..15)
+  for (let y = 2; y <= 15; y++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const corner = Math.abs(dx) === 1 && Math.abs(dz) === 1;
+        world.set(bbx + dx, y, bbz + dz, corner ? stoneA : (y % 2 === 0 ? stoneB : stoneDark));
+      }
+    }
+  }
+  // Ornate clock housing (y = 16..19, slightly wider)
+  world.box(bbx - 1, 16, bbz - 1, bbx + 1, 19, bbz + 1, stoneA);
+  // Gold filigree trim above & below clock faces
+  world.addScaled(bbx, 15.6, bbz, 3.3, 0.35, 3.3, 0xe8b931, 'gold');
+  world.addScaled(bbx, 19.5, bbz, 3.3, 0.4, 3.3, 0xe8b931, 'gold');
+
+  // 4 working clock faces with moving hour & minute hands!
+  const faceDirs = [
+    { pos: [0, 0, 1.56], rotY: 0 },
+    { pos: [0, 0, -1.56], rotY: Math.PI },
+    { pos: [1.56, 0, 0], rotY: Math.PI / 2 },
+    { pos: [-1.56, 0, 0], rotY: -Math.PI / 2 }
+  ];
+  const dialGeo = new THREE.BoxGeometry(2.3, 2.3, 0.14);
+  const dialRimGeo = new THREE.BoxGeometry(2.6, 2.6, 0.10);
+  const dialMat = new THREE.MeshStandardMaterial({ color: 0xfffdf2, emissive: 0xffe8a3, emissiveIntensity: 0.35, roughness: 0.3 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.5 });
+  const handMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.4 });
+  const hourGeo = new THREE.BoxGeometry(0.18, 0.72, 0.08);
+  hourGeo.translate(0, 0.28, 0);
+  const minGeo = new THREE.BoxGeometry(0.13, 0.98, 0.08);
+  minGeo.translate(0, 0.42, 0);
+
+  for (const fd of faceDirs) {
+    const fg = new THREE.Group();
+    fg.position.set(bbx + fd.pos[0], 17.5, bbz + fd.pos[2]);
+    fg.rotation.y = fd.rotY;
+    fg.add(new THREE.Mesh(dialRimGeo, rimMat));
+    const dial = new THREE.Mesh(dialGeo, dialMat);
+    dial.position.z = 0.04;
+    fg.add(dial);
+    const hourHand = new THREE.Mesh(hourGeo, handMat);
+    hourHand.position.z = 0.14;
+    const minHand = new THREE.Mesh(minGeo, handMat);
+    minHand.position.z = 0.18;
+    fg.add(hourHand, minHand);
+    dioramaGroup.add(fg);
+    bigBenHands.push({ hourHand, minHand });
+  }
+
+  // Dark pyramidal spire + golden Ayrton light lantern
+  world.addScaled(bbx, 20.6, bbz, 2.7, 1.4, 2.7, roofSlate);
+  world.addScaled(bbx, 22.0, bbz, 2.0, 1.5, 2.0, 0x3b4450);
+  // Belfry open lantern with warm light
+  world.addScaled(bbx, 23.3, bbz, 1.25, 1.1, 1.25, 0xffdf7a, 'emissive');
+  world.addScaled(bbx, 24.6, bbz, 1.2, 1.8, 1.2, roofSlate);
+  world.addScaled(bbx, 26.2, bbz, 0.55, 1.8, 0.55, roofSlate);
+  world.addScaled(bbx, 27.6, bbz, 0.28, 1.4, 0.28, 0xf2c94c, 'gold');
+}
+buildWestminster();
+
+// ----------------------------------------------------------------------------
+// 2. WESTMINSTER BRIDGE (Green iron arches + Victorian bridge lamps)
+// ----------------------------------------------------------------------------
+function buildWestminsterBridge() {
+  const bx = -4;
+  const cz = riverCenterZ(bx);
+  const zStart = Math.round(cz - 7);
+  const zEnd = Math.round(cz + 7);
+  reserveZone(bx - 2, zStart - 1, bx + 2, zEnd + 1);
+
+  const bridgeGreen = 0x2e7d5b;
+  const deckGrey = 0x5d646e;
+  const parapetGold = 0xd6b05c;
+
+  // Bridge deck
+  for (let z = zStart; z <= zEnd; z++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      world.set(bx + dx, 1, z, dx === 0 ? deckGrey : 0x737a84);
+    }
+    // Green iron parapets
+    world.addScaled(bx - 1.45, 1.75, z, 0.22, 0.7, 0.95, bridgeGreen);
+    world.addScaled(bx + 1.45, 1.75, z, 0.22, 0.7, 0.95, bridgeGreen);
+    // Arch underside ribs
+    const archY = Math.abs(Math.sin((z - zStart) * 0.85)) * 1.1;
+    world.addScaled(bx - 1.3, 0.2 - archY * 0.45, z, 0.35, 0.7, 0.95, bridgeGreen);
+    world.addScaled(bx + 1.3, 0.2 - archY * 0.45, z, 0.35, 0.7, 0.95, bridgeGreen);
+  }
+  // Stone bridge piers in river
+  for (const pz of [zStart + 4, zEnd - 4]) {
+    world.box(bx - 1, -3, pz, bx + 1, 0, pz, 0xb8b1a3);
+  }
+  // Ornate Victorian lamps along both sides of Westminster Bridge
+  for (let z = zStart + 1; z <= zEnd - 1; z += 3) {
+    for (const side of [-1.45, 1.45]) {
+      world.addScaled(bx + side, 2.7, z, 0.18, 1.4, 0.18, 0x1f3d2e);
+      world.addScaled(bx + side, 3.55, z, 0.42, 0.48, 0.42, 0xfff0b0, 'emissive');
+      world.addScaled(bx + side, 3.88, z, 0.32, 0.16, 0.32, parapetGold, 'gold');
+    }
+  }
+}
+buildWestminsterBridge();
+
+// ----------------------------------------------------------------------------
+// 3. LONDON EYE (Huge white cantilevered wheel with rotating glass pods)
+// ----------------------------------------------------------------------------
+function buildLondonEye() {
+  const ex = -22, ez = 14;
+  reserveZone(ex - 9, ez - 5, ex + 9, ez + 5);
+
+  const eyeGroup = new THREE.Group();
+  eyeGroup.position.set(ex, 0.5, ez);
+  // Slight scenic rotation toward the Thames & Westminster
+  eyeGroup.rotation.y = 0.22;
+  dioramaGroup.add(eyeGroup);
+
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.32, metalness: 0.15 });
+  const steelMat = new THREE.MeshStandardMaterial({ color: 0xd0d9e4, roughness: 0.35, metalness: 0.5 });
+  const podGlassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x9be7ff,
+    roughness: 0.08,
+    metalness: 0.12,
+    clearcoat: 1.0,
+    transparent: true,
+    opacity: 0.86
+  });
+
+  // Base riverside boarding deck
+  const baseMesh = new THREE.Mesh(new THREE.BoxGeometry(10, 1.0, 5.5), new THREE.MeshStandardMaterial({ color: 0xd9d2c3, roughness: 0.8 }));
+  baseMesh.position.set(0, 0.2, 0);
+  baseMesh.receiveShadow = true;
+  eyeGroup.add(baseMesh);
+
+  // Iconic A-frame support legs on the South side leaning up to the hub
+  const hubY = 13.2;
+  for (const sx of [-4.2, 4.2]) {
+    const start = new THREE.Vector3(sx, 0.4, 3.4);
+    const end = new THREE.Vector3(sx * 0.18, hubY, 0.4);
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.65, dir.length(), 0.65), whiteMat);
+    leg.position.copy(start).addScaledVector(dir, 0.5);
+    leg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+    leg.castShadow = true;
+    eyeGroup.add(leg);
+  }
+  // Rear tension cable backstays
+  for (const sx of [-2.4, 2.4]) {
+    const start = new THREE.Vector3(sx, 0.4, 6.2);
+    const end = new THREE.Vector3(sx * 0.2, hubY, 0.4);
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const cable = new THREE.Mesh(new THREE.BoxGeometry(0.18, dir.length(), 0.18), steelMat);
+    cable.position.copy(start).addScaledVector(dir, 0.5);
+    cable.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+    eyeGroup.add(cable);
+  }
+
+  // Central spindle hub
+  const hub = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.6, 2.4), whiteMat);
+  hub.position.set(0, hubY, 0);
+  hub.castShadow = true;
+  eyeGroup.add(hub);
+
+  // Rotating Wheel Group
+  londonEyeWheel = new THREE.Group();
+  londonEyeWheel.position.set(0, hubY, -0.3);
+  eyeGroup.add(londonEyeWheel);
+
+  const R = 10.6;
+  const segs = 36;
+  // Double voxelized white rim truss
+  for (let i = 0; i < segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const x = Math.cos(a) * R;
+    const y = Math.sin(a) * R;
+    const rimBlock = new THREE.Mesh(new THREE.BoxGeometry(0.75, 2.0, 0.9), whiteMat);
+    rimBlock.position.set(x, y, 0);
+    rimBlock.rotation.z = a;
+    rimBlock.castShadow = true;
+    londonEyeWheel.add(rimBlock);
+
+    // Inner ring
+    const ir = R - 1.1;
+    const innerBlock = new THREE.Mesh(new THREE.BoxGeometry(0.38, 1.85, 0.45), whiteMat);
+    innerBlock.position.set(Math.cos(a) * ir, Math.sin(a) * ir, 0);
+    innerBlock.rotation.z = a;
+    londonEyeWheel.add(innerBlock);
+  }
+
+  // Tension spokes
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2;
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(R * 2 - 1.6, 0.14, 0.14), steelMat);
+    spoke.rotation.z = a;
+    londonEyeWheel.add(spoke);
+  }
+
+  // 16 Glass passenger pods mounted outside the rim (kept upright in animation loop!)
+  const podCount = 16;
+  const podBodyGeo = new THREE.BoxGeometry(1.15, 0.9, 1.35);
+  const podBaseGeo = new THREE.BoxGeometry(1.2, 0.25, 1.4);
+  for (let i = 0; i < podCount; i++) {
+    const a = (i / podCount) * Math.PI * 2;
+    const podPivot = new THREE.Group();
+    podPivot.position.set(Math.cos(a) * (R + 0.72), Math.sin(a) * (R + 0.72), 0);
+    const glass = new THREE.Mesh(podBodyGeo, podGlassMat);
+    glass.castShadow = true;
+    const floor = new THREE.Mesh(podBaseGeo, whiteMat);
+    floor.position.y = -0.45;
+    podPivot.add(glass, floor);
+    londonEyeWheel.add(podPivot);
+    londonEyePods.push(podPivot);
+  }
+}
+buildLondonEye();
+
+// ----------------------------------------------------------------------------
+// 4. TOWER BRIDGE (Twin stone Gothic towers, blue walkways, lifting bascules)
+// ----------------------------------------------------------------------------
+function buildTowerBridge() {
+  const tx = 21;
+  const cz = riverCenterZ(tx); // ~5.1
+  const zNorthTower = Math.round(cz - 3.5); // ~2
+  const zSouthTower = Math.round(cz + 3.5); // ~9
+  const zMid = (zNorthTower + zSouthTower) / 2;
+  const zShoreN = zNorthTower - 5;
+  const zShoreS = zSouthTower + 5;
+  reserveZone(tx - 3, zShoreN - 1, tx + 3, zShoreS + 1);
+
+  const stoneCream = 0xe8dec8;
+  const stoneTrim = 0xcbbba0;
+  const bridgeBlue = 0x2299e6;
+  const bridgeBlueBright = 0x45b6fe;
+  const roofDark = 0x3b4a59;
+  const deckCol = 0x5c646d;
+
+  // Build both stone Gothic towers
+  for (const tz of [zNorthTower, zSouthTower]) {
+    // River pier base
+    world.box(tx - 2, -3, tz - 1, tx + 2, 1, tz + 1, 0xa8a090);
+    // Main tower shaft with roadway arch opening at y = 2..4
+    for (let y = 2; y <= 14; y++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          if (dx === 0 && y >= 2 && y <= 4) continue; // roadway tunnel!
+          const corner = Math.abs(dx) === 1 && Math.abs(dz) === 1;
+          let c = corner ? stoneCream : stoneTrim;
+          if (y === 6 || y === 10 || y === 13) c = bridgeBlue; // iconic blue trim bands
+          if (!corner && (y === 8 || y === 11)) {
+            world.set(tx + dx, y, tz + dz, 0x3e5c76, 'glass');
+          } else {
+            world.set(tx + dx, y, tz + dz, c);
+          }
+        }
+      }
+    }
+    // Steep Gothic hip roof + 4 corner turrets
+    world.box(tx - 1, 15, tz - 1, tx + 1, 15, tz + 1, roofDark);
+    world.addScaled(tx, 16.4, tz, 2.2, 1.6, 2.2, roofDark);
+    world.addScaled(tx, 17.6, tz, 1.0, 1.2, 1.0, roofDark);
+    world.addScaled(tx, 18.6, tz, 0.25, 1.0, 0.25, 0xf2c94c, 'gold');
+    for (const cx of [-1.2, 1.2]) {
+      for (const czOff of [-1.2, 1.2]) {
+        world.addScaled(tx + cx, 15.6, tz + czOff, 0.55, 2.2, 0.55, stoneCream);
+        world.addScaled(tx + cx, 17.1, tz + czOff, 0.4, 1.0, 0.4, roofDark);
+      }
+    }
+  }
+
+  // Two high-level iconic light-blue horizontal walkways connecting the towers
+  for (let z = zNorthTower + 1; z <= zSouthTower - 1; z++) {
+    world.addScaled(tx - 0.9, 12.6, z, 0.55, 1.0, 1.0, bridgeBlueBright);
+    world.addScaled(tx + 0.9, 12.6, z, 0.55, 1.0, 1.0, bridgeBlueBright);
+    world.addScaled(tx - 0.9, 13.3, z, 0.65, 0.25, 1.0, 0xffffff);
+    world.addScaled(tx + 0.9, 13.3, z, 0.65, 0.25, 1.0, 0xffffff);
+  }
+
+  // Shore approach spans & curved blue suspension chains
+  for (let z = zShoreN; z < zNorthTower - 1; z++) {
+    world.box(tx - 1, 1, z, tx + 1, 1, z, deckCol);
+    const frac = (z - zShoreN) / Math.max(1, (zNorthTower - 1 - zShoreN));
+    const chainY = 2.2 + Math.pow(frac, 1.6) * 8.2;
+    world.addScaled(tx - 1.2, chainY, z, 0.35, 0.45, 1.05, bridgeBlueBright);
+    world.addScaled(tx + 1.2, chainY, z, 0.35, 0.45, 1.05, bridgeBlueBright);
+  }
+  for (let z = zSouthTower + 2; z <= zShoreS; z++) {
+    world.box(tx - 1, 1, z, tx + 1, 1, z, deckCol);
+    const frac = (zShoreS - z) / Math.max(1, (zShoreS - (zSouthTower + 2)));
+    const chainY = 2.2 + Math.pow(frac, 1.6) * 8.2;
+    world.addScaled(tx - 1.2, chainY, z, 0.35, 0.45, 1.05, bridgeBlueBright);
+    world.addScaled(tx + 1.2, chainY, z, 0.35, 0.45, 1.05, bridgeBlueBright);
+  }
+
+  // Twin animated Bascules (pivoting at each tower edge, meeting cleanly at zMid)
+  const basculeLen = (zSouthTower - zNorthTower - 2.0) / 2;
+  const bascGeo = new THREE.BoxGeometry(2.5, 0.55, basculeLen);
+  const trimGeo = new THREE.BoxGeometry(0.25, 0.68, basculeLen);
+  const bascMat = new THREE.MeshStandardMaterial({ color: deckCol, roughness: 0.7 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: bridgeBlueBright, roughness: 0.45 });
+
+  towerBasculeN = new THREE.Group();
+  towerBasculeN.position.set(tx, 1.2, zNorthTower + 1.0);
+  {
+    const deck = new THREE.Mesh(bascGeo, bascMat);
+    deck.position.z = basculeLen / 2;
+    deck.castShadow = true; deck.receiveShadow = true;
+    const tL = new THREE.Mesh(trimGeo, trimMat); tL.position.set(-1.3, 0.15, basculeLen / 2);
+    const tR = new THREE.Mesh(trimGeo, trimMat); tR.position.set(1.3, 0.15, basculeLen / 2);
+    towerBasculeN.add(deck, tL, tR);
+  }
+  dioramaGroup.add(towerBasculeN);
+
+  towerBasculeS = new THREE.Group();
+  towerBasculeS.position.set(tx, 1.2, zSouthTower - 1.0);
+  {
+    const deck = new THREE.Mesh(bascGeo, bascMat);
+    deck.position.z = -basculeLen / 2;
+    deck.castShadow = true; deck.receiveShadow = true;
+    const tL = new THREE.Mesh(trimGeo, trimMat); tL.position.set(-1.3, 0.15, -basculeLen / 2);
+    const tR = new THREE.Mesh(trimGeo, trimMat); tR.position.set(1.3, 0.15, -basculeLen / 2);
+    towerBasculeS.add(deck, tL, tR);
+  }
+  dioramaGroup.add(towerBasculeS);
+}
+buildTowerBridge();
+
+// ----------------------------------------------------------------------------
+// 5. THE SHARD (Soaring glossy glass pyramid on South Bank skyline)
+// ----------------------------------------------------------------------------
+function buildShard() {
+  const sx = 28, sz = 18;
+  reserveZone(sx - 5, sz - 5, sx + 5, sz + 5);
+
+  const height = 34;
+  const glassCols = [0x88d8f7, 0x9ce2fc, 0x6ec5eb, 0xb8eeff];
+  const mullionCol = 0xc9e6f5;
+
+  for (let y = 1; y <= height; y++) {
+    const t = (y - 1) / height;
+    const half = (1 - t * 0.88) * 4.4;
+    const r = Math.ceil(half);
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        // Slightly faceted pyramid cross-section
+        const adx = Math.abs(dx), adz = Math.abs(dz);
+        if (adx > half || adz > half || (adx + adz) > half * 1.48) continue;
+        // Jagged open-top glass shard tips at top 6 levels
+        if (y > height - 6) {
+          if (dx === 0 && dz === 0) continue;
+          if (y > height - 3 && (dx < 0 || dz < 0)) continue;
+        }
+        const isEdge = adx >= half - 0.9 || adz >= half - 0.9;
+        if (!isEdge && y < height - 6) continue;
+        const c = (y % 4 === 0 && isEdge) ? mullionCol : glassCols[(Math.abs(dx + dz + y)) % glassCols.length];
+        world.set(sx + dx, y, sz + dz, c, 'glass');
+      }
+    }
+  }
+}
+buildShard();
+
+// ----------------------------------------------------------------------------
+// 6. THE GHERKIN (Glossy glass bullet with diagonal stripes)
+// ----------------------------------------------------------------------------
+function buildGherkin() {
+  const gx = 29, gz = -14;
+  reserveZone(gx - 4, gz - 4, gx + 4, gz + 4);
+
+  const height = 25;
+  for (let y = 1; y <= height; y++) {
+    const t = (y - 1) / height;
+    // Iconic cigar/bullet profile: slightly narrow base, swelling at 40%, tapering to smooth dome
+    const radius = 3.2 * Math.sin(Math.pow(t, 0.72) * Math.PI * 0.82 + 0.36);
+    const rCeil = Math.ceil(radius);
+    for (let dx = -rCeil; dx <= rCeil; dx++) {
+      for (let dz = -rCeil; dz <= rCeil; dz++) {
+        const d = Math.hypot(dx, dz);
+        if (d > radius) continue;
+        if (d < radius - 1.15 && y < height - 1) continue;
+        // Diagonal spiral stripes!
+        const ang = Math.atan2(dz, dx);
+        const spiralA = Math.sin(ang * 6 + y * 0.55);
+        const spiralB = Math.sin(ang * 6 - y * 0.55);
+        const isDarkStripe = (spiralA > 0.55 || spiralB > 0.55);
+        const c = (y === height) ? 0xcceeff : (isDarkStripe ? 0x1d4e63 : 0x7bcbe8);
+        world.set(gx + dx, y, gz + dz, c, 'glass');
+      }
+    }
+  }
+}
+buildGherkin();
+
+// ----------------------------------------------------------------------------
+// 7. ST PAUL'S CATHEDRAL (Portland stone baroque facade + iconic grand dome)
+// ----------------------------------------------------------------------------
+function buildStPauls() {
+  const px = 6, pz = -15;
+  reserveZone(px - 6, pz - 5, px + 6, pz + 5);
+
+  const stoneWhite = 0xf0ece1;
+  const stoneShade = 0xd9d2c2;
+  const domeLead = 0x5d7282;
+  const domeRib = 0x7c92a3;
+
+  // Cruciform cathedral nave & transepts
+  world.box(px - 5, 1, pz - 2, px + 5, 6, pz + 2, stoneWhite);
+  world.box(px - 2, 1, pz - 4, px + 2, 6, pz + 4, stoneWhite);
+  // Dark pediment roof & cornice trim
+  world.box(px - 5, 7, pz - 2, px + 5, 7, pz + 2, stoneShade);
+  // Western twin baroque bell towers (West side: px - 5)
+  for (const dz of [-2, 2]) {
+    world.box(px - 5, 7, pz + dz, px - 4, 10, pz + dz, stoneWhite);
+    world.addScaled(px - 4.5, 11.4, pz + dz, 0.9, 1.5, 0.9, domeLead);
+    world.addScaled(px - 4.5, 12.5, pz + dz, 0.25, 0.8, 0.25, 0xf2c94c, 'gold');
+  }
+  // Portico columns on West front
+  for (let dz = -1; dz <= 1; dz++) {
+    world.addScaled(px - 5.4, 3.5, pz + dz, 0.4, 4.5, 0.4, stoneShade);
+  }
+  // Windows along nave
+  for (let dx = -3; dx <= 4; dx += 2) {
+    world.set(px + dx, 4, pz + 2, 0x3b4d5e, 'glass');
+    world.set(px + dx, 4, pz - 2, 0x3b4d5e, 'glass');
+  }
+
+  // Drum colonnade under the Dome (y = 7..10)
+  for (let y = 7; y <= 10; y++) {
+    for (let dx = -3; dx <= 3; dx++) {
+      for (let dz = -3; dz <= 3; dz++) {
+        const d = Math.hypot(dx, dz);
+        if (d > 3.2 || d < 2.0) continue;
+        const isCol = ((Math.round(Math.atan2(dz, dx) * 3) + 10) % 2 === 0);
+        world.set(px + dx, y, pz + dz, (y === 8 || y === 9) && !isCol ? 0x3b4d5e : stoneWhite, (y === 8 || y === 9) && !isCol ? 'glass' : 'matte');
+      }
+    }
+  }
+  // Iconic lead-grey Grand Dome (y = 11..15)
+  for (let y = 11; y <= 15; y++) {
+    const t = (y - 11) / 4.5;
+    const rad = Math.sqrt(Math.max(0.05, 1 - t * t)) * 3.1;
+    const rc = Math.ceil(rad);
+    for (let dx = -rc; dx <= rc; dx++) {
+      for (let dz = -rc; dz <= rc; dz++) {
+        const d = Math.hypot(dx, dz);
+        if (d > rad) continue;
+        if (d < rad - 1.2 && y < 15) continue;
+        const rib = (dx === 0 || dz === 0);
+        world.set(px + dx, y, pz + dz, rib ? domeRib : domeLead);
+      }
+    }
+  }
+  // Golden lantern, ball & cross on top of the Dome
+  world.addScaled(px, 16.4, pz, 1.1, 1.6, 1.1, stoneWhite);
+  world.addScaled(px, 17.6, pz, 0.7, 0.7, 0.7, 0xf2c94c, 'gold');
+  world.addScaled(px, 18.6, pz, 0.22, 1.4, 0.22, 0xf2c94c, 'gold');
+  world.addScaled(px, 18.8, pz, 0.85, 0.22, 0.22, 0xf2c94c, 'gold');
+}
+buildStPauls();
+
+// ----------------------------------------------------------------------------
+// 8. TOWER OF LONDON (White Tower with 4 turrets + crenelated curtain walls)
+// ----------------------------------------------------------------------------
+function buildTowerOfLondon() {
+  const cx = 20, cz = -7;
+  reserveZone(cx - 5, cz - 4, cx + 5, cz + 4);
+
+  const wallStone = 0xbcb5a6;
+  const wallDark = 0x9b9485;
+  const whiteTowerStone = 0xf2ede2;
+  const turretCap = 0x3a444f;
+
+  // Outer crenelated curtain wall
+  for (let dx = -4; dx <= 4; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      const onWall = Math.abs(dx) === 4 || Math.abs(dz) === 3;
+      if (!onWall) {
+        world.set(cx + dx, 0, cz + dz, 0x5ab84a); // green inner ward grass
+        continue;
+      }
+      // South gatehouse opening
+      if (dz === 3 && Math.abs(dx) <= 0) {
+        world.set(cx + dx, 3, cz + dz, wallStone);
+        continue;
+      }
+      world.box(cx + dx, 1, cz + dz, cx + dx, 2, cz + dz, ((dx + dz) & 1) === 0 ? wallStone : wallDark);
+      // Crenelations
+      if (((dx + dz) & 1) === 0) world.set(cx + dx, 3, cz + dz, wallStone);
+    }
+  }
+  // 4 Corner Bastion Towers on curtain wall
+  for (const bx of [-4, 4]) {
+    for (const bz of [-3, 3]) {
+      world.box(cx + bx, 1, cz + bz, cx + bx, 4, cz + bz, wallStone);
+      world.set(cx + bx, 5, cz + bz, 0x7a756b);
+    }
+  }
+
+  // Central WHITE TOWER with 4 corner turrets & cupolas
+  world.box(cx - 2, 1, cz - 1, cx + 2, 7, cz + 1, whiteTowerStone);
+  // Tiny dark slit windows
+  for (const wx of [-1, 1]) {
+    world.set(cx + wx, 4, cz + 1, 0x38434f, 'glass');
+    world.set(cx + wx, 6, cz + 1, 0x38434f, 'glass');
+    world.set(cx + wx, 4, cz - 1, 0x38434f, 'glass');
+  }
+  // 4 Corner Turrets with dark domed caps & gold finials
+  for (const tx of [-2, 2]) {
+    for (const tz of [-1, 1]) {
+      world.box(cx + tx, 8, cz + tz, cx + tx, 9, cz + tz, whiteTowerStone);
+      world.addScaled(cx + tx, 10.1, cz + tz, 0.9, 1.1, 0.9, turretCap);
+      world.addScaled(cx + tx, 11.0, cz + tz, 0.22, 0.8, 0.22, 0xf2c94c, 'gold');
+    }
+  }
+}
+buildTowerOfLondon();
+
+// ----------------------------------------------------------------------------
+// 9. BUCKINGHAM PALACE + GOLDEN VICTORIA MEMORIAL + MARCHING QUEEN'S GUARDS
+// ----------------------------------------------------------------------------
+function buildBuckinghamPalace() {
+  const bx = -29, bz = -19;
+  reserveZone(bx - 7, bz - 5, bx + 7, bz + 9);
+
+  const palaceCream = 0xf1e8d6;
+  const palaceTrim = 0xd9cdb5;
+  const roofSlate = 0x3d4652;
+  const winGlass = 0x456078;
+
+  // Forecourt gravel plaza
+  world.box(bx - 5, 0, bz + 3, bx + 5, 0, bz + 7, 0xd8c39e);
+
+  // Main U-shaped palace building
+  world.box(bx - 6, 1, bz - 3, bx + 6, 6, bz + 2, palaceCream);
+  // Roof mansard
+  world.box(bx - 6, 7, bz - 3, bx + 6, 7, bz + 2, roofSlate);
+  // Central pediment & portico
+  world.box(bx - 2, 7, bz + 1, bx + 2, 8, bz + 2, palaceCream);
+  world.box(bx - 1, 9, bz + 2, bx + 1, 9, bz + 2, palaceTrim);
+  // Royal Standard tiny flag on palace roof
+  world.addScaled(bx, 10.4, bz + 1.5, 0.16, 2.2, 0.16, 0xdedede);
+  world.addScaled(bx + 0.65, 11.1, bz + 1.5, 1.1, 0.65, 0.14, 0xd62828);
+  world.addScaled(bx + 0.65, 11.1, bz + 1.5, 0.45, 0.28, 0.16, 0xf5c842, 'gold');
+
+  // Neoclassical facade windows & pilasters
+  for (let dx = -5; dx <= 5; dx++) {
+    if (dx % 2 === 0) {
+      world.set(bx + dx, 3, bz + 2, winGlass, 'glass');
+      world.set(bx + dx, 5, bz + 2, winGlass, 'glass');
+    } else {
+      world.addScaled(bx + dx, 3.8, bz + 2.45, 0.32, 4.5, 0.3, palaceTrim);
+    }
+  }
+  // Black & gold palace railings along forecourt edge
+  for (let dx = -5; dx <= 5; dx++) {
+    if (Math.abs(dx) <= 1) continue; // main gate opening
+    world.addScaled(bx + dx, 1.1, bz + 4.8, 0.9, 1.1, 0.2, 0x1e2228);
+    world.addScaled(bx + dx, 1.75, bz + 4.8, 0.25, 0.25, 0.25, 0xf2c94c, 'gold');
+  }
+
+  // GOLDEN VICTORIA MEMORIAL directly in front (bx, bz + 7) ringed by RED FLOWER BEDS
+  const mx = bx, mz = bz + 7;
+  // Circular red flower bed ring around memorial
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      const d = Math.hypot(dx, dz);
+      if (d >= 1.7 && d <= 3.1) {
+        const red = ((dx + dz) & 1) === 0 ? 0xe61c2e : 0xff3b4d;
+        world.addScaled(mx + dx, 0.72, mz + dz, 0.85, 0.52, 0.85, red);
+      }
+    }
+  }
+  // Stepped white marble plinth
+  world.box(mx - 1, 1, mz - 1, mx + 1, 1, mz + 1, 0xf5f5f5);
+  world.addScaled(mx, 2.2, mz, 1.4, 1.8, 1.4, 0xf5f5f5);
+  // Shimmering Golden Winged Victory statue!
+  world.addScaled(mx, 3.7, mz, 0.7, 1.4, 0.7, 0xffd23f, 'gold');
+  world.addScaled(mx, 4.5, mz, 1.6, 0.45, 0.45, 0xffe066, 'gold'); // wings
+
+  // MARCHING QUEEN'S GUARDS (red tunics + black bearskin hats)
+  const tunicMat = new THREE.MeshStandardMaterial({ color: 0xe6192e, roughness: 0.65 });
+  const blackMat = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.75 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xf4c29f, roughness: 0.7 });
+  const beltMat = new THREE.MeshStandardMaterial({ color: 0xf8f8f8, roughness: 0.6 });
+
+  for (let i = 0; i < 6; i++) {
+    const guard = new THREE.Group();
+    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.55, 0.34), blackMat);
+    legs.position.y = 0.28;
+    const tunic = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.55, 0.38), tunicMat);
+    tunic.position.y = 0.82;
+    const belt = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.1, 0.4), beltMat);
+    belt.position.y = 0.62;
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.28, 0.32), skinMat);
+    head.position.y = 1.22;
+    const bearskin = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.58, 0.42), blackMat);
+    bearskin.position.y = 1.62;
+    guard.add(legs, tunic, belt, head, bearskin);
+    guard.traverse(c => { if (c.isMesh) c.castShadow = true; });
+    guard.position.set(bx - 4 + i * 1.4, 0.5, bz + 3.6);
+    dioramaGroup.add(guard);
+    marchingGuards.push({
+      mesh: guard,
+      idx: i,
+      baseX: bx,
+      z: bz + 3.6
+    });
+  }
+}
+buildBuckinghamPalace();
+
+// ----------------------------------------------------------------------------
+// 10. TRAFALGAR SQUARE (Nelson's Column, 4 Lions, 2 Fountains, National Gallery)
+// ----------------------------------------------------------------------------
+function buildTrafalgarSquare() {
+  const tx = -13, tz = -18;
+  reserveZone(tx - 7, tz - 7, tx + 7, tz + 4);
+
+  const stoneLight = 0xe9e2d0;
+  const stoneMid = 0xcfc7b4;
+  const bronzeCol = 0x4b4338;
+  const domeCopper = 0x56a38d;
+
+  // Paved Trafalgar Square plaza
+  world.box(tx - 6, 0, tz - 4, tx + 6, 0, tz + 3, 0xd8d3c8);
+
+  // NATIONAL GALLERY along the North edge (tz - 6 .. tz - 4)
+  world.box(tx - 6, 1, tz - 6, tx + 6, 5, tz - 4, stoneLight);
+  world.box(tx - 6, 6, tz - 6, tx + 6, 6, tz - 4, 0x5c6773);
+  // Central neoclassical portico + copper-green dome
+  world.box(tx - 2, 1, tz - 4, tx + 2, 6, tz - 3, stoneLight);
+  for (let dx = -2; dx <= 2; dx++) {
+    world.addScaled(tx + dx, 3.2, tz - 2.7, 0.35, 4.2, 0.35, stoneMid);
+  }
+  world.box(tx - 1, 7, tz - 5, tx + 1, 7, tz - 4, stoneMid);
+  world.addScaled(tx, 8.4, tz - 4.5, 2.2, 1.5, 2.2, domeCopper);
+  world.addScaled(tx, 9.5, tz - 4.5, 0.8, 0.8, 0.8, domeCopper);
+  // Flanking mini domes
+  for (const fx of [-5, 5]) {
+    world.addScaled(tx + fx, 6.9, tz - 5, 1.2, 1.0, 1.2, domeCopper);
+  }
+
+  // NELSON'S COLUMN in center (tx, tz + 1)
+  const nx = tx, nz = tz + 1;
+  world.box(nx - 1, 1, nz - 1, nx + 1, 2, nz + 1, stoneMid);
+  for (let y = 3; y <= 11; y++) {
+    world.addScaled(nx, y, nz, 0.95, 1.0, 0.95, 0xc9c3b8);
+  }
+  world.addScaled(nx, 11.7, nz, 1.35, 0.45, 1.35, bronzeCol);
+  // Admiral Nelson statue on top
+  world.addScaled(nx, 12.6, nz, 0.55, 1.35, 0.55, 0x3b3630);
+
+  // 4 BRONZE LIONS guarding the 4 diagonal corners of Nelson's plinth
+  for (const lx of [-1.7, 1.7]) {
+    for (const lz of [-1.7, 1.7]) {
+      world.addScaled(nx + lx, 1.05, nz + lz, 1.15, 0.65, 0.72, bronzeCol);
+      world.addScaled(nx + lx + Math.sign(lx) * 0.35, 1.5, nz + lz, 0.55, 0.55, 0.55, 0x5c5244);
+    }
+  }
+
+  // 2 TURQUOISE FOUNTAINS flanking Nelson's Column
+  for (const fx of [tx - 4, tx + 4]) {
+    const fz = tz - 1;
+    // Basin rim
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (dx === 0 && dz === 0) {
+          world.set(fx, 1, fz, 0x35d6f0, 'water');
+          world.addScaled(fx, 1.6, fz, 0.55, 1.0, 0.55, stoneMid);
+        } else {
+          world.addScaled(fx + dx, 0.85, fz + dz, 0.95, 0.65, 0.95, stoneMid);
+        }
+      }
+    }
+    // Animated fountain spray drops
+    for (let k = 0; k < 14; k++) {
+      fountainDrops.push({
+        cx: fx, cy: 2.1, cz: fz,
+        angle: (k / 14) * Math.PI * 2 + rand() * 0.4,
+        phase: rand(),
+        spread: 0.6 + rand() * 0.65,
+        height: 1.4 + rand() * 0.9
+      });
+    }
+  }
+}
+buildTrafalgarSquare();
+
+// ============================================================================
+// STEP 3: PARKS, TREES, FLOWERS, EMBANKMENT PROPS & DYNAMIC LIFE
+// ============================================================================
+function inLandmarkZone(x, z) {
+  for (const r of landmarkZones) {
+    if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) return true;
+  }
+  return false;
+}
+
+const gravelSet = new Set();
+const pathWaypoints = [];
+
+function carveGravelPath(points, width = 1.15) {
+  for (let i = 0; i < points.length - 1; i++) {
+    const [x0, z0] = points[i];
+    const [x1, z1] = points[i + 1];
+    const steps = Math.ceil(Math.hypot(x1 - x0, z1 - z0) * 2.5);
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const px = x0 + (x1 - x0) * t;
+      const pz = z0 + (z1 - z0) * t;
+      if (s % 4 === 0) pathWaypoints.push([px, pz]);
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          if (Math.hypot(dx, dz) > width) continue;
+          const gx = Math.round(px + dx);
+          const gz = Math.round(pz + dz);
+          if (!isInsideIsland(gx, gz) || isRiver(gx, gz) || isEmbankment(gx, gz)) continue;
+          if (inLandmarkZone(gx, gz)) continue;
+          const col = ((gx + gz) & 1) === 0 ? 0xe0cba6 : 0xd4be96;
+          world.set(gx, 0, gz, col);
+          gravelSet.add(`${gx},${gz}`);
+        }
+      }
+    }
+  }
+}
+
+// Winding park gravel paths (North & South banks)
+const parkPaths = [
+  // The Mall: Buckingham Palace -> Trafalgar Square -> St Paul's -> Tower of London
+  [[-29, -11], [-22, -14], [-13, -15], [-4, -14], [6, -11], [15, -10], [20, -11]],
+  // North Park scenic loop
+  [[-36, -14], [-33, -22], [-22, -25], [-5, -24], [12, -23], [26, -21], [35, -13]],
+  // South Bank Jubilee Gardens & Park winding path
+  [[-34, 14], [-24, 19], [-12, 22], [0, 20], [11, 25], [24, 21], [34, 16]],
+  // South cross-path
+  [[-26, 9], [-20, 15], [-3, 14], [6, 13], [21, 14]]
+];
+for (const p of parkPaths) carveGravelPath(p, 1.15);
+
+// ----------------------------------------------------------------------------
+// VARIED TREES (Big round plane trees, slim poplars, pink blossom trees) & FLOWERS
+// ----------------------------------------------------------------------------
+function placePlaneTree(x, z) {
+  const h = 3 + Math.floor(rand() * 2);
+  for (let y = 1; y <= h; y++) world.set(x, y, z, 0x6f4e37);
+  const rad = 2.2 + rand() * 0.6;
+  const r = Math.ceil(rad);
+  const greens = [0x3b9e38, 0x4db844, 0x62cc52, 0x2f852e];
+  for (let dx = -r; dx <= r; dx++) {
+    for (let dy = -1; dy <= r; dy++) {
+      for (let dz = -r; dz <= r; dz++) {
+        const d = Math.hypot(dx, dy * 1.15, dz);
+        if (d <= rad && (d < rad - 0.5 || rand() > 0.28)) {
+          world.set(x + dx, h + 1 + dy, z + dz, greens[Math.floor(rand() * greens.length)]);
+        }
+      }
+    }
+  }
+}
+
+function placePoplarTree(x, z) {
+  const h = 5 + Math.floor(rand() * 3);
+  world.set(x, 1, z, 0x5d4029);
+  const greens = [0x2c7d38, 0x3b9645, 0x4ca850];
+  for (let y = 2; y <= h; y++) {
+    const c = greens[Math.floor(rand() * greens.length)];
+    world.addScaled(x, y, z, y === h ? 0.65 : 1.15, 1.05, y === h ? 0.65 : 1.15, c);
+  }
+}
+
+function placeBlossomTree(x, z) {
+  const h = 2 + Math.floor(rand() * 2);
+  for (let y = 1; y <= h; y++) world.set(x, y, z, 0x6b4226);
+  const pinks = [0xff8fb8, 0xffaad0, 0xffc4e1, 0xff70a6];
+  const rad = 1.95;
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dy = 0; dy <= 2; dy++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        const d = Math.hypot(dx, dy * 1.1, dz);
+        if (d <= rad && rand() > 0.18) {
+          world.set(x + dx, h + 1 + dy, z + dz, pinks[Math.floor(rand() * pinks.length)]);
+        }
+      }
+    }
+  }
+}
+
+function populateParks() {
+  const placedTrees = [];
+  for (let x = -43; x <= 43; x += 2) {
+    for (let z = -29; z <= 29; z += 2) {
+      const tx = x + Math.round((rand() - 0.5) * 1.4);
+      const tz = z + Math.round((rand() - 0.5) * 1.4);
+      if (islandContour(tx, tz) > 0.86) continue;
+      if (isRiver(tx, tz) || isEmbankment(tx, tz)) continue;
+      if (inLandmarkZone(tx, tz)) continue;
+      if (gravelSet.has(`${tx},${tz}`)) continue;
+
+      let tooClose = false;
+      for (const pt of placedTrees) {
+        if (Math.hypot(pt[0] - tx, pt[1] - tz) < 4.2) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+
+      const roll = rand();
+      if (roll < 0.24) {
+        placedTrees.push([tx, tz]);
+        const kind = rand();
+        if (kind < 0.48) placePlaneTree(tx, tz);
+        else if (kind < 0.78) placePoplarTree(tx, tz);
+        else placeBlossomTree(tx, tz);
+      } else if (roll < 0.36) {
+        // Colorful park flower bed cluster
+        const fCols = [0xff3b6b, 0xffd23f, 0x9b5de5, 0xff6b35, 0x38bdf8, 0xffffff];
+        const bedColA = fCols[Math.floor(rand() * fCols.length)];
+        const bedColB = fCols[Math.floor(rand() * fCols.length)];
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            if (Math.abs(dx) + Math.abs(dz) > 1 && rand() > 0.4) continue;
+            const fx = tx + dx, fz = tz + dz;
+            if (!isInsideIsland(fx, fz) || isRiver(fx, fz) || inLandmarkZone(fx, fz)) continue;
+            world.addScaled(fx, 0.72, fz, 0.55, 0.45, 0.55, ((dx + dz) & 1) === 0 ? bedColA : bedColB);
+          }
+        }
+      }
+    }
+  }
+
+  // Lamp posts and iconic Red Phone Boxes along both embankments
+  for (let x = -38; x <= 38; x += 6) {
+    const cz = riverCenterZ(x);
+    const hw = riverHalfWidth(x);
+    for (const side of [-1, 1]) {
+      const ez = Math.round(cz + side * (hw + 1.4));
+      if (!isInsideIsland(x, ez) || inLandmarkZone(x, ez)) continue;
+      // Victorian lamp post
+      world.addScaled(x, 1.5, ez, 0.22, 2.2, 0.22, 0x1f242b);
+      world.addScaled(x, 2.75, ez, 0.48, 0.52, 0.48, 0xfff0b0, 'emissive');
+      world.addScaled(x, 3.1, ez, 0.52, 0.16, 0.52, 0x1f242b);
+
+      // Red K6 Telephone Box every ~18 voxels
+      if (Math.abs(x + (side > 0 ? 4 : 0)) % 18 === 2) {
+        const px = x + 2;
+        if (isInsideIsland(px, ez) && !inLandmarkZone(px, ez)) {
+          world.addScaled(px, 1.4, ez, 0.85, 1.9, 0.85, 0xd91e2a);
+          world.addScaled(px, 1.5, ez, 0.92, 0.9, 0.92, 0x9be7ff, 'glass');
+          world.addScaled(px, 2.45, ez, 0.9, 0.25, 0.9, 0xb81620);
+        }
+      }
+    }
+  }
+}
+populateParks();
+
+// Finalize and build all static voxels with baked AO!
+world.build(dioramaGroup);
+
+// ============================================================================
+// WATERFALL DROPLETS, MIST & FOUNTAIN INSTANCED MESHES
+// ============================================================================
+const dropGeo = new THREE.BoxGeometry(1, 1, 1);
+const dropMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff,
+  roughness: 0.12,
+  metalness: 0.05,
+  transparent: true,
+  opacity: 0.88
+});
+const totalDrops = waterfallDrops.length + fountainDrops.length;
+const waterfallMesh = new THREE.InstancedMesh(dropGeo, dropMat, totalDrops);
+const dropCol = new THREE.Color();
+for (let i = 0; i < waterfallDrops.length; i++) {
+  dropCol.setHex(waterfallDrops[i].color);
+  waterfallMesh.setColorAt(i, dropCol);
+}
+for (let i = 0; i < fountainDrops.length; i++) {
+  dropCol.setHex(i % 2 === 0 ? 0xdffaff : 0x4ae3f7);
+  waterfallMesh.setColorAt(waterfallDrops.length + i, dropCol);
+}
+waterfallMesh.instanceColor.needsUpdate = true;
+dioramaGroup.add(waterfallMesh);
+
+const mistGeo = new THREE.BoxGeometry(1, 1, 1);
+const mistMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff,
+  roughness: 0.95,
+  transparent: true,
+  opacity: 0.56,
+  depthWrite: false
+});
+const mistMesh = new THREE.InstancedMesh(mistGeo, mistMat, mistPuffs.length);
+dioramaGroup.add(mistMesh);
+
+// ============================================================================
+// HUNDREDS OF TINY WALKING PEOPLE (260 animated voxel pedestrians)
+// ============================================================================
+const pedestrians = [];
+const coatColors = [
+  0xe63946, 0x1d3557, 0xf4a261, 0x2a9d8f, 0xe9c46a,
+  0x8338ec, 0xff006e, 0x3a86ff, 0x457b9d, 0xfb5607, 0xffffff, 0x2b2d42
+];
+
+function createPedestrians() {
+  const count = 260;
+  for (let i = 0; i < count; i++) {
+    const mode = i % 3;
+    let x0, z0, x1, z1;
+    if (mode === 0) {
+      // Strolling along North or South embankment
+      const side = (i & 1) === 0 ? -1 : 1;
+      const baseX = -35 + rand() * 70;
+      const span = 5 + rand() * 8;
+      x0 = baseX - span * 0.5;
+      x1 = baseX + span * 0.5;
+      z0 = riverCenterZ(x0) + side * (riverHalfWidth(x0) + 1.25);
+      z1 = riverCenterZ(x1) + side * (riverHalfWidth(x1) + 1.25);
+    } else if (mode === 1 && pathWaypoints.length > 4) {
+      // Strolling on park gravel paths
+      const idx = Math.floor(rand() * (pathWaypoints.length - 2));
+      const [px, pz] = pathWaypoints[idx];
+      const [nx, nz] = pathWaypoints[idx + 1];
+      x0 = px + (rand() - 0.5) * 1.2;
+      z0 = pz + (rand() - 0.5) * 1.2;
+      x1 = nx + (rand() - 0.5) * 1.2;
+      z1 = nz + (rand() - 0.5) * 1.2;
+    } else {
+      // Trafalgar Square, Buckingham forecourt, or Westminster Bridge
+      const spot = i % 3;
+      if (spot === 0) {
+        x0 = -17 + rand() * 8; z0 = -20 + rand() * 4;
+        x1 = -17 + rand() * 8; z1 = -20 + rand() * 4;
+      } else if (spot === 1) {
+        x0 = -33 + rand() * 8; z0 = -14 + rand() * 3;
+        x1 = -33 + rand() * 8; z1 = -14 + rand() * 3;
+      } else {
+        x0 = -4 + (rand() > 0.5 ? 1.1 : -1.1); z0 = -5;
+        x1 = x0; z1 = 7;
+      }
+    }
+    if (!isInsideIsland(x0, z0) || !isInsideIsland(x1, z1)) {
+      x0 = -13; z0 = -16; x1 = -11; z1 = -16;
+    }
+    pedestrians.push({
+      x0, z0, x1, z1,
+      phase: rand(),
+      cycles: 1 + Math.floor(rand() * 2), // integer cycles for perfect 12s loop!
+      color: coatColors[Math.floor(rand() * coatColors.length)],
+      yBase: (Math.abs(x0 + 4) < 1.5 && z0 > -6 && z0 < 8) ? 1.55 : 0.55
+    });
+  }
+}
+createPedestrians();
+
+const pedBodyGeo = new THREE.BoxGeometry(0.32, 0.58, 0.28);
+const pedHeadGeo = new THREE.BoxGeometry(0.24, 0.24, 0.24);
+const pedBodyMesh = new THREE.InstancedMesh(pedBodyGeo, MAT_MATTE, pedestrians.length);
+const pedHeadMesh = new THREE.InstancedMesh(pedHeadGeo, MAT_MATTE, pedestrians.length);
+pedBodyMesh.castShadow = true;
+const pCol = new THREE.Color();
+for (let i = 0; i < pedestrians.length; i++) {
+  pCol.setHex(pedestrians[i].color);
+  pedBodyMesh.setColorAt(i, pCol);
+  pCol.setHex(0xf3c6a5);
+  pedHeadMesh.setColorAt(i, pCol);
+}
+pedBodyMesh.instanceColor.needsUpdate = true;
+pedHeadMesh.instanceColor.needsUpdate = true;
+dioramaGroup.add(pedBodyMesh, pedHeadMesh);
+
+// ============================================================================
+// RED DOUBLE-DECKER BUSES & BLACK CABS
+// ============================================================================
+const vehicles = [];
+
+function createDoubleDeckerBus() {
+  const g = new THREE.Group();
+  const red = new THREE.MeshStandardMaterial({ color: 0xe31b23, roughness: 0.42 });
+  const win = new THREE.MeshPhysicalMaterial({ color: 0x9be7ff, roughness: 0.1, clearcoat: 1.0 });
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1a1c20, roughness: 0.8 });
+  const cream = new THREE.MeshStandardMaterial({ color: 0xfaf6eb, roughness: 0.5 });
+
+  // Lower & upper decks
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.05, 1.45, 2.35), red);
+  body.position.y = 0.88;
+  body.castShadow = true;
+  // Cream stripe between decks
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.12, 2.38), cream);
+  stripe.position.y = 0.92;
+  // Upper & lower window strips
+  const winLow = new THREE.Mesh(new THREE.BoxGeometry(1.09, 0.34, 2.05), win);
+  winLow.position.y = 0.62;
+  const winUp = new THREE.Mesh(new THREE.BoxGeometry(1.09, 0.38, 2.15), win);
+  winUp.position.y = 1.28;
+  // 4 wheels
+  for (const wx of [-0.48, 0.48]) {
+    for (const wz of [-0.72, 0.72]) {
+      const w = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.36, 0.36), wheelMat);
+      w.position.set(wx, 0.18, wz);
+      g.add(w);
+    }
+  }
+  g.add(body, stripe, winLow, winUp);
+  return g;
+}
+
+function createBlackCab() {
+  const g = new THREE.Group();
+  const black = new THREE.MeshStandardMaterial({ color: 0x1c2026, roughness: 0.35, metalness: 0.3 });
+  const win = new THREE.MeshPhysicalMaterial({ color: 0x9be7ff, roughness: 0.1, clearcoat: 1.0 });
+  const taxiLight = new THREE.MeshStandardMaterial({ color: 0xffd54f, emissive: 0xffc107, emissiveIntensity: 1.2 });
+
+  const base = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.45, 1.55), black);
+  base.position.y = 0.35; base.castShadow = true;
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.42, 0.88), black);
+  cabin.position.set(0, 0.74, -0.05); cabin.castShadow = true;
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.28, 0.72), win);
+  glass.position.set(0, 0.74, -0.05);
+  const sign = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.14, 0.16), taxiLight);
+  sign.position.set(0, 0.98, 0.22);
+  g.add(base, cabin, glass, sign);
+  return g;
+}
+
+// Smooth closed-loop road circuits along embankments & Westminster Bridge
+const northRoadLoop = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-34, 0.6, riverCenterZ(-34) - 6.8),
+  new THREE.Vector3(-22, 0.6, riverCenterZ(-22) - 6.8),
+  new THREE.Vector3(-12, 0.6, riverCenterZ(-12) - 6.8),
+  new THREE.Vector3(-4,  1.6, riverCenterZ(-4)  - 6.2), // cross Westminster Bridge!
+  new THREE.Vector3(-4,  1.6, riverCenterZ(-4)  + 6.2),
+  new THREE.Vector3(-16, 0.6, riverCenterZ(-16) + 7.2),
+  new THREE.Vector3(-30, 0.6, riverCenterZ(-30) + 7.2),
+  new THREE.Vector3(-36, 0.6, 8),
+  new THREE.Vector3(-37, 0.6, -4)
+], true);
+
+const eastRoadLoop = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-3,  0.6, riverCenterZ(-3) - 7.0),
+  new THREE.Vector3(8,   0.6, riverCenterZ(8)  - 7.0),
+  new THREE.Vector3(18,  0.6, riverCenterZ(18) - 7.0),
+  new THREE.Vector3(31,  0.6, riverCenterZ(31) - 7.2),
+  new THREE.Vector3(34,  0.6, -10),
+  new THREE.Vector3(24,  0.6, -18),
+  new THREE.Vector3(10,  0.6, -21),
+  new THREE.Vector3(-4,  0.6, -18)
+], true);
+
+const southRoadLoop = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-2,  0.6, riverCenterZ(-2) + 7.2),
+  new THREE.Vector3(10,  0.6, riverCenterZ(10) + 7.2),
+  new THREE.Vector3(22,  0.6, riverCenterZ(22) + 7.2),
+  new THREE.Vector3(32,  0.6, riverCenterZ(32) + 7.2),
+  new THREE.Vector3(28,  0.6, 20),
+  new THREE.Vector3(14,  0.6, 24),
+  new THREE.Vector3(0,   0.6, 21),
+  new THREE.Vector3(-4,  0.6, 14)
+], true);
+
+const roadCurves = [northRoadLoop, eastRoadLoop, southRoadLoop];
+for (let i = 0; i < 6; i++) {
+  const bus = createDoubleDeckerBus();
+  dioramaGroup.add(bus);
+  vehicles.push({ mesh: bus, curve: roadCurves[i % 3], offset: i / 6, speed: 1 });
+}
+for (let i = 0; i < 8; i++) {
+  const cab = createBlackCab();
+  dioramaGroup.add(cab);
+  vehicles.push({ mesh: cab, curve: roadCurves[(i + 1) % 3], offset: (i + 0.35) / 8, speed: 1 });
+}
+
+// ============================================================================
+// RIVER BOATS ON THE THAMES
+// ============================================================================
+const riverBoats = [];
+function createRiverBoat(accentColor) {
+  const g = new THREE.Group();
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.4 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: accentColor, roughness: 0.45 });
+  const winMat = new THREE.MeshPhysicalMaterial({ color: 0x38bdf8, roughness: 0.1, clearcoat: 1.0 });
+
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.55, 1.15), hullMat);
+  hull.position.y = 0.2; hull.castShadow = true;
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(3.15, 0.16, 1.18), accentMat);
+  stripe.position.y = 0.34;
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.55, 0.92), hullMat);
+  cabin.position.set(-0.2, 0.68, 0); cabin.castShadow = true;
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.28, 0.95), winMat);
+  glass.position.set(-0.2, 0.72, 0);
+  // White foam wake behind stern
+  const wakeMat = new THREE.MeshStandardMaterial({ color: 0xe6fbff, transparent: true, opacity: 0.75, roughness: 0.9 });
+  const wake1 = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.12, 0.85), wakeMat);
+  wake1.position.set(-2.1, 0.05, 0);
+  const wake2 = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.1, 1.25), wakeMat);
+  wake2.position.set(-3.1, 0.03, 0);
+  g.add(hull, stripe, cabin, glass, wake1, wake2);
+  return g;
+}
+
+const boatSpecs = [
+  { offset: 0.05, dir: 1,  lane: -2.0, col: 0xe63946 },
+  { offset: 0.42, dir: 1,  lane: -1.6, col: 0x1d4ed8 },
+  { offset: 0.78, dir: 1,  lane: -2.2, col: 0xf59e0b },
+  { offset: 0.25, dir: -1, lane: 1.9,  col: 0x10b981 },
+  { offset: 0.68, dir: -1, lane: 2.1,  col: 0xe63946 }
+];
+for (const bs of boatSpecs) {
+  const boat = createRiverBoat(bs.col);
+  dioramaGroup.add(boat);
+  riverBoats.push({ mesh: boat, ...bs });
+}
+
+// ============================================================================
+// FLYING SEAGULLS
+// ============================================================================
+const seagulls = [];
+const gullBodyGeo = new THREE.BoxGeometry(0.65, 0.22, 0.28);
+const gullWingGeo = new THREE.BoxGeometry(0.24, 0.09, 0.65);
+gullWingGeo.translate(0, 0, 0.32);
+const gullMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+const beakMat = new THREE.MeshStandardMaterial({ color: 0xffb703, roughness: 0.5 });
+
+for (let i = 0; i < 18; i++) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(gullBodyGeo, gullMat);
+  const beak = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.1, 0.1), beakMat);
+  beak.position.x = 0.4;
+  const wingL = new THREE.Mesh(gullWingGeo, gullMat);
+  const wingR = new THREE.Mesh(gullWingGeo, gullMat);
+  wingR.scale.z = -1;
+  g.add(body, beak, wingL, wingR);
+  dioramaGroup.add(g);
+  seagulls.push({
+    group: g, wingL, wingR,
+    cx: (rand() - 0.5) * 45,
+    cz: (rand() - 0.5) * 26,
+    rx: 8 + rand() * 14,
+    rz: 6 + rand() * 11,
+    yBase: 14 + rand() * 14,
+    phase: rand() * Math.PI * 2,
+    dir: rand() > 0.5 ? 1 : -1,
+    flapSpeed: 3 + Math.floor(rand() * 3)
+  });
+}
+
+// ============================================================================
+// 3 UNION JACK HOT-AIR BALLOONS DRIFTING AROUND THE ISLAND
+// ============================================================================
+const balloons = [];
+function createUnionJackBalloon() {
+  const g = new THREE.Group();
+  const bw = new VoxelWorld();
+  // Rounded plump voxel envelope in Union Jack Red / White / Blue pattern
+  for (let y = 0; y <= 9; y++) {
+    const t = y / 9;
+    const rad = Math.sin(Math.pow(t, 0.54) * Math.PI * 0.94 + 0.12) * 3.45;
+    const rc = Math.ceil(rad);
+    for (let dx = -rc; dx <= rc; dx++) {
+      for (let dz = -rc; dz <= rc; dz++) {
+        const d = Math.hypot(dx, dz);
+        if (d > rad || (d < rad - 1.15 && y > 0 && y < 9)) continue;
+        const ang = Math.atan2(dz, dx);
+        const cross = (Math.abs(dx) <= 0.5 || Math.abs(dz) <= 0.5 || y === 5);
+        const diag = Math.abs(Math.abs(dx) - Math.abs(dz)) <= 0.5;
+        let c = 0x012169; // Royal Navy Blue
+        if (cross) c = 0xc8102e; // Crimson Red
+        else if (diag) c = (y % 2 === 0) ? 0xffffff : 0xc8102e;
+        else if (Math.abs(y - 5) === 1 || Math.abs(Math.abs(ang) - Math.PI / 2) < 0.35) c = 0xffffff;
+        bw.set(dx, y + 3, dz, c);
+      }
+    }
+  }
+  // Burner glow
+  bw.addScaled(0, 2.3, 0, 0.6, 0.6, 0.6, 0xffaa33, 'emissive');
+  // Ropes
+  for (const rx of [-0.55, 0.55]) {
+    for (const rz of [-0.55, 0.55]) {
+      bw.addScaled(rx, 1.7, rz, 0.1, 1.5, 0.1, 0x7a5c3a);
+    }
+  }
+  // Wicker basket
+  bw.box(-1, 0, -1, 1, 1, 1, 0xa8763e);
+  bw.build(g);
+  return g;
+}
+
+const balloonSpecs = [
+  { x: -46, y: 21, z: -26, phase: 0.0, orbitR: 3.5 },
+  { x: 48,  y: 26, z: -18, phase: 2.1, orbitR: 4.0 },
+  { x: 38,  y: 19, z: 26,  phase: 4.2, orbitR: 3.2 }
+];
+for (const bs of balloonSpecs) {
+  const b = createUnionJackBalloon();
+  b.position.set(bs.x, bs.y, bs.z);
+  dioramaGroup.add(b);
+  balloons.push({ mesh: b, ...bs });
+}
+
+// ============================================================================
+// SMALL WHITE VOXEL CLOUDS
+// ============================================================================
+const clouds = [];
+function createVoxelCloud(scale = 1) {
+  const g = new THREE.Group();
+  const cw = new VoxelWorld();
+  const puffs = 3 + Math.floor(rand() * 3);
+  for (let p = 0; p < puffs; p++) {
+    const px = (p - (puffs - 1) / 2) * 2.2;
+    const pz = (rand() - 0.5) * 1.6;
+    const py = (p === Math.floor(puffs / 2)) ? 0.8 : 0;
+    const rx = 1.6 + rand() * 1.1;
+    const ry = 1.1 + rand() * 0.6;
+    const rz = 1.4 + rand() * 0.9;
+    for (let dx = -3; dx <= 3; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dz = -3; dz <= 3; dz++) {
+          if ((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) + (dz * dz) / (rz * rz) <= 1.0) {
+            cw.set(Math.round(px + dx), Math.round(py + dy), Math.round(pz + dz), dy < 0 ? 0xeaf4ff : 0xffffff);
+          }
+        }
+      }
+    }
+  }
+  cw.build(g);
+  g.scale.setScalar(scale);
+  return g;
+}
+
+const cloudPositions = [
+  [-68, 36, -34, 1.05], [-38, 44, -46, 0.9], [10, 42, -52, 1.15],
+  [58, 38, -42, 0.95], [76, 30, -10, 1.0], [66, 35, 30, 0.9],
+  [26, 40, 52, 1.1], [-24, 38, 54, 0.95], [-66, 32, 24, 1.0],
+  [-56, -12, -38, 0.85], [44, -14, -36, 0.9], [20, -16, 46, 0.85],
+  [-36, -15, 42, 0.8], [68, 12, 16, 0.85]
+];
+for (let i = 0; i < cloudPositions.length; i++) {
+  const [cx, cy, cz, sc] = cloudPositions[i];
+  const cl = createVoxelCloud(sc);
+  cl.position.set(cx, cy, cz);
+  scene.add(cl);
+  clouds.push({ mesh: cl, baseX: cx, baseY: cy, baseZ: cz, phase: i * 0.7 });
+}
+
+// ============================================================================
+// STEP 4: 12-SECOND ANIMATION LOOP (30 FPS / REALTIME) & CINEMATIC CAMERA
+// ============================================================================
+const LOOP_DURATION = 12.0; // seconds
+const animDummy = new THREE.Object3D();
+const tmpPos = new THREE.Vector3();
+const tmpNext = new THREE.Vector3();
+
+function updateScene(elapsed) {
+  const u = ((elapsed % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION / LOOP_DURATION;
+  const tau = u * Math.PI * 2;
+
+  // 1. Gently bobbing 6 floating islets
+  const isletOffsets = [];
+  for (let i = 0; i < islets.length; i++) {
+    const isl = islets[i];
+    const dy = Math.sin(tau + isl.phase) * 0.85;
+    isl.group.position.y = isl.baseY + dy;
+    isletOffsets.push(dy);
+  }
+
+  // 2. London Eye rotating smoothly with upright glass pods
+  if (londonEyeWheel) {
+    londonEyeWheel.rotation.z = -tau * 0.5; // half turn per 12s -> slow majestic turn
+    for (let i = 0; i < londonEyePods.length; i++) {
+      londonEyePods[i].rotation.z = -londonEyeWheel.rotation.z;
+    }
+  }
+
+  // 3. Tower Bridge bascules slowly lifting and lowering
+  if (towerBasculeN && towerBasculeS) {
+    // Starts already lifting at t=0 so motion is visible from frame 0
+    const liftWave = 0.5 - 0.5 * Math.cos(tau + 0.65);
+    const angle = Math.pow(liftWave, 1.25) * 0.68;
+    towerBasculeN.rotation.x = -angle;
+    towerBasculeS.rotation.x = angle;
+  }
+
+  // 4. Big Ben 4 working clock faces & moving hands (late morning ~10:45 -> 11:45)
+  for (let i = 0; i < bigBenHands.length; i++) {
+    const h = bigBenHands[i];
+    h.minHand.rotation.z = -(tau + Math.PI * 1.5);
+    h.hourHand.rotation.z = -((10.75 / 12) * Math.PI * 2 + tau / 12);
+  }
+
+  // 5. Waving Union Jack on Victoria Tower
+  for (let i = 0; i < unionJackSlices.length; i++) {
+    const s = unionJackSlices[i];
+    s.mesh.position.z = Math.sin(tau * 4 - s.idx * 0.65) * (0.06 + s.idx * 0.045);
+    s.mesh.rotation.y = Math.cos(tau * 4 - s.idx * 0.65) * 0.14;
+  }
+
+  // 6. Thames water light waves
+  for (let i = 0; i < waterTiles.length; i++) {
+    const t = waterTiles[i];
+    const wy = -1.6 + Math.sin(tau * 2 + t.phase) * 0.14;
+    animDummy.position.set(t.x, wy, t.z);
+    animDummy.scale.set(1, 1, 1);
+    animDummy.rotation.set(0, 0, 0);
+    animDummy.updateMatrix();
+    waterMesh.setMatrixAt(i, animDummy.matrix);
+  }
+  waterMesh.instanceMatrix.needsUpdate = true;
+
+  // 7. Waterfalls (Thames ends + 4 rim falls + Islet 3 mini fall) & Trafalgar Fountains
+  for (let i = 0; i < waterfallDrops.length; i++) {
+    const d = waterfallDrops[i];
+    const prog = (d.phase + u * 4.0 * d.speed) % 1.0;
+    const islDy = d.isletIndex >= 0 ? isletOffsets[d.isletIndex] : 0;
+    const baseTopY = d.isletIndex >= 0 ? islets[d.isletIndex].baseY + islDy : -1.2;
+    const fallY = baseTopY - prog * prog * d.fallHeight;
+    const outDist = prog * 1.85;
+    animDummy.position.set(
+      d.baseX + d.dirX * outDist,
+      fallY,
+      d.baseZ + d.dirZ * outDist
+    );
+    animDummy.scale.set(d.size, d.size * (1.1 + prog * 1.3), d.size);
+    animDummy.rotation.set(0, 0, 0);
+    animDummy.updateMatrix();
+    waterfallMesh.setMatrixAt(i, animDummy.matrix);
+  }
+  for (let i = 0; i < fountainDrops.length; i++) {
+    const f = fountainDrops[i];
+    const prog = (f.phase + u * 5.0) % 1.0;
+    const r = prog * f.spread;
+    const fy = f.cy + 4.0 * f.height * prog * (1.0 - prog) - prog * 0.85;
+    animDummy.position.set(
+      f.cx + Math.cos(f.angle) * r,
+      fy,
+      f.cz + Math.sin(f.angle) * r
+    );
+    animDummy.scale.set(0.24, 0.28, 0.24);
+    animDummy.rotation.set(0, 0, 0);
+    animDummy.updateMatrix();
+    waterfallMesh.setMatrixAt(waterfallDrops.length + i, animDummy.matrix);
+  }
+  waterfallMesh.instanceMatrix.needsUpdate = true;
+
+  // Billowing mist clouds at waterfall bottoms
+  for (let i = 0; i < mistPuffs.length; i++) {
+    const m = mistPuffs[i];
+    const islDy = m.isletIndex >= 0 ? isletOffsets[m.isletIndex] : 0;
+    const pulse = 0.8 + 0.35 * Math.sin(tau * 2 + m.phase * Math.PI * 2);
+    const driftY = Math.sin(tau * 2 + m.phase * 6.28) * 0.7;
+    animDummy.position.set(m.baseX, m.baseY + islDy + driftY, m.baseZ);
+    animDummy.scale.set(m.radius * pulse, m.radius * 0.75 * pulse, m.radius * pulse);
+    animDummy.rotation.set(0, m.phase * 3.14, 0);
+    animDummy.updateMatrix();
+    mistMesh.setMatrixAt(i, animDummy.matrix);
+  }
+  mistMesh.instanceMatrix.needsUpdate = true;
+
+  // 8. Marching Queen's Guards in front of Buckingham Palace
+  const marchCycle = Math.sin(tau * 2);
+  const marchDir = Math.cos(tau * 2) >= 0 ? Math.PI / 2 : -Math.PI / 2;
+  for (let i = 0; i < marchingGuards.length; i++) {
+    const g = marchingGuards[i];
+    const offset = (g.idx - 2.5) * 1.15 + marchCycle * 2.2;
+    const stepBob = Math.abs(Math.sin(tau * 12 + g.idx * 0.35)) * 0.14;
+    g.mesh.position.set(g.baseX + offset, 0.5 + stepBob, g.z);
+    g.mesh.rotation.y = marchDir;
+  }
+
+  // 9. 260+ Walking People with tiny walking bob
+  for (let i = 0; i < pedestrians.length; i++) {
+    const p = pedestrians[i];
+    const raw = (p.phase + u * p.cycles) % 1.0;
+    const pingPong = raw < 0.5 ? raw * 2.0 : (1.0 - raw) * 2.0;
+    const px = p.x0 + (p.x1 - p.x0) * pingPong;
+    const pz = p.z0 + (p.z1 - p.z0) * pingPong;
+    const bob = Math.abs(Math.sin(tau * 10 + p.phase * 12)) * 0.09;
+    const yaw = Math.atan2(p.x1 - p.x0, p.z1 - p.z0) + (raw >= 0.5 ? Math.PI : 0);
+
+    animDummy.position.set(px, p.yBase + 0.29 + bob, pz);
+    animDummy.rotation.set(0, yaw, 0);
+    animDummy.scale.set(1, 1, 1);
+    animDummy.updateMatrix();
+    pedBodyMesh.setMatrixAt(i, animDummy.matrix);
+
+    animDummy.position.set(px, p.yBase + 0.72 + bob, pz);
+    animDummy.updateMatrix();
+    pedHeadMesh.setMatrixAt(i, animDummy.matrix);
+  }
+  pedBodyMesh.instanceMatrix.needsUpdate = true;
+  pedHeadMesh.instanceMatrix.needsUpdate = true;
+
+  // 10. Red Double-Decker Buses & Black Cabs driving smoothly
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    const t = (v.offset + u * v.speed) % 1.0;
+    const tNext = (t + 0.008) % 1.0;
+    v.curve.getPointAt(t, tmpPos);
+    v.curve.getPointAt(tNext, tmpNext);
+    v.mesh.position.copy(tmpPos);
+    v.mesh.lookAt(tmpNext);
+  }
+
+  // 11. River Boats cruising along the curving Thames
+  for (let i = 0; i < riverBoats.length; i++) {
+    const b = riverBoats[i];
+    const prog = (b.offset + u) % 1.0;
+    const x = b.dir > 0 ? (-36 + prog * 72) : (36 - prog * 72);
+    const z = riverCenterZ(x) + b.lane;
+    const nextX = x + b.dir * 0.5;
+    const nextZ = riverCenterZ(nextX) + b.lane;
+    const bob = Math.sin(tau * 3 + i * 1.4) * 0.08;
+    b.mesh.position.set(x, -1.3 + bob, z);
+    b.mesh.rotation.y = Math.atan2(-(nextZ - z), nextX - x);
+  }
+
+  // 12. Flying Seagulls with flapping wings
+  for (let i = 0; i < seagulls.length; i++) {
+    const sg = seagulls[i];
+    const ang = sg.phase + tau * sg.dir;
+    const gx = sg.cx + Math.cos(ang) * sg.rx;
+    const gz = sg.cz + Math.sin(ang) * sg.rz;
+    const gy = sg.yBase + Math.sin(tau * 2 + sg.phase) * 1.1;
+    sg.group.position.set(gx, gy, gz);
+    const vx = -Math.sin(ang) * sg.rx * sg.dir;
+    const vz = Math.cos(ang) * sg.rz * sg.dir;
+    sg.group.rotation.y = Math.atan2(-vz, vx);
+    const flap = Math.sin(tau * sg.flapSpeed * 3 + sg.phase) * 0.55;
+    sg.wingL.rotation.x = flap;
+    sg.wingR.rotation.x = -flap;
+  }
+
+  // 13. 3 Union Jack Hot-Air Balloons drifting around the island
+  for (let i = 0; i < balloons.length; i++) {
+    const b = balloons[i];
+    const ang = tau + b.phase;
+    b.mesh.position.set(
+      b.x + Math.cos(ang) * b.orbitR,
+      b.y + Math.sin(tau + b.phase * 1.7) * 1.8,
+      b.z + Math.sin(ang) * b.orbitR * 0.85
+    );
+    b.mesh.rotation.y = Math.sin(tau + b.phase) * 0.25;
+  }
+
+  // 14. White Voxel Clouds drifting gently
+  for (let i = 0; i < clouds.length; i++) {
+    const cl = clouds[i];
+    cl.mesh.position.set(
+      cl.baseX + Math.sin(tau + cl.phase) * 3.8,
+      cl.baseY + Math.cos(tau + cl.phase * 0.8) * 0.9,
+      cl.baseZ + Math.cos(tau + cl.phase) * 1.4
+    );
+  }
+
+  // 15. Smooth slow ~50-degree camera orbit with very light zoom-in
+  // Whole floating island + islets + balloons stay framed at all times
+  if (!userInteracting) {
+    const startAzimuth = -0.38;
+    const sweepRad = (50 * Math.PI) / 180; // 50 degrees
+    const az = startAzimuth + u * sweepRad;
+    const radius = 154 - u * 12.0; // very light zoom-in (154 -> 142)
+    const camY = 76 - u * 5.0;
+    camera.position.set(
+      Math.sin(az) * radius,
+      camY,
+      Math.cos(az) * radius
+    );
+    camera.lookAt(0, 1.5, 0);
+  } else {
+    controls.update();
+  }
+}
+
+// Deterministic frame-seek helper for 30fps capture / inspection
+window.__renderAt = (seconds) => {
+  updateScene(seconds);
+  composer.render();
+};
+
+// Responsive resize
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Initialize frame 0 immediately so motion begins on the very first frame
+updateScene(0);
+composer.render();
+
+let startTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const elapsed = (now - startTime) * 0.001;
+  updateScene(elapsed);
+  composer.render();
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

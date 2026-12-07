@@ -1,0 +1,1295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dawn over the Ancient Lake — a procedural landscape</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#07080b;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:Georgia,'Times New Roman',serif;color:#d9c9a3}
+  #frame{position:relative;width:min(100vw,calc(100vh*16/9));aspect-ratio:16/9;box-shadow:0 0 90px rgba(0,0,0,.85)}
+  canvas{width:100%;height:100%;display:block;image-rendering:auto}
+  #loader{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    background:radial-gradient(ellipse at 60% 45%,#1a1712 0%,#0a0b0e 70%);transition:opacity 1.4s ease}
+  #loader .t{letter-spacing:.35em;font-size:13px;text-transform:uppercase;opacity:.85}
+  #bar{width:300px;height:2px;background:#26252a;margin-top:18px;overflow:hidden}
+  #bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#9c7030,#ffe2a6);transition:width .25s}
+  #stage{margin-top:12px;font-size:12px;font-style:italic;opacity:.6}
+  #cap{position:absolute;right:16px;bottom:10px;font-size:11px;letter-spacing:.08em;color:rgba(255,238,205,.55);
+    opacity:0;transition:opacity 2.5s;pointer-events:none;text-shadow:0 1px 2px rgba(0,0,0,.6)}
+</style>
+</head>
+<body>
+<div id="frame">
+  <canvas id="c" width="1920" height="1080"></canvas>
+  <div id="loader"><div class="t">Painting the dawn</div><div id="bar"><i></i></div><div id="stage">preparing pigments…</div></div>
+  <div id="cap"></div>
+</div>
+<script>
+'use strict';
+/* =====================================================================
+   DAWN OVER THE ANCIENT LAKE
+   Every pixel is computed procedurally: seeded RNG, Perlin / fBm / ridged
+   noise, Henyey-Greenstein sky scattering, fractal trees, per-pixel lit
+   terrain & mossy rocks, perspective water with Fresnel reflections,
+   radial-scattering light shafts, particles and a filmic grade.
+   URL options:  ?seed=1234     Keys:  S = save PNG,  R = new seed
+   ===================================================================== */
+const W = 1920, H = 1080;
+const HZ = 598;                       // horizon / far waterline
+const FOCAL = 1500;                   // virtual camera focal length (px)
+const CAM_H = 2.0;                    // camera height above the lake (m)
+const SUN = { x: 1135, y: 450 };
+const params = new URLSearchParams(location.search);
+const SEED = (parseInt(params.get('seed'), 10) || 1818) >>> 0;
+
+/* ---------------------------- seeded RNG ---------------------------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function rngStream(k) { return mulberry32((Math.imul(SEED + 0x51ED, 2654435761) ^ Math.imul(k + 1, 0x9E3779B9)) >>> 0); }
+function makeRand(k) {
+  const r = rngStream(k);
+  const f = () => r();
+  f.range = (a, b) => a + (b - a) * r();
+  f.int = (a, b) => Math.floor(a + (b - a + 1) * r());
+  f.pick = arr => arr[Math.floor(r() * arr.length)];
+  f.gauss = () => { let u = 0, v = 0; while (u === 0) u = r(); v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(6.283185307 * v); };
+  f.chance = p => r() < p;
+  return f;
+}
+
+/* ------------------------- math helpers ----------------------------- */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const mixc = (c1, c2, t) => [c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t];
+const rgba = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const gauss1 = (x, s) => Math.exp(-(x * x) / (s * s));
+function gradInto(stops, t, o) {
+  if (t <= stops[0][0]) { const c = stops[0][1]; o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; return o; }
+  for (let i = 1; i < stops.length; i++) {
+    if (t <= stops[i][0]) {
+      const a = stops[i - 1], b = stops[i], k = (t - a[0]) / (b[0] - a[0]);
+      o[0] = a[1][0] + (b[1][0] - a[1][0]) * k; o[1] = a[1][1] + (b[1][1] - a[1][1]) * k; o[2] = a[1][2] + (b[1][2] - a[1][2]) * k;
+      return o;
+    }
+  }
+  const c = stops[stops.length - 1][1]; o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; return o;
+}
+
+/* ---------------- improved Perlin gradient noise (2D) ---------------- */
+const GX = new Float32Array([1, -1, 1, -1, 1, -1, 0, 0]);
+const GY = new Float32Array([1, 1, -1, -1, 0, 0, 1, -1]);
+function makeNoise(k) {
+  const r = rngStream(1000 + k);
+  const perm = new Uint8Array(256), p = new Uint8Array(512);
+  for (let i = 0; i < 256; i++) perm[i] = i;
+  for (let i = 255; i > 0; i--) { const j = (r() * (i + 1)) | 0; const t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+  for (let i = 0; i < 512; i++) p[i] = perm[i & 255];
+  return function (x, y) {
+    let xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    xi &= 255; yi &= 255;
+    const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+    const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+    const a = p[xi] + yi, b = p[xi + 1] + yi;
+    const g00 = p[a] & 7, g01 = p[a + 1] & 7, g10 = p[b] & 7, g11 = p[b + 1] & 7;
+    const n00 = GX[g00] * xf + GY[g00] * yf;
+    const n10 = GX[g10] * (xf - 1) + GY[g10] * yf;
+    const n01 = GX[g01] * xf + GY[g01] * (yf - 1);
+    const n11 = GX[g11] * (xf - 1) + GY[g11] * (yf - 1);
+    const x1 = n00 + (n10 - n00) * u, x2 = n01 + (n11 - n01) * u;
+    return x1 + (x2 - x1) * v;
+  };
+}
+// fractional Brownian motion with per-octave domain rotation (reduces grid artefacts)
+function fbm(n, x, y, oct, lac = 2.0, gain = 0.5) {
+  let s = 0, a = 0.5, norm = 0;
+  for (let i = 0; i < oct; i++) {
+    s += a * n(x, y); norm += a; a *= gain;
+    const tx = (x * 0.8 - y * 0.6) * lac + 17.13, ty = (x * 0.6 + y * 0.8) * lac + 3.71;
+    x = tx; y = ty;
+  }
+  return s / norm;
+}
+// ridged multifractal — sharp crests for mountains, rock facets, couloirs
+function ridged(n, x, y, oct, lac = 2.03) {
+  let s = 0, a = 0.5, w = 1, norm = 0;
+  for (let i = 0; i < oct; i++) {
+    let v = 1 - Math.abs(n(x, y)); v *= v; v *= w;
+    w = clamp(v * 1.7, 0, 1);
+    s += v * a; norm += a; a *= 0.5;
+    const tx = (x * 0.8 - y * 0.6) * lac + 5.3, ty = (x * 0.6 + y * 0.8) * lac + 9.1;
+    x = tx; y = ty;
+  }
+  return s / norm;
+}
+const N = []; for (let i = 0; i < 24; i++) N.push(makeNoise(i));
+
+/* ------------------------- canvases / layers ------------------------- */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+function makeLayer(w = W, h = H) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+const BG = makeLayer();                 // sky + mountains + far forest (reflected by the lake)
+const bgx = BG.getContext('2d', { willReadFrequently: true });
+const SCENE = makeLayer();              // BG + water + reflections + lake mist
+const scx = SCENE.getContext('2d', { willReadFrequently: true });
+const FG = makeLayer();                 // banks, trees, rocks, plants (occluders for light shafts)
+const fgx = FG.getContext('2d', { willReadFrequently: true });
+const REF = makeLayer();                // mirrored bank trees, distorted into the water
+const rfx = REF.getContext('2d');
+const GLOW = makeLayer();               // additive emissive layer (flowers, fireflies)
+const glx = GLOW.getContext('2d');
+
+// view-ray / sun-ray geometry for scattering
+function viewDir(x, y) { const ax = (x - W / 2) / FOCAL, ay = (HZ - y) / FOCAL, l = Math.sqrt(ax * ax + ay * ay + 1); return [ax / l, ay / l, 1 / l]; }
+const SUN_DIR = viewDir(SUN.x, SUN.y);
+function sunCos(x, y) { const ax = (x - W / 2) / FOCAL, ay = (HZ - y) / FOCAL, l = Math.sqrt(ax * ax + ay * ay + 1); return (ax * SUN_DIR[0] + ay * SUN_DIR[1] + SUN_DIR[2]) / l; }
+function hgPhase(c, g) { const g2 = g * g; return (1 - g2) / Math.pow(1 + g2 - 2 * g * c, 1.5); }
+const sunSide = x => (SUN.x > x ? 1 : -1);          // which way light comes from, horizontally
+const sunProx = (x, y, s = 600) => Math.exp(-Math.hypot(x - SUN.x, (y - SUN.y) * 1.3) / s);
+
+/* =====================================================================
+   SKY — gradient base + Mie/Rayleigh-inspired scattering + lit clouds
+   ===================================================================== */
+const SKY_STOPS = [
+  [0.00, [22, 32, 76]], [0.20, [44, 56, 108]], [0.42, [104, 98, 146]], [0.60, [176, 130, 146]],
+  [0.74, [226, 160, 136]], [0.87, [246, 188, 142]], [1.00, [250, 208, 164]]
+];
+function skyBase(x, y, o) {
+  const t = clamp(y / HZ, 0, 1.05);
+  gradInto(SKY_STOPS, t, o);
+  const c = sunCos(x, y);
+  const mie = hgPhase(c, 0.8) * 0.008;          // tight forward-scattering aureole
+  const mie2 = hgPhase(c, 0.45) * 0.048;         // broad warm glow
+  const air = smooth(0.5, 1, t);                // long optical path near the horizon
+  const ray = 0.75 * (1 + c * c);               // Rayleigh phase (cool sky opposite the sun)
+  o[0] += 255 * mie + 235 * mie2 * (0.25 + 0.75 * air);
+  o[1] += 172 * mie + 150 * mie2 * (0.25 + 0.75 * air);
+  o[2] += 96 * mie + 104 * mie2 * (0.25 + 0.75 * air);
+  const cool = (1.5 - ray) * 0.18 * (1 - air);
+  o[0] -= 22 * cool; o[1] -= 8 * cool; o[2] += 14 * cool;
+  return sunKnee(o, Math.hypot(x - SUN.x, y - SUN.y));
+}
+// golden highlight roll-off around the sun, so the pale solar disk reads against its aureole
+function sunKnee(o, d) {
+  const kw = Math.exp(-d / 170);
+  if (kw < 0.01) return o;
+  const k = (v, c) => v < c * 0.8 ? v : lerp(v, c * 0.8 + c * 0.2 * (1 - Math.exp(-(v - c * 0.8) / (c * 0.35))), kw);
+  o[0] = k(o[0], 252); o[1] = k(o[1], 222); o[2] = k(o[2], 172);
+  return o;
+}
+function cloudInto(x, y, o) {
+  const cu = x * 0.00155, cv = y * 0.0056;
+  const q = fbm(N[2], cu * 0.8 + 5.2, cv * 0.8 + 1.3, 3);
+  const wu = cu + 0.85 * q, wv = cv + 0.35 * q;
+  const dsy = Math.hypot(x - SUN.x, (y - SUN.y) * 1.2);
+  const band = 0.9 * gauss1(y - 205, 130) + 0.6 * gauss1(y - 392, 46) + 0.3 * gauss1(y - 70, 70);
+  const d = fbm(N[1], wu, wv, 6);
+  let cov = smooth(0.05, 0.38, d + (band - 0.75) * 0.45);
+  cov *= 1 - 0.8 * Math.exp(-dsy / 170);
+  if (cov <= 0.002) return;
+  // self-shadowing: sample density 22 px toward the sun
+  const l = Math.max(1, Math.hypot(SUN.x - x, SUN.y - y));
+  const du = (SUN.x - x) / l * 22 * 0.00155, dv = (SUN.y - y) / l * 22 * 0.0056;
+  const d2 = fbm(N[1], wu + du, wv + dv, 4);
+  const lit = clamp(0.5 + (d - d2) * 6, 0, 1);
+  const tt = y / HZ, px = sunProx(x, y, 520), pw = sunProx(x, y, 950);
+  const sh = mixc([66, 62, 104], [156, 104, 120], tt);
+  const li = mixc([246, 162, 140], [255, 228, 186], px);
+  const k = lit * (0.4 + 0.6 * pw);
+  let r = lerp(sh[0], li[0], k), g = lerp(sh[1], li[1], k), b = lerp(sh[2], li[2], k);
+  const core = smooth(0.25, 0.55, d) * (1 - px) * 0.25;   // dense cores darker
+  r *= 1 - core; g *= 1 - core; b *= 1 - core * 0.6;
+  r += 50 * tt * (1 - lit); g += 18 * tt * (1 - lit);       // warm bounce on undersides
+  const edge = cov * (1 - cov) * 4 * sunProx(x, y, 260);    // silver lining
+  r += 255 * edge * 0.9; g += 215 * edge * 0.9; b += 160 * edge * 0.9;
+  const a = cov * 0.93;
+  o[0] = lerp(o[0], r, a); o[1] = lerp(o[1], g, a); o[2] = lerp(o[2], b, a);
+}
+function sunInto(x, y, o) {
+  const d = Math.hypot(x - SUN.x, y - SUN.y);
+  const disk = smooth(25.5, 22.5, d);
+  const g = Math.exp(-d / 16) * 0.25 + Math.exp(-d / 60) * 0.3 + Math.exp(-d / 170) * 0.12;
+  o[0] += 255 * g; o[1] += 218 * g; o[2] += 160 * g;
+  sunKnee(o, d);
+  o[0] = lerp(o[0], 255, disk); o[1] = lerp(o[1], 252, disk); o[2] = lerp(o[2], 238, disk);
+}
+
+/* =====================================================================
+   MOUNTAINS & FAR FORESTS — four silhouetted layers with
+   ridged-noise relief, alpenglow, snow, aerial perspective and veils
+   ===================================================================== */
+const ridgeA = new Float32Array(W), ridgeB = new Float32Array(W), ridgeC = new Float32Array(W), ridgeD = new Float32Array(W);
+function addConiferSpikes(arr, count, hmin, hmax, r, density, ground) {
+  const base = ground || arr.slice();
+  for (let i = 0; i < count; i++) {
+    const x0 = r() * W, dn = density(x0);
+    if (r() > dn) continue;
+    const h = r.range(hmin, hmax) * (0.55 + 0.45 * dn);
+    const w = h * r.range(0.22, 0.34);
+    const tiers = 3 + (h / 5 | 0);
+    const by = base[clamp(Math.round(x0), 0, W - 1)] + 1;
+    const x1 = Math.max(0, Math.floor(x0 - w)), x2 = Math.min(W - 1, Math.ceil(x0 + w));
+    for (let x = x1; x <= x2; x++) {
+      const f = Math.abs(x - x0) / w; if (f >= 1) continue;
+      const top = by - h * Math.pow(1 - f, 1.15) * (0.86 + 0.14 * Math.abs(Math.sin(f * tiers * 1.7 + i)));
+      if (top < arr[x]) arr[x] = top;
+    }
+  }
+}
+function buildRidges() {
+  for (let x = 0; x < W; x++) {
+    let h = 120 + 230 * ridged(N[3], x * 0.00105 + 11.3, 7.7, 7);
+    h += 120 * gauss1(x - 470, 260) + 175 * gauss1(x - 1630, 250) + 30 * gauss1(x - 860, 140);
+    h *= 1 - 0.45 * gauss1(x - SUN.x, 260);              // a natural saddle where the sun rises
+    ridgeA[x] = HZ - h;
+    let hb = 45 + 120 * ridged(N[4], x * 0.0021 + 2.1, 3.3, 6) + 70 * gauss1(x - 200, 240) + 60 * gauss1(x - 1780, 220);
+    hb *= 1 - 0.88 * gauss1(x - SUN.x, 230);           // the middle range opens into a valley below the sun
+    ridgeB[x] = HZ - hb;
+    const hc = 14 + 30 * (0.5 + fbm(N[5], x * 0.0032, 1.7, 4)) + 75 * gauss1(x - 40, 300) + 60 * gauss1(x - 1890, 250);
+    ridgeC[x] = HZ - hc;
+    ridgeD[x] = HZ - 4 - 4 * (0.5 + fbm(N[6], x * 0.01, 0.3, 3));
+  }
+  // keep the sun sitting in the col: shift both ranges so the saddle floor lands just below it
+  const sx = Math.round(SUN.x);
+  let mA = 1e9;
+  for (let x = sx - 60; x <= sx + 60; x++) mA = Math.min(mA, ridgeA[x]);
+  const dA = (SUN.y + 12) - mA;
+  for (let x = 0; x < W; x++) {
+    ridgeA[x] = Math.min(HZ - 60, ridgeA[x] + dA * gauss1(x - SUN.x, 420));
+    ridgeB[x] = Math.min(HZ - 8, ridgeB[x]);
+  }
+  const r = makeRand(11);
+  addConiferSpikes(ridgeC, 1300, 5, 18, r, x => 0.55 + 0.45 * N[7](x * 0.004, 1));
+  // far shore forest: clustered stands of varied height rather than an even comb
+  const groundD = ridgeD.slice();
+  addConiferSpikes(ridgeD, 2200, 4, 22, r, x => (0.45 + 0.55 * smooth(-0.35, 0.25, fbm(N[7], x * 0.004, 5, 3))) * (0.55 + 0.45 * smooth(100, 500, Math.abs(x - SUN.x))));
+  addConiferSpikes(ridgeD, 260, 22, 44, r, x => smooth(0.0, 0.3, fbm(N[7], x * 0.004, 5, 3)) * smooth(80, 400, Math.abs(x - SUN.x)), groundD);
+}
+function mistVeil(x, y, ridge) {
+  const v = smooth(-0.1, 0.45, fbm(N[13], x * 0.0022, y * 0.011, 4));
+  return v * smooth(ridge + (HZ - ridge) * 0.35, HZ, y);
+}
+function mistColor(x, y, o) {
+  const p = sunProx(x, y, 520);
+  o[0] = lerp(172, 255, p); o[1] = lerp(160, 214, p); o[2] = lerp(182, 172, p); return o;
+}
+function renderBackground() {
+  buildRidges();
+  const img = bgx.createImageData(W, H), D = img.data;
+  const s = [0, 0, 0], o = [0, 0, 0], m = [0, 0, 0];
+  for (let y = 0; y <= HZ + 2; y++) {
+    for (let x = 0; x < W; x++) {
+      skyBase(x, y, s);
+      const xl = x < 1 ? 1 : x > W - 2 ? W - 2 : x;
+      const side = sunSide(x), away = smooth(60, 650, Math.abs(x - SUN.x));
+      if (y >= ridgeD[x]) {                                   // far shore treeline
+        const dd = y - ridgeD[x];
+        const tex = fbm(N[12], x * 0.09, y * 0.12, 3);
+        o[0] = 13 + 16 * tex; o[1] = 22 + 18 * tex; o[2] = 22 + 12 * tex;
+        const hz = 0.1 + 0.55 * smooth(HZ - 16, HZ + 1, y) + 0.12 * sunProx(x, y, 300);
+        o[0] = lerp(o[0], s[0], hz); o[1] = lerp(o[1], s[1], hz); o[2] = lerp(o[2], s[2], hz);
+        const rim = dd < 2.2 ? (1 - dd / 2.2) * Math.exp(-Math.abs(x - SUN.x) / 330) : 0;
+        o[0] += 255 * rim; o[1] += 196 * rim; o[2] += 120 * rim;
+        const mv = mistVeil(x, y, ridgeD[x] - 20) * 0.7; mistColor(x, y, m);
+        o[0] = lerp(o[0], m[0], mv); o[1] = lerp(o[1], m[1], mv); o[2] = lerp(o[2], m[2], mv);
+      } else if (y >= ridgeC[x]) {                            // forested foothills
+        const dd = y - ridgeC[x];
+        const tex = fbm(N[12], x * 0.06, y * 0.09, 3);
+        const lit = clamp(0.35 + tex * 0.9, 0, 1) * away * 0.75;
+        o[0] = lerp(22, 78, lit); o[1] = lerp(36, 78, lit); o[2] = lerp(40, 62, lit);
+        const hz = 0.2 + 0.45 * smooth(ridgeC[x] + 10, HZ, y);
+        o[0] = lerp(o[0], s[0], hz); o[1] = lerp(o[1], s[1], hz); o[2] = lerp(o[2], s[2], hz);
+        const rim = dd < 2.5 ? (1 - dd / 2.5) * Math.exp(-Math.abs(x - SUN.x) / 300) * 0.8 : 0;
+        o[0] += 255 * rim; o[1] += 200 * rim; o[2] += 140 * rim;
+        const mv = mistVeil(x, y, ridgeC[x]) * 0.65; mistColor(x, y, m);
+        o[0] = lerp(o[0], m[0], mv); o[1] = lerp(o[1], m[1], mv); o[2] = lerp(o[2], m[2], mv);
+      } else if (y >= ridgeB[x]) {                            // middle range
+        const dd = y - ridgeB[x];
+        const u = x * 0.006, v = y * 0.006;
+        const hc = ridged(N[10], u + 7, v * 0.6, 5);
+        const gx = ridged(N[10], u + 7.012, v * 0.6, 5) - ridged(N[10], u + 6.988, v * 0.6, 5);
+        const slope = (ridgeB[xl + 1] - ridgeB[xl - 1]) * 0.5;
+        const lit = smooth(-0.035, 0.035, gx * side + clamp(slope * side, -1, 1) * 0.03 * Math.exp(-dd / 60));
+        const snow = smooth(0.45, 0.6, (hc - 0.45) * 2.2 + 0.5 - dd / 80 + 0.15 * N[9](x * 0.02, y * 0.02));
+        const forest = smooth(0.35, 0.6, dd / 160 + 0.25 * fbm(N[11], x * 0.01, y * 0.02, 3));
+        const la = lit * (0.25 + 0.75 * away);
+        let r = lerp(52, 176, la), g = lerp(56, 116, la), b = lerp(92, 112, la);
+        r = lerp(r, lerp(118, 250, la), snow); g = lerp(g, lerp(126, 204, la), snow); b = lerp(b, lerp(178, 186, la), snow);
+        const ft = 0.75 + 0.5 * fbm(N[12], x * 0.05, y * 0.07, 3);
+        r = lerp(r, 30 * ft + 30 * la, forest); g = lerp(g, 42 * ft + 24 * la, forest); b = lerp(b, 58 * ft, forest);
+        const hz = 0.2 + 0.38 * smooth(ridgeB[x] + 30, HZ, y) + 0.2 * sunProx(x, y, 320);
+        o[0] = lerp(r, s[0], hz); o[1] = lerp(g, s[1], hz); o[2] = lerp(b, s[2], hz);
+        const rim = dd < 3.5 ? (1 - dd / 3.5) * Math.exp(-Math.abs(x - SUN.x) / 260) * 0.9 : 0;
+        o[0] += 255 * rim; o[1] += 205 * rim; o[2] += 150 * rim;
+        const mv = mistVeil(x, y, ridgeB[x]) * 0.6; mistColor(x, y, m);
+        o[0] = lerp(o[0], m[0], mv); o[1] = lerp(o[1], m[1], mv); o[2] = lerp(o[2], m[2], mv);
+      } else if (y >= ridgeA[x]) {                            // great far range
+        const dd = y - ridgeA[x];
+        const u = x * 0.0042, v = y * 0.0042;
+        const hc = ridged(N[8], u + 3, v * 0.62, 6);
+        const gx = ridged(N[8], u + 3.012, v * 0.62, 6) - ridged(N[8], u + 2.988, v * 0.62, 6);
+        const slope = (ridgeA[xl + 1] - ridgeA[xl - 1]) * 0.5;
+        const lit = smooth(-0.03, 0.03, gx * side + clamp(slope * side, -1, 1) * 0.03 * Math.exp(-dd / 90));
+        const snow = smooth(0.45, 0.6, (hc - 0.45) * 2.2 + 0.55 - dd / 230 + 0.15 * fbm(N[9], x * 0.012, y * 0.012, 3));
+        const la = lit * (0.3 + 0.7 * away);
+        let r = lerp(58, 220, la), g = lerp(60, 140, la), b = lerp(104, 118, la);
+        const sl = (0.15 + 0.85 * lit) * (0.3 + 0.7 * away);
+        r = lerp(r, lerp(132, 255, sl), snow); g = lerp(g, lerp(142, 214, sl), snow); b = lerp(b, lerp(198, 190, sl), snow);
+        const hz = 0.16 + 0.42 * smooth(ridgeA[x] + 60, HZ, y) + 0.22 * sunProx(x, y, 300);
+        o[0] = lerp(r, s[0], hz); o[1] = lerp(g, s[1], hz); o[2] = lerp(b, s[2], hz);
+        const rim = dd < 5 ? (1 - dd / 5) * Math.exp(-Math.abs(x - SUN.x) / 240) : 0;
+        o[0] += 255 * rim; o[1] += 215 * rim; o[2] += 160 * rim;
+      } else {                                                // open sky
+        o[0] = s[0]; o[1] = s[1]; o[2] = s[2];
+        cloudInto(x, y, o);
+        sunInto(x, y, o);
+      }
+      const i = (y * W + x) * 4;
+      D[i] = o[0]; D[i + 1] = o[1]; D[i + 2] = o[2]; D[i + 3] = 255;
+    }
+  }
+  bgx.putImageData(img, 0, 0);
+  return D;
+}
+let BGD = null;   // background pixel buffer, sampled by the water shader
+
+/* =====================================================================
+   SHORELINE — the lake is framed by two receding banks
+   ===================================================================== */
+const EL = new Float32Array(H + 1), ER = new Float32Array(H + 1);
+function buildShore() {
+  for (let y = 0; y <= H; y++) {
+    if (y < HZ) { EL[y] = -1; ER[y] = W + 1; continue; }
+    const t = (y - HZ) / (H - HZ);
+    EL[y] = 58 + 560 * Math.pow(t, 1.7) + 46 * fbm(N[10], y * 0.018, 0.5, 4) * (0.25 + t) + 14 * N[11](y * 0.09, 2) * t;
+    ER[y] = 1884 - 470 * Math.pow(t, 1.9) + 46 * fbm(N[10], y * 0.018, 9.5, 4) * (0.25 + t) + 14 * N[11](y * 0.09, 7) * t;
+  }
+}
+const isLand = (x, y) => y >= HZ && (x < EL[y | 0] || x > ER[y | 0]);
+
+/* =====================================================================
+   WATER — perspective-correct ripple field, Fresnel reflection of the
+   background, clear shallows with pebbles & caustics, wind patches
+   ===================================================================== */
+const RINGS = [
+  { x: -3.2, z: 14, R: 4.5, k: 9, a: 0.55 },
+  { x: 4.4, z: 27, R: 5.5, k: 7, a: 0.5 },
+  { x: 0.9, z: 9.5, R: 3.2, k: 12, a: 0.42 }
+];
+function waterHeight(X, Z, patch) {
+  let h = fbm(N[14], X * 0.35, Z * 0.11, 4) * patch;
+  h += 0.32 * N[15](X * 1.6, Z * 0.7) * patch;
+  for (let i = 0; i < RINGS.length; i++) {
+    const rg = RINGS[i], dx = X - rg.x, dz = Z - rg.z;
+    const r = Math.sqrt(dx * dx + dz * dz);
+    if (r < rg.R) h += rg.a * Math.sin(r * rg.k) * Math.exp(-r * 0.7) * (1 - r / rg.R);
+  }
+  return h;
+}
+function renderWater() {
+  const out = new ImageData(W, H), O = out.data, S = BGD;
+  O.set(S);
+  const rowLen = W * 4;
+  for (let y = HZ + 1; y < H; y++) {
+    const dz = y - HZ, tn = dz / (H - HZ);
+    const Z = CAM_H * FOCAL / dz;
+    const e = 0.03 + Z * 0.004;
+    const fade = smooth(2, 45, dz);
+    const ampY = (2.5 + 30 * tn) * fade, ampX = (1 + 10 * tn) * fade;
+    const blur = Math.max(1, Math.round(0.6 + dz * 0.012));
+    const R = lerp(0.95, 0.5, Math.pow(tn, 0.9));
+    for (let x = 0; x < W; x++) {
+      const X = (x - W / 2) * CAM_H / dz;
+      const patch = 0.16 + 0.95 * smooth(-0.05, 0.35, fbm(N[16], X * 0.03, Z * 0.02, 3));
+      const h0 = waterHeight(X, Z, patch);
+      const hx = (waterHeight(X + e, Z, patch) - h0) / e;
+      const hz = (waterHeight(X, Z + e, patch) - h0) / e;
+      const sy = clamp(Math.round(2 * HZ - y + clamp(hz, -2, 2) * ampY * 0.8), 0, HZ);
+      const sx = clamp(Math.round(x + clamp(hx, -2, 2) * ampX * 0.5), 0, W - 1);
+      // three vertical taps -> softer, distance-dependent reflection
+      const y0 = Math.max(0, sy - blur), y2 = Math.min(HZ, sy + blur);
+      const i0 = y0 * rowLen + sx * 4, i1 = sy * rowLen + sx * 4, i2 = y2 * rowLen + sx * 4;
+      let rr = (S[i0] + 2 * S[i1] + S[i2]) * 0.25, rg = (S[i0 + 1] + 2 * S[i1 + 1] + S[i2 + 1]) * 0.25, rb = (S[i0 + 2] + 2 * S[i1 + 2] + S[i2 + 2]) * 0.25;
+      const lum = (rr + rg + rb) / 3;
+      if (lum > 236) { const k = (lum - 236) / 19 * 1.6; rr += 40 * k; rg += 30 * k; rb += 18 * k; }   // glitter
+      // seeing into the clear lake
+      const nb = Math.min(Math.max(1, x - EL[y]), Math.max(1, ER[y] - x));
+      const shallow = clamp(smooth(0.42, 1, tn) * 0.85 + Math.exp(-nb / (12 + 70 * tn)) * 0.8, 0, 1);
+      const b = fbm(N[17], X * 2.6, Z * 2.6, 4);
+      const pb = smooth(-0.05, 0.28, b);
+      const cs = Math.pow(1 - Math.abs(N[18](X * 4.5 + hx * 0.3, Z * 4.5 + hz * 0.3)), 7) * shallow;
+      let ur = lerp(16, lerp(56, 112, pb) + 60 * cs, shallow * 0.8);
+      let ug = lerp(30, lerp(54, 96, pb) + 50 * cs, shallow * 0.8);
+      let ub = lerp(38, lerp(46, 70, pb) + 26 * cs, shallow * 0.8);
+      const RR = clamp(R - shallow * 0.12, 0.3, 1);
+      let r = rr * RR * 0.9 + ur * (1 - RR), g = rg * RR * 0.895 + ug * (1 - RR), bl = rb * RR * 0.9 + ub * (1 - RR);
+      if (dz < 3) { const k = (1 - dz / 3) * 0.3 * Math.exp(-Math.abs(x - SUN.x) / 500); r += 255 * k; g += 220 * k; bl += 170 * k; }
+      const i = y * rowLen + x * 4;
+      O[i] = r; O[i + 1] = g; O[i + 2] = bl; O[i + 3] = 255;
+    }
+  }
+  scx.putImageData(out, 0, 0);
+}
+function compositeReflections() {
+  rfx.globalCompositeOperation = 'source-atop';
+  rfx.fillStyle = 'rgba(12,22,26,0.38)'; rfx.fillRect(0, 0, W, H);
+  rfx.globalCompositeOperation = 'source-over';
+  scx.save();
+  scx.globalAlpha = 0.82;
+  for (let y = HZ + 1; y < H; y++) {
+    const t = (y - HZ) / (H - HZ);
+    const off = (N[19](y * 0.13, 0.5) * 2 + N[19](y * 0.55, 3)) * (0.5 + 7 * t);
+    scx.drawImage(REF, 0, y, W, 1, off, y, W, 1);
+  }
+  scx.restore();
+}
+function renderLakeMist() {
+  const top = HZ - 110, hgt = 300;
+  const c = makeLayer(W, hgt), g = c.getContext('2d'), img = g.createImageData(W, hgt), D = img.data, m = [0, 0, 0];
+  for (let j = 0; j < hgt; j++) {
+    const wy = top + j;
+    const band = gauss1(wy - (HZ + 4), 30) + 0.55 * gauss1(wy - (HZ + 70), 45) + 0.35 * gauss1(wy - (HZ - 50), 40);
+    for (let x = 0; x < W; x++) {
+      const n = fbm(N[23], x * 0.0015, wy * 0.019, 5);
+      const a = smooth(-0.12, 0.5, n) * band * 0.72;
+      if (a < 0.004) continue;
+      mistColor(x, wy, m);
+      const i = (j * W + x) * 4;
+      D[i] = m[0]; D[i + 1] = m[1]; D[i + 2] = m[2]; D[i + 3] = a * 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  scx.drawImage(c, 0, top);
+}
+
+/* =====================================================================
+   BANKS — per-pixel mossy ground with dappled light and wet lips
+   ===================================================================== */
+function renderBanks() {
+  const img = fgx.createImageData(W, H), D = img.data, s = [0, 0, 0];
+  for (let y = HZ; y < H; y++) {
+    const dz = y - HZ + 1, t = (y - HZ) / (H - HZ), Z = CAM_H * FOCAL / dz;
+    for (let x = 0; x < W; x++) {
+      const left = x < EL[y] + 1, right = x > ER[y] - 1;
+      if (!left && !right) continue;
+      const de = left ? EL[y] - x : x - ER[y];
+      const a = clamp(de + 0.5, 0, 1);
+      if (a <= 0) continue;
+      const X = (x - W / 2) * CAM_H / dz;
+      const g1 = fbm(N[20], X * 0.25, Z * 0.25, 5);
+      const g2 = fbm(N[21], X * 1.2, Z * 1.2, 3);
+      const fine = N[22](x * 0.35, y * 0.5) * 0.5 + N[22](x * 0.9, y * 1.3) * 0.5;
+      const mk = clamp(0.5 + g1 * 1.3 + fine * 0.35, 0, 1);
+      let r = lerp(22, 82, mk), g = lerp(30, 94, mk), b = lerp(16, 34, mk);
+      const ep = smooth(0.08, 0.3, g2) * 0.75;                         // bare earth and needle litter
+      r = lerp(r, 62 + fine * 26, ep); g = lerp(g, 46 + fine * 16, ep); b = lerp(b, 30 + fine * 8, ep);
+      const litter = smooth(0.32, 0.5, N[21](X * 9, Z * 9)) * (0.4 + t * 0.6);
+      r = lerp(r, 120, litter * 0.45); g = lerp(g, 76, litter * 0.45); b = lerp(b, 34, litter * 0.45);
+      const hollow = smooth(-0.05, -0.35, g1) * 0.45;                  // damp dark hollows
+      r *= 1 - hollow; g *= 1 - hollow; b *= 1 - hollow * 0.8;
+      // canopy shadow on the left, open light on the right bank
+      const sunlit = left ? 0.3 + 0.45 * smooth(0, 1, (x - EL[y] + 260) / 260) * (1 - t * 0.6) : 0.8;
+      const dp = smooth(0.16, 0.3, fbm(N[22], X * 0.45 + 3, Z * 0.45, 3)) * sunlit;
+      const shade = 0.5 + 0.5 * sunlit;
+      r = r * shade + 150 * dp; g = g * shade + 110 * dp; b = b * shade + 46 * dp;
+      // wet lip and highlight at the water's edge
+      const lip = 1 - smooth(0, 3 + 12 * t, de);
+      r = lerp(r, 30, lip * 0.75); g = lerp(g, 26, lip * 0.75); b = lerp(b, 22, lip * 0.75);
+      if (de < 1.6) { const k = (1 - de / 1.6) * 0.35; r += 200 * k; g += 180 * k; b += 150 * k; }
+      // aerial perspective & low mist
+      skyBase(x, HZ - 4, s);
+      const hz = Math.pow(1 - t, 5) * 0.78;
+      r = lerp(r, s[0], hz); g = lerp(g, s[1], hz); b = lerp(b, s[2], hz);
+      const i = (y * W + x) * 4;
+      D[i] = r; D[i + 1] = g; D[i + 2] = b; D[i + 3] = a * 255;
+    }
+  }
+  fgx.putImageData(img, 0, 0);
+}
+
+/* =====================================================================
+   BANK CONIFERS — tiered, drooping boughs of individual needle tufts.
+   Each tree is drawn twice: upright and mirrored for the lake.
+   ===================================================================== */
+function drawConifer(g, seed, x, y, h, haze, hc) {
+  const r = makeRand(seed);
+  const lean = r.range(-0.035, 0.035);
+  const side = sunSide(x);
+  const light = (0.35 + 0.65 * sunProx(x, y - h * 0.6, 900)) * (1 - haze * 0.5);
+  const dark = rgba(mixc([12, 22, 19], hc, haze));
+  const mid = rgba(mixc([24, 40, 29], hc, haze), 0.92);
+  const mid2 = rgba(mixc([38, 56, 35], hc, haze), 0.85);
+  const litc = rgba(mixc([200, 162, 98], hc, haze * 0.7), clamp(light, 0, 1) * 0.5);
+  const sc = h / 160;
+  g.lineCap = 'round';
+  g.strokeStyle = rgba(mixc([42, 30, 24], hc, haze));
+  g.lineWidth = Math.max(0.8, h * 0.022);
+  g.beginPath(); g.moveTo(x, y); g.lineTo(x + lean * h, y - h); g.stroke();
+  const tiers = Math.max(7, Math.floor(h / 6.5));
+  for (let i = 0; i < tiers; i++) {
+    const f = (i + r() * 0.8) / tiers;
+    if (f < 0.025 || (f > 0.15 && r() < 0.12)) continue;
+    const by = y - h + f * h * 0.9, bx = x + lean * h * (1 - f);
+    const reach = h * 0.24 * Math.pow(f, 0.8) * r.range(0.65, 1.12) * (1 + 0.18 * Math.sin(f * 23 + seed));
+    for (let s = -1; s <= 1; s += 2) {
+      if (f > 0.2 && r() < 0.12) continue;
+      const len = reach * r.range(0.7, 1.1);
+      const droop = r.range(0.12, 0.38);
+      const ex = bx + s * len, ey = by + len * droop;
+      const cx = bx + s * len * 0.55, cy = by - len * 0.05;
+      g.fillStyle = dark;
+      g.beginPath(); g.moveTo(bx, by - 1.2 * sc);
+      g.quadraticCurveTo(cx, cy - len * 0.06, ex, ey);
+      g.quadraticCurveTo(bx + s * len * 0.4, by + len * 0.3, bx, by + len * 0.16 + 1);
+      g.fill();
+      const steps = Math.max(3, (len / 2.2) | 0);
+      g.lineWidth = Math.max(0.6, 0.9 * sc);
+      g.strokeStyle = r() < 0.5 ? mid : mid2;
+      g.beginPath();
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps, it = 1 - t;
+        const px = it * it * bx + 2 * it * t * cx + t * t * ex, py = it * it * by + 2 * it * t * cy + t * t * ey;
+        const nl = (1.8 + 3 * (1 - t)) * Math.max(0.6, sc);
+        g.moveTo(px, py); g.lineTo(px + s * r.range(-0.5, 2) * sc, py + nl * r.range(0.6, 1.2));
+        if (r() < 0.6) { g.moveTo(px, py); g.lineTo(px - s * r.range(0, 1.5) * sc, py + nl * 0.7); }
+      }
+      g.stroke();
+      if ((s === side || f < 0.18) && r() < 0.75) {
+        g.strokeStyle = litc; g.lineWidth = Math.max(0.5, 0.7 * sc);
+        g.beginPath();
+        for (let k = Math.ceil(steps * 0.45); k <= steps; k++) {
+          if (r() < 0.45) continue;
+          const t = k / steps, it = 1 - t;
+          const px = it * it * bx + 2 * it * t * cx + t * t * ex, py = it * it * by + 2 * it * t * cy + t * t * ey - 0.8 * sc;
+          g.moveTo(px, py); g.lineTo(px + s * r.range(0.5, 2.2) * sc, py + r.range(-0.4, 1.2) * sc);
+        }
+        g.stroke();
+      }
+    }
+  }
+}
+function renderBankForests() {
+  const r = makeRand(21), trees = [];
+  for (let i = 0; i < 95; i++) {
+    const y = HZ + 2 + Math.pow(r(), 1.7) * 205;
+    const x = r.range(-50, EL[y | 0] - 10);
+    if (x > EL[y | 0] - 8) continue;
+    trees.push({ x, y, h: Math.min(460, (y - HZ + 16) * r.range(1.4, 2.3)) });
+  }
+  for (let i = 0; i < 110; i++) {
+    const y = HZ + 2 + Math.pow(r(), 1.5) * 250;
+    const x = r.range(ER[y | 0] + 10, W + 50);
+    trees.push({ x, y, h: Math.min(520, (y - HZ + 16) * r.range(1.5, 2.5)) });
+  }
+  trees.sort((a, b) => a.y - b.y);
+  const s = [0, 0, 0];
+  trees.forEach((t, i) => {
+    skyBase(t.x, HZ - 10, s);
+    const haze = clamp(1 - (t.y - HZ) / 170, 0, 1) * 0.8;
+    drawConifer(fgx, 5000 + i, t.x, t.y, t.h, haze, s.slice());
+    rfx.setTransform(1, 0, 0, -1, 0, 2 * t.y);
+    drawConifer(rfx, 5000 + i, t.x, t.y, t.h, haze, s.slice());
+    rfx.setTransform(1, 0, 0, 1, 0, 0);
+  });
+}
+
+/* =====================================================================
+   ROCKS — per-pixel heightfield boulders: ridged facets, cracks,
+   lichen, moss on upward faces, sun rim-light, ambient occlusion
+   ===================================================================== */
+function normalize3(v) { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; }
+function makeRock(cx, rw, rh, seed, opts) {
+  const r = makeRand(seed), nA = N[2 + (seed % 7)];
+  const o1 = r.range(0, 90), o2 = r.range(0, 90);
+  const w = Math.ceil(rw * 2.7) + 8, h = Math.ceil(rh * 2.5) + 8;
+  const c = makeLayer(w, h), cg = c.getContext('2d'), img = cg.createImageData(w, h), D = img.data;
+  const ox = w / 2, oy = h * 0.56;
+  const side = sunSide(cx);
+  const L = normalize3([side * 0.6, -0.6, 0.5]);
+  const lightK = opts.light ?? 1, mossK = opts.moss ?? 0;
+  const hf = (u, v) => {
+    const rr = u * u + v * v;
+    return Math.sqrt(Math.max(0, 1 - rr)) * 0.9 + 0.13 * ridged(nA, u * 2.1 + o1, v * 2.1 + o2, 4) + 0.03 * fbm(nA, u * 9 + o2, v * 9, 2);
+  };
+  for (let py = 0; py < h; py++) {
+    for (let px = 0; px < w; px++) {
+      const u = (px - ox) / rw, v = (py - oy) / rh;
+      const vcut = 0.62 + 0.07 * nA(u * 4 + o1, o2);
+      if (v > vcut) continue;
+      const th = Math.atan2(v, u), cs = Math.cos(th), sn = Math.sin(th);
+      const lim = 1 + 0.2 * fbm(nA, cs * 1.3 + o1, sn * 1.3 + o2, 3) + 0.06 * nA(cs * 5 + o2, sn * 5 + o1);
+      const uu = u / lim, vv = v / lim, rho = Math.sqrt(uu * uu + vv * vv);
+      if (rho >= 1) continue;
+      const e = 0.012, h0 = hf(uu, vv);
+      let nx = -(hf(uu + e, vv) - h0) / e * 0.55, ny = -(hf(uu, vv + e) - h0) / e * 0.55, nz = 1;
+      const nl = Math.hypot(nx, ny, nz); nx /= nl; ny /= nl; nz /= nl;
+      const diff = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]);
+      const amb = 0.3 + 0.22 * Math.max(0, -ny);
+      const t1 = fbm(nA, uu * 3 + o1, vv * 3, 4);
+      let ar = lerp(78, 132, 0.5 + t1), ag = lerp(74, 122, 0.5 + t1), ab = lerp(72, 108, 0.5 + t1);
+      const lich = smooth(0.26, 0.36, nA(uu * 7 + o2, vv * 7 + o1)) * 0.55;
+      ar = lerp(ar, 176, lich); ag = lerp(ag, 156, lich); ab = lerp(ab, 98, lich);
+      const crack = 1 - smooth(0.0, 0.045, Math.abs(nA(uu * 4 + o1 * 2, vv * 4.5)));
+      ar *= 1 - crack * 0.55; ag *= 1 - crack * 0.55; ab *= 1 - crack * 0.5;
+      const fine = 0.5 + 0.5 * nA(uu * 34 + o1, vv * 34);
+      const moss = smooth(0.04, 0.3, -ny * 0.95 + fbm(nA, uu * 3.4 + o2, vv * 3.4 + o1, 4) * 0.95 - 0.12 + mossK);
+      ar = lerp(ar, lerp(30, 92, fine), moss); ag = lerp(ag, lerp(48, 118, fine), moss); ab = lerp(ab, lerp(22, 40, fine), moss);
+      const sunL = diff * lightK;
+      let cr = ar / 255 * (amb * 150 + sunL * 270), cgc = ag / 255 * (amb * 165 + sunL * 215), cb = ab / 255 * (amb * 200 + sunL * 150);
+      const ao = 1 - 0.6 * smooth(0.0, 0.62, v);
+      cr *= ao; cgc *= ao; cb *= ao;
+      const rim = smooth(0.8, 1, rho) * Math.max(0, uu * side * 0.6 - vv * 0.8) * (opts.rim ?? 0.8) * (1 + 0.3 * moss);
+      cr += 255 * rim * 0.45; cgc += 205 * rim * 0.45; cb += 130 * rim * 0.45;
+      if (opts.haze) { const hz = opts.haze; cr = lerp(cr, opts.hc[0], hz); cgc = lerp(cgc, opts.hc[1], hz); cb = lerp(cb, opts.hc[2], hz); }
+      const a = clamp((1 - rho) * rw * lim * 0.9, 0, 1) * clamp((vcut - v) * rh * 0.5, 0, 1);
+      const i = (py * w + px) * 4;
+      D[i] = cr; D[i + 1] = cgc; D[i + 2] = cb; D[i + 3] = a * 255;
+    }
+  }
+  cg.putImageData(img, 0, 0);
+  return { c, ox, oy };
+}
+function placeRock(cx, cy, rw, rh, seed, opts = {}) {
+  const rk = makeRock(cx, rw, rh, seed, opts);
+  const dx = cx - rk.ox, dy = cy - rk.oy;
+  const wl = cy + rh * (opts.sink ?? 0.32);
+  // contact shadow on the ground
+  fgx.save();
+  const sg = fgx.createRadialGradient(cx, wl, 0, cx, wl, rw * 1.25);
+  sg.addColorStop(0, 'rgba(8,10,6,0.5)'); sg.addColorStop(1, 'rgba(8,10,6,0)');
+  fgx.fillStyle = sg; fgx.beginPath(); fgx.ellipse(cx, wl, rw * 1.25, rh * 0.35, 0, 0, 7); fgx.fill();
+  fgx.restore();
+  // submerged body seen through clear water + mirrored reflection
+  scx.save(); scx.beginPath(); scx.rect(0, wl, W, H - wl); scx.clip();
+  scx.globalAlpha = 0.32; scx.drawImage(rk.c, dx, dy + 2);
+  scx.globalAlpha = 0.6; scx.translate(0, 2 * wl); scx.scale(1, -1);
+  scx.drawImage(rk.c, dx, dy);
+  scx.restore();
+  scx.save();
+  scx.strokeStyle = 'rgba(255,232,196,0.16)'; scx.lineWidth = 1.2;
+  for (let k = 1; k <= 3; k++) { scx.beginPath(); scx.ellipse(cx, wl + 1, rw * (0.95 + k * 0.22), rh * (0.06 + k * 0.035), 0, 0, 7); scx.stroke(); }
+  scx.restore();
+  // the dry part above the waterline
+  fgx.save(); fgx.beginPath(); fgx.rect(0, 0, W, wl); fgx.clip();
+  fgx.drawImage(rk.c, dx, dy);
+  fgx.restore();
+  fgx.save();
+  fgx.strokeStyle = 'rgba(255,236,200,0.28)'; fgx.lineWidth = 1.1;
+  fgx.beginPath(); fgx.ellipse(cx, wl, rw * 0.9, rh * 0.06, 0, Math.PI * 0.05, Math.PI * 0.95); fgx.stroke();
+  fgx.restore();
+}
+function renderShoreStones() {
+  // distant small stones along both shores (drawn before the bank forests for correct depth)
+  const s = [0, 0, 0];
+  const r = makeRand(31);
+  for (let i = 0; i < 14; i++) {
+    const y = HZ + 80 + Math.pow(r(), 1.2) * 200;
+    const left = r() < 0.5;
+    const x = left ? EL[y | 0] + r.range(-4, 12) : ER[y | 0] - r.range(-4, 12);
+    const sc = (y - HZ) / (H - HZ);
+    skyBase(x, HZ - 4, s);
+    placeRock(x, y, 10 + 50 * sc * r.range(0.6, 1.2), 7 + 30 * sc * r.range(0.6, 1.1), 300 + i,
+      { haze: Math.pow(1 - sc, 4) * 0.45, hc: s.slice(), moss: 0.05, sink: 0.4 });
+  }
+}
+function renderRocks() {
+  // foreground boulders
+  placeRock(470, 1012, 175, 112, 41, { moss: 0.15, light: 0.85 });
+  placeRock(105, 960, 120, 82, 42, { moss: 0.25, light: 0.55, rim: 0.4 });
+  placeRock(845, 1046, 112, 64, 43, { moss: 0.05, sink: 0.38 });
+  placeRock(1010, 1072, 74, 40, 44, { moss: 0.0, sink: 0.4 });
+  placeRock(1188, 996, 58, 34, 45, { moss: 0.1, sink: 0.42 });
+  placeRock(708, 905, 40, 25, 46, { moss: 0.1, sink: 0.4 });
+  placeRock(1296, 934, 44, 27, 47, { moss: 0.1, sink: 0.4 });
+  placeRock(1590, 1002, 195, 118, 48, { moss: 0.12, light: 1.05 });
+  placeRock(1432, 1058, 92, 58, 49, { moss: 0.1, sink: 0.36 });
+  placeRock(1820, 905, 110, 70, 50, { moss: 0.2, light: 0.9 });
+}
+
+/* =====================================================================
+   FRACTAL TREES — recursive gnarled limbs with phototropism,
+   cylindrical bark shading, furrows, moss, and leaf clusters
+   ===================================================================== */
+function growTree(sp) {
+  const r = makeRand(sp.seed);
+  const segs = [], tips = [];
+  function branch(x, y, ang, len, wid, depth) {
+    const n = Math.max(3, Math.ceil(len / 12));
+    const pts = [[x, y]];
+    let a = ang, px = x, py = y;
+    for (let i = 1; i <= n; i++) {
+      a += r.gauss() * sp.wander * (0.6 + depth * 0.25);
+      a += Math.sin(sp.towards - a) * sp.photo;
+      if (depth > 3) a += Math.cos(a) * sp.droop * (depth - 3) * 0.02 * Math.sign(Math.cos(a));
+      px += Math.cos(a) * len / n; py += Math.sin(a) * len / n;
+      pts.push([px, py]);
+    }
+    segs.push({ pts, w0: wid, w1: wid * sp.taper, depth });
+    const out = (sp.maxX && px > sp.maxX) || (sp.minX && px < sp.minX);
+    if (depth >= sp.maxDepth || wid < sp.minW || out) { if (!out || r() < 0.3) tips.push({ x: px, y: py, a, s: 1 }); return; }
+    if (depth >= sp.maxDepth - 3) tips.push({ x: pts[n >> 1][0], y: pts[n >> 1][1], a, s: 0.7 });
+    const kids = depth < 1 ? 2 + (r() < 0.5 ? 1 : 0) : 2 + (r() < sp.third ? 1 : 0);
+    for (let k = 0; k < kids; k++) {
+      const dir = kids === 2 ? (k === 0 ? -1 : 1) : k - 1;
+      const na = a + dir * sp.spread * r.range(0.55, 1.15) + r.gauss() * 0.14;
+      const nl = len * r.range(sp.lenMin, sp.lenMax) * (dir === 0 ? 1.06 : 1);
+      const nw = wid * sp.taper * (dir === 0 ? 0.92 : r.range(0.68, 0.88));
+      branch(px, py, na, nl, nw, depth + 1);
+    }
+  }
+  branch(sp.x, sp.y, sp.angle, sp.len, sp.width, 0);
+  return { segs, tips };
+}
+function drawRoots(g, sp) {
+  const r = makeRand(sp.seed + 7);
+  const B = sp.bark;
+  for (let i = 0; i < sp.roots; i++) {
+    const dir = i % 2 ? 1 : -1;
+    let x = sp.x + dir * sp.width * r.range(0.15, 0.45), y = sp.y - sp.width * r.range(0.3, 0.9);
+    let a = dir > 0 ? r.range(0.2, 0.9) : Math.PI - r.range(0.2, 0.9);
+    let w = sp.width * r.range(0.18, 0.32);
+    for (let k = 0; k < 14 && w > 1; k++) {
+      const nx = x + Math.cos(a) * w * 0.9, ny = y + Math.sin(a) * w * 0.6;
+      g.lineCap = 'round';
+      g.strokeStyle = rgba(B.dark); g.lineWidth = w; g.beginPath(); g.moveTo(x, y); g.lineTo(nx, ny); g.stroke();
+      g.strokeStyle = rgba(B.mid, 0.7); g.lineWidth = w * 0.45; g.beginPath(); g.moveTo(x, y - w * 0.22); g.lineTo(nx, ny - w * 0.22); g.stroke();
+      g.strokeStyle = rgba([76, 104, 36], 0.55); g.lineWidth = w * 0.18; g.beginPath(); g.moveTo(x, y - w * 0.4); g.lineTo(nx, ny - w * 0.4); g.stroke();
+      x = nx; y = ny; a += r.range(-0.25, 0.3) * dir; w *= 0.84;
+    }
+  }
+}
+function drawBranches(g, segs, sp) {
+  const B = sp.bark, r = makeRand(sp.seed + 3);
+  const hz = sp.haze || 0, hc = sp.hc || [0, 0, 0];
+  const dk = rgba(mixc(B.dark, hc, hz)), md = mixc(B.mid, hc, hz), hl = mixc(B.hi, hc, hz);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  const ordered = segs.slice().sort((a, b) => a.depth - b.depth);
+  for (const s of ordered) {
+    const P = s.pts, n = P.length - 1;
+    for (let i = 0; i < n; i++) {
+      const w = lerp(s.w0, s.w1, (i + 0.5) / n);
+      const x0 = P[i][0], y0 = P[i][1], x1 = P[i + 1][0], y1 = P[i + 1][1];
+      const dx = x1 - x0, dy = y1 - y0, l = Math.hypot(dx, dy) || 1;
+      let nx = -dy / l, ny = dx / l;
+      const lx = SUN.x - x0, ly = SUN.y - y0 - 300, ll = Math.hypot(lx, ly) || 1;
+      if (nx * lx / ll + ny * ly / ll < 0) { nx = -nx; ny = -ny; }
+      const lightAmt = sp.light * (0.5 + 0.5 * sunProx(x0, y0, 900));
+      g.strokeStyle = dk; g.lineWidth = w;
+      g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+      if (w > 1.2) {
+        g.strokeStyle = rgba(md, 0.85); g.lineWidth = w * 0.46;
+        g.beginPath(); g.moveTo(x0 + nx * w * 0.2, y0 + ny * w * 0.2); g.lineTo(x1 + nx * w * 0.2, y1 + ny * w * 0.2); g.stroke();
+        g.strokeStyle = rgba(hl, 0.55 * lightAmt); g.lineWidth = Math.max(0.6, w * 0.13);
+        g.beginPath(); g.moveTo(x0 + nx * w * 0.38, y0 + ny * w * 0.38); g.lineTo(x1 + nx * w * 0.38, y1 + ny * w * 0.38); g.stroke();
+      }
+    }
+    // bark furrows & moss on thick limbs
+    if (s.w0 > 9) {
+      const lines = Math.floor(s.w0 / 3.2);
+      for (let k = 0; k < lines; k++) {
+        const f = r.range(-0.44, 0.44), ph = r.range(0, 50);
+        g.strokeStyle = r() < 0.7 ? rgba(B.furrow, 0.42) : rgba(md, 0.35);
+        g.lineWidth = r.range(0.7, 1.8);
+        g.beginPath();
+        for (let i = 0; i <= n; i++) {
+          const w = lerp(s.w0, s.w1, i / n);
+          const ia = Math.max(0, i - 1), ib = Math.min(n, i + 1);
+          const dx = P[ib][0] - P[ia][0], dy = P[ib][1] - P[ia][1], l = Math.hypot(dx, dy) || 1;
+          const off = (f + 0.05 * N[9](i * 0.7 + ph, k)) * w;
+          const x = P[i][0] - dy / l * off, y = P[i][1] + dx / l * off;
+          if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+        }
+        g.stroke();
+      }
+      if (sp.bark.marks) {   // birch lenticels
+        for (let i = 0; i < n * 2; i++) {
+          const t = r(), j = Math.min(n - 1, Math.floor(t * n)), w = lerp(s.w0, s.w1, t);
+          const x0 = P[j][0], y0 = P[j][1], x1 = P[j + 1][0], y1 = P[j + 1][1], l = Math.hypot(x1 - x0, y1 - y0) || 1;
+          const nx = -(y1 - y0) / l, ny = (x1 - x0) / l, o = r.range(-0.45, 0.45) * w, len = r.range(0.08, 0.32) * w;
+          g.strokeStyle = `rgba(30,26,24,${r.range(0.45, 0.85).toFixed(2)})`; g.lineWidth = r.range(0.7, 2.2);
+          g.beginPath(); g.moveTo(x0 + nx * (o - len / 2), y0 + ny * (o - len / 2)); g.lineTo(x0 + nx * (o + len / 2), y0 + ny * (o + len / 2)); g.stroke();
+        }
+      }
+      const mossN = Math.floor(n * s.w0 * 0.5 * (sp.moss || 0));
+      for (let i = 0; i < mossN; i++) {
+        const t = r(), j = Math.min(n - 1, Math.floor(t * n)), w = lerp(s.w0, s.w1, t);
+        const x0 = P[j][0], y0 = P[j][1], x1 = P[j + 1][0], y1 = P[j + 1][1], l = Math.hypot(x1 - x0, y1 - y0) || 1;
+        let nx = -(y1 - y0) / l, ny = (x1 - x0) / l;
+        if (ny > 0) { nx = -nx; ny = -ny; }                    // the upper / shaded flank
+        const o = Math.pow(r(), 0.6) * 0.5 * w;
+        const px = lerp(x0, x1, r()) + nx * o, py = lerp(y0, y1, r()) + ny * o;
+        const k = r();
+        g.fillStyle = rgba(mixc([36, 58, 20], [120, 146, 48], k * k), r.range(0.5, 0.9));
+        g.beginPath(); g.arc(px, py, r.range(0.8, 2.6), 0, 6.283); g.fill();
+      }
+    }
+  }
+}
+function drawLeaves(g, tips, sp) {
+  const r = makeRand(sp.seed + 11);
+  const buckets = 28, groups = [];
+  for (let i = 0; i < buckets; i++) groups.push([]);
+  for (const t of tips) {
+    const cr = sp.cluster * t.s * r.range(0.8, 1.2);
+    const cnt = Math.round(sp.leaves * t.s * r.range(0.7, 1.3));
+    const back = sunProx(t.x, t.y, 650);
+    for (let k = 0; k < cnt; k++) {
+      const ox = r.gauss() * cr * 0.55, oy = r.gauss() * cr * 0.45 + cr * 0.12;
+      const x = t.x + ox, y = t.y + oy;
+      if (sp.maxX && x > sp.maxX + 60) continue;
+      const outer = Math.min(1, Math.hypot(ox, oy) / cr);
+      const sh = clamp(0.24 - 0.3 * (oy / cr) + 0.28 * outer + 0.16 * (ox / cr) * sunSide(t.x) + r.range(-0.22, 0.22) + back * 0.3, 0, 0.999);
+      const a = t.a + r.gauss() * 1.1 + 0.6;
+      groups[Math.floor(sh * buckets)].push(x, y, a, sp.leafSize * r.range(0.65, 1.35), r());
+    }
+  }
+  const P = sp.palette, hz = sp.haze || 0, hc = sp.hc || [0, 0, 0];
+  let total = 0;
+  for (let b = 0; b < buckets; b++) {
+    const L = groups[b], sh = (b + 0.5) / buckets;
+    const variants = 3;
+    for (let v = 0; v < variants; v++) {
+      let col = sh < 0.5 ? mixc(P[0], P[1], sh * 2) : mixc(P[1], P[2], (sh - 0.5) * 2);
+      if (v === 1) col = mixc(col, P[3], 0.35 * sh);
+      if (v === 2) col = mixc(col, [col[0] * 0.8, col[1] * 0.9, col[2] * 1.1], 0.6);
+      col = mixc(col, hc, hz);
+      g.fillStyle = rgba(col, sp.leafAlpha || 0.95);
+      g.beginPath();
+      for (let i = 0; i < L.length; i += 5) {
+        const sel = L[i + 4] < 0.06 ? 1 : L[i + 4] < 0.5 ? 0 : 2;
+        if (sel !== v) continue;
+        const x = L[i], y = L[i + 1], a = L[i + 2], s = L[i + 3];
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const tx = x + ca * s, ty = y + sa * s, mx = x + ca * s * 0.5, my = y + sa * s * 0.5;
+        const px = -sa * s * 0.34, py = ca * s * 0.34;
+        g.moveTo(x, y); g.quadraticCurveTo(mx + px, my + py, tx, ty); g.quadraticCurveTo(mx - px, my - py, x, y);
+        total++;
+      }
+      g.fill();
+    }
+  }
+  // a scattering of autumn-gold leaves catching the light
+  g.fillStyle = rgba(mixc([214, 150, 52], hc, hz), 0.9);
+  g.beginPath();
+  for (let i = 0; i < tips.length * 0.25; i++) {
+    const t = tips[(r() * tips.length) | 0];
+    const x = t.x + r.gauss() * sp.cluster * 0.5, y = t.y + r.gauss() * sp.cluster * 0.4, a = r() * 6.28, s = sp.leafSize * r.range(0.7, 1.1);
+    const ca = Math.cos(a), sa = Math.sin(a), tx = x + ca * s, ty = y + sa * s, mx = (x + tx) / 2, my = (y + ty) / 2, px = -sa * s * 0.34, py = ca * s * 0.34;
+    g.moveTo(x, y); g.quadraticCurveTo(mx + px, my + py, tx, ty); g.quadraticCurveTo(mx - px, my - py, x, y);
+    total++;
+  }
+  g.fill();
+  return total;
+}
+let LEAF_COUNT = 0;
+function renderTree(sp) {
+  const t = growTree(sp);
+  if (sp.roots) drawRoots(fgx, sp);
+  drawBranches(fgx, t.segs, sp);
+  LEAF_COUNT += drawLeaves(fgx, t.tips, sp);
+  return t;
+}
+const OAK_BARK = { dark: [30, 25, 22], mid: [86, 72, 58], hi: [214, 166, 112], furrow: [14, 11, 9] };
+const BIRCH_BARK = { dark: [96, 92, 88], mid: [206, 200, 186], hi: [255, 238, 210], furrow: [60, 54, 50], marks: true };
+const OAK_LEAVES = [[12, 24, 13], [44, 68, 27], [150, 164, 60], [214, 188, 88]];
+const BIRCH_LEAVES = [[22, 38, 18], [76, 100, 34], [194, 202, 94], [236, 206, 98]];
+function renderTrees() {
+  const s = [0, 0, 0]; skyBase(150, HZ - 40, s);
+  // a slender mid-ground birch on the left bank
+  renderTree({ seed: 71, x: 150, y: 846, angle: -Math.PI / 2 + 0.06, len: 140, width: 26, maxDepth: 8, minW: 0.7,
+    taper: 0.72, spread: 0.42, lenMin: 0.7, lenMax: 0.86, wander: 0.05, photo: 0.04, towards: -Math.PI / 2 + 0.2, droop: 1.2, third: 0.3,
+    bark: BIRCH_BARK, light: 0.8, moss: 0.1, cluster: 16, leaves: 11, leafSize: 6, palette: BIRCH_LEAVES, haze: 0.18, hc: s.slice(), maxX: 520 });
+  // the ancient oak that frames the scene
+  renderTree({ seed: 72, x: 250, y: 1118, angle: -Math.PI / 2 + 0.1, len: 290, width: 132, maxDepth: 9, minW: 0.8,
+    taper: 0.7, spread: 0.52, lenMin: 0.7, lenMax: 0.84, wander: 0.06, photo: 0.05, towards: -Math.PI / 2 - 0.12, droop: 2.2, third: 0.32,
+    bark: OAK_BARK, light: 1, moss: 0.9, cluster: 28, leaves: 15, leafSize: 9, palette: OAK_LEAVES, roots: 9, maxX: 960 });
+  // a pale birch leaning in from the right
+  renderTree({ seed: 73, x: 1800, y: 1124, angle: -Math.PI / 2 - 0.1, len: 250, width: 64, maxDepth: 9, minW: 0.7,
+    taper: 0.71, spread: 0.46, lenMin: 0.72, lenMax: 0.86, wander: 0.05, photo: 0.05, towards: -Math.PI / 2 - 0.05, droop: 1.6, third: 0.3,
+    bark: BIRCH_BARK, light: 1.1, moss: 0.3, cluster: 22, leaves: 12, leafSize: 7, palette: BIRCH_LEAVES, roots: 6, minX: 1480 });
+}
+
+/* =====================================================================
+   UNDERGROWTH — grasses, recursive ferns, glowing wildflowers
+   ===================================================================== */
+let FLOWER_COUNT = 0;
+function landPoint(r, y) {
+  const left = r() < 0.5;
+  return left ? r.range(-10, EL[y | 0] - 3) : r.range(ER[y | 0] + 3, W + 10);
+}
+function renderGrass() {
+  const r = makeRand(81), B = 18, groups = [];
+  for (let i = 0; i < B; i++) groups.push([]);
+  for (let i = 0; i < 11000; i++) {
+    const y = HZ + 6 + Math.pow(r(), 0.5) * (H - HZ - 4);
+    const x = landPoint(r, y);
+    const t = (y - HZ) / (H - HZ);
+    const h = (3 + 52 * t * t) * r.range(0.45, 1.3);
+    const lean = (r.range(-0.45, 0.45) + sunSide(x) * 0.12) * h;
+    const back = sunProx(x, y - h, 800);
+    const shade = x < EL[y | 0] ? 0.45 + 0.4 * (x / Math.max(1, EL[y | 0])) : 0.8;
+    const k = clamp(r() * 0.55 + shade * 0.35 + back * 0.3, 0, 0.999);
+    groups[(k * B) | 0].push(x, y, lean, h, 0.5 + 1.9 * t * r.range(0.5, 1), t);
+  }
+  fgx.lineCap = 'round';
+  for (let b = 0; b < B; b++) {
+    const k = (b + 0.5) / B, L = groups[b];
+    const base = mixc([22, 36, 16], [92, 118, 40], k), tip = mixc([60, 84, 30], [226, 206, 116], k * k);
+    for (let pass = 0; pass < 2; pass++) {
+      fgx.strokeStyle = rgba(pass ? tip : base, pass ? 0.85 : 0.95);
+      for (let i = 0; i < L.length; i += 6) {
+        const x = L[i], y = L[i + 1], lean = L[i + 2], h = L[i + 3], w = L[i + 4], t = L[i + 5];
+        fgx.lineWidth = pass ? w * 0.6 : w;
+        fgx.beginPath();
+        if (pass) { fgx.moveTo(x + lean * 0.28, y - h * 0.6); fgx.quadraticCurveTo(x + lean * 0.6, y - h * 0.85, x + lean, y - h); }
+        else { fgx.moveTo(x, y); fgx.quadraticCurveTo(x + lean * 0.2, y - h * 0.6, x + lean, y - h); }
+        fgx.stroke();
+        if (t < 0.25 && pass) break;
+      }
+    }
+  }
+}
+function drawFern(g, r, x, y, size, ang) {
+  const n = 24, pts = [];
+  let a = ang, px = x, py = y;
+  const curl = r.range(0.02, 0.045) * (Math.cos(ang) > 0 ? 1 : -1);
+  for (let i = 0; i <= n; i++) { pts.push([px, py, a]); a += curl * (1 + i / n); px += Math.cos(a) * size / n; py += Math.sin(a) * size / n; }
+  const lit = 0.4 + 0.6 * sunProx(x, y, 900);
+  g.lineCap = 'round';
+  g.strokeStyle = 'rgba(58,74,28,0.95)'; g.lineWidth = Math.max(0.7, size * 0.012);
+  g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.stroke();
+  const dark = new Path2D(), light = new Path2D();
+  for (let i = 1; i < n; i++) {
+    const t = i / n, p = pts[i];
+    const pl = size * 0.3 * Math.sin(Math.PI * Math.min(1, 0.15 + t * 0.95)) * (1 - t * 0.45);
+    for (let s = -1; s <= 1; s += 2) {
+      let pa = p[2] + s * (1.2 - 0.35 * t), qx = p[0], qy = p[1];
+      const m = 9;
+      for (let k = 0; k < m; k++) {
+        const step = pl / m;
+        pa += 0.03 * s + 0.02;                      // pinnae arch and droop
+        const nx = qx + Math.cos(pa) * step, ny = qy + Math.sin(pa) * step;
+        const ll = pl * 0.2 * (1 - k / m) + 0.6;
+        const path = (s === sunSide(x) && r() < 0.6) ? light : dark;
+        path.moveTo(qx, qy); path.lineTo(nx, ny);
+        path.moveTo(nx, ny); path.lineTo(nx + Math.cos(pa + 1.1) * ll, ny + Math.sin(pa + 1.1) * ll);
+        path.moveTo(nx, ny); path.lineTo(nx + Math.cos(pa - 1.1) * ll, ny + Math.sin(pa - 1.1) * ll);
+        qx = nx; qy = ny;
+      }
+    }
+  }
+  g.lineWidth = Math.max(0.6, size * 0.009);
+  g.strokeStyle = 'rgba(34,62,22,0.95)'; g.stroke(dark);
+  g.strokeStyle = rgba([150, 178, 64], 0.55 + 0.4 * lit); g.stroke(light);
+}
+function renderFerns() {
+  const r = makeRand(91);
+  const spots = [[60, 1060, 1], [180, 1075, 1], [360, 1080, 1], [440, 1070, 1], [560, 1076, 1], [40, 905, 0.6], [300, 945, 0.7],
+    [1500, 1070, 1], [1640, 1076, 1], [1730, 1050, 0.9], [1880, 1072, 1], [1900, 960, 0.7], [1760, 920, 0.6]];
+  for (const [sx, sy, sc] of spots) {
+    const fronds = r.int(4, 7);
+    for (let k = 0; k < fronds; k++) {
+      const ang = -Math.PI / 2 + r.range(-1.25, 1.25);
+      drawFern(fgx, r, sx + r.range(-10, 10), sy, r.range(90, 170) * sc, ang);
+    }
+  }
+}
+const FLOWER_TYPES = [
+  { petal: [128, 156, 255], glow: [100, 150, 255], center: [255, 240, 180], n: 5 },
+  { petal: [255, 118, 196], glow: [255, 90, 180], center: [255, 222, 130], n: 6 },
+  { petal: [255, 218, 102], glow: [255, 186, 70], center: [210, 120, 36], n: 8 },
+  { petal: [236, 246, 255], glow: [180, 236, 255], center: [255, 220, 120], n: 5 },
+  { petal: [196, 128, 255], glow: [170, 110, 255], center: [255, 230, 160], n: 4 }
+];
+function renderFlowers() {
+  const r = makeRand(101);
+  glx.globalCompositeOperation = 'lighter';
+  const drifts = [];
+  for (let i = 0; i < 22; i++) {
+    const y = HZ + 30 + Math.pow(r(), 0.6) * (H - HZ - 40);
+    drifts.push({ x: landPoint(r, y), y, type: r.int(0, FLOWER_TYPES.length - 1), n: r.int(14, 46) });
+  }
+  const list = [];
+  for (const d of drifts) {
+    const t0 = (d.y - HZ) / (H - HZ);
+    for (let k = 0; k < d.n; k++) {
+      const y = clamp(d.y + r.gauss() * (6 + 40 * t0), HZ + 4, H + 5);
+      const x = d.x + r.gauss() * (20 + 120 * t0);
+      if (!isLand(x, Math.min(H - 1, y))) continue;
+      list.push({ x, y, type: r() < 0.82 ? d.type : r.int(0, FLOWER_TYPES.length - 1) });
+    }
+  }
+  list.sort((a, b) => a.y - b.y);
+  for (const f of list) {
+    const T = FLOWER_TYPES[f.type], t = (f.y - HZ) / (H - HZ);
+    const pr = 0.8 + 6.5 * t * r.range(0.7, 1.2), sh = 4 + 34 * t * r.range(0.6, 1.2);
+    const fx = f.x + r.range(-0.2, 0.2) * sh, fy = f.y - sh;
+    fgx.strokeStyle = 'rgba(52,82,30,0.9)'; fgx.lineWidth = Math.max(0.5, pr * 0.22);
+    fgx.beginPath(); fgx.moveTo(f.x, f.y); fgx.quadraticCurveTo(f.x, f.y - sh * 0.5, fx, fy); fgx.stroke();
+    if (pr > 2.5 && r() < 0.7) {   // a pair of small leaves on the stem
+      fgx.fillStyle = 'rgba(60,96,34,0.9)';
+      const ly = f.y - sh * 0.4;
+      fgx.beginPath(); fgx.ellipse(f.x + pr * 0.6, ly, pr * 0.9, pr * 0.3, -0.5, 0, 7); fgx.fill();
+    }
+    const rot = r() * 6.28;
+    for (let p = 0; p < T.n; p++) {
+      const a = rot + p / T.n * 6.283;
+      const px = fx + Math.cos(a) * pr * 0.55, py = fy + Math.sin(a) * pr * 0.55 * 0.72;
+      fgx.fillStyle = rgba(mixc(T.petal, [255, 255, 255], r() * 0.25), 0.95);
+      fgx.beginPath(); fgx.ellipse(px, py, pr * 0.6, pr * 0.3, a, 0, 7); fgx.fill();
+    }
+    fgx.fillStyle = rgba(T.center); fgx.beginPath(); fgx.arc(fx, fy, Math.max(0.5, pr * 0.25), 0, 7); fgx.fill();
+    // soft bioluminescent halo
+    const gr = pr * 5 + 3;
+    const gg = glx.createRadialGradient(fx, fy, 0, fx, fy, gr);
+    gg.addColorStop(0, rgba(T.glow, 0.42)); gg.addColorStop(0.3, rgba(T.glow, 0.12)); gg.addColorStop(1, rgba(T.glow, 0));
+    glx.fillStyle = gg; glx.fillRect(fx - gr, fy - gr, gr * 2, gr * 2);
+    FLOWER_COUNT++;
+  }
+  glx.globalCompositeOperation = 'source-over';
+}
+function renderUndergrowth() { renderGrass(); renderFerns(); renderFlowers(); }
+
+/* =====================================================================
+   COMPOSITION, LIGHT SHAFTS, PARTICLES, POST
+   ===================================================================== */
+function renderBirds() {
+  const r = makeRand(111);
+  scx.strokeStyle = 'rgba(40,30,40,0.85)'; scx.lineCap = 'round';
+  for (let i = 0; i < 9; i++) {
+    const x = 1240 + r.range(0, 360) + i * 8, y = 250 + r.range(0, 150), s = r.range(4, 9), f = r.range(0.2, 0.7);
+    scx.lineWidth = s * 0.22;
+    scx.beginPath(); scx.moveTo(x - s, y - s * f); scx.quadraticCurveTo(x - s * 0.4, y - s * 0.1, x, y);
+    scx.quadraticCurveTo(x + s * 0.4, y - s * 0.1, x + s, y - s * f); scx.stroke();
+  }
+}
+function compose() {
+  renderBirds();
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(SCENE, 0, 0);
+  ctx.drawImage(FG, 0, 0);
+  // low warm haze hugging the horizon
+  const hg = ctx.createLinearGradient(0, HZ - 120, 0, HZ + 90);
+  hg.addColorStop(0, 'rgba(255,214,170,0)'); hg.addColorStop(0.55, 'rgba(255,214,170,0.16)'); hg.addColorStop(1, 'rgba(255,214,170,0)');
+  ctx.fillStyle = hg; ctx.fillRect(0, HZ - 120, W, 210);
+}
+const RW = 480, RH = 270;
+let RAYS = null;
+function renderLightShafts() {
+  const c = makeLayer(RW, RH), g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(SCENE, 0, 0, RW, RH); const S = g.getImageData(0, 0, RW, RH).data;
+  g.clearRect(0, 0, RW, RH); g.drawImage(FG, 0, 0, RW, RH); const F = g.getImageData(0, 0, RW, RH).data;
+  const M = new Float32Array(RW * RH), hzs = HZ / 4;
+  for (let y = 0; y < RH; y++) for (let x = 0; x < RW; x++) {
+    if (y > hzs + 1) continue;
+    const i = y * RW + x, j = i * 4;
+    const lum = (S[j] * 0.3 + S[j + 1] * 0.59 + S[j + 2] * 0.11) / 255;
+    M[i] = smooth(0.5, 1.0, lum) * (1 - F[j + 3] / 255) * (0.3 + 0.7 * sunProx(x * 4, y * 4, 650));
+  }
+  // radial light scattering toward the sun (screen-space volumetric shafts)
+  const out = new Float32Array(RW * RH), sx = SUN.x / 4, sy = SUN.y / 4, NS = 90, dens = 0.97, decay = 0.978;
+  let mx = 0;
+  for (let y = 0; y < RH; y++) for (let x = 0; x < RW; x++) {
+    const dx = (sx - x) * dens / NS, dy = (sy - y) * dens / NS;
+    let px = x, py = y, il = 1, acc = 0;
+    for (let s = 0; s < NS; s++) { acc += M[(py | 0) * RW + (px | 0)] * il; il *= decay; px += dx; py += dy; }
+    out[y * RW + x] = acc; if (acc > mx) mx = acc;
+  }
+  const img = g.createImageData(RW, RH), D = img.data;
+  for (let y = 0; y < RH; y++) for (let x = 0; x < RW; x++) {
+    const i = y * RW + x;
+    const fog = 0.5 + 0.7 * smooth(-0.3, 0.4, fbm(N[5], x * 0.012, y * 0.035, 3));
+    const low = 1 + 0.5 * gauss1(y - hzs, 30);   // denser air near the water
+    const ds = Math.hypot(x * 4 - SUN.x, y * 4 - SUN.y);
+    let v = Math.pow(out[i] / mx, 0.9) * fog * low * (1 - 0.65 * Math.exp(-ds / 90));
+    out[i] = v;
+    D[i * 4] = 255 * v; D[i * 4 + 1] = 200 * v; D[i * 4 + 2] = 132 * v; D[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  RAYS = out;
+  ctx.save();
+  ctx.imageSmoothingQuality = 'high';
+  ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = 0.55;
+  ctx.drawImage(c, 0, 0, W, H);
+  ctx.restore();
+}
+function glowDot(g, x, y, r, col, a) {
+  const gr = g.createRadialGradient(x, y, 0, x, y, r);
+  gr.addColorStop(0, rgba(col, a)); gr.addColorStop(0.25, rgba(col, a * 0.35)); gr.addColorStop(1, rgba(col, 0));
+  g.fillStyle = gr; g.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function renderParticles() {
+  const r = makeRand(121);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.drawImage(GLOW, 0, 0);
+  // dust motes suspended in the shafts — only in the air in front of the woods and over the water
+  const FA = fgx.getImageData(0, 0, W, H).data;
+  let motes = 0;
+  for (let i = 0; i < 40000 && motes < 1700; i++) {
+    const x = r() * W, y = r() * H * 0.95;
+    const inAir = FA[((y | 0) * W + (x | 0)) * 4 + 3] > 120 || (y > HZ - 50 && y < HZ + 260);
+    if (!inAir) continue;
+    const v = RAYS[((y / 4) | 0) * RW + ((x / 4) | 0)];
+    if (r() > v * 1.4) continue;
+    const s = r.range(0.5, 1.6) * (1 + y / H);
+    ctx.fillStyle = rgba([255, 226, 170], clamp(v * r.range(0.2, 0.6), 0, 0.7));
+    ctx.beginPath(); ctx.arc(x, y, s, 0, 6.283); ctx.fill();
+    motes++;
+  }
+  // fireflies & drifting pollen in the shaded wood and above the meadows
+  for (let i = 0; i < 70; i++) {
+    const y = HZ + 60 + r() * (H - HZ - 80), x = landPoint(r, y) + r.range(-30, 30), yy = y - r.range(10, 120);
+    const t = (y - HZ) / (H - HZ);
+    glowDot(ctx, x, yy, 6 + 16 * t, r() < 0.6 ? [220, 255, 140] : [255, 214, 120], 0.55);
+    ctx.fillStyle = 'rgba(255,255,220,0.9)'; ctx.beginPath(); ctx.arc(x, yy, 0.6 + t, 0, 6.283); ctx.fill();
+  }
+  // glitter on the sun's path across the water
+  const sd = scx.getImageData(0, HZ, W, H - HZ).data;
+  let sp = 0;
+  for (let i = 0; i < 40000 && sp < 520; i++) {
+    const y = HZ + 2 + Math.pow(r(), 1.4) * (H - HZ - 4);
+    const t = (y - HZ) / (H - HZ);
+    const x = SUN.x + r.gauss() * (25 + 260 * t);
+    if (x < 0 || x >= W || isLand(x, y)) continue;
+    const j = (((y - HZ) | 0) * W + (x | 0)) * 4;
+    const lum = (sd[j] + sd[j + 1] + sd[j + 2]) / 3;
+    if (lum < 175) continue;
+    const s = (0.6 + 2.6 * t) * r.range(0.5, 1.4), a = clamp((lum - 175) / 80, 0, 1);
+    ctx.fillStyle = rgba([255, 236, 196], a);
+    ctx.fillRect(x - s * 1.6, y - 0.35, s * 3.2, 0.7 + t * 0.6);
+    if (a > 0.7 && r() < 0.25) {
+      ctx.fillStyle = rgba([255, 240, 210], a * 0.6); ctx.fillRect(x - 0.4, y - s * 1.3, 0.8, s * 2.6);
+      glowDot(ctx, x, y, s * 5, [255, 220, 160], 0.35);
+    }
+    sp++;
+  }
+  ctx.restore();
+  // a few leaves adrift in the morning air
+  for (let i = 0; i < 34; i++) {
+    const x = r.range(100, 1250), y = r.range(150, 900), a = r() * 6.28, s = r.range(4, 9);
+    ctx.fillStyle = rgba(r() < 0.5 ? [214, 168, 70] : [150, 170, 62], 0.85);
+    ctx.beginPath(); ctx.ellipse(x, y, s, s * 0.38, a, 0, 6.283); ctx.fill();
+  }
+}
+function boxBlur(src, w, h, rad) {
+  const tmp = new Float32Array(src.length);
+  for (let it = 0; it < 3; it++) {
+    for (let y = 0; y < h; y++) for (let c = 0; c < 3; c++) {        // horizontal
+      let acc = 0;
+      for (let x = -rad; x <= rad; x++) acc += src[(y * w + clamp(x, 0, w - 1)) * 3 + c];
+      for (let x = 0; x < w; x++) {
+        tmp[(y * w + x) * 3 + c] = acc / (2 * rad + 1);
+        acc += src[(y * w + Math.min(w - 1, x + rad + 1)) * 3 + c] - src[(y * w + Math.max(0, x - rad)) * 3 + c];
+      }
+    }
+    for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {        // vertical
+      let acc = 0;
+      for (let y = -rad; y <= rad; y++) acc += tmp[(clamp(y, 0, h - 1) * w + x) * 3 + c];
+      for (let y = 0; y < h; y++) {
+        src[(y * w + x) * 3 + c] = acc / (2 * rad + 1);
+        acc += tmp[(Math.min(h - 1, y + rad + 1) * w + x) * 3 + c] - tmp[(Math.max(0, y - rad) * w + x) * 3 + c];
+      }
+    }
+  }
+}
+function bloomPass(sw, sh, rad, thr, alpha) {
+  const c = makeLayer(sw, sh), g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(canvas, 0, 0, sw, sh);
+  const img = g.getImageData(0, 0, sw, sh), D = img.data, B = new Float32Array(sw * sh * 3);
+  for (let i = 0; i < sw * sh; i++) {
+    const r = D[i * 4], gg = D[i * 4 + 1], b = D[i * 4 + 2];
+    const l = (r * 0.3 + gg * 0.59 + b * 0.11) / 255, k = Math.pow(smooth(thr, 1, l), 1.4);
+    B[i * 3] = r * k; B[i * 3 + 1] = gg * k; B[i * 3 + 2] = b * k;
+  }
+  boxBlur(B, sw, sh, rad);
+  for (let i = 0; i < sw * sh; i++) { D[i * 4] = B[i * 3]; D[i * 4 + 1] = B[i * 3 + 1]; D[i * 4 + 2] = B[i * 3 + 2]; D[i * 4 + 3] = 255; }
+  g.putImageData(img, 0, 0);
+  ctx.save(); ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = alpha; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(c, 0, 0, W, H); ctx.restore();
+}
+function postProcess() {
+  bloomPass(480, 270, 3, 0.7, 0.55);
+  bloomPass(192, 108, 4, 0.62, 0.42);
+  const img = ctx.getImageData(0, 0, W, H), D = img.data;
+  let hs = (SEED * 747796405 + 2891336453) >>> 0;
+  for (let y = 0; y < H; y++) {
+    const vy = (y / H - 0.52) * 1.15;
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      let r = D[i] / 255, g = D[i + 1] / 255, b = D[i + 2] / 255;
+      const l = r * 0.3 + g * 0.59 + b * 0.11;
+      // split-tone: cool shadows, honeyed highlights (old varnish)
+      const sk = (1 - l) * (1 - l), hk = l * l;
+      r += -0.03 * sk + 0.035 * hk; g += 0.004 * sk + 0.012 * hk; b += 0.045 * sk - 0.05 * hk;
+      // gentle S-curve
+      r = lerp(r, r * r * (3 - 2 * r), 0.2); g = lerp(g, g * g * (3 - 2 * g), 0.2); b = lerp(b, b * b * (3 - 2 * b), 0.2);
+      const l2 = r * 0.3 + g * 0.59 + b * 0.11;
+      r = l2 + (r - l2) * 1.07; g = l2 + (g - l2) * 1.07; b = l2 + (b - l2) * 1.07;
+      // painterly oval vignette
+      const vx = (x / W - 0.5) * 1.0, v = 1 - 0.5 * Math.pow(vx * vx + vy * vy, 1.15) * 1.6;
+      // fine film / canvas grain
+      hs ^= hs << 13; hs ^= hs >>> 17; hs ^= hs << 5;
+      const gr = ((hs >>> 0) / 4294967296 - 0.5) * 0.028;
+      D[i] = (r * v + gr) * 255; D[i + 1] = (g * v + gr) * 255; D[i + 2] = (b * v + gr) * 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* =====================================================================
+   PIPELINE
+   ===================================================================== */
+const stages = [
+  ['Weaving the dawn sky and the far ranges', () => { BGD = renderBackground(); scx.drawImage(BG, 0, 0); }],
+  ['Pouring the alpine lake', () => { buildShore(); renderWater(); }],
+  ['Laying moss upon the banks', renderBanks],
+  ['Raising the conifers along the shore', () => { renderShoreStones(); renderBankForests(); }],
+  ['Mirroring the forest in still water', () => { compositeReflections(); renderLakeMist(); }],
+  ['Carving moss-covered stones', renderRocks],
+  ['Growing the ancient trees, leaf by leaf', renderTrees],
+  ['Sowing ferns, grasses and wildflowers', renderUndergrowth],
+  ['Composing the scene', compose],
+  ['Casting light through the canopy', renderLightShafts],
+  ['Releasing motes, fireflies and glitter', renderParticles],
+  ['Varnishing the canvas', postProcess]
+];
+const nextFrame = () => new Promise(res => requestAnimationFrame(() => setTimeout(res, 0)));
+async function run() {
+  const bar = document.querySelector('#bar i'), st = document.getElementById('stage');
+  const t0 = performance.now();
+  for (let i = 0; i < stages.length; i++) {
+    st.textContent = stages[i][0] + '…';
+    bar.style.width = (i / stages.length * 100) + '%';
+    await nextFrame();
+    stages[i][1]();
+  }
+  bar.style.width = '100%';
+  await nextFrame();
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  document.getElementById('loader').style.opacity = 0;
+  setTimeout(() => document.getElementById('loader').remove(), 1500);
+  const cap = document.getElementById('cap');
+  cap.textContent = `seed ${SEED} · ${LEAF_COUNT.toLocaleString()} leaves · ${FLOWER_COUNT} wildflowers · ${secs}s · S save · R new seed`;
+  cap.style.opacity = 1;
+  window.__RENDER_DONE__ = true;
+}
+addEventListener('keydown', e => {
+  if (e.key === 's' || e.key === 'S') {
+    const a = document.createElement('a'); a.download = `dawn-over-the-ancient-lake-${SEED}.png`; a.href = canvas.toDataURL('image/png'); a.click();
+  } else if (e.key === 'r' || e.key === 'R') {
+    location.search = '?seed=' + ((Math.random() * 1e6) | 0);
+  }
+});
+run();
+</script>
+</body>
+</html>

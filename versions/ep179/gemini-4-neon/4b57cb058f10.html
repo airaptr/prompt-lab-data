@@ -1,0 +1,1786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fishing Boat on Open Water</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1b3b5a;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------------------------------------------------------------------------
+// 1. RENDERER, SCENE, CAMERA
+// ---------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x9ab8cc, 0.0058);
+
+const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.2, 420);
+camera.position.set(17.5, 13.8, 19.5);
+camera.lookAt(0, 1.4, 0);
+
+// ---------------------------------------------------------------------------
+// 2. SUN & LIGHTING
+// ---------------------------------------------------------------------------
+const sunDir = new THREE.Vector3(-0.54, 0.42, 0.73).normalize();
+
+const sunLight = new THREE.DirectionalLight(0xfff0d4, 2.7);
+sunLight.position.copy(sunDir).multiplyScalar(45);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 10;
+sunLight.shadow.camera.far = 95;
+const shadowExtent = 13.5;
+sunLight.shadow.camera.left = -shadowExtent;
+sunLight.shadow.camera.right = shadowExtent;
+sunLight.shadow.camera.top = shadowExtent;
+sunLight.shadow.camera.bottom = -shadowExtent;
+sunLight.shadow.bias = -0.00045;
+sunLight.shadow.normalBias = 0.025;
+scene.add(sunLight);
+
+const hemiLight = new THREE.HemisphereLight(0x8ec5ea, 0x16425b, 0.95);
+scene.add(hemiLight);
+
+const fillLight = new THREE.DirectionalLight(0x7fb4d8, 0.55);
+fillLight.position.set(-22, 12, 18);
+scene.add(fillLight);
+
+// ---------------------------------------------------------------------------
+// 3. PROCEDURAL SKY DOME & ENVIRONMENT MAP
+// ---------------------------------------------------------------------------
+const skyGeo = new THREE.SphereGeometry(260, 32, 20);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uSunDir: { value: sunDir },
+    uZenithColor: { value: new THREE.Color(0x1f5c94) },
+    uMidColor: { value: new THREE.Color(0x69a5cc) },
+    uHorizonColor: { value: new THREE.Color(0xdbe3e6) },
+    uSunGlowColor: { value: new THREE.Color(0xffe1b0) },
+  },
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform vec3 uZenithColor;
+    uniform vec3 uMidColor;
+    uniform vec3 uHorizonColor;
+    uniform vec3 uSunGlowColor;
+    varying vec3 vWorldDir;
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y, 0.0, 1.0);
+      vec3 col = mix(uHorizonColor, uMidColor, pow(h, 0.45));
+      col = mix(col, uZenithColor, pow(h, 1.15));
+      float sunAmt = max(dot(d, normalize(uSunDir)), 0.0);
+      col += uSunGlowColor * pow(sunAmt, 7.0) * 0.42;
+      col += vec3(1.0, 0.96, 0.85) * smoothstep(0.996, 0.9995, sunAmt) * 1.4;
+      // Soft horizon atmospheric haze
+      float haze = exp(-abs(d.y) * 9.0);
+      col = mix(col, uHorizonColor * vec3(1.03, 1.01, 0.98), haze * 0.55);
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+scene.add(skyMesh);
+
+// Build subtle procedural environment map for realistic reflections on glass/metal
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.add(new THREE.Mesh(new THREE.SphereGeometry(20, 24, 16), skyMat));
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.65;
+  pmrem.dispose();
+}
+
+// ---------------------------------------------------------------------------
+// 4. PROCEDURAL CANVAS TEXTURES
+// ---------------------------------------------------------------------------
+function makeWoodDeckTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#9b7b56';
+  ctx.fillRect(0, 0, 512, 512);
+
+  const plankCount = 16;
+  const plankW = 512 / plankCount;
+  for (let i = 0; i < plankCount; i++) {
+    const x = i * plankW;
+    const tone = (Math.sin(i * 12.7) * 0.5 + 0.5);
+    const r = Math.floor(138 + tone * 26);
+    const g = Math.floor(108 + tone * 22);
+    const b = Math.floor(74 + tone * 16);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(x + 1, 0, plankW - 2, 512);
+
+    // Subtle wood grain lines
+    for (let s = 0; s < 18; s++) {
+      ctx.strokeStyle = `rgba(60, 42, 24, ${0.05 + (s % 4) * 0.025})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const gx = x + 2 + ((s * 7 + i * 3) % (plankW - 4));
+      ctx.moveTo(gx, 0);
+      ctx.bezierCurveTo(gx + 1.5, 170, gx - 1.5, 340, gx, 512);
+      ctx.stroke();
+    }
+
+    // Plank butt joints
+    const buttY = ((i * 137) % 380) + 60;
+    ctx.fillStyle = '#3b2d1f';
+    ctx.fillRect(x, buttY, plankW, 2);
+
+    // Dark caulking seam
+    ctx.fillStyle = '#2f2419';
+    ctx.fillRect(x, 0, 2, 512);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2.2, 4.5);
+  return tex;
+}
+
+function makeNetTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#2d4534';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.strokeStyle = '#1b2b20';
+  ctx.lineWidth = 3;
+  const step = 16;
+  for (let i = -256; i < 512; i += step) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + 256, 256);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(i + 256, 0);
+    ctx.lineTo(i, 256);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(130, 165, 125, 0.25)';
+  ctx.lineWidth = 1.2;
+  for (let i = -256; i < 512; i += step) {
+    ctx.beginPath();
+    ctx.moveTo(i + 1, 0);
+    ctx.lineTo(i + 257, 256);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 3);
+  return tex;
+}
+
+function makeBowNumberTexture(text) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 96;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 256, 96);
+  ctx.font = 'bold 54px "Helvetica Neue", Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#f2efe6';
+  ctx.fillText(text, 128, 48);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const woodDeckTex = makeWoodDeckTexture();
+const netTex = makeNetTexture();
+const bowNumTex = makeBowNumberTexture('FV-408');
+
+// ---------------------------------------------------------------------------
+// 5. OPEN WATER OCEAN SHADER & SHARED WAVE FUNCTION
+// ---------------------------------------------------------------------------
+const WAVE_PARAMS = [
+  { dir: [0.88, 0.47],  amp: 0.28, len: 24.0, spd: 1.15 },
+  { dir: [-0.42, 0.91], amp: 0.18, len: 15.5, spd: 1.45 },
+  { dir: [0.35, -0.93], amp: 0.11, len: 9.2,  spd: 1.85 },
+  { dir: [-0.94, -0.34],amp: 0.06, len: 5.4,  spd: 2.25 },
+];
+
+function sampleOceanHeight(x, z, t) {
+  // Boat travels forward along -Z at steady speed, so waves also drift past +Z
+  const travelZ = z - t * 2.6;
+  let y = 0;
+  for (let i = 0; i < WAVE_PARAMS.length; i++) {
+    const w = WAVE_PARAMS[i];
+    const k = (Math.PI * 2) / w.len;
+    const phase = (w.dir[0] * x + w.dir[1] * travelZ) * k + t * w.spd;
+    y += Math.sin(phase) * w.amp;
+  }
+  return y;
+}
+
+const oceanGeo = new THREE.PlaneGeometry(320, 320, 220, 220);
+oceanGeo.rotateX(-Math.PI / 2);
+
+const oceanMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uSunDir: { value: sunDir },
+    uDeepColor: { value: new THREE.Color(0x092c46) },
+    uMidColor: { value: new THREE.Color(0x135375) },
+    uCrestColor: { value: new THREE.Color(0x28859e) },
+    uSkyColor: { value: new THREE.Color(0x88bddc) },
+    uFogColor: { value: scene.fog.color },
+    uFogDensity: { value: scene.fog.density },
+  },
+  vertexShader: `
+    uniform float uTime;
+    varying vec3 vWorldPos;
+    varying vec3 vNormal;
+    varying float vWaveH;
+
+    vec3 evalWave(vec2 pos, float t) {
+      vec2 p = vec2(pos.x, pos.y - t * 2.6);
+      float y = 0.0;
+      vec2 grad = vec2(0.0);
+
+      // Wave 1
+      {
+        vec2 d = vec2(0.88, 0.47);
+        float k = 6.283185 / 24.0;
+        float ph = dot(d, p) * k + t * 1.15;
+        y += sin(ph) * 0.28;
+        grad += d * (cos(ph) * 0.28 * k);
+      }
+      // Wave 2
+      {
+        vec2 d = vec2(-0.42, 0.91);
+        float k = 6.283185 / 15.5;
+        float ph = dot(d, p) * k + t * 1.45;
+        y += sin(ph) * 0.18;
+        grad += d * (cos(ph) * 0.18 * k);
+      }
+      // Wave 3
+      {
+        vec2 d = vec2(0.35, -0.93);
+        float k = 6.283185 / 9.2;
+        float ph = dot(d, p) * k + t * 1.85;
+        y += sin(ph) * 0.11;
+        grad += d * (cos(ph) * 0.11 * k);
+      }
+      // Wave 4
+      {
+        vec2 d = vec2(-0.94, -0.34);
+        float k = 6.283185 / 5.4;
+        float ph = dot(d, p) * k + t * 2.25;
+        y += sin(ph) * 0.06;
+        grad += d * (cos(ph) * 0.06 * k);
+      }
+      return vec3(y, grad.x, grad.y);
+    }
+
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vec3 w = evalWave(wp.xz, uTime);
+      wp.y += w.x;
+      vWaveH = w.x;
+      vWorldPos = wp.xyz;
+      vNormal = normalize(vec3(-w.y, 1.0, -w.z));
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform vec3 uSunDir;
+    uniform vec3 uDeepColor;
+    uniform vec3 uMidColor;
+    uniform vec3 uCrestColor;
+    uniform vec3 uSkyColor;
+    uniform vec3 uFogColor;
+    uniform float uFogDensity;
+
+    varying vec3 vWorldPos;
+    varying vec3 vNormal;
+    varying float vWaveH;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    float fbm(vec2 p) {
+      float v = 0.0;
+      float a = 0.5;
+      mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+      for (int i = 0; i < 4; i++) {
+        v += a * noise(p);
+        p = rot * p * 2.03;
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    void main() {
+      vec2 p = vWorldPos.xz;
+      vec2 drift = vec2(0.0, -uTime * 2.6);
+
+      // High-frequency animated surface ripples for crisp sun glints
+      float n1 = fbm((p + drift) * 0.42 + vec2(uTime * 0.25, uTime * 0.18));
+      float n2 = fbm((p + drift) * 0.95 - vec2(uTime * 0.32, -uTime * 0.24));
+      float n3 = fbm((p + drift) * 2.1 + vec2(-uTime * 0.4, uTime * 0.5));
+      vec3 rippleN = normalize(vec3(
+        (n1 - 0.5) * 0.34 + (n2 - 0.5) * 0.24 + (n3 - 0.5) * 0.14,
+        1.0,
+        (n2 - 0.5) * 0.34 - (n1 - 0.5) * 0.24 + (n3 - 0.5) * 0.14
+      ));
+      vec3 N = normalize(mix(vNormal, rippleN, 0.58));
+
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      vec3 L = normalize(uSunDir);
+      vec3 H = normalize(L + V);
+
+      // Fresnel & base water color
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+      float crest = smoothstep(-0.25, 0.48, vWaveH + (n1 - 0.5) * 0.18);
+      vec3 waterCol = mix(uDeepColor, uMidColor, crest);
+
+      // Subsurface turquoise scatter on sunlit wave crests
+      float sss = pow(max(dot(V, -L + N * 0.55), 0.0), 3.0) * crest;
+      waterCol = mix(waterCol, uCrestColor, clamp(sss * 0.75 + crest * 0.22, 0.0, 1.0));
+
+      // Sky reflection
+      vec3 reflCol = mix(uSkyColor, vec3(0.95, 0.96, 0.98), fresnel * 0.45);
+      vec3 col = mix(waterCol, reflCol, clamp(fresnel * 0.78 + 0.08, 0.0, 0.88));
+
+      // Crisp solar specular sparkles
+      float specTight = pow(max(dot(N, H), 0.0), 220.0) * 2.6;
+      float specBroad = pow(max(dot(N, H), 0.0), 28.0) * 0.28;
+      col += vec3(1.0, 0.94, 0.80) * (specTight + specBroad);
+
+      // --- BOAT HULL FOAM & KELVIN WAKE ---
+      // Boat is centered around (0, 0), bow at -Z (~ -6.3), stern at +Z (~ +5.8)
+      float foam = 0.0;
+      float foamNoise = fbm(vec2(p.x * 0.7, (p.y - uTime * 3.8) * 0.55));
+      float fineFoam = fbm(vec2(p.x * 1.9, (p.y - uTime * 4.6) * 1.4));
+
+      // Hull collar foam
+      vec2 hullP = vec2(p.x / 2.25, (p.y + 0.2) / 6.35);
+      float hullDist = length(hullP);
+      float collar = smoothstep(1.38, 0.96, hullDist) * smoothstep(0.62, 0.94, hullDist);
+      foam += collar * smoothstep(0.32, 0.72, foamNoise * 0.7 + fineFoam * 0.45) * 0.95;
+
+      // Bow splash / wave crest at -Z
+      float bowDist = length(vec2(p.x * 0.9, (p.y + 5.7) * 0.65));
+      float bowFoam = smoothstep(2.1, 0.35, bowDist) * smoothstep(0.28, 0.68, fineFoam);
+      foam += bowFoam * 0.85;
+
+      // V-shaped Kelvin wake spreading aft (+Z) from bow & midships
+      if (p.y > -5.5 && p.y < 52.0) {
+        float dz = p.y + 5.2;
+        float wakeFade = smoothstep(52.0, 4.0, p.y) * smoothstep(-5.5, -2.0, p.y);
+        float armOffset = 1.15 + dz * 0.34;
+        float distArm = abs(abs(p.x) - armOffset);
+        float armWidth = 0.75 + dz * 0.055;
+        float vArm = smoothstep(armWidth, 0.0, distArm);
+        // Subtle wave ridges inside wake
+        float wakeRipple = 0.55 + 0.45 * sin(distArm * 3.8 - uTime * 4.0);
+        foam += vArm * wakeFade * smoothstep(0.32, 0.74, foamNoise * 0.75 + fineFoam * 0.35) * wakeRipple * 0.65;
+
+        // Center propeller wash behind stern (p.y > 5.0)
+        if (p.y > 4.6) {
+          float sdz = p.y - 4.6;
+          float washWidth = 1.05 + sdz * 0.085;
+          float wash = smoothstep(washWidth, 0.0, abs(p.x)) * smoothstep(38.0, 0.0, sdz);
+          float washTex = smoothstep(0.26, 0.68, foamNoise * 0.55 + fineFoam * 0.6);
+          foam += wash * washTex * 0.92;
+          // Turquoise aerated water tint in prop wash
+          col = mix(col, vec3(0.28, 0.68, 0.74), wash * 0.42);
+        }
+      }
+
+      // Occasional distant ocean whitecaps on highest wave crests
+      float whitecap = smoothstep(0.46, 0.66, vWaveH + (n2 - 0.5) * 0.25) * smoothstep(0.55, 0.78, n3);
+      foam += whitecap * 0.45;
+
+      foam = clamp(foam, 0.0, 1.0);
+      vec3 foamCol = vec3(0.92, 0.96, 0.98);
+      col = mix(col, foamCol, foam * 0.88);
+
+      // Exponential distance fog matching Three.js FogExp2
+      float dist = length(cameraPosition - vWorldPos);
+      float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+      col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+
+const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
+oceanMesh.receiveShadow = false;
+scene.add(oceanMesh);
+
+// ---------------------------------------------------------------------------
+// 6. SHARED MATERIALS & HELPER FUNCTIONS
+// ---------------------------------------------------------------------------
+const MAT = {
+  deckWood: new THREE.MeshStandardMaterial({ map: woodDeckTex, roughness: 0.82, metalness: 0.04 }),
+  darkWood: new THREE.MeshStandardMaterial({ color: 0x4a3321, roughness: 0.78, metalness: 0.05 }),
+  warmWood: new THREE.MeshStandardMaterial({ color: 0x8a5e3b, roughness: 0.72, metalness: 0.05 }),
+  cabinCream: new THREE.MeshStandardMaterial({ color: 0xede6d6, roughness: 0.62, metalness: 0.06 }),
+  cabinTrimBlue: new THREE.MeshStandardMaterial({ color: 0x1e4a6b, roughness: 0.55, metalness: 0.12 }),
+  cabinRoof: new THREE.MeshStandardMaterial({ color: 0xd9d2c3, roughness: 0.68, metalness: 0.08 }),
+  rustRed: new THREE.MeshStandardMaterial({ color: 0x8f3326, roughness: 0.72, metalness: 0.18 }),
+  steelDark: new THREE.MeshStandardMaterial({ color: 0x363e45, roughness: 0.48, metalness: 0.68 }),
+  steelLight: new THREE.MeshStandardMaterial({ color: 0x9aa4ab, roughness: 0.36, metalness: 0.76 }),
+  brass: new THREE.MeshStandardMaterial({ color: 0xc99c3e, roughness: 0.32, metalness: 0.85 }),
+  rubberBlack: new THREE.MeshStandardMaterial({ color: 0x1e2022, roughness: 0.9, metalness: 0.05 }),
+  glass: new THREE.MeshPhysicalMaterial({
+    color: 0x18384a,
+    roughness: 0.08,
+    metalness: 0.15,
+    transmission: 0.35,
+    transparent: true,
+    opacity: 0.82,
+    reflectivity: 0.9,
+  }),
+  whitePaint: new THREE.MeshStandardMaterial({ color: 0xf0eee8, roughness: 0.55, metalness: 0.06 }),
+  ropeTan: new THREE.MeshStandardMaterial({ color: 0xb99c6e, roughness: 0.92, metalness: 0.02 }),
+  netGreen: new THREE.MeshStandardMaterial({ map: netTex, roughness: 0.9, metalness: 0.02 }),
+  orangeBright: new THREE.MeshStandardMaterial({ color: 0xe85d24, roughness: 0.42, metalness: 0.05 }),
+  yellowPaint: new THREE.MeshStandardMaterial({ color: 0xe6b42e, roughness: 0.48, metalness: 0.08 }),
+  crateBlue: new THREE.MeshStandardMaterial({ color: 0x2a6f9c, roughness: 0.6, metalness: 0.05 }),
+  crateTeal: new THREE.MeshStandardMaterial({ color: 0x2a7a70, roughness: 0.62, metalness: 0.05 }),
+  cork: new THREE.MeshStandardMaterial({ color: 0xc79258, roughness: 0.88, metalness: 0.02 }),
+  redLight: new THREE.MeshStandardMaterial({ color: 0xff2a2a, emissive: 0xff1e1e, emissiveIntensity: 1.4, roughness: 0.2 }),
+  greenLight: new THREE.MeshStandardMaterial({ color: 0x22e066, emissive: 0x18cc55, emissiveIntensity: 1.4, roughness: 0.2 }),
+  warmGlow: new THREE.MeshStandardMaterial({ color: 0xffdf9e, emissive: 0xffb84d, emissiveIntensity: 1.8, roughness: 0.3 }),
+  silverFish: new THREE.MeshStandardMaterial({ color: 0xb8ccd6, roughness: 0.22, metalness: 0.78 }),
+};
+
+function setShadow(obj, cast = true, receive = true) {
+  obj.traverse((c) => {
+    if (c.isMesh) {
+      c.castShadow = cast;
+      c.receiveShadow = receive;
+    }
+  });
+  return obj;
+}
+
+// ---------------------------------------------------------------------------
+// 7. FISHING BOAT GROUP: HULL, BULWARKS, DECK & WHEELHOUSE
+// ---------------------------------------------------------------------------
+const boatGroup = new THREE.Group();
+scene.add(boatGroup);
+
+// Hull parametric profile functions (z from -6.3 bow to +5.7 stern)
+const BOW_Z = -6.3;
+const STERN_Z = 5.7;
+const BOAT_LEN = STERN_Z - BOW_Z;
+
+function hullZ(t) {
+  return BOW_Z + t * BOAT_LEN;
+}
+function hullHalfBeam(t) {
+  if (t <= 0) return 0.02;
+  // Classic trawler fullness: sharp flaring bow, broad midship, sturdy transom stern
+  const bowCurve = Math.pow(Math.min(t / 0.44, 1.0), 0.62);
+  const sternTaper = t > 0.5 ? 1.0 - 0.14 * Math.pow((t - 0.5) / 0.5, 1.7) : 1.0;
+  return Math.max(0.02, 2.22 * bowCurve * sternTaper);
+}
+function hullGunwaleY(t) {
+  // Graceful sheer line: high bow, lower working waist, slight lift at stern
+  const bowLift = 0.88 * Math.pow(Math.max(0, 1.0 - t * 2.1), 2.1);
+  const sternLift = 0.16 * Math.pow(Math.max(0, (t - 0.62) / 0.38), 1.8);
+  return 1.54 + bowLift + sternLift;
+}
+function hullDeckY(t) {
+  const bowStep = t < 0.26 ? 0.34 * Math.pow(1.0 - t / 0.26, 1.4) : 0.0;
+  return 0.92 + bowStep + 0.08 * Math.pow(Math.max(0, (t - 0.65) / 0.35), 1.5);
+}
+function hullKeelY(t) {
+  const bowRise = t < 0.18 ? 1.55 * Math.pow(1.0 - t / 0.18, 2.2) : 0.0;
+  const sternRise = t > 0.82 ? 0.55 * Math.pow((t - 0.82) / 0.18, 1.8) : 0.0;
+  return -1.12 + bowRise + sternRise;
+}
+
+// Build sculpted outer hull with vertex colors (antifouling red, boot stripe, navy hull, white sheer)
+function buildHullMesh() {
+  const lenSegs = 44;
+  const profSegs = 14; // from keel (0) up to gunwale (1) per side
+  const positions = [];
+  const colors = [];
+  const indices = [];
+
+  const colRed = new THREE.Color(0x7c251d);
+  const colBoot = new THREE.Color(0xece9df);
+  const colHull = new THREE.Color(0x1f4966);
+  const colHullDark = new THREE.Color(0x163850);
+  const colSheer = new THREE.Color(0xf0ece0);
+  const tmpCol = new THREE.Color();
+
+  // Build both sides: side = -1 (port), +1 (starboard)
+  for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+    const side = sideIdx === 0 ? -1 : 1;
+    const baseVert = positions.length / 3;
+
+    for (let i = 0; i <= lenSegs; i++) {
+      const t = i / lenSegs;
+      const z = hullZ(t);
+      const beam = hullHalfBeam(t);
+      const yTop = hullGunwaleY(t);
+      const yBot = hullKeelY(t);
+
+      for (let j = 0; j <= profSegs; j++) {
+        const v = j / profSegs; // 0 = keel, 1 = gunwale
+        // Cross-section curve: rounded bilge + slight bow flare
+        const flare = (1.0 - t) * 0.14 * Math.pow(v, 2.0);
+        const xFrac = Math.pow(Math.sin(v * Math.PI * 0.5), 0.72) + flare * (t > 0.02 ? 1 : 0);
+        const x = side * beam * Math.min(xFrac, 1.08);
+        const y = yBot + (yTop - yBot) * Math.pow(v, 0.88);
+
+        positions.push(x, y, z);
+
+        // Assign hull paint zones
+        if (y < 0.08) {
+          tmpCol.copy(colRed);
+        } else if (y < 0.21) {
+          tmpCol.copy(colBoot);
+        } else if (y > yTop - 0.17) {
+          tmpCol.copy(colSheer);
+        } else {
+          // Slight vertical weathering gradient
+          const mixAmt = THREE.MathUtils.clamp((y - 0.21) / (yTop - 0.38), 0, 1);
+          tmpCol.copy(colHullDark).lerp(colHull, mixAmt);
+        }
+        colors.push(tmpCol.r, tmpCol.g, tmpCol.b);
+      }
+    }
+
+    const row = profSegs + 1;
+    for (let i = 0; i < lenSegs; i++) {
+      for (let j = 0; j < profSegs; j++) {
+        const a = baseVert + i * row + j;
+        const b = baseVert + (i + 1) * row + j;
+        const c = baseVert + (i + 1) * row + (j + 1);
+        const d = baseVert + i * row + (j + 1);
+        if (side === 1) {
+          indices.push(a, d, b, b, d, c);
+        } else {
+          indices.push(a, b, d, b, c, d);
+        }
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.62,
+    metalness: 0.1,
+    side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+boatGroup.add(buildHullMesh());
+
+// Transom stern closure
+function buildTransom() {
+  const shape = new THREE.Shape();
+  const beam = hullHalfBeam(1.0);
+  const yTop = hullGunwaleY(1.0);
+  const yBot = hullKeelY(1.0);
+  shape.moveTo(-beam, yTop);
+  shape.lineTo(beam, yTop);
+  shape.quadraticCurveTo(beam * 0.92, yBot + 0.15, 0, yBot);
+  shape.quadraticCurveTo(-beam * 0.92, yBot + 0.15, -beam, yTop);
+
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.18, bevelEnabled: false });
+  const mesh = new THREE.Mesh(geo, MAT.cabinTrimBlue);
+  mesh.position.z = STERN_Z - 0.16;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+boatGroup.add(buildTransom());
+
+// Main wooden plank deck
+function buildDeckMesh() {
+  const lenSegs = 36;
+  const positions = [];
+  const uvs = [];
+  const indices = [];
+
+  for (let i = 0; i <= lenSegs; i++) {
+    const t = i / lenSegs;
+    const z = hullZ(t);
+    const beam = Math.max(0.01, hullHalfBeam(t) - 0.08);
+    const y = hullDeckY(t);
+    positions.push(-beam, y, z);
+    uvs.push(0, t * 2.5);
+    positions.push(beam, y, z);
+    uvs.push(1, t * 2.5);
+  }
+  for (let i = 0; i < lenSegs; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    indices.push(a, c, b, b, c, d);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, MAT.deckWood);
+  mesh.receiveShadow = true;
+  return mesh;
+}
+boatGroup.add(buildDeckMesh());
+
+// Inner bulwark lining (cream painted) + timber cap rail + dark rub rail + stanchion ribs
+function buildGunwaleAndBulwarks() {
+  const group = new THREE.Group();
+  const segs = 38;
+
+  for (const side of [-1, 1]) {
+    const capPts = [];
+    const rubPts = [];
+    const innerPositions = [];
+    const innerIndices = [];
+
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const z = hullZ(t);
+      const beam = hullHalfBeam(t);
+      const yTop = hullGunwaleY(t);
+      const yDeck = hullDeckY(t);
+      const xOuter = side * (beam + 0.02);
+      const xInner = side * Math.max(0.02, beam - 0.14);
+
+      capPts.push(new THREE.Vector3(side * (beam - 0.04), yTop + 0.03, z));
+      rubPts.push(new THREE.Vector3(xOuter * 1.015, yTop - 0.24, z));
+
+      innerPositions.push(xInner, yDeck, z);
+      innerPositions.push(xInner, yTop, z);
+    }
+
+    for (let i = 0; i < segs; i++) {
+      const a = i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      if (side === 1) {
+        innerIndices.push(a, c, b, b, c, d);
+      } else {
+        innerIndices.push(a, b, c, b, d, c);
+      }
+    }
+
+    const innerGeo = new THREE.BufferGeometry();
+    innerGeo.setAttribute('position', new THREE.Float32BufferAttribute(innerPositions, 3));
+    innerGeo.setIndex(innerIndices);
+    innerGeo.computeVertexNormals();
+    const innerMesh = new THREE.Mesh(innerGeo, MAT.cabinCream);
+    innerMesh.receiveShadow = true;
+    innerMesh.castShadow = true;
+    group.add(innerMesh);
+
+    const capCurve = new THREE.CatmullRomCurve3(capPts);
+    const capMesh = new THREE.Mesh(new THREE.TubeGeometry(capCurve, 48, 0.095, 8, false), MAT.darkWood);
+    capMesh.castShadow = true;
+    capMesh.receiveShadow = true;
+    group.add(capMesh);
+
+    const rubCurve = new THREE.CatmullRomCurve3(rubPts);
+    const rubMesh = new THREE.Mesh(new THREE.TubeGeometry(rubCurve, 44, 0.065, 6, false), MAT.rubberBlack);
+    rubMesh.castShadow = true;
+    group.add(rubMesh);
+
+    // Interior bulwark stanchion ribs along the working deck
+    for (let k = 4; k <= 34; k += 3) {
+      const t = k / segs;
+      const z = hullZ(t);
+      const beam = hullHalfBeam(t);
+      const yTop = hullGunwaleY(t);
+      const yDeck = hullDeckY(t);
+      const h = Math.max(0.25, yTop - yDeck);
+      const rib = new THREE.Mesh(new THREE.BoxGeometry(0.1, h, 0.08), MAT.cabinCream);
+      rib.position.set(side * (beam - 0.17), yDeck + h * 0.5, z);
+      rib.castShadow = true;
+      rib.receiveShadow = true;
+      group.add(rib);
+    }
+  }
+
+  // Stern wooden cap rail
+  const sternBeam = hullHalfBeam(1.0);
+  const sternCap = new THREE.Mesh(new THREE.BoxGeometry(sternBeam * 2.02, 0.12, 0.2), MAT.darkWood);
+  sternCap.position.set(0, hullGunwaleY(1.0) + 0.03, STERN_Z - 0.04);
+  sternCap.castShadow = true;
+  group.add(sternCap);
+
+  // Bow registration numbers on both sides
+  const plateMat = new THREE.MeshStandardMaterial({
+    map: bowNumTex,
+    transparent: true,
+    roughness: 0.6,
+    metalness: 0.05,
+    depthWrite: false,
+  });
+  for (const side of [-1, 1]) {
+    const t = 0.16;
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(1.35, 0.48), plateMat);
+    plate.position.set(side * (hullHalfBeam(t) + 0.03), hullGunwaleY(t) - 0.62, hullZ(t));
+    plate.rotation.y = side * (Math.PI * 0.5 - 0.36);
+    plate.rotation.z = side * -0.06;
+    group.add(plate);
+  }
+
+  // Hanging black rubber tire fenders along hull sides
+  const fenderGeo = new THREE.TorusGeometry(0.26, 0.095, 10, 18);
+  const fenderTs = [0.34, 0.56, 0.78];
+  for (const side of [-1, 1]) {
+    for (const ft of fenderTs) {
+      const z = hullZ(ft);
+      const x = side * (hullHalfBeam(ft) + 0.08);
+      const yTop = hullGunwaleY(ft);
+      const tire = new THREE.Mesh(fenderGeo, MAT.rubberBlack);
+      tire.position.set(x, yTop - 0.72, z);
+      tire.rotation.y = Math.PI * 0.5;
+      tire.castShadow = true;
+      group.add(tire);
+
+      const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.68, 6), MAT.ropeTan);
+      rope.position.set(x - side * 0.04, yTop - 0.34, z);
+      group.add(rope);
+    }
+  }
+
+  return group;
+}
+boatGroup.add(buildGunwaleAndBulwarks());
+
+// ---------------------------------------------------------------------------
+// 8. WHEELHOUSE / CABIN (WITH INTERIOR HELM, WINDOWS, ROOF GEAR & STACK)
+// ---------------------------------------------------------------------------
+const cabinGroup = new THREE.Group();
+// Position forward of midships so there is a generous aft working deck
+cabinGroup.position.set(0, 0.94, -1.65);
+boatGroup.add(cabinGroup);
+
+let radarScannerMesh = null;
+
+function buildCabin() {
+  // Lower cabin hull/coaming skirt (navy trim)
+  const baseSkirt = new THREE.Mesh(new THREE.BoxGeometry(2.68, 0.45, 3.15), MAT.cabinTrimBlue);
+  baseSkirt.position.set(0, 0.225, 0);
+  cabinGroup.add(baseSkirt);
+
+  // Main cream cabin body (lower solid cabin + aft upper cabin so forward bridge is genuinely hollow)
+  const lowerBody = new THREE.Mesh(new THREE.BoxGeometry(2.58, 0.88, 3.04), MAT.cabinCream);
+  lowerBody.position.set(0, 0.84, 0);
+  cabinGroup.add(lowerBody);
+
+  const aftUpperBody = new THREE.Mesh(new THREE.BoxGeometry(2.58, 0.88, 1.72), MAT.cabinCream);
+  aftUpperBody.position.set(0, 1.66, 0.66);
+  cabinGroup.add(aftUpperBody);
+
+  // Corner mullions framing the open bridge wheelhouse
+  for (const sx of [-1.24, 1.24]) {
+    const frontPillar = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.88, 0.14), MAT.cabinCream);
+    frontPillar.position.set(sx, 1.66, -1.48);
+    frontPillar.rotation.x = 0.12;
+    cabinGroup.add(frontPillar);
+  }
+
+  // Blue horizontal accent band around cabin
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.63, 0.14, 3.1), MAT.cabinTrimBlue);
+  stripe.position.set(0, 0.88, 0);
+  cabinGroup.add(stripe);
+
+  // Interior floor & warm helm visible through the bridge glass
+  const bridgeFloor = new THREE.Mesh(
+    new THREE.BoxGeometry(2.38, 0.08, 1.32),
+    new THREE.MeshStandardMaterial({ color: 0x3b2c1d, roughness: 0.9 })
+  );
+  bridgeFloor.position.set(0, 1.26, -0.84);
+  cabinGroup.add(bridgeFloor);
+
+  // Warm interior console & wooden ship's wheel
+  const consoleDash = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.24, 0.36), MAT.darkWood);
+  consoleDash.position.set(0, 1.34, -1.22);
+  cabinGroup.add(consoleDash);
+
+  const helmWheel = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.026, 8, 16), MAT.warmWood);
+  helmWheel.position.set(0.32, 1.54, -1.04);
+  helmWheel.rotation.x = -0.32;
+  cabinGroup.add(helmWheel);
+
+  // Glowing instrument gauge strip inside cabin
+  const gaugeGlow = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.08, 0.05), MAT.warmGlow);
+  gaugeGlow.position.set(0.32, 1.48, -1.28);
+  cabinGroup.add(gaugeGlow);
+
+  // Subtle warm point light inside bridge
+  const cabinLight = new THREE.PointLight(0xffbe66, 2.2, 5.0, 2.0);
+  cabinLight.position.set(0, 1.72, -0.85);
+  cabinGroup.add(cabinLight);
+
+  // Three front bridge windows with open mullions so the warm helm interior shows through
+  const winW = 0.68;
+  const winH = 0.64;
+  // Top & bottom window sill bars across the front brow
+  for (const sy of [1.96, 1.28]) {
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(2.56, 0.07, 0.1), MAT.darkWood);
+    bar.position.set(0, sy, -1.52 + (sy - 1.62) * 0.14);
+    bar.rotation.x = 0.14;
+    cabinGroup.add(bar);
+  }
+  for (const mx of [-0.41, 0.41]) {
+    const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.72, 0.1), MAT.darkWood);
+    mullion.position.set(mx, 1.62, -1.52);
+    mullion.rotation.x = 0.14;
+    cabinGroup.add(mullion);
+  }
+  for (const wx of [-0.82, 0, 0.82]) {
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(winW, winH), MAT.glass);
+    pane.position.set(wx, 1.62, -1.53);
+    pane.rotation.y = Math.PI;
+    pane.rotation.x = -0.14;
+    cabinGroup.add(pane);
+  }
+
+  // Side bridge windows (open frame) & brass portholes
+  for (const side of [-1, 1]) {
+    for (const sy of [1.94, 1.28]) {
+      const sBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.07, 1.22), MAT.darkWood);
+      sBar.position.set(side * 1.29, sy, -0.85);
+      cabinGroup.add(sBar);
+    }
+    const sPane = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 0.6), MAT.glass);
+    sPane.position.set(side * 1.3, 1.61, -0.85);
+    sPane.rotation.y = side * Math.PI * 0.5;
+    cabinGroup.add(sPane);
+
+    // Aft cabin side brass porthole
+    const portRing = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.032, 8, 18), MAT.brass);
+    portRing.position.set(side * 1.31, 1.56, 0.72);
+    portRing.rotation.y = Math.PI * 0.5;
+    cabinGroup.add(portRing);
+
+    const portGlass = new THREE.Mesh(new THREE.CircleGeometry(0.16, 16), MAT.glass);
+    portGlass.position.set(side * 1.31, 1.56, 0.72);
+    portGlass.rotation.y = side * Math.PI * 0.5;
+    cabinGroup.add(portGlass);
+
+    // Horizontal steel grab rail along cabin roof edge
+    const grabRail = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 2.7, 8), MAT.steelLight);
+    grabRail.rotation.x = Math.PI * 0.5;
+    grabRail.position.set(side * 1.36, 2.18, 0.05);
+    cabinGroup.add(grabRail);
+  }
+
+  // Aft wooden cabin door + brass handle + porthole
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.84, 1.72, 0.09), MAT.warmWood);
+  door.position.set(-0.55, 1.02, 1.53);
+  cabinGroup.add(door);
+
+  const doorWin = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.48, 0.11), MAT.glass);
+  doorWin.position.set(-0.55, 1.48, 1.54);
+  cabinGroup.add(doorWin);
+
+  const doorHandle = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 8), MAT.brass);
+  doorHandle.position.set(-0.22, 0.98, 1.6);
+  cabinGroup.add(doorHandle);
+
+  // Aft rear window on starboard side of cabin back
+  const backWinFrame = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.56, 0.08), MAT.darkWood);
+  backWinFrame.position.set(0.6, 1.52, 1.53);
+  cabinGroup.add(backWinFrame);
+  const backWin = new THREE.Mesh(new THREE.PlaneGeometry(0.66, 0.46), MAT.glass);
+  backWin.position.set(0.6, 1.52, 1.575);
+  cabinGroup.add(backWin);
+
+  // Cabin roof slab + forward sun visor overhang
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(2.86, 0.14, 3.42), MAT.cabinRoof);
+  roof.position.set(0, 2.13, -0.08);
+  cabinGroup.add(roof);
+
+  const roofRim = new THREE.Mesh(new THREE.BoxGeometry(2.92, 0.08, 3.48), MAT.cabinTrimBlue);
+  roofRim.position.set(0, 2.18, -0.08);
+  cabinGroup.add(roofRim);
+
+  // Roof perimeter safety rail
+  for (const side of [-1, 1]) {
+    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 2.9, 6), MAT.steelLight);
+    rail.rotation.x = Math.PI * 0.5;
+    rail.position.set(side * 1.32, 2.48, 0.02);
+    cabinGroup.add(rail);
+    for (const pz of [-1.35, -0.45, 0.45, 1.35]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.3, 6), MAT.steelLight);
+      post.position.set(side * 1.32, 2.33, pz);
+      cabinGroup.add(post);
+    }
+  }
+
+  // Navigation lights (port red, starboard green) in little shields on roof sides
+  const portHousing = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.22), MAT.darkWood);
+  portHousing.position.set(-1.38, 2.32, -1.25);
+  cabinGroup.add(portHousing);
+  const portBulb = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), MAT.redLight);
+  portBulb.position.set(-1.42, 2.32, -1.32);
+  cabinGroup.add(portBulb);
+
+  const stbdHousing = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.22), MAT.darkWood);
+  stbdHousing.position.set(1.38, 2.32, -1.25);
+  cabinGroup.add(stbdHousing);
+  const stbdBulb = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), MAT.greenLight);
+  stbdBulb.position.set(1.42, 2.32, -1.32);
+  cabinGroup.add(stbdBulb);
+
+  // Forward searchlight on roof
+  const searchBase = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.18, 10), MAT.steelDark);
+  searchBase.position.set(-0.62, 2.28, -1.42);
+  cabinGroup.add(searchBase);
+  const searchHead = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.09, 0.24, 12), MAT.steelLight);
+  searchHead.rotation.x = Math.PI * 0.5;
+  searchHead.position.set(-0.62, 2.4, -1.46);
+  cabinGroup.add(searchHead);
+  const searchLens = new THREE.Mesh(new THREE.CircleGeometry(0.1, 12), MAT.warmGlow);
+  searchLens.position.set(-0.62, 2.4, -1.585);
+  searchLens.rotation.y = Math.PI;
+  cabinGroup.add(searchLens);
+
+  // Twin brass air horns on cabin roof
+  for (const hx of [0.58, 0.74]) {
+    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.34, 10), MAT.brass);
+    horn.rotation.x = -Math.PI * 0.5;
+    horn.position.set(hx, 2.28, -1.38);
+    cabinGroup.add(horn);
+  }
+
+  // Spinning marine radar scanner pedestal on roof
+  const radarPedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 0.42, 12), MAT.whitePaint);
+  radarPedestal.position.set(0, 2.38, -0.55);
+  cabinGroup.add(radarPedestal);
+
+  radarScannerMesh = new THREE.Group();
+  radarScannerMesh.position.set(0, 2.64, -0.55);
+  const scannerBar = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.09, 0.16), MAT.whitePaint);
+  const scannerAccent = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.03, 0.17), MAT.cabinTrimBlue);
+  radarScannerMesh.add(scannerBar, scannerAccent);
+  cabinGroup.add(radarScannerMesh);
+
+  // Orange inflatable liferaft canister strapped on cabin roof
+  const raft = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.88, 14), MAT.whitePaint);
+  raft.rotation.z = Math.PI * 0.5;
+  raft.position.set(-0.68, 2.42, 0.75);
+  cabinGroup.add(raft);
+  for (const sx of [-0.9, -0.46]) {
+    const strap = new THREE.Mesh(new THREE.TorusGeometry(0.248, 0.018, 6, 16), MAT.rubberBlack);
+    strap.rotation.y = Math.PI * 0.5;
+    strap.position.set(sx, 2.42, 0.75);
+    cabinGroup.add(strap);
+  }
+
+  // Classic red & white lifebuoy ring mounted on starboard cabin wall
+  const ringGroup = new THREE.Group();
+  ringGroup.position.set(1.34, 1.38, 0.08);
+  ringGroup.rotation.y = Math.PI * 0.5;
+  const ringMain = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.085, 10, 22), MAT.orangeBright);
+  ringGroup.add(ringMain);
+  for (let a = 0; a < 4; a++) {
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.19), MAT.whitePaint);
+    const ang = a * Math.PI * 0.5;
+    band.position.set(Math.cos(ang) * 0.32, Math.sin(ang) * 0.32, 0);
+    band.rotation.z = ang;
+    ringGroup.add(band);
+  }
+  cabinGroup.add(ringGroup);
+
+  // Exhaust funnel / smokestack behind cabin starboard side
+  const stackBase = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 1.95, 14), MAT.rustRed);
+  stackBase.position.set(0.88, 2.18, 1.25);
+  cabinGroup.add(stackBase);
+
+  const stackBand = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.195, 0.32, 14), MAT.yellowPaint);
+  stackBand.position.set(0.88, 2.68, 1.25);
+  cabinGroup.add(stackBand);
+
+  const stackTop = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.36, 14), MAT.steelDark);
+  stackTop.position.set(0.88, 3.22, 1.25);
+  cabinGroup.add(stackTop);
+
+  // VHF whip antenna on roof
+  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.022, 2.2, 6), MAT.whitePaint);
+  antenna.position.set(1.12, 3.28, -0.95);
+  antenna.rotation.z = -0.06;
+  cabinGroup.add(antenna);
+
+  setShadow(cabinGroup, true, true);
+}
+buildCabin();
+
+// Rudder & bronze propeller under stern
+{
+  const rudder = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.95, 0.65), MAT.rustRed);
+  rudder.position.set(0, -0.78, 5.15);
+  boatGroup.add(rudder);
+
+  const propHub = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.08, 0.32, 10), MAT.brass);
+  propHub.rotation.x = Math.PI * 0.5;
+  propHub.position.set(0, -0.82, 4.55);
+  boatGroup.add(propHub);
+}
+// ---------------------------------------------------------------------------
+// 9. MAST, DERRICK BOOM, AFT GANTRY, RIGGING & DECK GEAR
+// ---------------------------------------------------------------------------
+let pennantMesh = null;
+const deckGearGroup = new THREE.Group();
+boatGroup.add(deckGearGroup);
+
+// Helper to draw a taut stay / cable between two 3D points
+function addCable(p1, p2, radius = 0.015, mat = MAT.steelDark, sag = 0.0) {
+  const mid = p1.clone().add(p2).multiplyScalar(0.5);
+  mid.y -= sag;
+  const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, radius, 5, false), mat);
+  mesh.castShadow = true;
+  deckGearGroup.add(mesh);
+  return mesh;
+}
+
+// Helper for coiled rope on deck
+function makeCoiledRope(x, y, z, radius = 0.36, turns = 4) {
+  const pts = [];
+  const segs = turns * 18;
+  for (let i = 0; i <= segs; i++) {
+    const f = i / segs;
+    const ang = f * turns * Math.PI * 2;
+    const r = 0.1 + f * radius;
+    pts.push(new THREE.Vector3(Math.cos(ang) * r, 0.038 + (i % 2) * 0.004, Math.sin(ang) * r));
+  }
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, segs, 0.036, 6, false), MAT.ropeTan);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+function buildMastAndRigging() {
+  // Main A-frame mast rising just aft of the wheelhouse
+  const mastBaseZ = 0.12;
+  const mastTopY = 6.95;
+
+  const mainMast = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.135, 6.0, 12), MAT.whitePaint);
+  mainMast.position.set(0, 3.95, mastBaseZ);
+  deckGearGroup.add(mainMast);
+
+  // Diagonal forward tripod legs bracing the mast onto the cabin roof
+  for (const side of [-1, 1]) {
+    addCable(
+      new THREE.Vector3(side * 0.92, 3.1, -0.55),
+      new THREE.Vector3(0, 5.25, mastBaseZ),
+      0.055,
+      MAT.whitePaint,
+      0
+    );
+  }
+
+  // Mast cross-tree / spreader bar
+  const spreader = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 2.35, 8), MAT.whitePaint);
+  spreader.rotation.z = Math.PI * 0.5;
+  spreader.position.set(0, 5.55, mastBaseZ);
+  deckGearGroup.add(spreader);
+
+  // Masthead lantern & small platform
+  const lampBar = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.08, 0.25), MAT.steelDark);
+  lampBar.position.set(0, mastTopY - 0.18, mastBaseZ);
+  deckGearGroup.add(lampBar);
+  const mastLamp = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 10), MAT.warmGlow);
+  mastLamp.position.set(0, mastTopY - 0.04, mastBaseZ);
+  deckGearGroup.add(mastLamp);
+
+  // Fluttering orange/red pennant flag at top of mast
+  const penGeo = new THREE.PlaneGeometry(1.15, 0.34, 12, 2);
+  penGeo.translate(0.575, 0, 0);
+  const penMat = new THREE.MeshStandardMaterial({
+    color: 0xd94326,
+    roughness: 0.7,
+    side: THREE.DoubleSide,
+  });
+  pennantMesh = new THREE.Mesh(penGeo, penMat);
+  pennantMesh.position.set(0.04, mastTopY - 0.42, mastBaseZ);
+  pennantMesh.rotation.y = -Math.PI * 0.5; // trails aft (+Z)
+  pennantMesh.userData.basePos = penGeo.attributes.position.array.slice();
+  deckGearGroup.add(pennantMesh);
+
+  // Derrick cargo/net boom extending aft over the working deck
+  const boomStart = new THREE.Vector3(0, 2.45, mastBaseZ + 0.14);
+  const boomEnd = new THREE.Vector3(0.45, 4.75, 3.85);
+  addCable(boomStart, boomEnd, 0.075, MAT.yellowPaint, 0);
+
+  // Pulley block & hanging hook cable from boom tip
+  const block = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.28, 0.12), MAT.steelDark);
+  block.position.copy(boomEnd).add(new THREE.Vector3(0, -0.22, 0));
+  deckGearGroup.add(block);
+
+  // Rigging stays: forestay, shrouds, boom topping lift, and backstays
+  addCable(new THREE.Vector3(0, mastTopY - 0.25, mastBaseZ), new THREE.Vector3(0, 2.38, -5.95), 0.014, MAT.steelDark, 0.08);
+  addCable(new THREE.Vector3(0, 5.55, mastBaseZ), boomEnd, 0.018, MAT.steelDark, 0.05);
+  for (const side of [-1, 1]) {
+    addCable(new THREE.Vector3(side * 1.12, 5.55, mastBaseZ), new THREE.Vector3(side * 2.05, 1.56, 0.55), 0.013, MAT.steelDark, 0.04);
+    addCable(new THREE.Vector3(0, mastTopY - 0.35, mastBaseZ), new THREE.Vector3(side * 1.98, 1.62, 2.6), 0.013, MAT.steelDark, 0.08);
+    // Outrigger boom guy lines
+    addCable(boomEnd, new THREE.Vector3(side * 1.92, 1.62, 3.95), 0.014, MAT.ropeTan, 0.12);
+  }
+
+  // Stern A-frame trawl gantry
+  const gantryZ = 5.15;
+  const gantryH = 3.72;
+  const gantryW = 1.65;
+  addCable(new THREE.Vector3(-gantryW, 1.58, gantryZ), new THREE.Vector3(-gantryW * 0.72, gantryH, gantryZ - 0.35), 0.085, MAT.rustRed, 0);
+  addCable(new THREE.Vector3(gantryW, 1.58, gantryZ), new THREE.Vector3(gantryW * 0.72, gantryH, gantryZ - 0.35), 0.085, MAT.rustRed, 0);
+  // Diagonal aft braces
+  addCable(new THREE.Vector3(-gantryW, 1.58, gantryZ - 0.95), new THREE.Vector3(-gantryW * 0.72, gantryH, gantryZ - 0.35), 0.055, MAT.rustRed, 0);
+  addCable(new THREE.Vector3(gantryW, 1.58, gantryZ - 0.95), new THREE.Vector3(gantryW * 0.72, gantryH, gantryZ - 0.35), 0.055, MAT.rustRed, 0);
+  // Top crossbeam
+  const topBeam = new THREE.Mesh(new THREE.BoxGeometry(gantryW * 1.56, 0.18, 0.2), MAT.rustRed);
+  topBeam.position.set(0, gantryH, gantryZ - 0.35);
+  deckGearGroup.add(topBeam);
+
+  // Trawl blocks hanging from stern gantry
+  for (const bx of [-0.72, 0.72]) {
+    const tBlock = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.1, 12), MAT.steelDark);
+    tBlock.rotation.z = Math.PI * 0.5;
+    tBlock.position.set(bx, gantryH - 0.24, gantryZ - 0.35);
+    deckGearGroup.add(tBlock);
+  }
+}
+buildMastAndRigging();
+
+function buildDeckGear() {
+  // --- 1. FOREDECK: Anchor Windlass, Bow Bollards, Anchor & Coiled Rope ---
+  const bowDeckY = hullDeckY(0.14);
+  const windlassBase = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.38, 0.52), MAT.steelDark);
+  windlassBase.position.set(0, bowDeckY + 0.19, -4.45);
+  deckGearGroup.add(windlassBase);
+
+  const windlassDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.17, 1.18, 14), MAT.steelLight);
+  windlassDrum.rotation.z = Math.PI * 0.5;
+  windlassDrum.position.set(0, bowDeckY + 0.42, -4.45);
+  deckGearGroup.add(windlassDrum);
+
+  // Bow samson post / bollard
+  const samson = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.65, 10), MAT.darkWood);
+  samson.position.set(0, hullDeckY(0.08) + 0.32, -5.25);
+  deckGearGroup.add(samson);
+  const samsonCross = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.58, 8), MAT.steelDark);
+  samsonCross.rotation.z = Math.PI * 0.5;
+  samsonCross.position.set(0, hullDeckY(0.08) + 0.52, -5.25);
+  deckGearGroup.add(samsonCross);
+
+  // Foredeck coiled rope
+  deckGearGroup.add(makeCoiledRope(-0.62, bowDeckY - 0.02, -3.72, 0.34, 4));
+
+  // --- 2. FISH HOLD HATCH (Mid-aft deck center) ---
+  const aftDeckY = 0.94;
+  const hatchCoaming = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.26, 1.65), MAT.cabinTrimBlue);
+  hatchCoaming.position.set(-0.08, aftDeckY + 0.13, 1.75);
+  deckGearGroup.add(hatchCoaming);
+
+  const hatchLid = new THREE.Mesh(new THREE.BoxGeometry(1.84, 0.1, 1.74), MAT.warmWood);
+  hatchLid.position.set(-0.08, aftDeckY + 0.3, 1.75);
+  deckGearGroup.add(hatchLid);
+
+  // Metal battens across hatch lid
+  for (const hz of [1.2, 1.75, 2.3]) {
+    const batten = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.04, 0.07), MAT.steelDark);
+    batten.position.set(-0.08, aftDeckY + 0.36, hz);
+    deckGearGroup.add(batten);
+  }
+
+  // --- 3. HYDRAULIC NET WINCH & DRUM (Aft of hatch) ---
+  const winchZ = 3.55;
+  for (const wx of [-0.92, 0.92]) {
+    const frameSide = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.92, 0.85), MAT.steelDark);
+    frameSide.position.set(wx, aftDeckY + 0.46, winchZ);
+    deckGearGroup.add(frameSide);
+    const flange = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.56, 0.07, 20), MAT.rustRed);
+    flange.rotation.z = Math.PI * 0.5;
+    flange.position.set(wx * 0.86, aftDeckY + 0.58, winchZ);
+    deckGearGroup.add(flange);
+  }
+  // Wound net & warp cable on the drum
+  const drumCore = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.46, 1.56, 18), MAT.netGreen);
+  drumCore.rotation.z = Math.PI * 0.5;
+  drumCore.position.set(0, aftDeckY + 0.58, winchZ);
+  deckGearGroup.add(drumCore);
+
+  // Winch hydraulic motor housing on starboard side
+  const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.42, 12), MAT.yellowPaint);
+  motor.rotation.z = Math.PI * 0.5;
+  motor.position.set(1.16, aftDeckY + 0.58, winchZ);
+  deckGearGroup.add(motor);
+
+  // --- 4. PILED FISHING NET & CORK FLOATS (Starboard aft corner) ---
+  const netMoundGroup = new THREE.Group();
+  netMoundGroup.position.set(1.12, aftDeckY + 0.22, 4.55);
+  const netBlob1 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.62, 2), MAT.netGreen);
+  netBlob1.scale.set(1.15, 0.58, 1.35);
+  netMoundGroup.add(netBlob1);
+  const netBlob2 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.48, 2), MAT.netGreen);
+  netBlob2.position.set(-0.35, 0.12, -0.35);
+  netBlob2.scale.set(1.0, 0.65, 1.0);
+  netMoundGroup.add(netBlob2);
+
+  // Cork & orange floats nestled along the piled net
+  const floatGeo = new THREE.SphereGeometry(0.085, 10, 8);
+  const floatCoords = [
+    [0.35, 0.26, 0.28], [0.12, 0.34, 0.45], [-0.18, 0.32, 0.15],
+    [-0.45, 0.28, -0.22], [0.42, 0.2, -0.32], [0.05, 0.36, -0.42],
+  ];
+  floatCoords.forEach((fc, idx) => {
+    const fl = new THREE.Mesh(floatGeo, idx % 2 === 0 ? MAT.orangeBright : MAT.cork);
+    fl.position.set(fc[0], fc[1], fc[2]);
+    fl.scale.set(1.2, 0.85, 0.85);
+    netMoundGroup.add(fl);
+  });
+  deckGearGroup.add(netMoundGroup);
+
+  // --- 5. COLORFUL FISH CRATES & CATCH (Starboard mid-aft deck) ---
+  function makeCrate(mat, withFish = false) {
+    const g = new THREE.Group();
+    const w = 0.72, h = 0.34, d = 0.5;
+    const bottom = new THREE.Mesh(new THREE.BoxGeometry(w, 0.04, d), mat);
+    bottom.position.y = 0.02;
+    g.add(bottom);
+    const front = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.04), mat);
+    front.position.set(0, h * 0.5, d * 0.5 - 0.02);
+    const back = front.clone();
+    back.position.z = -d * 0.5 + 0.02;
+    const left = new THREE.Mesh(new THREE.BoxGeometry(0.04, h, d - 0.08), mat);
+    left.position.set(-w * 0.5 + 0.02, h * 0.5, 0);
+    const right = left.clone();
+    right.position.x = w * 0.5 - 0.02;
+    g.add(front, back, left, right);
+
+    if (withFish) {
+      // Ice bed + glistening silver fish
+      const ice = new THREE.Mesh(
+        new THREE.BoxGeometry(w - 0.1, 0.14, d - 0.1),
+        new THREE.MeshStandardMaterial({ color: 0xdff2f8, roughness: 0.25, metalness: 0.05 })
+      );
+      ice.position.y = 0.12;
+      g.add(ice);
+
+      const fishGeo = new THREE.CapsuleGeometry(0.045, 0.24, 4, 8);
+      fishGeo.rotateZ(Math.PI * 0.5);
+      for (let f = 0; f < 5; f++) {
+        const fish = new THREE.Mesh(fishGeo, MAT.silverFish);
+        fish.position.set((f - 2) * 0.09, 0.21 + (f % 2) * 0.03, ((f * 37) % 10 - 5) * 0.025);
+        fish.rotation.y = (f - 2) * 0.35;
+        g.add(fish);
+      }
+    }
+    return g;
+  }
+
+  const crate1 = makeCrate(MAT.crateBlue, false);
+  crate1.position.set(1.38, aftDeckY, 1.35);
+  crate1.rotation.y = 0.08;
+  deckGearGroup.add(crate1);
+
+  const crate2 = makeCrate(MAT.orangeBright, true);
+  crate2.position.set(1.36, aftDeckY + 0.34, 1.36);
+  crate2.rotation.y = -0.14;
+  deckGearGroup.add(crate2);
+
+  const crate3 = makeCrate(MAT.crateTeal, true);
+  crate3.position.set(1.35, aftDeckY, 2.02);
+  crate3.rotation.y = 0.22;
+  deckGearGroup.add(crate3);
+
+  // --- 6. SLATTED WOODEN LOBSTER / CRAB TRAPS (Port aft deck) ---
+  function makeCrabTrap() {
+    const g = new THREE.Group();
+    const w = 0.86, h = 0.44, d = 0.56;
+    // Corner posts & frame
+    const base = new THREE.Mesh(new THREE.BoxGeometry(w, 0.05, d), MAT.warmWood);
+    base.position.y = 0.025;
+    g.add(base);
+    for (const sx of [-w * 0.46, w * 0.46]) {
+      for (const sz of [-d * 0.45, d * 0.45]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, h, 0.05), MAT.warmWood);
+        post.position.set(sx, h * 0.5, sz);
+        g.add(post);
+      }
+    }
+    // Horizontal wooden slats
+    for (let s = 0; s < 3; s++) {
+      const sy = 0.14 + s * 0.13;
+      const slatF = new THREE.Mesh(new THREE.BoxGeometry(w, 0.04, 0.025), MAT.warmWood);
+      slatF.position.set(0, sy, d * 0.48);
+      const slatB = slatF.clone();
+      slatB.position.z = -d * 0.48;
+      g.add(slatF, slatB);
+    }
+    // Top slats
+    for (let s = -1; s <= 1; s++) {
+      const topSlat = new THREE.Mesh(new THREE.BoxGeometry(w, 0.03, 0.08), MAT.warmWood);
+      topSlat.position.set(0, h, s * 0.18);
+      g.add(topSlat);
+    }
+    // Dark net funnel inside
+    const inner = new THREE.Mesh(new THREE.BoxGeometry(w * 0.72, h * 0.65, d * 0.65), MAT.netGreen);
+    inner.position.y = h * 0.5;
+    g.add(inner);
+    return g;
+  }
+
+  const trap1 = makeCrabTrap();
+  trap1.position.set(-1.32, aftDeckY, 1.55);
+  trap1.rotation.y = Math.PI * 0.5 + 0.06;
+  deckGearGroup.add(trap1);
+
+  const trap2 = makeCrabTrap();
+  trap2.position.set(-1.3, aftDeckY + 0.44, 1.58);
+  trap2.rotation.y = Math.PI * 0.5 - 0.12;
+  deckGearGroup.add(trap2);
+
+  // --- 7. GLOSSY ORANGE & WHITE MARINE BUOYS ---
+  const buoyGeo = new THREE.SphereGeometry(0.22, 14, 12);
+  const buoyPositions = [
+    [-1.42, aftDeckY + 0.22, 0.42, MAT.orangeBright],
+    [-1.48, aftDeckY + 0.2, 0.82, MAT.whitePaint],
+    [-1.25, aftDeckY + 0.48, 0.62, MAT.orangeBright],
+    [-1.36, aftDeckY + 0.22, 4.45, MAT.orangeBright],
+    [-1.08, aftDeckY + 0.19, 4.78, MAT.yellowPaint],
+  ];
+  buoyPositions.forEach(([bx, by, bz, bm]) => {
+    const b = new THREE.Mesh(buoyGeo, bm);
+    b.position.set(bx, by, bz);
+    b.scale.set(1.0, 1.12, 1.0);
+    deckGearGroup.add(b);
+  });
+
+  // --- 8. BLUE FUEL BARREL, WHITE ICE COOLER & COILED ROPE ON AFT DECK ---
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.78, 16), MAT.crateBlue);
+  barrel.position.set(1.42, aftDeckY + 0.39, 0.42);
+  deckGearGroup.add(barrel);
+  for (const ry of [0.22, 0.56]) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.265, 0.018, 6, 16), MAT.steelLight);
+    ring.rotation.x = Math.PI * 0.5;
+    ring.position.set(1.42, aftDeckY + ry, 0.42);
+    deckGearGroup.add(ring);
+  }
+
+  // White marine cooler near cabin aft wall
+  const cooler = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.42, 0.44), MAT.whitePaint);
+  cooler.position.set(0.55, aftDeckY + 0.21, 0.35);
+  deckGearGroup.add(cooler);
+  const coolerLid = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.07, 0.48), MAT.crateBlue);
+  coolerLid.position.set(0.55, aftDeckY + 0.44, 0.35);
+  deckGearGroup.add(coolerLid);
+
+  // Coiled aft mooring rope
+  deckGearGroup.add(makeCoiledRope(-0.98, aftDeckY, 2.75, 0.35, 4));
+
+  // --- 9. FISHING RODS IN STERN GUNWALE HOLDERS ---
+  const rodAngles = [
+    [-1.65, 1.65, 5.25, -0.35, 0.45],
+    [1.65, 1.65, 5.25, 0.35, 0.42],
+    [1.78, 1.58, 3.85, 0.52, 0.25],
+  ];
+  rodAngles.forEach(([rx, ry, rz, tiltZ, tiltX]) => {
+    const rodGroup = new THREE.Group();
+    rodGroup.position.set(rx, ry, rz);
+    rodGroup.rotation.set(tiltX, 0, tiltZ);
+    const holder = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.28, 8), MAT.steelLight);
+    rodGroup.add(holder);
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.026, 2.45, 6), MAT.darkWood);
+    rod.position.y = 1.25;
+    rodGroup.add(rod);
+    const reel = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.08, 10), MAT.brass);
+    reel.rotation.z = Math.PI * 0.5;
+    reel.position.set(0, 0.32, 0.05);
+    rodGroup.add(reel);
+    deckGearGroup.add(rodGroup);
+  });
+
+  setShadow(deckGearGroup, true, true);
+}
+buildDeckGear();
+// ---------------------------------------------------------------------------
+// 10. ANIMATED SEAGULLS (FLYING FLOCK + PERCHED GULL)
+// ---------------------------------------------------------------------------
+const GULL_MAT = {
+  body: new THREE.MeshStandardMaterial({ color: 0xf7f8fa, roughness: 0.65, metalness: 0.02 }),
+  mantle: new THREE.MeshStandardMaterial({ color: 0x9aa9b8, roughness: 0.68, metalness: 0.04 }),
+  tip: new THREE.MeshStandardMaterial({ color: 0x1e252c, roughness: 0.72, metalness: 0.04 }),
+  beak: new THREE.MeshStandardMaterial({ color: 0xf0b829, roughness: 0.45, metalness: 0.05 }),
+  eye: new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 }),
+};
+
+function createSeagullMesh(scale = 1.0) {
+  const root = new THREE.Group();
+  root.scale.setScalar(scale);
+
+  // Streamlined fuselage body (forward is +Z in local space for lookAt)
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), GULL_MAT.body);
+  body.scale.set(0.75, 0.68, 2.35);
+  root.add(body);
+
+  // Head group (head, beak & eyes rotate together)
+  const head = new THREE.Group();
+  head.position.set(0, 0.06, 0.36);
+  const headSphere = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), GULL_MAT.body);
+  head.add(headSphere);
+
+  // Yellow beak
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(0.032, 0.17, 7), GULL_MAT.beak);
+  beak.rotation.x = Math.PI * 0.5;
+  beak.position.set(0, -0.015, 0.16);
+  head.add(beak);
+
+  // Eyes
+  for (const s of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.016, 6, 6), GULL_MAT.eye);
+    eye.position.set(s * 0.075, 0.025, 0.05);
+    head.add(eye);
+  }
+  root.add(head);
+
+  // Fan tail
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.024, 0.34), GULL_MAT.body);
+  tail.position.set(0, 0.02, -0.42);
+  tail.rotation.x = 0.06;
+  root.add(tail);
+
+  // Articulated 2-segment wings (left = +X, right = -X)
+  function makeWing(side) {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.09, 0.04, 0.06);
+
+    const innerGeo = new THREE.BoxGeometry(0.62, 0.034, 0.24);
+    innerGeo.translate(side * 0.31, 0, -0.02);
+    const inner = new THREE.Mesh(innerGeo, GULL_MAT.mantle);
+    shoulder.add(inner);
+
+    const elbow = new THREE.Group();
+    elbow.position.set(side * 0.6, 0, -0.02);
+
+    const outerGeo = new THREE.BoxGeometry(0.54, 0.024, 0.17);
+    outerGeo.translate(side * 0.27, 0, -0.05);
+    const outer = new THREE.Mesh(outerGeo, GULL_MAT.mantle);
+    elbow.add(outer);
+
+    const tipGeo = new THREE.BoxGeometry(0.28, 0.02, 0.11);
+    tipGeo.translate(side * 0.64, 0, -0.09);
+    const tip = new THREE.Mesh(tipGeo, GULL_MAT.tip);
+    elbow.add(tip);
+
+    shoulder.add(elbow);
+    return { shoulder, elbow };
+  }
+
+  const leftWing = makeWing(1);
+  const rightWing = makeWing(-1);
+  root.add(leftWing.shoulder, rightWing.shoulder);
+
+  setShadow(root, true, false);
+  return { root, head, leftWing, rightWing };
+}
+
+// Create 10 flying seagulls on varied graceful orbits around the boat & wake
+const flyingGulls = [];
+const gullConfigs = [
+  { rx: 8.5,  rz: 11.2, yBase: 6.4, yAmp: 1.1, speed: 0.44, phase: 0.0,  dir: 1,  cx: 0.4,  cz: 0.8,  scale: 1.05, flapRate: 6.2 },
+  { rx: 11.2, rz: 9.4,  yBase: 7.8, yAmp: 1.4, speed: 0.38, phase: 1.1,  dir: -1, cx: -1.0, cz: 2.2,  scale: 0.98, flapRate: 5.8 },
+  { rx: 6.8,  rz: 9.6,  yBase: 5.2, yAmp: 0.85,speed: 0.50, phase: 2.3,  dir: 1,  cx: 0.8,  cz: 3.0,  scale: 0.92, flapRate: 6.6 },
+  { rx: 13.5, rz: 14.0, yBase: 9.2, yAmp: 1.5, speed: 0.32, phase: 3.5,  dir: 1,  cx: 0.0,  cz: 1.5,  scale: 1.08, flapRate: 5.4 },
+  { rx: 7.2,  rz: 8.5,  yBase: 3.6, yAmp: 0.65,speed: 0.54, phase: 4.4,  dir: -1, cx: -0.6, cz: 5.5,  scale: 0.90, flapRate: 6.9 },
+  { rx: 10.4, rz: 12.8, yBase: 6.9, yAmp: 1.2, speed: 0.41, phase: 5.2,  dir: 1,  cx: 1.4,  cz: 4.2,  scale: 1.00, flapRate: 6.0 },
+  { rx: 9.2,  rz: 7.8,  yBase: 8.5, yAmp: 1.0, speed: 0.46, phase: 0.7,  dir: -1, cx: -1.5, cz: -0.5, scale: 0.95, flapRate: 6.1 },
+  { rx: 15.0, rz: 12.5, yBase: 10.4,yAmp: 1.6, speed: 0.29, phase: 2.9,  dir: -1, cx: 0.5,  cz: -1.2, scale: 1.04, flapRate: 5.2 },
+  { rx: 6.2,  rz: 10.8, yBase: 4.5, yAmp: 0.75,speed: 0.52, phase: 3.9,  dir: 1,  cx: -0.4, cz: 6.8,  scale: 0.88, flapRate: 6.7 },
+  { rx: 12.4, rz: 15.5, yBase: 7.3, yAmp: 1.3, speed: 0.36, phase: 5.8,  dir: 1,  cx: 2.0,  cz: 2.8,  scale: 1.02, flapRate: 5.7 },
+];
+
+for (const cfg of gullConfigs) {
+  const gull = createSeagullMesh(cfg.scale);
+  scene.add(gull.root);
+  flyingGulls.push({ ...gull, cfg });
+}
+
+// 1 Perched seagull sitting on the stern gantry crossbeam
+const perchedGull = createSeagullMesh(0.88);
+perchedGull.root.position.set(-0.52, 3.92, 4.8);
+perchedGull.root.rotation.y = 0.75;
+// Fold wings neatly against body
+perchedGull.leftWing.shoulder.rotation.set(0.15, -1.25, -0.35);
+perchedGull.leftWing.elbow.rotation.set(0, -0.4, -0.2);
+perchedGull.rightWing.shoulder.rotation.set(0.15, 1.25, 0.35);
+perchedGull.rightWing.elbow.rotation.set(0, 0.4, 0.2);
+boatGroup.add(perchedGull.root);
+
+// ---------------------------------------------------------------------------
+// 11. EXHAUST SMOKE WISPS & BOW SPRAY PARTICLES
+// ---------------------------------------------------------------------------
+const smokePuffs = [];
+const smokeGeo = new THREE.IcosahedronGeometry(0.2, 1);
+for (let i = 0; i < 16; i++) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xd8dfe6,
+    roughness: 1.0,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const m = new THREE.Mesh(smokeGeo, mat);
+  scene.add(m);
+  smokePuffs.push({ mesh: m, mat, phase: i / 16 });
+}
+
+const sprayPuffs = [];
+const sprayGeo = new THREE.SphereGeometry(0.14, 7, 6);
+for (let i = 0; i < 24; i++) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xf0f8fc,
+    roughness: 0.9,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const m = new THREE.Mesh(sprayGeo, mat);
+  scene.add(m);
+  sprayPuffs.push({
+    mesh: m,
+    mat,
+    side: i % 2 === 0 ? 1 : -1,
+    phase: (i * 0.6180339) % 1,
+    spread: 0.6 + ((i * 19) % 10) * 0.08,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 12. AUTONOMOUS ANIMATION LOOP
+// ---------------------------------------------------------------------------
+const tmpPos = new THREE.Vector3();
+const tmpNext = new THREE.Vector3();
+const tmpPrev = new THREE.Vector3();
+const tmpVel = new THREE.Vector3();
+const tmpAcc = new THREE.Vector3();
+const tmpSideCross = new THREE.Vector3();
+const tmpStackWorld = new THREE.Vector3();
+const tmpBowWorld = new THREE.Vector3();
+const upVec = new THREE.Vector3(0, 1, 0);
+
+function evalGullPos(cfg, t, out) {
+  const ang = cfg.phase + t * cfg.speed * cfg.dir;
+  const x = cfg.cx + Math.cos(ang) * cfg.rx + Math.sin(ang * 2.0) * 0.8;
+  const z = cfg.cz + Math.sin(ang) * cfg.rz;
+  const y = cfg.yBase + Math.sin(ang * 1.5 + cfg.phase) * cfg.yAmp;
+  return out.set(x, y, z);
+}
+
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // 1. Update Ocean Shader
+  oceanMat.uniforms.uTime.value = t;
+
+  // 2. Buoyant boat heave, pitch & roll synced to actual waves underneath
+  const hBow = sampleOceanHeight(0, -4.5, t);
+  const hStern = sampleOceanHeight(0, 4.5, t);
+  const hPort = sampleOceanHeight(-2.0, 0, t);
+  const hStbd = sampleOceanHeight(2.0, 0, t);
+  const hCenter = (hBow + hStern + hPort + hStbd) * 0.25;
+
+  boatGroup.position.y = hCenter * 0.85 - 0.18;
+  boatGroup.rotation.x = Math.atan2(hBow - hStern, 9.0) * 0.72;
+  boatGroup.rotation.z = Math.atan2(hStbd - hPort, 4.0) * 0.62;
+  boatGroup.rotation.y = Math.sin(t * 0.35) * 0.025;
+
+  // 3. Spin radar scanner & flutter pennant flag
+  if (radarScannerMesh) {
+    radarScannerMesh.rotation.y = t * 2.1;
+  }
+  if (pennantMesh) {
+    const posAttr = pennantMesh.geometry.attributes.position;
+    const base = pennantMesh.userData.basePos;
+    for (let i = 0; i < posAttr.count; i++) {
+      const bx = base[i * 3];
+      const by = base[i * 3 + 1];
+      const flutter = Math.sin(bx * 6.5 - t * 11.0) * 0.09 * (bx / 1.15);
+      // Taper pennant height toward tip
+      const taper = 1.0 - (bx / 1.15) * 0.68;
+      posAttr.setXYZ(i, bx, by * taper, flutter);
+    }
+    posAttr.needsUpdate = true;
+    pennantMesh.geometry.computeVertexNormals();
+  }
+
+  // 4. Perched gull subtle head turn
+  perchedGull.head.rotation.y = Math.sin(t * 1.1) * 0.42;
+
+  // 5. Update flying seagulls (flapping bursts + gliding + banking into turns)
+  for (let i = 0; i < flyingGulls.length; i++) {
+    const g = flyingGulls[i];
+    const cfg = g.cfg;
+    const eps = 0.06;
+
+    evalGullPos(cfg, t, tmpPos);
+    evalGullPos(cfg, t + eps, tmpNext);
+    evalGullPos(cfg, t - eps, tmpPrev);
+
+    g.root.position.copy(tmpPos);
+    g.root.lookAt(tmpNext);
+
+    // Compute lateral turn curvature for natural wing banking
+    tmpVel.subVectors(tmpNext, tmpPrev).normalize();
+    tmpAcc.copy(tmpNext).add(tmpPrev).addScaledVector(tmpPos, -2.0);
+    tmpSideCross.crossVectors(tmpVel, upVec);
+    const turnAmount = THREE.MathUtils.clamp(tmpAcc.dot(tmpSideCross) * 28.0, -0.58, 0.58);
+    g.root.rotateZ(-turnAmount);
+
+    // Alternate between active flapping and outstretched soaring glide
+    const glideCycle = Math.sin(t * 0.65 + cfg.phase * 1.7);
+    const flapStrength = THREE.MathUtils.smoothstep(glideCycle, -0.35, 0.35);
+    const flapPhase = t * cfg.flapRate + cfg.phase * 3.0;
+    const innerAngle = Math.sin(flapPhase) * 0.56 * flapStrength + 0.08 * (1.0 - flapStrength);
+    const outerAngle = Math.sin(flapPhase - 0.85) * 0.45 * flapStrength - 0.14 * (1.0 - flapStrength);
+
+    g.leftWing.shoulder.rotation.z = innerAngle;
+    g.leftWing.elbow.rotation.z = outerAngle;
+    g.rightWing.shoulder.rotation.z = -innerAngle;
+    g.rightWing.elbow.rotation.z = -outerAngle;
+  }
+
+  // 6. Update exhaust smoke wisps rising from cabin stack
+  tmpStackWorld.set(0.88, 3.45, 1.25);
+  cabinGroup.localToWorld(tmpStackWorld);
+  for (let i = 0; i < smokePuffs.length; i++) {
+    const p = smokePuffs[i];
+    const age = (t * 0.38 + p.phase) % 1.0;
+    p.mesh.position.set(
+      tmpStackWorld.x + Math.sin(age * 5.0 + i) * 0.22 * age,
+      tmpStackWorld.y + age * 2.5,
+      tmpStackWorld.z + age * 3.8
+    );
+    const s = 0.55 + age * 2.4;
+    p.mesh.scale.setScalar(s);
+    p.mat.opacity = Math.sin(age * Math.PI) * 0.24;
+  }
+
+  // 7. Update bow wave spray droplets
+  tmpBowWorld.set(0, 0.35, -5.35);
+  boatGroup.localToWorld(tmpBowWorld);
+  for (let i = 0; i < sprayPuffs.length; i++) {
+    const sp = sprayPuffs[i];
+    const age = (t * 0.95 + sp.phase) % 1.0;
+    const arcY = Math.sin(age * Math.PI) * 0.85 * sp.spread;
+    sp.mesh.position.set(
+      tmpBowWorld.x + sp.side * (0.45 + age * 1.9 * sp.spread),
+      Math.max(0.05, tmpBowWorld.y + arcY - 0.15),
+      tmpBowWorld.z + age * 3.4
+    );
+    const s = 0.45 + age * 1.45;
+    sp.mesh.scale.setScalar(s);
+    sp.mat.opacity = Math.sin(age * Math.PI) * 0.48;
+  }
+
+  // 8. Gentle autonomous aerial camera drift (elevated bow-starboard 3/4 view)
+  const camAngle = 2.18 + Math.sin(t * 0.13) * 0.32;
+  const camDist = 24.5 + Math.sin(t * 0.19) * 1.4;
+  const camHeight = 13.4 + Math.cos(t * 0.16) * 0.85;
+  camera.position.set(
+    Math.sin(camAngle) * camDist,
+    camHeight,
+    Math.cos(camAngle) * camDist
+  );
+  camera.lookAt(0, 1.45, 0.4);
+
+  renderer.render(scene, camera);
+}
+
+// Render immediately on load and start animation loop
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,1286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Glassblower's Bench</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b0908;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- Renderer & Scene Setup ---
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0c0907);
+    scene.fog = new THREE.FogExp2(0x0c0907, 0.085);
+
+    const camera = new THREE.PerspectiveCamera(
+      38,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      50
+    );
+
+    // --- Procedural Studio Environment Map (fast, zero external assets) ---
+    function createStudioEnvMap() {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envScene = new THREE.Scene();
+      envScene.background = new THREE.Color(0x100c0a);
+
+      // Soft overhead warm workshop light strip
+      const overhead = new THREE.Mesh(
+        new THREE.PlaneGeometry(10, 4),
+        new THREE.MeshBasicMaterial({ color: 0xffddb5, side: THREE.DoubleSide })
+      );
+      overhead.position.set(0, 6, 0);
+      overhead.rotation.x = Math.PI / 2;
+      envScene.add(overhead);
+
+      // Cool window fill on one side for glass specular contrast
+      const windowLight = new THREE.Mesh(
+        new THREE.PlaneGeometry(5, 4),
+        new THREE.MeshBasicMaterial({ color: 0x6ea4d8, side: THREE.DoubleSide })
+      );
+      windowLight.position.set(-7, 2.5, -4);
+      windowLight.lookAt(0, 0, 0);
+      envScene.add(windowLight);
+
+      // Warm kiln/amber accent bounce on opposite side
+      const warmBounce = new THREE.Mesh(
+        new THREE.PlaneGeometry(4, 3),
+        new THREE.MeshBasicMaterial({ color: 0xff8030, side: THREE.DoubleSide })
+      );
+      warmBounce.position.set(6, 1.5, 4);
+      warmBounce.lookAt(0, 0, 0);
+      envScene.add(warmBounce);
+
+      // Subtle rim strip behind
+      const rimStrip = new THREE.Mesh(
+        new THREE.PlaneGeometry(8, 1.5),
+        new THREE.MeshBasicMaterial({ color: 0xffe8cc, side: THREE.DoubleSide })
+      );
+      rimStrip.position.set(0, 2.5, -7);
+      rimStrip.lookAt(0, 0, 0);
+      envScene.add(rimStrip);
+
+      const rt = pmrem.fromScene(envScene, 0.04);
+      pmrem.dispose();
+      return rt.texture;
+    }
+
+    scene.environment = createStudioEnvMap();
+
+    // --- Lighting Rig ---
+    const ambientLight = new THREE.AmbientLight(0x2a201a, 0.7);
+    scene.add(ambientLight);
+
+    // Overhead studio workbench lamp
+    const keyLight = new THREE.SpotLight(0xffe1be, 18, 16, Math.PI * 0.34, 0.65, 1.4);
+    keyLight.position.set(-1.6, 5.2, 1.8);
+    keyLight.target.position.set(0, 0, 0);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.02;
+    scene.add(keyLight);
+    scene.add(keyLight.target);
+
+    // Cool workshop rim light to carve out the clear glass & brass silhouettes
+    const rimLight = new THREE.DirectionalLight(0x7aa8d6, 1.15);
+    rimLight.position.set(-4, 3.2, -3.5);
+    scene.add(rimLight);
+
+    // Dynamic flame light (blue-cyan core)
+    const flameLight = new THREE.PointLight(0x58a8ff, 3.5, 6.5, 1.8);
+    flameLight.position.set(-0.35, 1.15, 0.0);
+    scene.add(flameLight);
+
+    // Dynamic molten glass glow light (warm orange-amber, scales with heat)
+    const glowLight = new THREE.PointLight(0xff6a14, 0.0, 7.0, 1.6);
+    glowLight.position.set(0.25, 1.18, 0.0);
+    scene.add(glowLight);
+
+    // --- Procedural Texture Helpers ---
+    function createRadialGlowTexture(innerColor, midColor, outerColor) {
+      const size = 128;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      grad.addColorStop(0.0, innerColor);
+      grad.addColorStop(0.32, midColor);
+      grad.addColorStop(0.7, outerColor);
+      grad.addColorStop(1.0, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    // --- Procedural Workbench & Surface Textures ---
+    function createBenchWoodTexture() {
+      const w = 512, h = 512;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+
+      ctx.fillStyle = '#241a13';
+      ctx.fillRect(0, 0, w, h);
+
+      // Wood grain planks
+      for (let i = 0; i < 6; i++) {
+        const y0 = (i / 6) * h;
+        const shade = 26 + (i % 3) * 6;
+        ctx.fillStyle = `rgb(${shade + 10}, ${shade + 2}, ${shade - 4})`;
+        ctx.fillRect(0, y0, w, h / 6 - 2);
+        ctx.fillStyle = '#110c08';
+        ctx.fillRect(0, y0 + h / 6 - 2, w, 2);
+      }
+
+      // Fine grain lines
+      for (let i = 0; i < 420; i++) {
+        const y = Math.random() * h;
+        const alpha = 0.04 + Math.random() * 0.08;
+        ctx.strokeStyle = Math.random() > 0.5
+          ? `rgba(10, 6, 4, ${alpha})`
+          : `rgba(75, 52, 34, ${alpha * 0.7})`;
+        ctx.lineWidth = 1 + Math.random() * 2;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.bezierCurveTo(w * 0.33, y + (Math.random() - 0.5) * 8, w * 0.66, y + (Math.random() - 0.5) * 8, w, y);
+        ctx.stroke();
+      }
+
+      // Subtle scorch mark & graphite smudges near center
+      const scorch = ctx.createRadialGradient(w * 0.52, h * 0.5, 10, w * 0.52, h * 0.5, w * 0.32);
+      scorch.addColorStop(0, 'rgba(8, 6, 5, 0.55)');
+      scorch.addColorStop(0.5, 'rgba(18, 13, 10, 0.25)');
+      scorch.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = scorch;
+      ctx.fillRect(0, 0, w, h);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createGraphiteTexture() {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#25262a';
+      ctx.fillRect(0, 0, size, size);
+      for (let i = 0; i < 1800; i++) {
+        const x = Math.random() * size;
+        const y = Math.random() * size;
+        const v = 30 + Math.floor(Math.random() * 24);
+        ctx.fillStyle = `rgba(${v},${v + 1},${v + 3},0.35)`;
+        ctx.fillRect(x, y, 2, 2);
+      }
+      // Faint marvering streaks
+      ctx.strokeStyle = 'rgba(90, 95, 105, 0.08)';
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 18; i++) {
+        ctx.beginPath();
+        ctx.moveTo(Math.random() * size, Math.random() * size);
+        ctx.lineTo(Math.random() * size, Math.random() * size);
+        ctx.stroke();
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // --- Shared Materials ---
+    const castIronMat = new THREE.MeshStandardMaterial({
+      color: 0x222428,
+      roughness: 0.72,
+      metalness: 0.65
+    });
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xd4a44c,
+      roughness: 0.28,
+      metalness: 0.9
+    });
+    const darkBrassMat = new THREE.MeshStandardMaterial({
+      color: 0x8f6b2e,
+      roughness: 0.42,
+      metalness: 0.85
+    });
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0xbac2cc,
+      roughness: 0.24,
+      metalness: 0.92
+    });
+    const graphiteMat = new THREE.MeshStandardMaterial({
+      map: createGraphiteTexture(),
+      color: 0x2c2e33,
+      roughness: 0.58,
+      metalness: 0.38
+    });
+
+    // --- Workbench & Studio Floor ---
+    const benchGroup = new THREE.Group();
+    scene.add(benchGroup);
+
+    const benchWoodTex = createBenchWoodTexture();
+    const benchTop = new THREE.Mesh(
+      new THREE.BoxGeometry(8.4, 0.26, 6.2),
+      new THREE.MeshStandardMaterial({
+        map: benchWoodTex,
+        roughness: 0.76,
+        metalness: 0.06
+      })
+    );
+    benchTop.position.set(0, -0.13, 0);
+    benchTop.receiveShadow = true;
+    benchGroup.add(benchTop);
+
+    // Steel edge trim along the front of the bench
+    const frontTrim = new THREE.Mesh(
+      new THREE.BoxGeometry(8.42, 0.08, 0.06),
+      castIronMat
+    );
+    frontTrim.position.set(0, -0.04, 3.1);
+    benchGroup.add(frontTrim);
+
+    // Graphite marver pad directly under the working zone
+    const marverBase = new THREE.Mesh(
+      new THREE.BoxGeometry(1.75, 0.065, 1.55),
+      graphiteMat
+    );
+    marverBase.position.set(0.32, 0.0325, 0.28);
+    marverBase.receiveShadow = true;
+    marverBase.castShadow = true;
+    benchGroup.add(marverBase);
+
+    const marverRim = new THREE.Mesh(
+      new THREE.BoxGeometry(1.80, 0.028, 1.60),
+      castIronMat
+    );
+    marverRim.position.set(0.32, 0.014, 0.28);
+    marverRim.receiveShadow = true;
+    benchGroup.add(marverRim);
+
+    // --- Rotating Brass Rod-Holder Chuck & Graphite V-Rest ---
+    const ROD_X = 0.16;
+    const ROD_Y = 1.27;
+
+    const chuckStandGroup = new THREE.Group();
+    chuckStandGroup.position.set(ROD_X, 0, -1.24);
+    scene.add(chuckStandGroup);
+
+    // Heavy cast-iron base
+    const standBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.28, 0.34, 0.12, 24),
+      castIronMat
+    );
+    standBase.position.y = 0.06;
+    standBase.castShadow = true;
+    standBase.receiveShadow = true;
+    chuckStandGroup.add(standBase);
+
+    // Vertical pillar
+    const standPillar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.07, ROD_Y - 0.12, 16),
+      castIronMat
+    );
+    standPillar.position.y = 0.06 + (ROD_Y - 0.12) / 2;
+    standPillar.castShadow = true;
+    chuckStandGroup.add(standPillar);
+
+    // Bearing housing at top
+    const bearingHousing = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.11, 0.24, 20),
+      castIronMat
+    );
+    bearingHousing.rotation.x = Math.PI / 2;
+    bearingHousing.position.y = ROD_Y;
+    bearingHousing.castShadow = true;
+    chuckStandGroup.add(bearingHousing);
+
+    // Rotating brass collet chuck (visibly turns with the rod)
+    const rotatingChuck = new THREE.Group();
+    rotatingChuck.position.set(0, ROD_Y, 0.16);
+    chuckStandGroup.add(rotatingChuck);
+
+    const chuckBody = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.085, 0.095, 0.18, 18),
+      brassMat
+    );
+    chuckBody.rotation.x = Math.PI / 2;
+    chuckBody.castShadow = true;
+    rotatingChuck.add(chuckBody);
+
+    // Knurled/hex flutes around chuck so rotation is clearly visible
+    for (let i = 0; i < 6; i++) {
+      const angle = (i / 6) * Math.PI * 2;
+      const rib = new THREE.Mesh(
+        new THREE.BoxGeometry(0.022, 0.022, 0.16),
+        darkBrassMat
+      );
+      rib.position.set(Math.cos(angle) * 0.088, Math.sin(angle) * 0.088, 0);
+      rib.rotation.z = angle;
+      rotatingChuck.add(rib);
+    }
+
+    const chuckNose = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.052, 0.078, 0.09, 16),
+      steelMat
+    );
+    chuckNose.rotation.x = Math.PI / 2;
+    chuckNose.position.z = 0.12;
+    rotatingChuck.add(chuckNose);
+
+    // Secondary graphite V-rest supporting the cold shaft closer to the flame
+    const vRestGroup = new THREE.Group();
+    vRestGroup.position.set(ROD_X, 0, -0.68);
+    scene.add(vRestGroup);
+
+    const vBase = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.06, 0.22),
+      castIronMat
+    );
+    vBase.position.y = 0.03;
+    vBase.castShadow = true;
+    vBase.receiveShadow = true;
+    vRestGroup.add(vBase);
+
+    const vStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.03, ROD_Y - 0.14, 12),
+      steelMat
+    );
+    vStem.position.y = 0.06 + (ROD_Y - 0.14) / 2;
+    vStem.castShadow = true;
+    vRestGroup.add(vStem);
+
+    // Two angled graphite arms forming a Y/V cradle under the rod
+    for (const side of [-1, 1]) {
+      const arm = new THREE.Mesh(
+        new THREE.BoxGeometry(0.03, 0.15, 0.06),
+        graphiteMat
+      );
+      arm.position.set(side * 0.052, ROD_Y - 0.05, 0);
+      arm.rotation.z = -side * 0.45;
+      arm.castShadow = true;
+      vRestGroup.add(arm);
+    }
+
+    // --- Studio Tools & Bench Props ---
+    // 1. Glassblowing jacks / tweezers on the right
+    const jacksGroup = new THREE.Group();
+    jacksGroup.position.set(1.52, 0.025, -0.15);
+    jacksGroup.rotation.y = 0.35;
+    benchGroup.add(jacksGroup);
+
+    for (const side of [-1, 1]) {
+      const blade = new THREE.Mesh(
+        new THREE.BoxGeometry(0.022, 0.012, 0.85),
+        steelMat
+      );
+      blade.position.set(side * 0.045, 0, 0);
+      blade.rotation.y = -side * 0.045;
+      blade.castShadow = true;
+      jacksGroup.add(blade);
+    }
+    const jacksLoop = new THREE.Mesh(
+      new THREE.TorusGeometry(0.055, 0.011, 8, 18, Math.PI * 1.25),
+      steelMat
+    );
+    jacksLoop.rotation.x = Math.PI / 2;
+    jacksLoop.rotation.z = -Math.PI * 0.125;
+    jacksLoop.position.set(0, 0, -0.43);
+    jacksGroup.add(jacksLoop);
+
+    // 2. Graphite marvering paddle with wooden handle
+    const paddleGroup = new THREE.Group();
+    paddleGroup.position.set(1.48, 0.024, 0.88);
+    paddleGroup.rotation.y = -0.58;
+    benchGroup.add(paddleGroup);
+
+    const paddleHead = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.036, 0.42),
+      graphiteMat
+    );
+    paddleHead.castShadow = true;
+    paddleHead.receiveShadow = true;
+    paddleGroup.add(paddleHead);
+
+    const paddleHandle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.024, 0.028, 0.48, 12),
+      new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.72, metalness: 0.05 })
+    );
+    paddleHandle.rotation.x = Math.PI / 2;
+    paddleHandle.position.z = 0.44;
+    paddleHandle.castShadow = true;
+    paddleGroup.add(paddleHandle);
+
+    // 3. Spare glass rod rack with colored borosilicate rods
+    const rackGroup = new THREE.Group();
+    rackGroup.position.set(1.38, 0, -1.35);
+    rackGroup.rotation.y = -0.25;
+    benchGroup.add(rackGroup);
+
+    for (const zOff of [-0.32, 0.32]) {
+      const rackStand = new THREE.Mesh(
+        new THREE.BoxGeometry(0.55, 0.14, 0.05),
+        castIronMat
+      );
+      rackStand.position.set(0, 0.07, zOff);
+      rackStand.castShadow = true;
+      rackGroup.add(rackStand);
+    }
+
+    const spareRodColors = [0x1c4ed8, 0xd97706, 0xdbeafe, 0x059669, 0x991b1b];
+    spareRodColors.forEach((hex, idx) => {
+      const rodMat = new THREE.MeshPhysicalMaterial({
+        color: hex,
+        roughness: 0.08,
+        metalness: 0.0,
+        transmission: idx === 2 ? 0.92 : 0.72,
+        ior: 1.47,
+        thickness: 0.08,
+        clearcoat: 1.0
+      });
+      const sRod = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.022, 0.022, 1.15, 12),
+        rodMat
+      );
+      sRod.rotation.x = Math.PI / 2;
+      sRod.position.set(-0.2 + idx * 0.1, 0.155, 0);
+      sRod.castShadow = true;
+      rackGroup.add(sRod);
+    });
+
+    // 4. Didymium safety glasses resting on the front-left of the bench
+    const glassesGroup = new THREE.Group();
+    glassesGroup.position.set(-1.15, 0.04, 1.32);
+    glassesGroup.rotation.y = 0.65;
+    benchGroup.add(glassesGroup);
+
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.45, metalness: 0.2 });
+    const didymiumMat = new THREE.MeshPhysicalMaterial({
+      color: 0x6b3fa0,
+      roughness: 0.06,
+      metalness: 0.05,
+      transmission: 0.72,
+      ior: 1.5,
+      thickness: 0.02
+    });
+
+    for (const side of [-1, 1]) {
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.014, 8, 20), frameMat);
+      rim.position.set(side * 0.135, 0.07, 0);
+      rim.castShadow = true;
+      glassesGroup.add(rim);
+
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.102, 20), didymiumMat);
+      lens.position.set(side * 0.135, 0.07, 0);
+      lens.material.side = THREE.DoubleSide;
+      glassesGroup.add(lens);
+
+      const temple = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.018, 0.36), frameMat);
+      temple.position.set(side * 0.245, 0.07, -0.18);
+      temple.castShadow = true;
+      glassesGroup.add(temple);
+    }
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.014, 0.016), frameMat);
+    bridge.position.set(0, 0.085, 0);
+    glassesGroup.add(bridge);
+
+    // --- Lampworking Bench Torch ---
+    const torchPivotPos = new THREE.Vector3(-1.28, 0.68, 0);
+    const hotSpotPos = new THREE.Vector3(ROD_X, ROD_Y, 0);
+    const torchAxis = new THREE.Vector3().subVectors(hotSpotPos, torchPivotPos);
+    const torchDistToRod = torchAxis.length();
+    const TORCH_TILT = Math.atan2(torchAxis.y, torchAxis.x);
+
+    const torchGroup = new THREE.Group();
+    scene.add(torchGroup);
+
+    // Heavy cast-iron circular torch base
+    const torchBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.32, 0.42, 0.14, 28),
+      castIronMat
+    );
+    torchBase.position.set(torchPivotPos.x, 0.07, 0);
+    torchBase.castShadow = true;
+    torchBase.receiveShadow = true;
+    torchGroup.add(torchBase);
+
+    // Base mounting bolts
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.04, 6), steelMat);
+      bolt.position.set(torchPivotPos.x + Math.cos(a) * 0.34, 0.15, Math.sin(a) * 0.34);
+      torchGroup.add(bolt);
+    }
+
+    // Swivel pedestal neck
+    const torchNeck = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.08, 0.11, torchPivotPos.y - 0.12, 18),
+      castIronMat
+    );
+    torchNeck.position.set(torchPivotPos.x, 0.12 + (torchPivotPos.y - 0.12) / 2, 0);
+    torchNeck.castShadow = true;
+    torchGroup.add(torchNeck);
+
+    // Tilting barrel assembly (local +X points directly at hotSpotPos)
+    const torchBarrelGroup = new THREE.Group();
+    torchBarrelGroup.position.copy(torchPivotPos);
+    torchBarrelGroup.rotation.z = TORCH_TILT;
+    torchGroup.add(torchBarrelGroup);
+
+    // Rear manifold block
+    const manifold = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.145, 0.135, 0.32, 20),
+      castIronMat
+    );
+    manifold.rotation.z = -Math.PI / 2;
+    manifold.position.x = -0.10;
+    manifold.castShadow = true;
+    torchBarrelGroup.add(manifold);
+
+    // Main brass barrel body
+    const barrelMain = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.115, 0.135, 0.46, 24),
+      brassMat
+    );
+    barrelMain.rotation.z = -Math.PI / 2;
+    barrelMain.position.x = 0.28;
+    barrelMain.castShadow = true;
+    torchBarrelGroup.add(barrelMain);
+
+    // Ribbed cooling fins along the brass barrel
+    for (let i = 0; i < 6; i++) {
+      const fin = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.148, 0.148, 0.024, 24),
+        darkBrassMat
+      );
+      fin.rotation.z = -Math.PI / 2;
+      fin.position.x = 0.14 + i * 0.056;
+      fin.castShadow = true;
+      torchBarrelGroup.add(fin);
+    }
+
+    // Stainless steel burner head / nozzle tip
+    const NOZZLE_LOCAL_X = 0.78;
+    const burnerHead = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.118, 0.125, 0.28, 24),
+      steelMat
+    );
+    burnerHead.rotation.z = -Math.PI / 2;
+    burnerHead.position.x = 0.64;
+    burnerHead.castShadow = true;
+    torchBarrelGroup.add(burnerHead);
+
+    // Dark recessed burner face with brass fuel/oxygen ports
+    const burnerFace = new THREE.Mesh(
+      new THREE.CircleGeometry(0.112, 24),
+      new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.6, metalness: 0.8 })
+    );
+    burnerFace.rotation.y = Math.PI / 2;
+    burnerFace.position.x = NOZZLE_LOCAL_X + 0.001;
+    torchBarrelGroup.add(burnerFace);
+
+    // Needle valves (red = propane, green = oxygen)
+    const valveColors = [
+      { z: 0.14, color: 0xc82828 },
+      { z: -0.14, color: 0x1e8a4a }
+    ];
+    valveColors.forEach(({ z, color }) => {
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.16, 12), brassMat);
+      stem.rotation.x = Math.PI / 2;
+      stem.position.set(-0.18, -0.02, z * 1.1);
+      torchBarrelGroup.add(stem);
+
+      const knob = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.055, 0.055, 0.045, 16),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.38, metalness: 0.35 })
+      );
+      knob.rotation.x = Math.PI / 2;
+      knob.position.set(-0.18, -0.02, z * 1.65);
+      knob.castShadow = true;
+      torchBarrelGroup.add(knob);
+    });
+
+    // Twin gas hoses (red & green) curving off the back of the torch onto the bench
+    const hoseSpecs = [
+      { zOff: 0.06, color: 0x8f2020 },
+      { zOff: -0.06, color: 0x1a5e36 }
+    ];
+    hoseSpecs.forEach(({ zOff, color }) => {
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(torchPivotPos.x - 0.25, torchPivotPos.y - 0.08, zOff),
+        new THREE.Vector3(torchPivotPos.x - 0.65, 0.34, zOff * 2.2),
+        new THREE.Vector3(torchPivotPos.x - 1.15, 0.05, zOff * 4.0 - 0.25),
+        new THREE.Vector3(torchPivotPos.x - 2.1, 0.04, zOff * 5.0 - 0.95)
+      ]);
+      const hose = new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 24, 0.036, 10, false),
+        new THREE.MeshStandardMaterial({ color, roughness: 0.78, metalness: 0.05 })
+      );
+      hose.castShadow = true;
+      hose.receiveShadow = true;
+      torchGroup.add(hose);
+    });
+
+    // --- Volumetric-Style Multi-Layer GLSL Torch Flame ---
+    const flameUniforms = {
+      uTime: { value: 0 },
+      uHeat: { value: 0.3 }
+    };
+
+    const flameVertShader = `
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying vec3 vViewDir;
+
+      void main() {
+        vUv = uv;
+        vec3 pos = position;
+        // uv.y goes 0 at nozzle -> 1 at flame tip
+        float t = uv.y;
+        float flutter = sin(t * 14.0 - uTime * 34.0) * 0.012
+                      + cos(t * 23.0 - uTime * 48.0 + pos.z * 8.0) * 0.008;
+        // Slight upward buoyancy lift toward the tip
+        pos.x += flutter * t * t;
+        pos.z += sin(t * 18.0 - uTime * 40.0) * 0.01 * t * t;
+        // Taper & slightly expand then pinch to a sleek jet
+        float profile = sin(pow(t, 0.62) * 3.14159);
+        float pinch = mix(1.0, 0.08, pow(t, 1.35));
+        pos.xz *= (0.45 + 0.55 * profile) * pinch;
+
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        vNormal = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `;
+
+    // Layer 1: Inner intense blue-white primary jet
+    const innerFlameMat = new THREE.ShaderMaterial({
+      uniforms: flameUniforms,
+      vertexShader: flameVertShader,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vViewDir;
+
+        void main() {
+          float t = vUv.y;
+          float fresnel = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.75);
+          float pulse = 0.92 + 0.08 * sin(uTime * 55.0 - t * 20.0);
+          float fadeIn = smoothstep(0.0, 0.06, t);
+          float fadeOut = 1.0 - smoothstep(0.45, 1.0, t);
+
+          vec3 colBase = vec3(0.42, 0.72, 1.0);
+          vec3 colCore = vec3(0.88, 0.97, 1.0);
+          vec3 colTip  = vec3(0.18, 0.42, 1.0);
+          vec3 col = mix(colCore, colBase, smoothstep(0.08, 0.45, t));
+          col = mix(col, colTip, smoothstep(0.45, 0.95, t));
+
+          float alpha = fresnel * fadeIn * fadeOut * pulse * 0.92;
+          gl_FragColor = vec4(col * 1.8, alpha);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+
+    // Layer 2: Outer turbulent cyan-blue & reactive orange sodium-flare plume
+    const outerFlameMat = new THREE.ShaderMaterial({
+      uniforms: flameUniforms,
+      vertexShader: flameVertShader,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uHeat;
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vViewDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+
+        void main() {
+          float t = vUv.y;
+          float fresnel = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 1.15);
+          float n = noise(vec2(vUv.x * 6.0, t * 7.0 - uTime * 11.0)) * 0.65
+                  + noise(vec2(vUv.x * 12.0, t * 14.0 - uTime * 22.0)) * 0.35;
+
+          float fadeIn = smoothstep(0.0, 0.1, t);
+          float fadeOut = 1.0 - smoothstep(0.55, 1.0, t);
+
+          // Blue-cyan torch feather transitions into bright sodium-orange wash around & past the hot rod (t > 0.48)
+          vec3 blueOuter = vec3(0.14, 0.48, 1.0);
+          vec3 cyanMid   = vec3(0.35, 0.78, 1.0);
+          vec3 sodiumCol = vec3(1.0, 0.56, 0.12);
+
+          vec3 col = mix(cyanMid, blueOuter, smoothstep(0.15, 0.6, t));
+          float rodZone = smoothstep(0.42, 0.62, t) * (0.35 + 0.65 * n);
+          col = mix(col, sodiumCol * 1.35, rodZone * uHeat);
+
+          float alpha = fresnel * fadeIn * fadeOut * (0.36 + 0.38 * n);
+          gl_FragColor = vec4(col * 1.45, alpha);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+
+    // Helper: cylinder oriented along +X starting at NOZZLE_LOCAL_X
+    function createFlameCone(radius, length, radialSegs, heightSegs, material) {
+      const geo = new THREE.CylinderGeometry(radius * 0.85, radius, length, radialSegs, heightSegs, true);
+      // Shift so y=0 is at base and y=length is at tip, then rotate to +X
+      geo.translate(0, length / 2, 0);
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.rotation.z = -Math.PI / 2;
+      mesh.position.x = NOZZLE_LOCAL_X;
+      return mesh;
+    }
+
+    const innerFlame = createFlameCone(0.072, 0.54, 20, 18, innerFlameMat);
+    const outerFlame = createFlameCone(0.125, 1.38, 24, 28, outerFlameMat);
+    torchBarrelGroup.add(innerFlame);
+    torchBarrelGroup.add(outerFlame);
+
+    // Soft additive glow sprites for nozzle blue bloom and sodium flare at the rod
+    const blueGlowTex = createRadialGlowTexture(
+      'rgba(180, 230, 255, 0.85)',
+      'rgba(60, 145, 255, 0.35)',
+      'rgba(20, 70, 220, 0.08)'
+    );
+    const orangeGlowTex = createRadialGlowTexture(
+      'rgba(255, 235, 170, 0.95)',
+      'rgba(255, 125, 25, 0.48)',
+      'rgba(255, 55, 0, 0.12)'
+    );
+
+    const flameGlowSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: blueGlowTex,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.65
+      })
+    );
+    flameGlowSprite.position.set(-0.22, 1.12, 0);
+    flameGlowSprite.scale.set(0.95, 0.95, 1);
+    scene.add(flameGlowSprite);
+
+    const sodiumGlowSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: orangeGlowTex,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.0
+      })
+    );
+    sodiumGlowSprite.position.copy(hotSpotPos);
+    sodiumGlowSprite.scale.set(1.0, 1.0, 1);
+    scene.add(sodiumGlowSprite);
+
+    // --- Rising Heat Motes / Tiny Embers ---
+    const EMBER_COUNT = 48;
+    const emberGeo = new THREE.BufferGeometry();
+    const emberPositions = new Float32Array(EMBER_COUNT * 3);
+    const emberMeta = [];
+    for (let i = 0; i < EMBER_COUNT; i++) {
+      emberMeta.push({
+        phase: Math.random(),
+        speed: 0.25 + Math.random() * 0.45,
+        radius: 0.08 + Math.random() * 0.45,
+        angle: Math.random() * Math.PI * 2,
+        swirl: (Math.random() - 0.5) * 2.2
+      });
+    }
+    emberGeo.setAttribute('position', new THREE.BufferAttribute(emberPositions, 3));
+    const emberMat = new THREE.PointsMaterial({
+      map: orangeGlowTex,
+      color: 0xffaa44,
+      size: 0.065,
+      transparent: true,
+      opacity: 0.75,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const embers = new THREE.Points(emberGeo, emberMat);
+    embers.frustumCulled = false;
+    scene.add(embers);
+
+    // --- Deforming, Rotating, Heat-Glowing Clear Glass Rod ---
+    const ROD_LENGTH = 2.12;
+    const ROD_Z_START = -1.04;
+    const ROD_BASE_RADIUS = 0.044;
+    const ROD_SEGS = 96;
+    const ROD_RADIAL = 22;
+
+    // Build reusable indexed tube geometry (updated in-place each frame, zero GC)
+    const ringVerts = ROD_RADIAL + 1;
+    const totalVerts = (ROD_SEGS + 1) * ringVerts + 2; // +2 for start/end cap centers
+    const rodPositions = new Float32Array(totalVerts * 3);
+    const rodNormals = new Float32Array(totalVerts * 3);
+    const rodHeats = new Float32Array(totalVerts);
+    const rodUvs = new Float32Array(totalVerts * 2);
+
+    const rodIndices = [];
+    for (let i = 0; i < ROD_SEGS; i++) {
+      for (let j = 0; j < ROD_RADIAL; j++) {
+        const a = i * ringVerts + j;
+        const b = (i + 1) * ringVerts + j;
+        const c = (i + 1) * ringVerts + (j + 1);
+        const d = i * ringVerts + (j + 1);
+        // Outward-facing CCW winding
+        rodIndices.push(a, d, b, b, d, c);
+      }
+    }
+    // Rounded/flat end caps at free tip (i = ROD_SEGS) and chuck base (i = 0)
+    const tipCenterIdx = (ROD_SEGS + 1) * ringVerts;
+    const baseCenterIdx = tipCenterIdx + 1;
+    const lastRingStart = ROD_SEGS * ringVerts;
+    for (let j = 0; j < ROD_RADIAL; j++) {
+      rodIndices.push(lastRingStart + j, lastRingStart + j + 1, tipCenterIdx);
+      rodIndices.push(j, baseCenterIdx, j + 1);
+    }
+
+    for (let i = 0; i <= ROD_SEGS; i++) {
+      const u = i / ROD_SEGS;
+      for (let j = 0; j <= ROD_RADIAL; j++) {
+        const idx = i * ringVerts + j;
+        rodUvs[idx * 2] = j / ROD_RADIAL;
+        rodUvs[idx * 2 + 1] = u;
+      }
+    }
+    rodUvs[tipCenterIdx * 2] = 0.5;
+    rodUvs[tipCenterIdx * 2 + 1] = 1.0;
+    rodUvs[baseCenterIdx * 2] = 0.5;
+    rodUvs[baseCenterIdx * 2 + 1] = 0.0;
+
+    const rodGeo = new THREE.BufferGeometry();
+    rodGeo.setAttribute('position', new THREE.BufferAttribute(rodPositions, 3));
+    rodGeo.setAttribute('normal', new THREE.BufferAttribute(rodNormals, 3));
+    rodGeo.setAttribute('aHeat', new THREE.BufferAttribute(rodHeats, 1));
+    rodGeo.setAttribute('uv', new THREE.BufferAttribute(rodUvs, 2));
+    rodGeo.setIndex(rodIndices);
+
+    // Physical clear borosilicate glass material with custom blackbody incandescence shader injection
+    const glassRodMat = new THREE.MeshPhysicalMaterial({
+      color: 0xeef6ff,
+      roughness: 0.055,
+      metalness: 0.0,
+      transmission: 0.94,
+      ior: 1.47,
+      thickness: 0.22,
+      attenuationColor: new THREE.Color(0xd8eeff),
+      attenuationDistance: 1.8,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.45
+    });
+
+    glassRodMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           attribute float aHeat;
+           varying float vHeat;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vHeat = aHeat;`
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying float vHeat;
+           vec3 blackbodyGlow(float h) {
+             // Physically inspired glass incandescence: dull cherry -> bright orange -> yellow-white
+             vec3 c0 = vec3(0.0);
+             vec3 c1 = vec3(0.55, 0.03, 0.0);
+             vec3 c2 = vec3(1.55, 0.34, 0.01);
+             vec3 c3 = vec3(2.80, 1.08, 0.14);
+             vec3 c4 = vec3(4.20, 2.55, 0.85);
+             vec3 col = mix(c0, c1, smoothstep(0.08, 0.30, h));
+             col = mix(col, c2, smoothstep(0.30, 0.58, h));
+             col = mix(col, c3, smoothstep(0.58, 0.84, h));
+             col = mix(col, c4, smoothstep(0.84, 1.00, h));
+             return col;
+           }`
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>
+           vec3 glow = blackbodyGlow(vHeat);
+           totalEmissiveRadiance += glow;`
+        );
+    };
+
+    const glassRodMesh = new THREE.Mesh(rodGeo, glassRodMat);
+    glassRodMesh.castShadow = true;
+    glassRodMesh.frustumCulled = false;
+    scene.add(glassRodMesh);
+
+    // Subtle internal glass striae / micro-bubble markers along the cold-to-warm shaft so turning is unmistakably visible
+    const BUBBLE_COUNT = 22;
+    const bubbleData = [];
+    const bubbleGeo = new THREE.SphereGeometry(0.0055, 8, 8);
+    const bubbleMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.1,
+      metalness: 0.2,
+      emissive: 0x334455,
+      emissiveIntensity: 0.35
+    });
+    const bubbleInst = new THREE.InstancedMesh(bubbleGeo, bubbleMat, BUBBLE_COUNT);
+    bubbleInst.frustumCulled = false;
+    for (let i = 0; i < BUBBLE_COUNT; i++) {
+      bubbleData.push({
+        u: 0.06 + (i / BUBBLE_COUNT) * 0.86,
+        angleOffset: i * 1.65,
+        radialFrac: 0.42 + (i % 3) * 0.14,
+        scale: 0.65 + (i % 4) * 0.28
+      });
+    }
+    scene.add(bubbleInst);
+
+    // Preallocated scratch buffers for centerline integration
+    const spineX = new Float32Array(ROD_SEGS + 1);
+    const spineY = new Float32Array(ROD_SEGS + 1);
+    const spineZ = new Float32Array(ROD_SEGS + 1);
+    const spineHeat = new Float32Array(ROD_SEGS + 1);
+    const tanX = new Float32Array(ROD_SEGS + 1);
+    const tanY = new Float32Array(ROD_SEGS + 1);
+    const tanZ = new Float32Array(ROD_SEGS + 1);
+    const dummyObj = new THREE.Object3D();
+
+    function smoothstep(edge0, edge1, x) {
+      const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+      return t * t * (3 - 2 * t);
+    }
+
+    function updateGlassRod(t, heatLevel, sagAmount, spinAngle) {
+      const ds = ROD_LENGTH / ROD_SEGS;
+      const uHot = 0.49;
+      const maxBend = 0.94 * sagAmount; // ~54 degrees graceful viscous droop
+
+      // 1. Integrate centerline along arc length so the rod bends without stretching unnaturally
+      let px = ROD_X;
+      let py = ROD_Y;
+      let pz = ROD_Z_START;
+
+      for (let i = 0; i <= ROD_SEGS; i++) {
+        const u = i / ROD_SEGS;
+
+        // Thermal profile: concentrated bell curve where flame hits uHot, slightly wider as heat builds
+        const sigma = 0.085 + 0.045 * heatLevel;
+        const dist = (u - uHot) / sigma;
+        const localHeat = heatLevel * Math.exp(-0.5 * dist * dist);
+        spineHeat[i] = localHeat;
+
+        // Cumulative viscous bend angle concentrated across the softened hot zone
+        const bendProgress = smoothstep(0.35, 0.66, u);
+        const pitchDown = maxBend * bendProgress;
+
+        // Subtle molten gravity wobble as the softened rod turns
+        const wobble = sagAmount * 0.055 * smoothstep(0.38, 0.72, u);
+        const yaw = Math.sin(spinAngle) * wobble;
+        const pitchWobble = Math.cos(spinAngle) * wobble * 0.55;
+
+        const pitch = pitchDown + pitchWobble;
+        const tx = Math.sin(yaw) * Math.cos(pitch);
+        const ty = -Math.sin(pitch);
+        const tz = Math.cos(yaw) * Math.cos(pitch);
+
+        spineX[i] = px;
+        spineY[i] = py;
+        spineZ[i] = pz;
+        tanX[i] = tx;
+        tanY[i] = ty;
+        tanZ[i] = tz;
+
+        px += tx * ds;
+        py += ty * ds;
+        pz += tz * ds;
+      }
+
+      // 2. Build tube rings around the deformed spine with axial rotation (spinAngle)
+      for (let i = 0; i <= ROD_SEGS; i++) {
+        const u = i / ROD_SEGS;
+        const localHeat = spineHeat[i];
+
+        // Construct smooth orthonormal frame (N, B) from tangent T
+        const tx = tanX[i], ty = tanY[i], tz = tanZ[i];
+        // Reference up = (0, 1, 0), N = normalize(up x T)
+        let nx = tz;
+        let ny = 0;
+        let nz = -tx;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen; ny /= nLen; nz /= nLen;
+        // B = T x N
+        const bx = ty * nz - tz * ny;
+        const by = tz * nx - tx * nz;
+        const bz = tx * ny - ty * nx;
+
+        // Molten gather bulge & slight necking + rounded flame-polished tip
+        const gather = 1.0 + 0.16 * localHeat * (0.4 + 0.6 * sagAmount);
+        const neck = 1.0 - 0.06 * sagAmount * Math.exp(-Math.pow((u - 0.42) / 0.05, 2));
+        const tipRound = u > 0.96 ? Math.sqrt(Math.max(0.04, 1.0 - Math.pow((u - 0.96) / 0.04, 2))) : 1.0;
+        const baseR = ROD_BASE_RADIUS * gather * neck * tipRound;
+
+        for (let j = 0; j <= ROD_RADIAL; j++) {
+          const theta = (j / ROD_RADIAL) * Math.PI * 2 + spinAngle;
+          // Subtle longitudinal glass flute so specular highlights visibly roll as the rod spins
+          const flute = 1.0 + 0.018 * Math.sin(3.0 * (j / ROD_RADIAL) * Math.PI * 2);
+          const r = baseR * flute;
+          const cosT = Math.cos(theta);
+          const sinT = Math.sin(theta);
+
+          const dirX = nx * cosT + bx * sinT;
+          const dirY = ny * cosT + by * sinT;
+          const dirZ = nz * cosT + bz * sinT;
+
+          const idx = i * ringVerts + j;
+          rodPositions[idx * 3]     = spineX[i] + dirX * r;
+          rodPositions[idx * 3 + 1] = spineY[i] + dirY * r;
+          rodPositions[idx * 3 + 2] = spineZ[i] + dirZ * r;
+
+          rodNormals[idx * 3]     = dirX;
+          rodNormals[idx * 3 + 1] = dirY;
+          rodNormals[idx * 3 + 2] = dirZ;
+
+          rodHeats[idx] = localHeat;
+        }
+      }
+
+      // Tip & base cap centers
+      rodPositions[tipCenterIdx * 3]     = spineX[ROD_SEGS] + tanX[ROD_SEGS] * 0.012;
+      rodPositions[tipCenterIdx * 3 + 1] = spineY[ROD_SEGS] + tanY[ROD_SEGS] * 0.012;
+      rodPositions[tipCenterIdx * 3 + 2] = spineZ[ROD_SEGS] + tanZ[ROD_SEGS] * 0.012;
+      rodNormals[tipCenterIdx * 3]     = tanX[ROD_SEGS];
+      rodNormals[tipCenterIdx * 3 + 1] = tanY[ROD_SEGS];
+      rodNormals[tipCenterIdx * 3 + 2] = tanZ[ROD_SEGS];
+      rodHeats[tipCenterIdx] = spineHeat[ROD_SEGS];
+
+      rodPositions[baseCenterIdx * 3]     = spineX[0];
+      rodPositions[baseCenterIdx * 3 + 1] = spineY[0];
+      rodPositions[baseCenterIdx * 3 + 2] = spineZ[0];
+      rodNormals[baseCenterIdx * 3]     = -tanX[0];
+      rodNormals[baseCenterIdx * 3 + 1] = -tanY[0];
+      rodNormals[baseCenterIdx * 3 + 2] = -tanZ[0];
+      rodHeats[baseCenterIdx] = spineHeat[0];
+
+      rodGeo.attributes.position.needsUpdate = true;
+      rodGeo.attributes.normal.needsUpdate = true;
+      rodGeo.attributes.aHeat.needsUpdate = true;
+
+      // 3. Update internal rotating micro-bubbles
+      for (let k = 0; k < BUBBLE_COUNT; k++) {
+        const b = bubbleData[k];
+        const fi = b.u * ROD_SEGS;
+        const i0 = Math.min(ROD_SEGS - 1, Math.floor(fi));
+        const frac = fi - i0;
+        const sx = spineX[i0] + (spineX[i0 + 1] - spineX[i0]) * frac;
+        const sy = spineY[i0] + (spineY[i0 + 1] - spineY[i0]) * frac;
+        const sz = spineZ[i0] + (spineZ[i0 + 1] - spineZ[i0]) * frac;
+
+        const tx = tanX[i0], ty = tanY[i0], tz = tanZ[i0];
+        let nx = tz, nz = -tx;
+        const nLen = Math.hypot(nx, nz) || 1;
+        nx /= nLen; nz /= nLen;
+        const bx = ty * nz;
+        const by = tz * nx - tx * nz;
+        const bz = -ty * nx;
+
+        const ang = b.angleOffset + spinAngle;
+        const rad = ROD_BASE_RADIUS * b.radialFrac;
+        dummyObj.position.set(
+          sx + (nx * Math.cos(ang) + bx * Math.sin(ang)) * rad,
+          sy + (by * Math.sin(ang)) * rad,
+          sz + (nz * Math.cos(ang) + bz * Math.sin(ang)) * rad
+        );
+        dummyObj.scale.setScalar(b.scale);
+        dummyObj.updateMatrix();
+        bubbleInst.setMatrixAt(k, dummyObj.matrix);
+      }
+      bubbleInst.instanceMatrix.needsUpdate = true;
+
+      // Return current hot-zone world position (shifts slightly down as it sags)
+      const hotIdx = Math.round(uHot * ROD_SEGS);
+      return {
+        x: spineX[hotIdx],
+        y: spineY[hotIdx],
+        z: spineZ[hotIdx]
+      };
+    }
+
+    // Initialize rod immediately so frame 0 already looks complete
+    updateGlassRod(0, 0.55, 0.0, 0.0);
+
+    // --- Resize Handler ---
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // --- Animation Loop ---
+    const clock = new THREE.Clock();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.getElapsedTime();
+
+      // --- Autonomous Glassblowing Cycle (14s seamless loop) ---
+      // Offset by +1.4s so the scene looks alive and glowing orange within 1-2s of loading
+      const CYCLE = 14.0;
+      const phase = ((t + 1.4) % CYCLE) / CYCLE;
+
+      // Heat profile: ramps up quickly (0..0.24), holds molten peak (0.24..0.68), cools (0.68..0.89), brief clear spin
+      let heatLevel = 0.08;
+      if (phase < 0.24) {
+        heatLevel = 0.08 + 0.90 * smoothstep(0.0, 0.24, phase);
+      } else if (phase < 0.68) {
+        heatLevel = 0.98 + 0.02 * Math.sin(t * 7.0);
+      } else if (phase < 0.89) {
+        heatLevel = 0.98 - 0.90 * smoothstep(0.68, 0.89, phase);
+      } else {
+        heatLevel = 0.08;
+      }
+
+      // Softening & gravitational sag: lags behind heat, bends deeply, then draws back straight as it turns & cools
+      let sagAmount = 0.0;
+      if (phase < 0.19) {
+        sagAmount = 0.0;
+      } else if (phase < 0.64) {
+        sagAmount = smoothstep(0.19, 0.64, phase);
+      } else if (phase < 0.88) {
+        sagAmount = 1.0 - smoothstep(0.64, 0.88, phase);
+      } else {
+        sagAmount = 0.0;
+      }
+
+      // Continuous rod rotation (slightly slower during deep sag so you feel the heavy molten viscosity)
+      const spinAngle = t * 2.15;
+      rotatingChuck.rotation.z = spinAngle;
+
+      // Update deforming clear-to-molten glass rod
+      const hotPos = updateGlassRod(t, heatLevel, sagAmount, spinAngle);
+
+      // Update torch flame shaders & dynamic flickering lights
+      flameUniforms.uTime.value = t;
+      flameUniforms.uHeat.value = heatLevel;
+
+      const flicker = 0.92 + 0.08 * Math.sin(t * 43.0) + 0.05 * Math.cos(t * 71.0);
+      flameLight.intensity = 3.4 * flicker;
+      flameGlowSprite.material.opacity = 0.58 * flicker;
+      flameGlowSprite.scale.setScalar(0.9 + 0.08 * flicker);
+
+      // Molten glass incandescent light & sodium flare halo
+      const glowStrength = Math.pow(Math.max(0, (heatLevel - 0.15) / 0.85), 1.4);
+      glowLight.position.set(hotPos.x, hotPos.y, hotPos.z);
+      glowLight.intensity = glowStrength * 6.8 * (0.95 + 0.05 * flicker);
+
+      sodiumGlowSprite.position.set(hotPos.x + 0.08, hotPos.y + 0.02, hotPos.z);
+      sodiumGlowSprite.material.opacity = glowStrength * 0.72 * flicker;
+      const haloScale = 0.55 + glowStrength * 0.95;
+      sodiumGlowSprite.scale.set(haloScale, haloScale, 1);
+
+      // Update rising thermal motes / embers above the flame & hot glass
+      const ePos = emberGeo.attributes.position.array;
+      for (let i = 0; i < EMBER_COUNT; i++) {
+        const m = emberMeta[i];
+        const life = (t * m.speed + m.phase) % 1.0;
+        const angle = m.angle + t * m.swirl;
+        const spread = m.radius * (0.35 + life * 1.45);
+        ePos[i * 3]     = hotPos.x + 0.12 + Math.cos(angle) * spread + life * 0.35;
+        ePos[i * 3 + 1] = hotPos.y - 0.05 + life * 1.75;
+        ePos[i * 3 + 2] = hotPos.z + Math.sin(angle) * spread;
+      }
+      emberGeo.attributes.position.needsUpdate = true;
+      emberMat.opacity = 0.25 + glowStrength * 0.65;
+
+      // --- Slow Circling Camera ---
+      const orbitAngle = 0.58 + t * 0.15;
+      const orbitRadius = 3.35;
+      const camX = Math.sin(orbitAngle) * orbitRadius;
+      const camZ = Math.cos(orbitAngle) * orbitRadius;
+      const camY = 1.62 + 0.28 * Math.sin(t * 0.19);
+      camera.position.set(camX, camY, camZ);
+      camera.lookAt(0.14, 0.96, 0.06);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>

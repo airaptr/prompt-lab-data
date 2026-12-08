@@ -1,0 +1,1568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Desert Caravan at Sunset</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d0a16;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #canvas-container {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse at 50% 52%,
+        rgba(0, 0, 0, 0) 56%,
+        rgba(10, 6, 18, 0.38) 100%
+      );
+    }
+    .fade-cover {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: #0d0a16;
+      opacity: 1;
+      transition: opacity 0.9s ease-out;
+    }
+    .fade-cover.ready {
+      opacity: 0;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div class="vignette"></div>
+  <div class="fade-cover" id="fade-cover"></div>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE, CAMERA & LIGHTING FOUNDATION
+    // =========================================================================
+    const container = document.getElementById('canvas-container');
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x9a4c42, 0.0046);
+
+    const camera = new THREE.PerspectiveCamera(
+      44,
+      window.innerWidth / window.innerHeight,
+      0.2,
+      1400
+    );
+
+    // Sun direction: low golden-hour sunset behind-left of the caravan,
+    // clearing the distant dune crests to cast crisp 6x-long shadows down the slip-face.
+    const SUN_DIR = new THREE.Vector3(-0.62, 0.165, -0.767).normalize();
+
+    // =========================================================================
+    // 2. PROCEDURAL SUNSET SKY DOME & EMERGING STARS
+    // =========================================================================
+    const skyUniforms = {
+      uSunDir: { value: SUN_DIR.clone() },
+      uTime: { value: 0 }
+    };
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uSunDir;
+        uniform float uTime;
+        varying vec3 vWorldDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash(i);
+          float b = hash(i + vec2(1.0, 0.0));
+          float c = hash(i + vec2(0.0, 1.0));
+          float d = hash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = rot * p * 2.05;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, -0.15, 1.0);
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+
+          // Rich twilight-to-sunset vertical gradient (deeper indigo top for stars)
+          vec3 colZenith  = vec3(0.020, 0.032, 0.110);
+          vec3 colUpper   = vec3(0.085, 0.075, 0.215);
+          vec3 colMid     = vec3(0.38, 0.145, 0.265);
+          vec3 colLow     = vec3(0.84, 0.33, 0.17);
+          vec3 colHorizon = vec3(0.99, 0.63, 0.28);
+
+          vec3 sky = mix(colHorizon, colLow, smoothstep(0.0, 0.10, h));
+          sky = mix(sky, colMid, smoothstep(0.08, 0.23, h));
+          sky = mix(sky, colUpper, smoothstep(0.19, 0.42, h));
+          sky = mix(sky, colZenith, smoothstep(0.38, 0.78, h));
+
+          // Warm atmospheric Mie glow around the setting sun
+          float horizonBand = exp(-abs(h - 0.04) * 9.0);
+          sky += vec3(1.0, 0.50, 0.18) * pow(sunDot, 4.5) * 0.40 * (0.4 + 0.6 * horizonBand);
+          sky += vec3(1.0, 0.78, 0.42) * pow(sunDot, 42.0) * 0.72;
+
+          // Photorealistic glowing solar disc softened by horizon haze
+          float sunDisc = smoothstep(0.99918, 0.99965, sunDot);
+          float sunRim  = smoothstep(0.9965, 0.9993, sunDot);
+          sky += vec3(1.0, 0.92, 0.72) * sunDisc * 2.1;
+          sky += vec3(1.0, 0.66, 0.28) * sunRim * 0.42;
+
+          // Subtle wispy twilight clouds illuminated from underneath
+          if (dir.y > 0.02) {
+            vec2 cloudUV = dir.xz / (dir.y + 0.16);
+            cloudUV.x += uTime * 0.008;
+            cloudUV.y += uTime * 0.003;
+            float c1 = fbm(cloudUV * 1.15);
+            float c2 = fbm(cloudUV * 2.3 - vec2(uTime * 0.012, 0.0));
+            float cloudMask = smoothstep(0.46, 0.78, c1 * 0.7 + c2 * 0.35);
+            cloudMask *= smoothstep(0.02, 0.16, dir.y) * smoothstep(0.75, 0.18, dir.y);
+            vec3 cloudDark = vec3(0.22, 0.11, 0.22);
+            vec3 cloudLit  = vec3(1.0, 0.54, 0.28);
+            vec3 cloudCol  = mix(cloudDark, cloudLit, pow(sunDot, 1.8) * 0.85 + 0.15);
+            sky = mix(sky, cloudCol, cloudMask * 0.42);
+          }
+
+          // Subtle warm haze below horizon
+          if (dir.y < 0.0) {
+            sky = mix(colHorizon * 0.65, vec3(0.18, 0.08, 0.09), smoothstep(0.0, -0.15, dir.y));
+          }
+
+          gl_FragColor = vec4(sky, 1.0);
+        }
+      `
+    });
+
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(950, 40, 24), skyMat);
+    scene.add(skyDome);
+
+    // Emerging starfield in the upper twilight sky
+    function createStars() {
+      const count = 900;
+      const positions = new Float32Array(count * 3);
+      const sizes = new Float32Array(count);
+      const phases = new Float32Array(count);
+      const colors = new Float32Array(count * 3);
+
+      let seed = 4219;
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+
+      const tintChoices = [
+        new THREE.Color(0xfff6e5),
+        new THREE.Color(0xdbe8ff),
+        new THREE.Color(0xffe1c2),
+        new THREE.Color(0xffffff)
+      ];
+
+      for (let i = 0; i < count; i++) {
+        // Distribute across upper dome, biased above horizon
+        const u = rand();
+        const v = rand();
+        const theta = u * Math.PI * 2;
+        const elev = Math.asin(0.08 + Math.pow(v, 0.72) * 0.92);
+        const r = 820;
+
+        positions[i * 3]     = r * Math.cos(elev) * Math.cos(theta);
+        positions[i * 3 + 1] = r * Math.sin(elev);
+        positions[i * 3 + 2] = r * Math.cos(elev) * Math.sin(theta);
+
+        const isBright = rand() > 0.82;
+        sizes[i] = isBright ? 3.0 + rand() * 2.6 : 1.3 + rand() * 1.5;
+        phases[i] = rand() * Math.PI * 2;
+
+        const c = tintChoices[Math.floor(rand() * tintChoices.length)];
+        colors[i * 3] = c.r;
+        colors[i * 3 + 1] = c.g;
+        colors[i * 3 + 2] = c.b;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+      geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        uniforms: {
+          uTime: { value: 0 },
+          uSunDir: { value: SUN_DIR.clone() },
+          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+        },
+        vertexShader: /* glsl */ `
+          attribute float aSize;
+          attribute float aPhase;
+          attribute vec3 aColor;
+          uniform float uTime;
+          uniform vec3 uSunDir;
+          uniform float uPixelRatio;
+          varying vec3 vColor;
+          varying float vAlpha;
+
+          void main() {
+            vec3 dir = normalize(position);
+            // Stars emerge clearly in the upper twilight sky, fading near the bright sun
+            float heightMask = smoothstep(0.08, 0.22, dir.y);
+            float awayFromSun = 1.0 - smoothstep(0.45, 0.94, dot(dir, normalize(uSunDir)));
+            float twinkle = 0.76 + 0.24 * sin(uTime * (1.5 + mod(aPhase, 2.4)) + aPhase);
+            // Gradually brighten slightly as dusk deepens
+            float duskBoost = mix(1.35, 1.65, clamp(uTime / 22.0, 0.0, 1.0));
+            vAlpha = clamp(heightMask * (0.45 + 0.55 * awayFromSun) * twinkle * duskBoost, 0.0, 1.0);
+            vColor = aColor;
+
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            gl_PointSize = clamp(aSize * uPixelRatio * (760.0 / -mvPosition.z), 1.8, 7.0);
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying vec3 vColor;
+          varying float vAlpha;
+          void main() {
+            float d = length(gl_PointCoord - vec2(0.5));
+            if (d > 0.5) discard;
+            float core = smoothstep(0.5, 0.05, d);
+            float sparkle = pow(core, 2.2);
+            gl_FragColor = vec4(vColor, sparkle * vAlpha);
+          }
+        `
+      });
+
+      const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
+      return { points, mat };
+    }
+
+    const stars = createStars();
+    scene.add(stars.points);
+
+    // =========================================================================
+    // 3. TALL DESERT DUNES (PERIODIC ANALYTICAL TERRAIN FOR INFINITE TRAVEL)
+    // =========================================================================
+    const PERIOD = 240.0;
+    const TWO_PI_P = (Math.PI * 2) / PERIOD;
+
+    // Sweeping sinuous centerline of the primary tall dune crest the caravan follows
+    function getPrimaryRidgeZ(x) {
+      const p = x * TWO_PI_P;
+      return Math.sin(p) * 14.0 + Math.sin(p * 2.0 + 0.9) * 5.5;
+    }
+
+    function getPrimaryRidgeSlopeZ(x) {
+      const p = x * TWO_PI_P;
+      return (Math.cos(p) * 14.0 + Math.cos(p * 2.0 + 0.9) * 11.0) * TWO_PI_P;
+    }
+
+    // Secondary crest lines (foreground & background tall dunes)
+    function getBackRidge1Z(x) {
+      const p = x * TWO_PI_P;
+      return -58.0 + Math.sin(p + 1.4) * 16.0 + Math.cos(p * 2.0 - 0.5) * 6.0;
+    }
+
+    function getBackRidge2Z(x) {
+      const p = x * TWO_PI_P;
+      return -128.0 + Math.sin(p - 0.8) * 20.0 + Math.sin(p * 3.0 + 0.4) * 5.0;
+    }
+
+    function getFrontRidgeZ(x) {
+      const p = x * TWO_PI_P;
+      return 64.0 + Math.sin(p + 2.3) * 14.0 + Math.cos(p * 2.0 + 1.1) * 5.0;
+    }
+
+    // Asymmetric sharp-crested dune ridge profile:
+    // gentle windward (-d), sharp rounded-knife crest at d=0, steeper leeward (+d)
+    function duneProfile(d, widthWind, widthLee, sharpness) {
+      const w = d < 0 ? widthWind : widthLee;
+      const ad = Math.abs(d) / w;
+      // Smooth knife-edge crest: exp(- (sqrt(ad^2 + eps) )^sharpness )
+      const s = Math.sqrt(ad * ad + 0.012) - Math.sqrt(0.012);
+      return Math.exp(-Math.pow(s * 1.15, sharpness));
+    }
+
+    function getDuneHeight(x, z) {
+      const p = x * TWO_PI_P;
+
+      // Primary tall dune ridge (where the caravan travels)
+      const dMain = z - getPrimaryRidgeZ(x);
+      const mainAmp = 14.5 + Math.sin(p + 0.5) * 2.6 + Math.cos(p * 2.0 - 0.4) * 1.4;
+      const hMain = mainAmp * duneProfile(dMain, 30.0, 17.5, 1.32);
+
+      // Towering midground-back dune ridge (catches silhouette & sun)
+      const dBack1 = z - getBackRidge1Z(x);
+      const back1Amp = 18.0 + Math.sin(p * 2.0 + 1.1) * 3.2 + Math.cos(p - 0.7) * 2.0;
+      const hBack1 = back1Amp * duneProfile(dBack1, 36.0, 22.0, 1.35);
+
+      // Distant monumental desert dunes near the horizon
+      const dBack2 = z - getBackRidge2Z(x);
+      const back2Amp = 25.0 + Math.sin(p + 2.2) * 4.5 + Math.cos(p * 2.0 + 0.3) * 2.6;
+      const hBack2 = back2Amp * duneProfile(dBack2, 46.0, 30.0, 1.28);
+
+      // Foreground flanking dune across the shadow valley
+      const dFront = z - getFrontRidgeZ(x);
+      const frontAmp = 13.5 + Math.cos(p + 1.7) * 2.8 + Math.sin(p * 2.0 - 1.2) * 1.6;
+      const hFront = frontAmp * duneProfile(dFront, 28.0, 19.0, 1.32);
+
+      // Subtle broad sand swells so valleys feel organic and undulating
+      const swell =
+        Math.sin(p * 3.0 + z * 0.045) * 0.65 +
+        Math.cos(p * 2.0 - z * 0.06) * 0.45;
+
+      // Combine ridges with smooth max-like blending
+      return Math.max(hMain, hBack1 * 0.96, hBack2 * 0.95, hFront * 0.94)
+        + 0.16 * (hMain + hBack1 + hFront)
+        + swell;
+    }
+
+    function getDuneNormal(x, z, out = new THREE.Vector3()) {
+      const eps = 0.45;
+      const hL = getDuneHeight(x - eps, z);
+      const hR = getDuneHeight(x + eps, z);
+      const hD = getDuneHeight(x, z - eps);
+      const hU = getDuneHeight(x, z + eps);
+      out.set(hL - hR, 2.0 * eps, hD - hU).normalize();
+      return out;
+    }
+
+    // Procedural wind-rippled sand bump & albedo variation texture
+    function createSandTextures() {
+      const size = 512;
+      const bumpCanvas = document.createElement('canvas');
+      bumpCanvas.width = size;
+      bumpCanvas.height = size;
+      const bCtx = bumpCanvas.getContext('2d');
+      const bImg = bCtx.createImageData(size, size);
+
+      const colorCanvas = document.createElement('canvas');
+      colorCanvas.width = size;
+      colorCanvas.height = size;
+      const cCtx = colorCanvas.getContext('2d');
+      const cImg = cCtx.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        const ny = (y / size) * Math.PI * 2;
+        for (let x = 0; x < size; x++) {
+          const nx = (x / size) * Math.PI * 2;
+          // Seamless periodic wind ripples + fine sand grain
+          const warp = Math.sin(nx * 2.0 + Math.cos(ny * 2.0)) * 0.65
+                     + Math.sin(nx * 5.0 - ny * 3.0) * 0.25;
+          const ripple = Math.sin(ny * 22.0 + nx * 4.0 + warp * 3.2);
+          // Asymmetric sharp-topped sand ripple
+          const sharpRipple = Math.pow(ripple * 0.5 + 0.5, 0.72);
+          const fineGrain = ((Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1 + 1) % 1;
+
+          const val = Math.floor(Math.min(255, Math.max(0, (sharpRipple * 0.82 + fineGrain * 0.18) * 255)));
+          const idx = (y * size + x) * 4;
+          bImg.data[idx] = val;
+          bImg.data[idx + 1] = val;
+          bImg.data[idx + 2] = val;
+          bImg.data[idx + 3] = 255;
+
+          // Subtle warm golden-ochre color variation across ripples
+          const shade = 0.90 + sharpRipple * 0.14 + (fineGrain - 0.5) * 0.04;
+          cImg.data[idx]     = Math.min(255, Math.floor(234 * shade));
+          cImg.data[idx + 1] = Math.min(255, Math.floor(156 * shade));
+          cImg.data[idx + 2] = Math.min(255, Math.floor(96 * shade));
+          cImg.data[idx + 3] = 255;
+        }
+      }
+      bCtx.putImageData(bImg, 0, 0);
+      cCtx.putImageData(cImg, 0, 0);
+
+      const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+      bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+      bumpMap.repeat.set(58, 42);
+
+      const map = new THREE.CanvasTexture(colorCanvas);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      map.repeat.set(58, 42);
+      map.colorSpace = THREE.SRGBColorSpace;
+
+      return { map, bumpMap };
+    }
+
+    function buildDuneTerrain() {
+      const width = PERIOD * 3.0; // 720 units along X for seamless wrapping
+      const depth = 380.0;        // -220 to +160 along Z
+      const segX = 270;
+      const segZ = 140;
+
+      const geo = new THREE.PlaneGeometry(width, depth, segX, segZ);
+      geo.rotateX(-Math.PI / 2);
+
+      const pos = geo.attributes.position;
+      const colors = new Float32Array(pos.count * 3);
+      const colSunlit = new THREE.Color(0xe69756);
+      const colCrest  = new THREE.Color(0xf6b973);
+      const colSlip   = new THREE.Color(0xb85f3c);
+      const tmpN = new THREE.Vector3();
+      const tmpC = new THREE.Color();
+
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const z = pos.getZ(i) - 30.0; // shift Z center slightly toward background
+        pos.setZ(i, z);
+        const y = getDuneHeight(x, z);
+        pos.setY(i, y);
+
+        getDuneNormal(x, z, tmpN);
+        const sunFacing = tmpN.dot(SUN_DIR);
+        const heightFactor = THREE.MathUtils.clamp((y - 6.0) / 22.0, 0, 1);
+
+        tmpC.copy(colSlip).lerp(colSunlit, THREE.MathUtils.smoothstep(sunFacing, -0.25, 0.35));
+        tmpC.lerp(colCrest, heightFactor * 0.35);
+        colors[i * 3]     = tmpC.r;
+        colors[i * 3 + 1] = tmpC.g;
+        colors[i * 3 + 2] = tmpC.b;
+      }
+
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+
+      const { map, bumpMap } = createSandTextures();
+      const mat = new THREE.MeshStandardMaterial({
+        map,
+        bumpMap,
+        bumpScale: 0.14,
+        vertexColors: true,
+        roughness: 0.87,
+        metalness: 0.03
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.receiveShadow = true;
+      mesh.castShadow = true;
+      return mesh;
+    }
+
+    const terrainMesh = buildDuneTerrain();
+    scene.add(terrainMesh);
+
+    // =========================================================================
+    // 4. LIGHTING RIG FOR LONG SUNSET SHADOWS
+    // =========================================================================
+    // Low, warm golden-orange setting sun casting long crisp shadows
+    const sunLight = new THREE.DirectionalLight(0xff9b4a, 3.6);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
+    sunLight.shadow.camera.near = 5;
+    sunLight.shadow.camera.far = 260;
+    const shadowExtent = 58;
+    sunLight.shadow.camera.left = -shadowExtent;
+    sunLight.shadow.camera.right = shadowExtent;
+    sunLight.shadow.camera.top = shadowExtent;
+    sunLight.shadow.camera.bottom = -shadowExtent;
+    sunLight.shadow.bias = -0.00045;
+    sunLight.shadow.normalBias = 0.035;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    // Twilight sky / desert sand hemisphere fill (cool indigo-violet shadows)
+    const hemiLight = new THREE.HemisphereLight(0x885c8c, 0x3b1f2b, 0.92);
+    scene.add(hemiLight);
+
+    // Subtle cool twilight rim from the darkening eastern sky
+    const twilightFill = new THREE.DirectionalLight(0x4b5c9e, 0.42);
+    twilightFill.position.set(40, 35, 60);
+    scene.add(twilightFill);
+
+    // =========================================================================
+    // 5. WIND LIFTING SAND OFF THE DUNE CRESTS (PARTICLES + VEIL RIBBONS)
+    // =========================================================================
+    function createCrestWindParticles() {
+      const count = 3400;
+      const baseX = new Float32Array(count);
+      const ridgeIds = new Float32Array(count); // 0=main, 1=back1, 2=front
+      const lifeOffsets = new Float32Array(count);
+      const speeds = new Float32Array(count);
+      const sizes = new Float32Array(count);
+      const lifts = new Float32Array(count);
+      const positions = new Float32Array(count * 3);
+      const alphas = new Float32Array(count);
+
+      let seed = 9173;
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+
+      for (let i = 0; i < count; i++) {
+        // Concentrate 65% on the primary crest around the caravan, rest on flanking crests
+        const r = rand();
+        ridgeIds[i] = r < 0.68 ? 0 : (r < 0.88 ? 1 : 2);
+        baseX[i] = (rand() - 0.5) * 160.0;
+        lifeOffsets[i] = rand();
+        speeds[i] = 0.24 + rand() * 0.34;
+        sizes[i] = 0.9 + rand() * 2.1;
+        lifts[i] = 0.35 + rand() * 1.15;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+      geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.NormalBlending,
+        uniforms: {
+          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+        },
+        vertexShader: /* glsl */ `
+          attribute float aSize;
+          attribute float aAlpha;
+          uniform float uPixelRatio;
+          varying float vAlpha;
+          void main() {
+            vAlpha = aAlpha;
+            vec4 mv = modelViewMatrix * vec4(position, 1.0);
+            gl_PointSize = clamp(aSize * uPixelRatio * (50.0 / max(-mv.z, 1.0)), 1.0, 5.5);
+            gl_Position = projectionMatrix * mv;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying float vAlpha;
+          void main() {
+            vec2 uv = gl_PointCoord - vec2(0.5);
+            uv.y *= 1.5;
+            float d = length(uv);
+            if (d > 0.5) discard;
+            float soft = smoothstep(0.5, 0.0, d);
+            vec3 col = mix(vec3(0.90, 0.54, 0.26), vec3(0.99, 0.78, 0.48), soft);
+            gl_FragColor = vec4(col, soft * soft * vAlpha);
+          }
+        `
+      });
+
+      const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
+
+      function update(t, centerX) {
+        const posAttr = geo.attributes.position;
+        const alphaAttr = geo.attributes.aAlpha;
+        const gust = 0.75 + 0.35 * Math.sin(t * 0.65) + 0.18 * Math.sin(t * 1.73);
+
+        for (let i = 0; i < count; i++) {
+          const life = (t * speeds[i] + lifeOffsets[i]) % 1.0;
+          const x0 = centerX + baseX[i];
+          const rId = ridgeIds[i];
+
+          let z0;
+          if (rId === 0) z0 = getPrimaryRidgeZ(x0);
+          else if (rId === 1) z0 = getBackRidge1Z(x0);
+          else z0 = getFrontRidgeZ(x0);
+
+          // Wind blows diagonally across the crest toward +Z and slightly +X
+          const travel = life * (15.0 + lifts[i] * 7.5) * gust;
+          const wx = x0 + travel * 0.42 + Math.sin(life * 5.0 + i) * 0.6;
+          const wz = z0 - 0.8 + travel * 0.96;
+
+          const groundY = getDuneHeight(wx, wz);
+          const crestY = getDuneHeight(x0, z0);
+          // Sand lifts off the sharp crest in a graceful arc, then settles slightly
+          const arcLift = Math.sin(life * Math.PI) * lifts[i] * 1.45 + 0.18;
+          const wy = Math.max(groundY + 0.12, crestY * (1.0 - life * 0.38) + groundY * (life * 0.38) + arcLift);
+
+          posAttr.setXYZ(i, wx, wy, wz);
+
+          // Fade in smoothly at crest, linger in golden mist, dissipate downwind
+          const fade = Math.sin(Math.pow(life, 0.75) * Math.PI);
+          const distFade = 1.0 - THREE.MathUtils.smoothstep(Math.abs(baseX[i]), 58.0, 82.0);
+          alphaAttr.setX(i, fade * distFade * (rId === 0 ? 0.22 : 0.14) * gust);
+        }
+        posAttr.needsUpdate = true;
+        alphaAttr.needsUpdate = true;
+      }
+
+      return { points, update };
+    }
+
+    const crestWind = createCrestWindParticles();
+    scene.add(crestWind.points);
+
+    // Translucent flowing sand-spindrift veil ribbons hugging the primary & back crests
+    function createCrestVeil(ridgeFn, lengthSpan, widthSpan, opacityScale) {
+      const segX = 96;
+      const segZ = 8;
+      const geo = new THREE.PlaneGeometry(lengthSpan, widthSpan, segX, segZ);
+      geo.rotateX(-Math.PI / 2);
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uOpacity: { value: opacityScale }
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uOpacity;
+          varying vec2 vUv;
+
+          float hash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          }
+          float noise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+              f.y
+            );
+          }
+
+          void main() {
+            // Stream fine wind wisps across the crest (vUv.y: 0=crest, 1=downwind)
+            vec2 uv1 = vec2(vUv.x * 20.0 - uTime * 0.52, vUv.y * 1.6 - uTime * 0.95);
+            vec2 uv2 = vec2(vUv.x * 38.0 - uTime * 0.88, vUv.y * 3.4 - uTime * 1.65);
+            float n = noise(uv1) * 0.62 + noise(uv2) * 0.38;
+            float streaks = smoothstep(0.30, 0.82, n);
+
+            // Fade smoothly at crest origin, downwind tail, and lateral ends
+            float edgeX = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+            float edgeY = smoothstep(0.0, 0.18, vUv.y) * smoothstep(1.0, 0.18, vUv.y);
+            float alpha = streaks * edgeX * edgeY * uOpacity;
+
+            vec3 col = mix(vec3(0.98, 0.62, 0.30), vec3(1.0, 0.86, 0.56), 1.0 - vUv.y);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+
+      function update(t, centerX) {
+        mat.uniforms.uTime.value = t;
+        const pos = geo.attributes.position;
+        for (let iz = 0; iz <= segZ; iz++) {
+          const v = iz / segZ; // 0 at crest, 1 downwind
+          for (let ix = 0; ix <= segX; ix++) {
+            const u = ix / segX;
+            const idx = iz * (segX + 1) + ix;
+            const wx = centerX + (u - 0.5) * lengthSpan + v * 4.5;
+            const crestZ = ridgeFn(wx);
+            const wz = crestZ - 0.6 + v * widthSpan;
+            const crestY = getDuneHeight(wx, crestZ);
+            const groundY = getDuneHeight(wx, wz);
+            const billow = Math.sin(v * Math.PI) * (0.95 + 0.35 * Math.sin(wx * 0.12 - t * 2.1));
+            const wy = Math.max(groundY + 0.15, crestY * (1.0 - v * 0.25) + groundY * (v * 0.25) + billow);
+            pos.setXYZ(idx, wx, wy, wz);
+          }
+        }
+        pos.needsUpdate = true;
+      }
+
+      return { mesh, update };
+    }
+
+    const mainVeil = createCrestVeil(getPrimaryRidgeZ, 130, 14, 0.34);
+    const backVeil = createCrestVeil(getBackRidge1Z, 190, 20, 0.28);
+    scene.add(mainVeil.mesh);
+    scene.add(backVeil.mesh);
+
+    // =========================================================================
+    // 6. CAMEL CARAVAN: PROCEDURAL CAMELS, RIDERS, PACKS, GUIDE & ROPES
+    // =========================================================================
+    function createFabricTexture(baseHex, stripeHex, accentHex) {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = baseHex;
+      ctx.fillRect(0, 0, 128, 128);
+      ctx.fillStyle = stripeHex;
+      for (let y = 8; y < 128; y += 22) {
+        ctx.fillRect(0, y, 128, 6);
+      }
+      ctx.fillStyle = accentHex;
+      for (let y = 16; y < 128; y += 22) {
+        for (let x = 0; x < 128; x += 16) {
+          ctx.fillRect(x, y, 8, 3);
+        }
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const blanketMaterials = [
+      new THREE.MeshStandardMaterial({ map: createFabricTexture('#7d1f24', '#d48b35', '#f2d399'), roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ map: createFabricTexture('#1f324d', '#b8502e', '#e8c48b'), roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ map: createFabricTexture('#6b3a1e', '#a62b2b', '#e2b25d'), roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ map: createFabricTexture('#2c4239', '#c96f32', '#f0d8a8'), roughness: 0.92 })
+    ];
+
+    const robeMaterials = [
+      new THREE.MeshStandardMaterial({ color: 0x26293d, roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ color: 0x5c2320, roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ color: 0xc9b497, roughness: 0.92 }),
+      new THREE.MeshStandardMaterial({ color: 0x3b2c25, roughness: 0.92 })
+    ];
+
+    const scarfMaterials = [
+      new THREE.MeshStandardMaterial({ color: 0xd9c7ad, roughness: 0.9, side: THREE.DoubleSide }),
+      new THREE.MeshStandardMaterial({ color: 0x8f2822, roughness: 0.9, side: THREE.DoubleSide }),
+      new THREE.MeshStandardMaterial({ color: 0x223047, roughness: 0.9, side: THREE.DoubleSide })
+    ];
+
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0x4a2e1b, roughness: 0.88 });
+    const leatherMat = new THREE.MeshStandardMaterial({ color: 0x3d2415, roughness: 0.8 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xc9933b, roughness: 0.35, metalness: 0.72 });
+    const lanternGlassMat = new THREE.MeshStandardMaterial({
+      color: 0xffd27a,
+      emissive: 0xff9a2e,
+      emissiveIntensity: 2.8,
+      roughness: 0.2
+    });
+    const ropeMat = new THREE.MeshStandardMaterial({ color: 0x6b4f35, roughness: 0.95 });
+
+    // Shared geometries for performance
+    const sphereGeo = new THREE.SphereGeometry(1, 14, 12);
+    const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 10);
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+
+    function createLantern() {
+      const g = new THREE.Group();
+      const cap = new THREE.Mesh(cylGeo, brassMat);
+      cap.scale.set(0.09, 0.05, 0.09);
+      cap.position.y = 0.02;
+      g.add(cap);
+
+      const glass = new THREE.Mesh(cylGeo, lanternGlassMat);
+      glass.scale.set(0.068, 0.16, 0.068);
+      glass.position.y = -0.09;
+      g.add(glass);
+
+      const base = new THREE.Mesh(cylGeo, brassMat);
+      base.scale.set(0.085, 0.04, 0.085);
+      base.position.y = -0.19;
+      g.add(base);
+      return g;
+    }
+
+    function createCamel(opts) {
+      const {
+        scale = 1.0,
+        coatHex = 0x9e7147,
+        blanketIdx = 0,
+        hasRider = false,
+        hasPack = true,
+        hasLantern = false,
+        robeIdx = 0,
+        scarfIdx = 0,
+        phase = 0
+      } = opts;
+
+      const root = new THREE.Group();
+      root.scale.setScalar(scale);
+
+      const coatMat = new THREE.MeshStandardMaterial({
+        color: coatHex,
+        roughness: 0.92,
+        metalness: 0.02
+      });
+      const darkCoatMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(coatHex).multiplyScalar(0.72),
+        roughness: 0.94
+      });
+
+      const bodyPivot = new THREE.Group();
+      bodyPivot.position.y = 1.52;
+      root.add(bodyPivot);
+
+      // Sculpted torso: chest, mid-barrel, rear haunches
+      const chest = new THREE.Mesh(sphereGeo, coatMat);
+      chest.scale.set(0.62, 0.48, 0.44);
+      chest.position.set(0.45, -0.02, 0);
+      chest.castShadow = true;
+      chest.receiveShadow = true;
+      bodyPivot.add(chest);
+
+      const barrel = new THREE.Mesh(sphereGeo, coatMat);
+      barrel.scale.set(0.78, 0.49, 0.46);
+      barrel.position.set(-0.02, 0.02, 0);
+      barrel.castShadow = true;
+      barrel.receiveShadow = true;
+      bodyPivot.add(barrel);
+
+      const rump = new THREE.Mesh(sphereGeo, coatMat);
+      rump.scale.set(0.56, 0.44, 0.41);
+      rump.position.set(-0.56, -0.02, 0);
+      rump.castShadow = true;
+      rump.receiveShadow = true;
+      bodyPivot.add(rump);
+
+      // Prominent dromedary hump
+      const hump = new THREE.Mesh(sphereGeo, coatMat);
+      hump.scale.set(0.52, 0.46, 0.36);
+      hump.position.set(-0.04, 0.42, 0);
+      hump.castShadow = true;
+      hump.receiveShadow = true;
+      bodyPivot.add(hump);
+
+      // Woven saddle blanket draped over hump and flanks
+      const bMat = blanketMaterials[blanketIdx % blanketMaterials.length];
+      const blanketTop = new THREE.Mesh(sphereGeo, bMat);
+      blanketTop.scale.set(0.58, 0.45, 0.42);
+      blanketTop.position.set(-0.04, 0.41, 0);
+      blanketTop.castShadow = true;
+      bodyPivot.add(blanketTop);
+
+      for (const side of [-1, 1]) {
+        const flap = new THREE.Mesh(boxGeo, bMat);
+        flap.scale.set(0.95, 0.56, 0.05);
+        flap.position.set(-0.04, 0.14, side * 0.44);
+        flap.rotation.x = side * 0.16;
+        flap.castShadow = true;
+        bodyPivot.add(flap);
+      }
+
+      // Pack cargo or Rider
+      let riderScarf = null;
+      let lanternPivot = null;
+
+      if (hasPack) {
+        for (const side of [-1, 1]) {
+          const bale = new THREE.Mesh(boxGeo, side === -1 ? woodMat : bMat);
+          bale.scale.set(0.72, 0.36, 0.28);
+          bale.position.set(-0.05, 0.34, side * 0.50);
+          bale.rotation.x = side * 0.22;
+          bale.castShadow = true;
+          bodyPivot.add(bale);
+
+          // Leather strap
+          const strap = new THREE.Mesh(boxGeo, leatherMat);
+          strap.scale.set(0.07, 0.39, 0.31);
+          strap.position.set(-0.05, 0.34, side * 0.50);
+          strap.rotation.x = side * 0.22;
+          bodyPivot.add(strap);
+        }
+
+        // Rolled desert carpet strapped across the rear of the saddle
+        const carpet = new THREE.Mesh(cylGeo, blanketMaterials[(blanketIdx + 1) % blanketMaterials.length]);
+        carpet.scale.set(0.14, 0.92, 0.14);
+        carpet.rotation.x = Math.PI / 2;
+        carpet.position.set(-0.48, 0.54, 0);
+        carpet.castShadow = true;
+        bodyPivot.add(carpet);
+      }
+
+      if (hasRider) {
+        const rider = new THREE.Group();
+        rider.position.set(-0.02, 0.78, 0);
+        const rMat = robeMaterials[robeIdx % robeMaterials.length];
+        const sMat = scarfMaterials[scarfIdx % scarfMaterials.length];
+
+        // Draped seated robe torso
+        const torso = new THREE.Mesh(cylGeo, rMat);
+        torso.scale.set(0.22, 0.62, 0.20);
+        torso.position.y = 0.26;
+        torso.rotation.z = -0.08;
+        torso.castShadow = true;
+        rider.add(torso);
+
+        // Draped cloak over saddle
+        const skirt = new THREE.Mesh(sphereGeo, rMat);
+        skirt.scale.set(0.32, 0.28, 0.36);
+        skirt.position.set(0.0, 0.02, 0);
+        skirt.castShadow = true;
+        rider.add(skirt);
+
+        // Head + keffiyeh wrap
+        const head = new THREE.Mesh(sphereGeo, sMat);
+        head.scale.set(0.15, 0.17, 0.15);
+        head.position.set(0.04, 0.68, 0);
+        head.castShadow = true;
+        rider.add(head);
+
+        // Headband agal
+        const agal = new THREE.Mesh(cylGeo, leatherMat);
+        agal.scale.set(0.155, 0.035, 0.155);
+        agal.position.set(0.04, 0.74, 0);
+        rider.add(agal);
+
+        // Fluttering scarf tail blowing downwind (+Z)
+        riderScarf = new THREE.Mesh(new THREE.PlaneGeometry(0.18, 0.68, 2, 6), sMat);
+        riderScarf.position.set(-0.06, 0.52, 0.14);
+        riderScarf.rotation.x = 0.65;
+        riderScarf.rotation.y = 0.3;
+        riderScarf.castShadow = true;
+        rider.add(riderScarf);
+
+        bodyPivot.add(rider);
+      }
+
+      if (hasLantern) {
+        lanternPivot = new THREE.Group();
+        lanternPivot.position.set(0.32, 0.34, 0.56);
+        const lan = createLantern();
+        lanternPivot.add(lan);
+        bodyPivot.add(lanternPivot);
+      }
+
+      // Graceful S-curved camel neck & head
+      const neckPivot = new THREE.Group();
+      neckPivot.position.set(0.84, -0.05, 0);
+      bodyPivot.add(neckPivot);
+
+      const neckCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-0.08, 0.02, 0),
+        new THREE.Vector3(0.34, -0.14, 0),
+        new THREE.Vector3(0.68, 0.24, 0),
+        new THREE.Vector3(0.82, 0.78, 0),
+        new THREE.Vector3(0.92, 1.02, 0)
+      ]);
+      const neckGeo = new THREE.TubeGeometry(neckCurve, 14, 0.155, 8, false);
+      // Taper neck slightly from chest to head
+      const nPos = neckGeo.attributes.position;
+      for (let i = 0; i < nPos.count; i++) {
+        const vx = nPos.getX(i);
+        const vy = nPos.getY(i);
+        const vz = nPos.getZ(i);
+        const t = THREE.MathUtils.clamp((vx + 0.1) / 1.05, 0, 1);
+        const taper = THREE.MathUtils.lerp(1.18, 0.74, t);
+        const cPt = neckCurve.getPoint(t);
+        nPos.setXYZ(
+          i,
+          cPt.x + (vx - cPt.x) * taper,
+          cPt.y + (vy - cPt.y) * taper,
+          cPt.z + (vz - cPt.z) * taper
+        );
+      }
+      neckGeo.computeVertexNormals();
+      const neckMesh = new THREE.Mesh(neckGeo, coatMat);
+      neckMesh.castShadow = true;
+      neckMesh.receiveShadow = true;
+      neckPivot.add(neckMesh);
+
+      // Head group at top of neck
+      const headGroup = new THREE.Group();
+      headGroup.position.set(0.94, 1.04, 0);
+      neckPivot.add(headGroup);
+
+      const cranium = new THREE.Mesh(sphereGeo, coatMat);
+      cranium.scale.set(0.24, 0.17, 0.15);
+      cranium.castShadow = true;
+      headGroup.add(cranium);
+
+      const snout = new THREE.Mesh(sphereGeo, coatMat);
+      snout.scale.set(0.26, 0.125, 0.115);
+      snout.position.set(0.24, -0.04, 0);
+      snout.rotation.z = -0.18;
+      snout.castShadow = true;
+      headGroup.add(snout);
+
+      // Small rounded ears
+      for (const side of [-1, 1]) {
+        const ear = new THREE.Mesh(sphereGeo, darkCoatMat);
+        ear.scale.set(0.05, 0.08, 0.04);
+        ear.position.set(-0.10, 0.15, side * 0.11);
+        headGroup.add(ear);
+      }
+
+      // Leather halter around muzzle
+      const halter = new THREE.Mesh(cylGeo, leatherMat);
+      halter.scale.set(0.11, 0.04, 0.11);
+      halter.rotation.z = Math.PI / 2 - 0.18;
+      halter.position.set(0.32, -0.06, 0);
+      headGroup.add(halter);
+
+      // Rope attachment points (front halter & rear saddle ring)
+      const frontAnchor = new THREE.Object3D();
+      frontAnchor.position.set(0.35, -0.10, 0);
+      headGroup.add(frontAnchor);
+
+      const rearAnchor = new THREE.Object3D();
+      rearAnchor.position.set(-0.92, 0.18, 0);
+      bodyPivot.add(rearAnchor);
+
+      // Swaying tail
+      const tailPivot = new THREE.Group();
+      tailPivot.position.set(-1.02, 0.08, 0);
+      bodyPivot.add(tailPivot);
+
+      const tailStem = new THREE.Mesh(cylGeo, coatMat);
+      tailStem.scale.set(0.032, 0.55, 0.032);
+      tailStem.position.set(-0.08, -0.26, 0);
+      tailStem.rotation.z = -0.28;
+      tailPivot.add(tailStem);
+
+      const tailTuft = new THREE.Mesh(sphereGeo, darkCoatMat);
+      tailTuft.scale.set(0.055, 0.11, 0.055);
+      tailTuft.position.set(-0.15, -0.54, 0);
+      tailPivot.add(tailTuft);
+
+      // Four articulated legs (FL, FR, RL, RR)
+      function buildLeg(xOff, zOff, isFront) {
+        const hip = new THREE.Group();
+        hip.position.set(xOff, -0.16, zOff);
+        bodyPivot.add(hip);
+
+        const upperLen = 0.72;
+        const lowerLen = 0.72;
+
+        const upper = new THREE.Mesh(cylGeo, coatMat);
+        upper.scale.set(isFront ? 0.11 : 0.125, upperLen, isFront ? 0.11 : 0.125);
+        upper.position.y = -upperLen * 0.5;
+        upper.castShadow = true;
+        hip.add(upper);
+
+        const knee = new THREE.Group();
+        knee.position.y = -upperLen;
+        hip.add(knee);
+
+        const kneeJoint = new THREE.Mesh(sphereGeo, darkCoatMat);
+        kneeJoint.scale.set(0.095, 0.095, 0.095);
+        knee.add(kneeJoint);
+
+        const lower = new THREE.Mesh(cylGeo, coatMat);
+        lower.scale.set(0.072, lowerLen, 0.072);
+        lower.position.y = -lowerLen * 0.5;
+        lower.castShadow = true;
+        knee.add(lower);
+
+        const foot = new THREE.Mesh(cylGeo, darkCoatMat);
+        foot.scale.set(0.115, 0.09, 0.13);
+        foot.position.set(0.03, -lowerLen, 0);
+        foot.castShadow = true;
+        knee.add(foot);
+
+        return { hip, knee, isFront };
+      }
+
+      const legs = {
+        FL: buildLeg( 0.62,  0.24, true),
+        FR: buildLeg( 0.62, -0.24, true),
+        RL: buildLeg(-0.62,  0.22, false),
+        RR: buildLeg(-0.62, -0.22, false)
+      };
+
+      function animate(walkPhase, time) {
+        const p = walkPhase + phase;
+        // Real camel pacing gait: left side moves together, right side moves opposite
+        const leftSwing = Math.sin(p);
+        const rightSwing = Math.sin(p + Math.PI);
+        const leftLift = Math.max(0, Math.cos(p));
+        const rightLift = Math.max(0, Math.cos(p + Math.PI));
+
+        // Front & rear left legs
+        legs.FL.hip.rotation.z = leftSwing * 0.34;
+        legs.FL.knee.rotation.z = -leftLift * 0.42;
+        legs.RL.hip.rotation.z = leftSwing * 0.32 - 0.06;
+        legs.RL.knee.rotation.z = leftLift * 0.36;
+
+        // Front & rear right legs
+        legs.FR.hip.rotation.z = rightSwing * 0.34;
+        legs.FR.knee.rotation.z = -rightLift * 0.42;
+        legs.RR.hip.rotation.z = rightSwing * 0.32 - 0.06;
+        legs.RR.knee.rotation.z = rightLift * 0.36;
+
+        // Iconic gentle side-to-side pacing roll & subtle vertical bob
+        bodyPivot.position.y = 1.50 + Math.abs(Math.sin(p)) * 0.065;
+        bodyPivot.rotation.x = Math.sin(p) * 0.055;
+        bodyPivot.rotation.z = Math.cos(p * 2.0) * 0.018;
+
+        // Counterbalancing graceful neck & head nod
+        neckPivot.rotation.z = Math.sin(p - 0.5) * 0.085;
+        headGroup.rotation.z = -Math.sin(p - 0.7) * 0.07;
+        headGroup.rotation.y = Math.sin(time * 0.55 + phase) * 0.09;
+
+        // Tail wind sway
+        tailPivot.rotation.x = 0.25 + Math.sin(time * 2.8 + phase) * 0.15;
+        tailPivot.rotation.z = Math.sin(p * 2.0) * 0.08;
+
+        // Lantern gentle swing
+        if (lanternPivot) {
+          lanternPivot.rotation.z = Math.sin(p) * 0.16 + Math.sin(time * 2.3) * 0.06;
+          lanternPivot.rotation.x = 0.12 + Math.sin(time * 3.1 + phase) * 0.08;
+        }
+
+        // Rider scarf wind flutter
+        if (riderScarf) {
+          riderScarf.rotation.x = 0.72 + Math.sin(time * 4.5 + phase) * 0.18;
+          riderScarf.rotation.z = Math.sin(time * 3.2 + phase) * 0.12;
+        }
+      }
+
+      return { root, animate, frontAnchor, rearAnchor };
+    }
+
+    // Walking robed lead guide at the front of the caravan
+    function createGuide() {
+      const root = new THREE.Group();
+      const robeMat = robeMaterials[0];
+      const scarfMat = scarfMaterials[0];
+
+      const body = new THREE.Group();
+      body.position.y = 0.92;
+      root.add(body);
+
+      const robe = new THREE.Mesh(cylGeo, robeMat);
+      robe.scale.set(0.18, 1.08, 0.22);
+      robe.position.y = 0.02;
+      robe.castShadow = true;
+      body.add(robe);
+
+      const shoulders = new THREE.Mesh(sphereGeo, robeMat);
+      shoulders.scale.set(0.20, 0.14, 0.27);
+      shoulders.position.y = 0.52;
+      shoulders.castShadow = true;
+      body.add(shoulders);
+
+      const head = new THREE.Mesh(sphereGeo, scarfMat);
+      head.scale.set(0.13, 0.15, 0.13);
+      head.position.set(0.03, 0.72, 0);
+      head.castShadow = true;
+      body.add(head);
+
+      const cloak = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.95, 2, 6), robeMat);
+      cloak.position.set(-0.18, 0.18, 0.12);
+      cloak.rotation.y = Math.PI * 0.35;
+      cloak.rotation.x = 0.38;
+      cloak.castShadow = true;
+      body.add(cloak);
+
+      // Walking staff & glowing lead lantern
+      const staffArm = new THREE.Group();
+      staffArm.position.set(0.12, 0.44, 0.24);
+      body.add(staffArm);
+
+      const staff = new THREE.Mesh(cylGeo, woodMat);
+      staff.scale.set(0.024, 1.85, 0.024);
+      staff.position.set(0.16, -0.35, 0.02);
+      staff.rotation.z = -0.18;
+      staff.castShadow = true;
+      staffArm.add(staff);
+
+      const lanPivot = new THREE.Group();
+      lanPivot.position.set(0.30, 0.46, 0.02);
+      lanPivot.add(createLantern());
+      staffArm.add(lanPivot);
+
+      const rearAnchor = new THREE.Object3D();
+      rearAnchor.position.set(-0.18, 0.16, -0.14);
+      body.add(rearAnchor);
+
+      function animate(walkPhase, time) {
+        const s = Math.sin(walkPhase * 1.35);
+        body.position.y = 0.92 + Math.abs(s) * 0.05;
+        body.rotation.z = -0.06 + s * 0.04;
+        staffArm.rotation.z = s * 0.22;
+        lanPivot.rotation.z = -s * 0.18 + Math.sin(time * 2.5) * 0.07;
+        cloak.rotation.x = 0.38 + Math.sin(time * 4.2) * 0.14;
+      }
+
+      return { root, animate, rearAnchor };
+    }
+
+    // Assemble the 7-camel caravan + walking guide
+    const caravanGroup = new THREE.Group();
+    scene.add(caravanGroup);
+
+    const guide = createGuide();
+    caravanGroup.add(guide.root);
+
+    const camelConfigs = [
+      { offset:  0.0, zOff:  0.0, scale: 1.04, coatHex: 0xa6784c, blanketIdx: 0, hasRider: true,  hasPack: false, hasLantern: true,  robeIdx: 1, scarfIdx: 0, phase: 0.0 },
+      { offset: -5.4, zOff: -0.5, scale: 0.99, coatHex: 0x94673f, blanketIdx: 1, hasRider: false, hasPack: true,  hasLantern: false, robeIdx: 0, scarfIdx: 1, phase: 1.1 },
+      { offset: -10.8, zOff: 0.4, scale: 1.02, coatHex: 0xb08256, blanketIdx: 2, hasRider: true,  hasPack: false, hasLantern: false, robeIdx: 0, scarfIdx: 2, phase: 2.3 },
+      { offset: -16.1, zOff: -0.3, scale: 0.96, coatHex: 0x8c5e3a, blanketIdx: 3, hasRider: false, hasPack: true,  hasLantern: true,  robeIdx: 2, scarfIdx: 0, phase: 3.4 },
+      { offset: -21.5, zOff: 0.5, scale: 1.01, coatHex: 0xa17247, blanketIdx: 0, hasRider: false, hasPack: true,  hasLantern: false, robeIdx: 3, scarfIdx: 1, phase: 4.6 },
+      { offset: -26.8, zOff: -0.4, scale: 0.95, coatHex: 0x8e633d, blanketIdx: 1, hasRider: true,  hasPack: false, hasLantern: false, robeIdx: 2, scarfIdx: 1, phase: 5.5 },
+      { offset: -32.2, zOff: 0.2, scale: 0.98, coatHex: 0x9c6d43, blanketIdx: 2, hasRider: false, hasPack: true,  hasLantern: true,  robeIdx: 0, scarfIdx: 0, phase: 0.7 }
+    ];
+
+    const camels = camelConfigs.map((cfg) => {
+      const c = createCamel(cfg);
+      caravanGroup.add(c.root);
+      return { ...c, cfg };
+    });
+
+    // Warm intimate point lights carried by the caravan's lanterns
+    const leadLanternLight = new THREE.PointLight(0xff9c3b, 4.5, 16, 1.8);
+    scene.add(leadLanternLight);
+    const midLanternLight = new THREE.PointLight(0xff9838, 3.2, 14, 1.8);
+    scene.add(midLanternLight);
+
+    // Dynamic catenary lead ropes linking guide -> camel 0 -> ... -> camel 6
+    const ROPE_SEGMENTS = 10;
+    const ropeLines = [];
+    for (let i = 0; i < camels.length; i++) {
+      const pts = new Float32Array((ROPE_SEGMENTS + 1) * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x5c3e26 }));
+      line.frustumCulled = false;
+      scene.add(line);
+      ropeLines.push(line);
+    }
+
+    const tmpA = new THREE.Vector3();
+    const tmpB = new THREE.Vector3();
+    function updateRope(line, anchorA, anchorB) {
+      anchorA.getWorldPosition(tmpA);
+      anchorB.getWorldPosition(tmpB);
+      const pos = line.geometry.attributes.position;
+      for (let s = 0; s <= ROPE_SEGMENTS; s++) {
+        const u = s / ROPE_SEGMENTS;
+        const x = THREE.MathUtils.lerp(tmpA.x, tmpB.x, u);
+        const z = THREE.MathUtils.lerp(tmpA.z, tmpB.z, u);
+        const sag = Math.sin(u * Math.PI) * 0.42;
+        const y = THREE.MathUtils.lerp(tmpA.y, tmpB.y, u) - sag;
+        pos.setXYZ(s, x, y, z);
+      }
+      pos.needsUpdate = true;
+    }
+
+    // Subtle kicked-up sand dust around the caravan's hooves
+    function createHoofDust() {
+      const count = 210;
+      const positions = new Float32Array(count * 3);
+      const sizes = new Float32Array(count);
+      const alphas = new Float32Array(count);
+      const ages = new Float32Array(count);
+      const lifeMax = new Float32Array(count);
+      const vel = new Float32Array(count * 3);
+
+      for (let i = 0; i < count; i++) {
+        ages[i] = Math.random();
+        lifeMax[i] = 0.9 + Math.random() * 1.1;
+        sizes[i] = 3.2 + Math.random() * 4.5;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+      geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        uniforms: {
+          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+        },
+        vertexShader: /* glsl */ `
+          attribute float aSize;
+          attribute float aAlpha;
+          uniform float uPixelRatio;
+          varying float vAlpha;
+          void main() {
+            vAlpha = aAlpha;
+            vec4 mv = modelViewMatrix * vec4(position, 1.0);
+            gl_PointSize = clamp(aSize * uPixelRatio * (46.0 / max(-mv.z, 1.0)), 1.5, 10.0);
+            gl_Position = projectionMatrix * mv;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying float vAlpha;
+          void main() {
+            float d = length(gl_PointCoord - vec2(0.5));
+            if (d > 0.5) discard;
+            float s = smoothstep(0.5, 0.0, d);
+            gl_FragColor = vec4(0.95, 0.65, 0.38, s * s * vAlpha);
+          }
+        `
+      });
+
+      const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
+
+      function respawn(i, camelList) {
+        const c = camelList[i % camelList.length].root;
+        positions[i * 3]     = c.position.x + (Math.random() - 0.5) * 1.4;
+        positions[i * 3 + 1] = c.position.y + 0.08;
+        positions[i * 3 + 2] = c.position.z + (Math.random() - 0.5) * 0.7;
+        vel[i * 3]     = 0.4 + Math.random() * 0.8;
+        vel[i * 3 + 1] = 0.28 + Math.random() * 0.42;
+        vel[i * 3 + 2] = 1.6 + Math.random() * 1.8;
+        ages[i] = 0;
+      }
+
+      function shiftX(dx) {
+        for (let i = 0; i < count; i++) positions[i * 3] += dx;
+      }
+
+      function update(dt, camelList) {
+        for (let i = 0; i < count; i++) {
+          ages[i] += dt / lifeMax[i];
+          if (ages[i] >= 1.0) {
+            respawn(i, camelList);
+          } else {
+            positions[i * 3]     += vel[i * 3] * dt;
+            positions[i * 3 + 1] += vel[i * 3 + 1] * dt * (1.0 - ages[i] * 0.6);
+            positions[i * 3 + 2] += vel[i * 3 + 2] * dt;
+          }
+          alphas[i] = Math.sin(ages[i] * Math.PI) * 0.24;
+        }
+        geo.attributes.position.needsUpdate = true;
+        geo.attributes.aAlpha.needsUpdate = true;
+      }
+
+      return { points, update, shiftX };
+    }
+
+    const hoofDust = createHoofDust();
+    scene.add(hoofDust.points);
+
+    // =========================================================================
+    // 7. CINEMATIC TRACKING CAMERA & MAIN ANIMATION LOOP
+    // =========================================================================
+    // Helper to place an entity cleanly on the dune surface aligned to travel dir
+    const tmpPos = new THREE.Vector3();
+    const tmpFwd = new THREE.Vector3();
+    const tmpUp = new THREE.Vector3();
+    const tmpRight = new THREE.Vector3();
+    const tmpMat = new THREE.Matrix4();
+
+    function placeOnRidge(obj, x, zOffset) {
+      const z = getPrimaryRidgeZ(x) + zOffset;
+      const y = getDuneHeight(x, z);
+      obj.position.set(x, y, z);
+
+      // Compute forward tangent along the ridge
+      const dx = 1.2;
+      const z2 = getPrimaryRidgeZ(x + dx) + zOffset;
+      const y2 = getDuneHeight(x + dx, z2);
+      tmpFwd.set(dx, y2 - y, z2 - z).normalize();
+
+      // Blend world-up with terrain normal so camels stay upright while leaning naturally
+      getDuneNormal(x, z, tmpUp);
+      tmpUp.lerp(THREE.Object3D.DEFAULT_UP, 0.72).normalize();
+
+      // Right-handed basis: +X forward, +Y up, +Z right (X cross Y = Z)
+      tmpRight.crossVectors(tmpFwd, tmpUp).normalize();
+      tmpUp.crossVectors(tmpRight, tmpFwd).normalize();
+
+      tmpMat.makeBasis(tmpFwd, tmpUp, tmpRight);
+      obj.quaternion.setFromRotationMatrix(tmpMat);
+    }
+
+    // Subtle passive mouse parallax (no input required)
+    let pointerX = 0;
+    let pointerY = 0;
+    let smoothPointerX = 0;
+    let smoothPointerY = 0;
+    window.addEventListener('pointermove', (e) => {
+      pointerX = (e.clientX / window.innerWidth - 0.5) * 2.0;
+      pointerY = (e.clientY / window.innerHeight - 0.5) * 2.0;
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Caravan travel state
+    let caravanX = -12.0;
+    const CARAVAN_SPEED = 2.55; // smooth unhurried desert stride
+    let walkPhase = 0;
+    let elapsed = 0;
+    const camPos = new THREE.Vector3();
+    const camLook = new THREE.Vector3();
+    let camInitialized = false;
+
+    function stepSimulation(dt) {
+      elapsed += dt;
+      caravanX += CARAVAN_SPEED * dt;
+      walkPhase += dt * 3.1;
+
+      // Seamless periodic wrap so the caravan crosses infinite desert dunes
+      if (caravanX > PERIOD * 0.5) {
+        caravanX -= PERIOD;
+        camPos.x -= PERIOD;
+        camLook.x -= PERIOD;
+        hoofDust.shiftX(-PERIOD);
+      }
+
+      // Position lead guide & all 7 camels along the sunlit shoulder of the main crest
+      const guideX = caravanX + 4.3;
+      placeOnRidge(guide.root, guideX, 0.25);
+      guide.animate(walkPhase, elapsed);
+
+      for (let i = 0; i < camels.length; i++) {
+        const c = camels[i];
+        const cx = caravanX + c.cfg.offset;
+        placeOnRidge(c.root, cx, c.cfg.zOff);
+        c.animate(walkPhase, elapsed);
+      }
+
+      // Update world matrices once so rope & lantern anchors are exact
+      caravanGroup.updateMatrixWorld(true);
+
+      // Update catenary ropes
+      updateRope(ropeLines[0], guide.rearAnchor, camels[0].frontAnchor);
+      for (let i = 1; i < camels.length; i++) {
+        updateRope(ropeLines[i], camels[i - 1].rearAnchor, camels[i].frontAnchor);
+      }
+
+      // Update caravan lantern point lights with gentle warm flicker
+      const flicker = 0.92 + 0.08 * Math.sin(elapsed * 9.5) + 0.05 * Math.sin(elapsed * 16.3);
+      leadLanternLight.position.copy(guide.root.position).add(new THREE.Vector3(0.4, 1.6, 0.5));
+      leadLanternLight.intensity = 4.6 * flicker;
+
+      midLanternLight.position.copy(camels[3].root.position).add(new THREE.Vector3(0.2, 2.0, 0.7));
+      midLanternLight.intensity = 3.4 * flicker;
+
+      // Center of the caravan for lighting, camera & wind focus
+      const focusX = caravanX - 13.0;
+      const focusZ = getPrimaryRidgeZ(focusX);
+      const focusY = getDuneHeight(focusX, focusZ);
+
+      // Keep directional sun shadow frustum locked tightly around the caravan
+      sunLight.target.position.set(focusX, focusY, focusZ);
+      sunLight.position.copy(sunLight.target.position).addScaledVector(SUN_DIR, 110);
+      sunLight.target.updateMatrixWorld();
+
+      // Keep sky dome & stars centered on the camera
+      skyUniforms.uTime.value = elapsed;
+      stars.mat.uniforms.uTime.value = elapsed;
+
+      // Update wind-blown crest sand & hoof dust
+      crestWind.update(elapsed, focusX);
+      mainVeil.update(elapsed, focusX);
+      backVeil.update(elapsed, focusX - 10);
+      hoofDust.update(dt, camels);
+
+      // Smooth cinematic tracking camera gliding beside the caravan on the +Z flank
+      smoothPointerX += (pointerX - smoothPointerX) * Math.min(1, dt * 2.5);
+      smoothPointerY += (pointerY - smoothPointerY) * Math.min(1, dt * 2.5);
+
+      // Slow organic camera drift along the flank: side-profile view so every
+      // camel's hump, S-curved neck, long shadow, crest wind & stars shine
+      const driftX = Math.sin(elapsed * 0.10) * 5.0 + smoothPointerX * 4.0;
+      const driftZ = 22.0 + Math.cos(elapsed * 0.085) * 3.2;
+      const driftY = 3.0 + Math.sin(elapsed * 0.14) * 1.0 - smoothPointerY * 1.5;
+
+      const desiredX = focusX + 2.2 + driftX;
+      const desiredZ = focusZ + driftZ;
+      const groundUnderCam = getDuneHeight(desiredX, desiredZ);
+      const desiredY = Math.max(focusY + driftY, groundUnderCam + 2.8);
+
+      const desiredLookX = focusX + 1.5;
+      const desiredLookY = focusY + 3.4;
+      const desiredLookZ = focusZ - 1.5;
+
+      if (!camInitialized) {
+        camPos.set(desiredX, desiredY, desiredZ);
+        camLook.set(desiredLookX, desiredLookY, desiredLookZ);
+        camInitialized = true;
+      } else {
+        const lerpAmt = Math.min(1, dt * 2.2);
+        camPos.lerp(tmpPos.set(desiredX, desiredY, desiredZ), lerpAmt);
+        camLook.lerp(tmpFwd.set(desiredLookX, desiredLookY, desiredLookZ), lerpAmt);
+      }
+
+      camera.position.copy(camPos);
+      camera.lookAt(camLook);
+
+      skyDome.position.copy(camera.position);
+      stars.points.position.copy(camera.position);
+    }
+
+    // Pre-warm simulation and render first frame immediately so it looks finished < 2s
+    stepSimulation(0.016);
+    renderer.render(scene, camera);
+    requestAnimationFrame(() => {
+      document.getElementById('fade-cover').classList.add('ready');
+    });
+
+    let lastTime = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      stepSimulation(dt);
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

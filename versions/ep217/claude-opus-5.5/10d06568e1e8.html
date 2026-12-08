@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Atlantis</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1a2a}
+  canvas{display:block;width:100%;height:100%}
+  #fade{position:fixed;inset:0;background:#0b1a2a;pointer-events:none;transition:opacity 1.2s ease}
+  #title{position:fixed;left:0;right:0;bottom:9vh;text-align:center;pointer-events:none;
+    font-family:"Cormorant Garamond","Didot","Bodoni 72",Georgia,serif;color:#fff;
+    letter-spacing:.6em;font-size:clamp(22px,3.4vw,46px);font-weight:300;
+    text-shadow:0 0 24px rgba(120,230,255,.7);opacity:0;transition:opacity 2.5s ease}
+  #title small{display:block;font-size:.32em;letter-spacing:.5em;margin-top:.8em;opacity:.8}
+  .vignette{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(5,15,30,.45) 100%)}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div class="vignette"></div>
+<div id="title">ATLANTIS<small>THE CITY OF RINGS</small></div>
+<div id="fade"></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const FOG = new THREE.Color(0xf3c9a0);
+scene.fog = new THREE.FogExp2(FOG, 0.0032);
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 2500);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+let seed = 1337;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const R = (a, b) => a + (b - a) * rnd();
+
+const SUN_DIR = new THREE.Vector3(-0.55, 0.32, -0.77).normalize();
+const CRYSTAL_POS = new THREE.Vector3(0, 19, 0);
+// land rings: [inner, outer, top height]
+const LAND = [[0, 14, 1.5], [22, 34, 1.3], [42, 56, 1.2], [64, 84, 1.1]];
+const WATER = [[14, 22], [34, 42], [56, 64]];
+const uniforms = { uTime: { value: 0 } };
+
+// ---------- sky ----------
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(1800, 48, 24),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { uSun: { value: SUN_DIR }, uFog: { value: FOG } },
+    vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position);
+      gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+    fragmentShader: `varying vec3 vDir; uniform vec3 uSun; uniform vec3 uFog;
+      void main(){
+        vec3 d = normalize(vDir); float y = max(d.y, 0.);
+        vec3 top = vec3(0.16,0.32,0.62), mid = vec3(0.55,0.62,0.78);
+        vec3 col = mix(uFog, mid, smoothstep(0.0,0.18,y));
+        col = mix(col, top, smoothstep(0.15,0.7,y));
+        float s = max(dot(d,uSun),0.);
+        col += vec3(1.0,0.65,0.35)*pow(s,8.)*0.55 + vec3(1.0,0.85,0.6)*pow(s,64.)*0.8;
+        col += vec3(1.0,0.95,0.85)*smoothstep(0.9993,0.9997,s)*4.0;
+        if(d.y<0.) col = uFog;
+        gl_FragColor = vec4(col,1.);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`
+  })
+);
+scene.add(sky);
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xbfd8ff, 0x6a5a48, 0.9));
+const sun = new THREE.DirectionalLight(0xffd6a8, 3.0);
+sun.position.copy(SUN_DIR).multiplyScalar(160);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -95, right: 95, top: 95, bottom: -95, near: 10, far: 400 });
+sun.shadow.bias = -0.0005; sun.shadow.normalBias = 0.04; sun.shadow.camera.updateProjectionMatrix();
+scene.add(sun);
+const crystalLight = new THREE.PointLight(0x7fe9ff, 900, 0, 2);
+crystalLight.position.copy(CRYSTAL_POS);
+scene.add(crystalLight);
+
+// ---------- water ----------
+const waterMat = new THREE.ShaderMaterial({
+  fog: false,
+  uniforms: { uTime: uniforms.uTime, uSun: { value: SUN_DIR }, uFog: { value: FOG },
+              uCrystal: { value: CRYSTAL_POS } },
+  vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix*vec4(position,1.); vW = w.xyz;
+    gl_Position = projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `varying vec3 vW; uniform float uTime; uniform vec3 uSun, uFog, uCrystal;
+    vec2 wave(vec2 p, vec2 dir, float f, float a, float s){
+      float ph = dot(p,dir)*f + uTime*s; return dir*cos(ph)*a*f; }
+    void main(){
+      vec2 p = vW.xz; float r = length(p);
+      vec2 g = wave(p,normalize(vec2(1.,.3)),.35,.10,1.3) + wave(p,normalize(vec2(-.4,1.)),.55,.06,1.7)
+             + wave(p,normalize(vec2(.7,-.8)),1.3,.025,2.4) + wave(p,normalize(vec2(-1.,-.2)),2.1,.012,3.1)
+             + wave(p,normalize(vec2(.2,.9)),3.7,.006,4.0);
+      // circular ripples spreading from the crystal through the canals
+      float rip = sin(r*0.9 - uTime*1.6); g += normalize(p+1e-4)*rip*0.05*exp(-r/60.);
+      vec3 n = normalize(vec3(-g.x,1.,-g.y));
+      vec3 V = normalize(cameraPosition - vW);
+      float fres = 0.03 + 0.97*pow(1.-max(dot(n,V),0.),5.);
+      vec3 R = reflect(-V,n);
+      float ry = max(R.y,0.);
+      vec3 skyc = mix(uFog, vec3(0.55,0.62,0.78), smoothstep(0.,0.2,ry));
+      skyc = mix(skyc, vec3(0.16,0.32,0.62), smoothstep(0.15,0.7,ry));
+      float lagoon = 1.-smoothstep(60.,95.,r);
+      vec3 deep = mix(vec3(0.02,0.12,0.2), vec3(0.03,0.38,0.45), lagoon);
+      vec3 col = mix(deep, skyc, fres);
+      float sp = pow(max(dot(R,uSun),0.), 400.);
+      col += vec3(1.,0.85,0.6)*sp*6.0 + vec3(1.,0.7,0.4)*pow(max(dot(R,uSun),0.),20.)*0.25;
+      // crystal glow on water
+      vec3 toC = uCrystal - vW; float dc = length(toC);
+      float cs = pow(max(dot(R,normalize(toC)),0.), 30.);
+      col += vec3(0.4,1.6,2.0)*(cs*1.5 + exp(-r/16.)*0.6)*(0.8+0.2*sin(uTime*1.5));
+      col += vec3(0.2,0.8,1.0)*smoothstep(0.85,1.,rip)*exp(-r/30.)*0.25;
+      float d = length(cameraPosition - vW);
+      float f = 1.-exp(-pow(d*0.0032,2.));
+      gl_FragColor = vec4(mix(col,uFog,f),1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const water = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), waterMat);
+water.rotation.x = -Math.PI / 2;
+scene.add(water);
+
+// distant islands for depth
+const isleMat = new THREE.MeshStandardMaterial({ color: 0x6d7b6a, roughness: 1, flatShading: true });
+for (let i = 0; i < 9; i++) {
+  const a = i / 9 * Math.PI * 2 + R(-.2, .2), d = R(380, 620);
+  const m = new THREE.Mesh(new THREE.ConeGeometry(R(40, 90), R(25, 70), 7, 1), isleMat);
+  m.position.set(Math.cos(a) * d, -2, Math.sin(a) * d);
+  m.scale.z = R(.6, 1.4);
+  scene.add(m);
+}
+
+// ---------- materials ----------
+const marble = new THREE.MeshStandardMaterial({ color: 0xf4efe6, roughness: 0.5, envMapIntensity: 0.5 });
+const marbleWarm = new THREE.MeshStandardMaterial({ color: 0xe9dfcf, roughness: 0.6, envMapIntensity: 0.4 });
+const gold = new THREE.MeshStandardMaterial({ color: 0xe0b45a, metalness: 0.85, roughness: 0.28, envMapIntensity: 1.2 });
+const grass = new THREE.MeshStandardMaterial({ color: 0x5f9a45, roughness: 0.95 });
+const foliage = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, flatShading: true });
+const city = new THREE.Group(); scene.add(city);
+const shade = (m, cast = true) => { m.castShadow = cast; m.receiveShadow = true; return m; };
+
+// instancing helper
+const batches = {};
+const tmpO = new THREE.Object3D();
+function put(key, x, y, z, sx, sy, sz, ry = 0, color) {
+  tmpO.position.set(x, y, z); tmpO.scale.set(sx, sy, sz); tmpO.rotation.set(0, ry, 0); tmpO.updateMatrix();
+  (batches[key] ||= { m: [], c: [] }).m.push(tmpO.matrix.clone());
+  if (color) batches[key].c.push(color);
+}
+function flush(key, geo, mat, cast = true) {
+  const b = batches[key]; if (!b) return;
+  const im = new THREE.InstancedMesh(geo, mat, b.m.length);
+  b.m.forEach((m, i) => im.setMatrixAt(i, m));
+  if (b.c.length) b.c.forEach((c, i) => im.setColorAt(i, c));
+  shade(im, cast); city.add(im);
+}
+
+// ---------- land rings ----------
+function landRing(r1, r2, top) {
+  const pts = [new THREE.Vector2(Math.max(r1, 0.01), -6), new THREE.Vector2(Math.max(r1, 0.01), top),
+               new THREE.Vector2(r2, top), new THREE.Vector2(r2, -6)];
+  const g = new THREE.LatheGeometry(r1 > 0 ? pts : pts.slice(1), 160);
+  const m = shade(new THREE.Mesh(g, marbleWarm), false); m.material.side = THREE.DoubleSide; city.add(m);
+  // crisp coping along the edges
+  for (const r of [r1, r2]) if (r > 0) {
+    const t = new THREE.Mesh(new THREE.TorusGeometry(r, 0.35, 6, 180), marble);
+    t.rotation.x = Math.PI / 2; t.position.y = top + 0.1; shade(t, false); city.add(t);
+  }
+}
+LAND.forEach(([a, b, t]) => landRing(a, b, t));
+
+// grass strips + trees on each outer ring
+function gardenStrip(r1, r2, y) {
+  const g = new THREE.Mesh(new THREE.RingGeometry(r1, r2, 160, 1), grass);
+  g.rotation.x = -Math.PI / 2; g.position.y = y + 0.03; g.receiveShadow = true; city.add(g);
+}
+function trees(r1, r2, y, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, r = R(r1, r2), x = Math.cos(a) * r, z = Math.sin(a) * r;
+    const c = new THREE.Color().setHSL(R(0.24, 0.33), R(0.35, 0.55), R(0.22, 0.34));
+    if (rnd() < 0.45) { const h = R(2.2, 3.6); put('cypress', x, y + h / 2, z, 0.45, h, 0.45, 0, c.offsetHSL(0, 0, -0.06)); }
+    else { const s = R(0.7, 1.2); put('tree', x, y + s * 0.9, z, s, s * 0.85, s, rnd() * 6, c);
+           put('trunk', x, y + 0.3, z, 0.15, 0.6, 0.15); }
+  }
+}
+
+// colonnade around a radius
+function colonnade(r, y, h, spacing = 1.7) {
+  const n = Math.floor(Math.PI * 2 * r / spacing);
+  for (let i = 0; i < n; i++) {
+    const a = i / n * Math.PI * 2;
+    put('column', Math.cos(a) * r, y + h / 2, Math.sin(a) * r, 0.22, h, 0.22);
+  }
+  const t = new THREE.Mesh(new THREE.TorusGeometry(r, 0.3, 4, Math.max(64, n)), marble);
+  t.rotation.x = Math.PI / 2; t.position.y = y + h + 0.15; t.scale.z = 0.7; shade(t); city.add(t);
+}
+
+// ---------- central island: stepped terraces ----------
+const tiers = [[14, 1.5], [11, 4.2], [8.3, 6.9], [5.8, 9.4]];
+tiers.forEach(([r, h], i) => {
+  if (i > 0) {
+    const c = shade(new THREE.Mesh(new THREE.CylinderGeometry(r, r + 0.3, h + 6, 96), i % 2 ? marble : marbleWarm));
+    c.position.y = (h - 6) / 2; city.add(c);
+    const lip = new THREE.Mesh(new THREE.TorusGeometry(r, 0.28, 5, 120), gold);
+    lip.rotation.x = Math.PI / 2; lip.position.y = h; city.add(lip);
+  }
+  const next = tiers[i + 1];
+  if (next) {
+    gardenStrip(next[0] + 0.4, r - 0.9, h);
+    trees(next[0] + 0.8, r - 1.3, h, Math.floor(r * 4));
+    colonnade(r - 0.5, h, 1.8, 1.4);
+  }
+});
+// staircases up the terraces in 4 directions
+for (let k = 0; k < 4; k++) {
+  const a = k * Math.PI / 2 + Math.PI / 4;
+  for (let s = 0; s < 3; s++) {
+    const [r0, h0] = tiers[s], [r1, h1] = tiers[s + 1];
+    const steps = 8;
+    for (let j = 0; j < steps; j++) {
+      const t = (j + 0.5) / steps, rr = r0 - 0.6 - (r0 - r1) * t + 0.5, yy = h0 + (h1 - h0) * t;
+      put('step', Math.cos(a) * rr, yy / 2, Math.sin(a) * rr, (r0 - r1) / steps + 0.25, yy, 2.4, -a);
+    }
+  }
+}
+
+// ---------- buildings on the rings ----------
+const BRIDGE_ANGLES = [0, 1, 2, 3, 4, 5].map(k => k * Math.PI / 3 + Math.PI / 6);
+const nearBridge = (a, r) => BRIDGE_ANGLES.some(b => {
+  let d = Math.abs(((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI); return d * r < 2.6;
+});
+LAND.slice(1).forEach(([r1, r2, top], ri) => {
+  const tall = 1.6 - ri * 0.35;
+  colonnade(r1 + 0.9, top, 2.0);
+  gardenStrip(r1 + 1.8, r1 + 4.6, top);
+  trees(r1 + 2.2, r1 + 4.2, top, Math.floor(r1 * 1.4));
+  gardenStrip(r2 - 2.6, r2 - 0.8, top);
+  trees(r2 - 2.3, r2 - 1.1, top, Math.floor(r2 * 0.9));
+  // two rows of buildings
+  for (const [ra, rb] of [[r1 + 5.5, (r1 + r2) / 2], [(r1 + r2) / 2 + 0.6, r2 - 3.2]]) {
+    const rm = (ra + rb) / 2, n = Math.floor(Math.PI * 2 * rm / 3.3);
+    for (let i = 0; i < n; i++) {
+      const a = (i + R(-.2, .2)) / n * Math.PI * 2;
+      if (nearBridge(a, rm)) continue;
+      const r = R(ra + 1, rb - 1), x = Math.cos(a) * r, z = Math.sin(a) * r;
+      const w = R(1.6, 2.8), d = R(1.6, Math.min(2.8, rb - ra)), h = R(1.4, 3.6) * tall;
+      const tint = new THREE.Color().setHSL(R(0.07, 0.11), R(0.1, 0.3), R(0.86, 0.95));
+      put('bld', x, top + h / 2, z, w, h, d, -a, tint);
+      const roll = rnd();
+      if (roll < 0.16) put('dome', x, top + h, z, Math.min(w, d) * 0.45, Math.min(w, d) * 0.45, Math.min(w, d) * 0.45);
+      else if (roll < 0.42) put('roof', x, top + h + 0.45, z, w * 0.75, 0.9, d * 0.75, -a + Math.PI / 4);
+      else if (roll < 0.6) put('roofgarden', x, top + h + 0.08, z, w * 0.85, 0.16, d * 0.85, -a,
+                              new THREE.Color().setHSL(0.28, 0.45, 0.3));
+    }
+  }
+  // temples with gold domes at bridge heads
+  BRIDGE_ANGLES.forEach((b, k) => {
+    if ((k + ri) % 2) return;
+    const r = (r1 + r2) / 2, x = Math.cos(b + 0.13) * r, z = Math.sin(b + 0.13) * r, s = 2.2 - ri * 0.2;
+    put('bld', x, top + 1.5, z, s * 2, 3, s * 2, -b, new THREE.Color(0xf7f3ea));
+    put('drum', x, top + 3.6, z, s * 0.8, 1.2, s * 0.8);
+    put('dome', x, top + 4.2, z, s * 0.85, s * 0.85, s * 0.85);
+  });
+});
+
+// ---------- bridges over the canals ----------
+WATER.forEach(([r1, r2], wi) => {
+  BRIDGE_ANGLES.forEach(a => {
+    const rm = (r1 + r2) / 2, len = r2 - r1 + 1.5;
+    put('bridge', Math.cos(a) * rm, 1.2, Math.sin(a) * rm, len, 0.5, 2.6, -a);
+    for (const side of [-1.2, 1.2]) {
+      const ox = -Math.sin(a) * side, oz = Math.cos(a) * side;
+      put('rail', Math.cos(a) * rm + ox, 1.7, Math.sin(a) * rm + oz, len, 0.5, 0.2, -a);
+    }
+    for (const t of [-0.25, 0.25]) {
+      const rr = rm + t * (r2 - r1);
+      put('pier', Math.cos(a) * rr, -1, Math.sin(a) * rr, 1.1, 4.2, 2.2, -a);
+    }
+  });
+});
+
+// flush all instanced batches
+flush('bld', new THREE.BoxGeometry(1, 1, 1), marble);
+flush('dome', new THREE.SphereGeometry(1, 20, 10, 0, Math.PI * 2, 0, Math.PI / 2), gold);
+flush('drum', new THREE.CylinderGeometry(1, 1, 1, 20), marble);
+flush('roof', new THREE.ConeGeometry(0.75, 1, 4), new THREE.MeshStandardMaterial({ color: 0xc9805a, roughness: 0.8 }));
+flush('roofgarden', new THREE.BoxGeometry(1, 1, 1), grass);
+flush('column', new THREE.CylinderGeometry(1, 1, 1, 6), marble);
+flush('step', new THREE.BoxGeometry(1, 1, 1), marble);
+flush('bridge', new THREE.BoxGeometry(1, 1, 1), marble);
+flush('rail', new THREE.BoxGeometry(1, 1, 1), marbleWarm);
+flush('pier', new THREE.BoxGeometry(1, 1, 1), marbleWarm, false);
+flush('tree', new THREE.IcosahedronGeometry(1, 0), foliage);
+flush('cypress', new THREE.ConeGeometry(1, 1, 7), foliage);
+flush('trunk', new THREE.CylinderGeometry(1, 1, 1, 5), new THREE.MeshStandardMaterial({ color: 0x6b4a32 }), false);
+
+// ---------- the crystal ----------
+const crystalMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: uniforms.uTime },
+  vertexShader: `varying vec3 vN, vV, vP; void main(){ vP = position;
+    vec4 mv = modelViewMatrix*vec4(position,1.); vN = normalize(normalMatrix*normal); vV = -mv.xyz;
+    gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying vec3 vN, vV, vP; uniform float uTime;
+    void main(){
+      float f = pow(1.-abs(dot(normalize(vN),normalize(vV))), 2.);
+      float band = pow(0.5+0.5*sin(vP.y*1.6 - uTime*2.2), 6.);
+      float pulse = 0.85+0.15*sin(uTime*1.3);
+      vec3 core = vec3(0.15,0.75,0.95), rim = vec3(1.4,3.2,3.6);
+      vec3 col = mix(core, rim, f)*pulse + vec3(0.6,1.6,1.8)*band*0.6;
+      gl_FragColor = vec4(col,1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+function crystalGeo(h, w) {
+  const g = new THREE.LatheGeometry([new THREE.Vector2(0, -h * 0.45), new THREE.Vector2(w, -h * 0.25),
+    new THREE.Vector2(w, h * 0.3), new THREE.Vector2(0, h * 0.55)], 6).toNonIndexed();
+  g.computeVertexNormals(); return g;
+}
+const crystal = new THREE.Group(); crystal.position.copy(CRYSTAL_POS); scene.add(crystal);
+const main = new THREE.Mesh(crystalGeo(20, 2.8), crystalMat); crystal.add(main);
+const sats = [];
+for (let i = 0; i < 7; i++) {
+  const a = i / 7 * Math.PI * 2, h = R(5, 9);
+  const m = new THREE.Mesh(crystalGeo(h, h * 0.16), crystalMat);
+  m.position.set(Math.cos(a) * 3.2, -9.4 + h * 0.2, Math.sin(a) * 3.2);
+  m.rotation.set(Math.sin(a) * 0.45, R(0, 3), -Math.cos(a) * 0.45);
+  crystal.add(m);
+}
+// halo sprite
+const hc = document.createElement('canvas'); hc.width = hc.height = 128;
+const hx = hc.getContext('2d'), gr = hx.createRadialGradient(64, 64, 0, 64, 64, 64);
+gr.addColorStop(0, 'rgba(200,250,255,1)'); gr.addColorStop(0.25, 'rgba(90,220,255,.45)'); gr.addColorStop(1, 'rgba(0,120,200,0)');
+hx.fillStyle = gr; hx.fillRect(0, 0, 128, 128);
+const haloTex = new THREE.CanvasTexture(hc);
+const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.7 }));
+halo.scale.set(46, 46, 1); crystal.add(halo);
+// skyward beam
+const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 2.2, 260, 24, 1, true), new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  uniforms: { uTime: uniforms.uTime },
+  vertexShader: `varying vec2 vUv; varying vec3 vN, vV; void main(){ vUv = uv;
+    vec4 mv = modelViewMatrix*vec4(position,1.); vN = normalize(normalMatrix*normal); vV = normalize(-mv.xyz);
+    gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying vec2 vUv; varying vec3 vN, vV; uniform float uTime;
+    void main(){ float edge = pow(abs(dot(vN,vV)), 2.);
+      float a = (1.-vUv.y)*(1.-vUv.y)*edge*(0.35+0.1*sin(uTime*2.+vUv.y*30.));
+      gl_FragColor = vec4(vec3(0.5,0.95,1.0)*a, a); }`
+}));
+beam.position.y = 130 + 9; crystal.add(beam);
+// orbiting shards
+const SH = 60;
+const shardMat = new THREE.MeshBasicMaterial(); shardMat.color.setRGB(1.6, 3.4, 3.8);
+const shards = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.35, 0), shardMat, SH);
+const shardData = Array.from({ length: SH }, () => ({ r: R(6, 14), y: R(-8, 12), s: R(0.15, 0.4) * (rnd() < .5 ? 1 : -1), p: R(0, 7), k: R(0.6, 1.6) }));
+crystal.add(shards);
+
+// ---------- boats in the canals ----------
+const boats = [];
+const hullMat = new THREE.MeshStandardMaterial({ color: 0x8a5a36, roughness: 0.7 });
+const sailMat = new THREE.MeshStandardMaterial({ color: 0xfaf6ee, roughness: 0.8, side: THREE.DoubleSide });
+const sailGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.4, 0), new THREE.Vector3(0, 3, 0), new THREE.Vector3(0, 0.4, 1.6)]);
+sailGeo.computeVertexNormals();
+for (let i = 0; i < 26; i++) {
+  const w = WATER[i % 3], b = new THREE.Group();
+  const hull = shade(new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.5, 2.6), hullMat)); hull.position.y = 0.15; b.add(hull);
+  const sail = shade(new THREE.Mesh(sailGeo, sailMat)); sail.position.z = -0.7; b.add(sail);
+  scene.add(b);
+  boats.push({ g: b, r: R(w[0] + 2, w[1] - 2), a: rnd() * 7, s: R(0.012, 0.03) * (rnd() < .5 ? 1 : -1), p: rnd() * 6 });
+}
+// outer sea boats too
+for (let i = 0; i < 10; i++) {
+  const b = new THREE.Group();
+  const hull = shade(new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.6, 3.6), hullMat)); hull.position.y = 0.15; b.add(hull);
+  const sail = shade(new THREE.Mesh(sailGeo, sailMat)); sail.scale.setScalar(1.4); sail.position.z = -1; b.add(sail);
+  scene.add(b);
+  boats.push({ g: b, r: R(92, 140), a: rnd() * 7, s: R(0.006, 0.012) * (rnd() < .5 ? 1 : -1), p: rnd() * 6 });
+}
+
+// ---------- post ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.9, 0.55, 1.0);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- gliding camera loop ----------
+const target = new THREE.Vector3(), up = new THREE.Vector3();
+function camAt(t, out) {
+  const a = t * 0.045 + 2.2;
+  const r = 98 + 26 * Math.sin(a * 2 + 0.6);
+  out.set(Math.cos(a) * r, 30 + 13 * Math.sin(a * 3 + 1.2) + 6 * Math.sin(a * 1.3), Math.sin(a) * r);
+  return a;
+}
+const nextP = new THREE.Vector3(), mat4 = new THREE.Matrix4();
+const clock = new THREE.Clock();
+const dummy = new THREE.Object3D();
+
+function frame() {
+  const t = clock.getElapsedTime();
+  uniforms.uTime.value = t;
+  const a = camAt(t, camera.position);
+  camAt(t + 1.5, nextP);
+  // look mostly at the crystal, leaning slightly along the direction of travel
+  target.set(0, 9 + 3 * Math.sin(a * 2), 0).lerp(nextP, 0.12);
+  const roll = Math.sin(a * 2 + 0.6 + Math.PI / 2) * 0.05;
+  camera.up.set(Math.sin(roll), Math.cos(roll), 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), a);
+  camera.lookAt(target);
+
+  main.rotation.y = t * 0.12;
+  crystal.position.y = CRYSTAL_POS.y + Math.sin(t * 0.7) * 0.4;
+  halo.material.opacity = 0.6 + 0.12 * Math.sin(t * 1.3);
+  crystalLight.intensity = 850 + 120 * Math.sin(t * 1.3);
+  shardData.forEach((d, i) => {
+    const ang = d.p + t * d.s;
+    dummy.position.set(Math.cos(ang) * d.r, d.y + Math.sin(t * d.k + d.p) * 1.2, Math.sin(ang) * d.r);
+    dummy.rotation.set(t * d.k, t * d.k * 0.7, 0); dummy.updateMatrix();
+    shards.setMatrixAt(i, dummy.matrix);
+  });
+  shards.instanceMatrix.needsUpdate = true;
+  boats.forEach(b => {
+    const ang = b.a + t * b.s;
+    b.g.position.set(Math.cos(ang) * b.r, Math.sin(t * 1.4 + b.p) * 0.08, Math.sin(ang) * b.r);
+    b.g.rotation.set(Math.sin(t * 1.1 + b.p) * 0.04, -ang + (b.s > 0 ? Math.PI : 0), Math.sin(t * 0.9 + b.p) * 0.05);
+  });
+
+  composer.render();
+  requestAnimationFrame(frame);
+}
+frame();
+requestAnimationFrame(() => {
+  document.getElementById('fade').style.opacity = 0;
+  const title = document.getElementById('title');
+  setTimeout(() => title.style.opacity = 1, 400);
+  setTimeout(() => title.style.opacity = 0, 7000);
+});
+</script>
+</body>
+</html>

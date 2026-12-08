@@ -1,0 +1,1557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rain on Glass — Night Window</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #06080f;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #gl-canvas {
+      z-index: 1;
+    }
+    #fg-canvas {
+      z-index: 2;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <canvas id="gl-canvas"></canvas>
+    <canvas id="fg-canvas"></canvas>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    // =========================================================================
+    // 1. UTILITIES & SEEDED RNG (for deterministic, rich composition on load)
+    // =========================================================================
+    function createRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+    const lerp = (a, b, t) => a + (b - a) * t;
+
+    // =========================================================================
+    // 2. ANIMATED NOCTURNAL CITYSCAPE & BOKEH TEXTURE GENERATOR
+    // =========================================================================
+    class CityBackdrop {
+      constructor(width, height) {
+        this.w = width;
+        this.h = height;
+        this.canvas = document.createElement('canvas');
+        this.canvas.width = width;
+        this.canvas.height = height;
+        this.ctx = this.canvas.getContext('2d', { alpha: false });
+
+        const rng = createRng(42077);
+
+        // Distant skyline silhouettes
+        this.buildings = [];
+        let bx = -20;
+        while (bx < width + 40) {
+          const bw = 28 + rng() * 68;
+          const bh = height * (0.28 + rng() * 0.48);
+          const depth = rng(); // 0 = far, 1 = near
+          const windows = [];
+          const cols = Math.max(2, Math.floor(bw / (9 + rng() * 5)));
+          const rows = Math.max(4, Math.floor(bh / (11 + rng() * 5)));
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              if (rng() < 0.36) {
+                const warmPick = rng();
+                let color;
+                if (warmPick < 0.58) color = [255, 202, 128];
+                else if (warmPick < 0.80) color = [255, 166, 86];
+                else if (warmPick < 0.92) color = [180, 220, 255];
+                else color = [255, 120, 145];
+                windows.push({
+                  x: bx + 5 + (c + 0.5) * ((bw - 10) / cols),
+                  y: height * 0.82 - bh + 8 + r * ((bh - 16) / rows),
+                  r: 2.2 + rng() * 3.4,
+                  color,
+                  phase: rng() * Math.PI * 2,
+                  speed: 0.3 + rng() * 0.9,
+                  alpha: 0.35 + rng() * 0.55
+                });
+              }
+            }
+          }
+          this.buildings.push({ x: bx, w: bw, h: bh, depth, windows });
+          bx += bw * (0.68 + rng() * 0.35);
+        }
+
+        // Large soft bokeh orbs (streetlamps, neon signs, distant towers)
+        this.bokehOrbs = [];
+        const palette = [
+          [255, 186, 92],   // sodium streetlamp amber
+          [255, 140, 66],   // warm orange
+          [255, 224, 165],  // tungsten warm white
+          [72, 205, 255],   // neon cyan
+          [255, 78, 108],   // neon rose / taillight
+          [110, 155, 255],  // cool city blue
+          [255, 198, 118],  // gold
+          [255, 90, 62]     // brake light red
+        ];
+        for (let i = 0; i < 68; i++) {
+          const col = palette[Math.floor(rng() * palette.length)];
+          const isLower = rng() < 0.65;
+          const y = isLower
+            ? height * (0.48 + rng() * 0.40)
+            : height * (0.14 + rng() * 0.42);
+          this.bokehOrbs.push({
+            x: rng() * width,
+            y,
+            r: (isLower ? 10 : 6) + rng() * (isLower ? 26 : 16),
+            color: col,
+            alpha: 0.22 + rng() * 0.46,
+            phase: rng() * Math.PI * 2,
+            pulseSpeed: 0.4 + rng() * 1.1,
+            drift: (rng() - 0.5) * 3.5
+          });
+        }
+
+        // Moving traffic lights along wet city avenues (headlights & taillights)
+        this.cars = [];
+        const lanes = [
+          { y: height * 0.72, dir: 1, speed: 26, scale: 0.85 },
+          { y: height * 0.76, dir: -1, speed: 34, scale: 1.0 },
+          { y: height * 0.81, dir: 1, speed: 42, scale: 1.15 }
+        ];
+        for (let i = 0; i < 22; i++) {
+          const lane = lanes[i % lanes.length];
+          const isHeadlight = lane.dir > 0;
+          this.cars.push({
+            x: rng() * (width + 160) - 80,
+            y: lane.y + (rng() - 0.5) * 10,
+            dir: lane.dir,
+            speed: lane.speed * (0.75 + rng() * 0.6),
+            r: (9 + rng() * 9) * lane.scale,
+            color: isHeadlight
+              ? (rng() < 0.7 ? [255, 232, 185] : [215, 238, 255])
+              : [255, 62, 58],
+            alpha: 0.45 + rng() * 0.42,
+            pairGap: 10 + rng() * 8
+          });
+        }
+
+        // Distant exterior rain streaks
+        this.extRain = [];
+        for (let i = 0; i < 55; i++) {
+          this.extRain.push({
+            x: rng() * width,
+            y: rng() * height,
+            len: 18 + rng() * 34,
+            speed: 320 + rng() * 240,
+            alpha: 0.04 + rng() * 0.08
+          });
+        }
+      }
+
+      drawBokehCircle(ctx, x, y, r, rgb, alpha) {
+        const g = ctx.createRadialGradient(x, y, r * 0.15, x, y, r);
+        const c = `${rgb[0]},${rgb[1]},${rgb[2]}`;
+        g.addColorStop(0.0, `rgba(${c},${(alpha * 0.92).toFixed(3)})`);
+        g.addColorStop(0.58, `rgba(${c},${(alpha * 0.78).toFixed(3)})`);
+        g.addColorStop(0.84, `rgba(${c},${(alpha * 0.88).toFixed(3)})`);
+        g.addColorStop(1.0, `rgba(${c},0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      update(dt, t) {
+        const ctx = this.ctx;
+        const w = this.w;
+        const h = this.h;
+
+        // Deep stormy night sky gradient
+        const sky = ctx.createLinearGradient(0, 0, 0, h);
+        sky.addColorStop(0.0, '#070b18');
+        sky.addColorStop(0.32, '#0e172c');
+        sky.addColorStop(0.62, '#18243b');
+        sky.addColorStop(0.82, '#1f2336');
+        sky.addColorStop(1.0, '#10121d');
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, w, h);
+
+        // Ambient city horizon glow (warm amber/magenta + cool teal mist)
+        const glowL = ctx.createRadialGradient(w * 0.28, h * 0.76, 10, w * 0.28, h * 0.76, w * 0.52);
+        glowL.addColorStop(0, 'rgba(255, 148, 68, 0.28)');
+        glowL.addColorStop(0.55, 'rgba(130, 82, 118, 0.12)');
+        glowL.addColorStop(1, 'rgba(15, 22, 42, 0)');
+        ctx.fillStyle = glowL;
+        ctx.fillRect(0, 0, w, h);
+
+        const glowR = ctx.createRadialGradient(w * 0.76, h * 0.66, 10, w * 0.76, h * 0.66, w * 0.44);
+        glowR.addColorStop(0, 'rgba(62, 168, 232, 0.22)');
+        glowR.addColorStop(0.6, 'rgba(36, 78, 136, 0.08)');
+        glowR.addColorStop(1, 'rgba(10, 15, 28, 0)');
+        ctx.fillStyle = glowR;
+        ctx.fillRect(0, 0, w, h);
+
+        // Building silhouettes + softly glowing windows
+        for (let i = 0; i < this.buildings.length; i++) {
+          const b = this.buildings[i];
+          const shade = Math.round(9 + (1 - b.depth) * 10);
+          ctx.fillStyle = `rgb(${shade}, ${shade + 4}, ${shade + 14})`;
+          ctx.fillRect(b.x, h * 0.84 - b.h, b.w, b.h + h * 0.2);
+
+          for (let j = 0; j < b.windows.length; j++) {
+            const win = b.windows[j];
+            const twinkle = 0.82 + 0.18 * Math.sin(t * win.speed + win.phase);
+            this.drawBokehCircle(ctx, win.x, win.y, win.r * 1.9, win.color, win.alpha * twinkle);
+          }
+        }
+
+        // Additive bokeh layer for city lights & neon reflections
+        ctx.globalCompositeOperation = 'screen';
+
+        for (let i = 0; i < this.bokehOrbs.length; i++) {
+          const o = this.bokehOrbs[i];
+          const pulse = 0.84 + 0.16 * Math.sin(t * o.pulseSpeed + o.phase);
+          const ox = o.x + Math.sin(t * 0.18 + o.phase) * o.drift;
+          this.drawBokehCircle(ctx, ox, o.y, o.r, o.color, o.alpha * pulse);
+          // Subtle wet-street vertical reflection below lower orbs
+          if (o.y > h * 0.56) {
+            this.drawBokehCircle(ctx, ox, h * 0.94 - (o.y - h * 0.56) * 0.18, o.r * 0.85, o.color, o.alpha * 0.26 * pulse);
+          }
+        }
+
+        // Moving traffic headlights & taillights
+        for (let i = 0; i < this.cars.length; i++) {
+          const car = this.cars[i];
+          car.x += car.dir * car.speed * dt;
+          if (car.dir > 0 && car.x > w + 90) car.x = -90;
+          if (car.dir < 0 && car.x < -90) car.x = w + 90;
+
+          this.drawBokehCircle(ctx, car.x, car.y, car.r, car.color, car.alpha);
+          this.drawBokehCircle(ctx, car.x + car.pairGap, car.y + 1, car.r * 0.92, car.color, car.alpha * 0.9);
+          // Wet asphalt streak reflection
+          this.drawBokehCircle(ctx, car.x + car.pairGap * 0.5, car.y + 24, car.r * 1.15, car.color, car.alpha * 0.28);
+        }
+
+        // Faint exterior wind-blown rain streaks
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = 'rgba(185, 215, 255, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 0; i < this.extRain.length; i++) {
+          const r = this.extRain[i];
+          r.y += r.speed * dt;
+          r.x -= r.speed * 0.14 * dt;
+          if (r.y > h + 40) {
+            r.y = -40;
+            r.x = (r.x + w * 1.3) % w;
+          }
+          ctx.moveTo(r.x, r.y);
+          ctx.lineTo(r.x - r.len * 0.14, r.y + r.len);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // =========================================================================
+    // 3. RAINDROP PHYSICS, MERGING & TRAIL SIMULATION
+    // =========================================================================
+    class RainSimulation {
+      constructor(width, height) {
+        this.w = width;
+        this.h = height;
+        this.rng = createRng(90210);
+
+        // Normal + mask map canvas (R: nx, G: ny, B: drop mask)
+        this.dropCanvas = document.createElement('canvas');
+        this.dropCanvas.width = width;
+        this.dropCanvas.height = height;
+        this.dropCtx = this.dropCanvas.getContext('2d', { alpha: false });
+
+        // Wiped condensation trail canvas (grayscale: white = clear glass, black = fogged)
+        this.trailCanvas = document.createElement('canvas');
+        this.trailCanvas.width = width;
+        this.trailCanvas.height = height;
+        this.trailCtx = this.trailCanvas.getContext('2d', { alpha: false });
+        this.trailCtx.fillStyle = '#000';
+        this.trailCtx.fillRect(0, 0, width, height);
+
+        // Pre-render a smooth convex normal-map sprite for raindrops
+        this.spriteSize = 64;
+        this.sprite = this.buildDropSprite(this.spriteSize);
+
+        // Active drops (both static mist beads and sliding/racing drops)
+        this.drops = [];
+        this.maxDrops = 340;
+        this.spawnAccum = 0;
+        this.fadeAccum = 0;
+
+        // Seed initial static condensation droplets across the pane
+        for (let i = 0; i < 230; i++) {
+          this.drops.push(this.makeDrop(
+            this.rng() * width,
+            this.rng() * height,
+            1.4 + Math.pow(this.rng(), 2.2) * 5.8
+          ));
+        }
+
+        // Pre-warm the simulation (~3.5 seconds of rain) so trails & racing drops
+        // are already in full motion on the very first painted frame
+        for (let step = 0; step < 190; step++) {
+          this.step(1 / 60);
+        }
+      }
+
+      buildDropSprite(size) {
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const ctx = c.getContext('2d');
+        const img = ctx.createImageData(size, size);
+        const d = img.data;
+        const half = size * 0.5;
+
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const nx = (x + 0.5 - half) / half;
+            const ny = (y + 0.5 - half) / half;
+            // Slight teardrop shaping: slightly narrower near top
+            const taper = 1.0 + (ny < 0 ? -ny * 0.16 : 0);
+            const sx = nx * taper;
+            const dist2 = sx * sx + ny * ny;
+            const idx = (y * size + x) * 4;
+
+            if (dist2 < 1.0) {
+              const dist = Math.sqrt(dist2);
+              const edge = clamp((1.0 - dist) / 0.16, 0, 1);
+              const smoothEdge = edge * edge * (3 - 2 * edge);
+              // Spherical cap normal
+              const z = Math.sqrt(Math.max(0.0001, 1.0 - dist2));
+              const gx = clamp(0.5 + (sx / (z + 0.35)) * 0.38, 0, 1);
+              const gy = clamp(0.5 + (ny / (z + 0.35)) * 0.38, 0, 1);
+              d[idx] = Math.round(gx * 255);
+              d[idx + 1] = Math.round(gy * 255);
+              d[idx + 2] = Math.round(smoothEdge * 255);
+              d[idx + 3] = Math.round(smoothEdge * 255);
+            } else {
+              d[idx] = 128;
+              d[idx + 1] = 128;
+              d[idx + 2] = 0;
+              d[idx + 3] = 0;
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        return c;
+      }
+
+      makeDrop(x, y, r) {
+        return {
+          x,
+          y,
+          r,
+          vy: 0,
+          vx: 0,
+          stretch: 1.0,
+          momentum: 0,
+          stickTimer: this.rng() * 1.4,
+          trailAccum: 0,
+          wobblePhase: this.rng() * Math.PI * 2,
+          dead: false
+        };
+      }
+
+      step(dt) {
+        const w = this.w;
+        const h = this.h;
+        const rng = this.rng;
+        const drops = this.drops;
+
+        // 1. Spawn new raindrops hitting the glass
+        this.spawnAccum += dt * 44;
+        while (this.spawnAccum >= 1) {
+          this.spawnAccum -= 1;
+          if (drops.length < this.maxDrops) {
+            const big = rng() < 0.11;
+            const r = big ? (5.2 + rng() * 3.8) : (1.3 + Math.pow(rng(), 2.0) * 3.4);
+            const y = big ? rng() * h * 0.45 : rng() * h * 0.96;
+            const d = this.makeDrop(rng() * w, y, r);
+            if (big) d.vy = 14 + rng() * 24;
+            drops.push(d);
+          }
+        }
+
+        // 2. Slowly re-fog the condensation trails
+        this.fadeAccum += dt;
+        if (this.fadeAccum >= 0.05) {
+          this.fadeAccum = 0;
+          this.trailCtx.fillStyle = 'rgba(0, 0, 0, 0.016)';
+          this.trailCtx.fillRect(0, 0, w, h);
+        }
+
+        const tCtx = this.trailCtx;
+
+        // 3. Update drop physics (stick-slip, gravity, racing, satellite trails)
+        for (let i = 0; i < drops.length; i++) {
+          const d = drops[i];
+          if (d.dead) continue;
+
+          // Surface tension threshold ~ r > 4.4 starts sliding
+          if (d.r > 4.35 || d.vy > 4) {
+            d.stickTimer -= dt;
+            const massFactor = Math.pow(Math.max(0, d.r - 3.6), 1.55);
+            const gravity = massFactor * 36;
+
+            if (d.stickTimer <= 0 && rng() < 0.06) {
+              // Brief stick-slip hesitation or sudden release
+              d.stickTimer = 0.25 + rng() * 0.85;
+              if (d.r < 6.4 && rng() < 0.45) {
+                d.vy *= 0.28;
+              } else {
+                d.vy += 22 + rng() * 32;
+              }
+            }
+
+            d.vy += gravity * dt;
+            // Viscous drag proportional to velocity
+            d.vy *= Math.pow(0.28, dt);
+            d.vy = clamp(d.vy, 0, 340);
+
+            // Subtle lateral meander as drops follow microscopic glass imperfections
+            if (d.vy > 12) {
+              d.wobblePhase += dt * (4.5 + d.vy * 0.03);
+              d.vx = Math.sin(d.wobblePhase) * clamp(d.vy * 0.14, 0, 22);
+            } else {
+              d.vx *= 0.85;
+            }
+
+            const prevX = d.x;
+            const prevY = d.y;
+            d.x += d.vx * dt;
+            d.y += d.vy * dt;
+
+            // Elongate racing drops vertically
+            const targetStretch = 1.0 + clamp(d.vy / 155, 0, 0.92);
+            d.stretch = lerp(d.stretch, targetStretch, clamp(dt * 10, 0, 1));
+
+            // Carve clear trail through the fogged glass
+            if (d.vy > 8) {
+              const dist = Math.hypot(d.x - prevX, d.y - prevY);
+              if (dist > 0.4) {
+                tCtx.strokeStyle = `rgba(255, 255, 255, ${clamp(0.45 + d.r * 0.05, 0.45, 0.92)})`;
+                tCtx.lineWidth = d.r * 1.48;
+                tCtx.lineCap = 'round';
+                tCtx.beginPath();
+                tCtx.moveTo(prevX, prevY);
+                tCtx.lineTo(d.x, d.y);
+                tCtx.stroke();
+              }
+
+              // Shed tiny glistening satellite droplets behind fast racers
+              d.trailAccum += dist;
+              if (d.trailAccum > d.r * (2.6 + rng() * 2.2) && d.r > 4.6) {
+                d.trailAccum = 0;
+                const satR = 1.1 + rng() * Math.min(2.1, d.r * 0.28);
+                // Conserve volume slightly
+                const vol = Math.max(8, d.r * d.r * d.r - satR * satR * satR * 0.65);
+                d.r = Math.cbrt(vol);
+                if (drops.length < this.maxDrops + 40) {
+                  drops.push(this.makeDrop(
+                    d.x + (rng() - 0.5) * d.r * 0.4,
+                    d.y - d.r * d.stretch * 0.85,
+                    satR
+                  ));
+                }
+              }
+            }
+          } else {
+            // Static mist drop slowly grows from ambient condensation
+            d.r += dt * 0.045;
+            d.stretch = lerp(d.stretch, 1.0, dt * 6);
+          }
+
+          if (d.y - d.r * 2 > h || d.x < -30 || d.x > w + 30) {
+            d.dead = true;
+          }
+        }
+
+        // 4. Collision & true volume-conserving coalescence (merging!)
+        for (let i = 0; i < drops.length; i++) {
+          const a = drops[i];
+          if (a.dead) continue;
+          for (let j = i + 1; j < drops.length; j++) {
+            const b = drops[j];
+            if (b.dead) continue;
+
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const minDist = (a.r + b.r) * 0.82;
+            if (dx * dx + dy * dy < minDist * minDist) {
+              // Larger or faster drop absorbs the other
+              const aWins = (a.r >= b.r);
+              const big = aWins ? a : b;
+              const small = aWins ? b : a;
+
+              const volA = big.r * big.r * big.r;
+              const volB = small.r * small.r * small.r;
+              const totalVol = volA + volB;
+
+              big.x = (big.x * volA + small.x * volB) / totalVol;
+              big.y = (big.y * volA + small.y * volB) / totalVol;
+              big.r = Math.min(11.8, Math.cbrt(totalVol));
+              // Merging gives a burst of downward momentum so merged drops race!
+              big.vy = Math.max(big.vy, small.vy) + 18 + small.r * 4.5;
+              small.dead = true;
+            }
+          }
+        }
+
+        // Compact dead drops
+        let write = 0;
+        for (let i = 0; i < drops.length; i++) {
+          if (!drops[i].dead) drops[write++] = drops[i];
+        }
+        drops.length = write;
+      }
+
+      renderDrops() {
+        const ctx = this.dropCtx;
+        // Neutral normal (128, 128) and zero drop mask (0)
+        ctx.fillStyle = 'rgb(128, 128, 0)';
+        ctx.fillRect(0, 0, this.w, this.h);
+
+        const drops = this.drops;
+        for (let i = 0; i < drops.length; i++) {
+          const d = drops[i];
+          const rw = d.r * (1.0 + (d.stretch - 1.0) * -0.14);
+          const rh = d.r * d.stretch;
+          ctx.drawImage(
+            this.sprite,
+            d.x - rw,
+            d.y - rh,
+            rw * 2,
+            rh * 2
+          );
+        }
+      }
+    }
+
+    // =========================================================================
+    // 4. WEBGL RAIN-ON-GLASS REFRACTION & BOKEH COMPOSITOR
+    // =========================================================================
+    class RainGlassRenderer {
+      constructor(canvas) {
+        this.canvas = canvas;
+        const gl = canvas.getContext('webgl', {
+          alpha: false,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          powerPreference: 'high-performance'
+        }) || canvas.getContext('experimental-webgl');
+
+        if (!gl) {
+          this.gl = null;
+          this.fallbackCtx = canvas.getContext('2d');
+          return;
+        }
+        this.gl = gl;
+
+        const vsSrc = `
+          attribute vec2 a_pos;
+          varying vec2 v_uv;
+          void main() {
+            v_uv = a_pos * 0.5 + 0.5;
+            v_uv.y = 1.0 - v_uv.y;
+            gl_Position = vec4(a_pos, 0.0, 1.0);
+          }
+        `;
+
+        const fsSrc = `
+          precision mediump float;
+          varying vec2 v_uv;
+
+          uniform sampler2D u_city;
+          uniform sampler2D u_drops;
+          uniform sampler2D u_trails;
+          uniform vec2 u_res;
+          uniform float u_time;
+
+          // 12-tap Vogel-disk bokeh blur for dreamy fogged-glass look (resolution-independent)
+          vec3 sampleBokeh(sampler2D tex, vec2 uv, float radius) {
+            float aspect = u_res.x / max(u_res.y, 1.0);
+            vec2 texel = radius / vec2(aspect * 720.0, 720.0);
+            vec3 acc = texture2D(tex, uv).rgb * 0.14;
+            float wSum = 0.14;
+
+            // Golden-angle spiral offsets
+            vec2 o0 = vec2( 0.28,  0.00);
+            vec2 o1 = vec2(-0.29,  0.27);
+            vec2 o2 = vec2( 0.04, -0.49);
+            vec2 o3 = vec2( 0.37,  0.43);
+            vec2 o4 = vec2(-0.62, -0.15);
+            vec2 o5 = vec2( 0.57, -0.40);
+            vec2 o6 = vec2(-0.21,  0.71);
+            vec2 o7 = vec2(-0.34, -0.71);
+            vec2 o8 = vec2( 0.80,  0.26);
+            vec2 o9 = vec2(-0.78,  0.42);
+            vec2 o10 = vec2( 0.22, -0.89);
+            vec2 o11 = vec2( 0.48,  0.83);
+
+            acc += texture2D(tex, clamp(uv + o0  * texel, 0.002, 0.998)).rgb * 0.095;
+            acc += texture2D(tex, clamp(uv + o1  * texel, 0.002, 0.998)).rgb * 0.090;
+            acc += texture2D(tex, clamp(uv + o2  * texel, 0.002, 0.998)).rgb * 0.085;
+            acc += texture2D(tex, clamp(uv + o3  * texel, 0.002, 0.998)).rgb * 0.080;
+            acc += texture2D(tex, clamp(uv + o4  * texel, 0.002, 0.998)).rgb * 0.075;
+            acc += texture2D(tex, clamp(uv + o5  * texel, 0.002, 0.998)).rgb * 0.072;
+            acc += texture2D(tex, clamp(uv + o6  * texel, 0.002, 0.998)).rgb * 0.068;
+            acc += texture2D(tex, clamp(uv + o7  * texel, 0.002, 0.998)).rgb * 0.066;
+            acc += texture2D(tex, clamp(uv + o8  * texel, 0.002, 0.998)).rgb * 0.062;
+            acc += texture2D(tex, clamp(uv + o9  * texel, 0.002, 0.998)).rgb * 0.060;
+            acc += texture2D(tex, clamp(uv + o10 * texel, 0.002, 0.998)).rgb * 0.055;
+            acc += texture2D(tex, clamp(uv + o11 * texel, 0.002, 0.998)).rgb * 0.052;
+            wSum += 0.86;
+
+            return acc / wSum;
+          }
+
+          float hash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+          }
+
+          void main() {
+            vec2 uv = v_uv;
+
+            vec4 dropData = texture2D(u_drops, uv);
+            float trail = texture2D(u_trails, uv).r;
+
+            // Drop mask and convex normal
+            float dropMask = smoothstep(0.06, 0.28, dropData.b);
+            vec2 normal = (dropData.rg - 0.5) * 2.0;
+
+            // Extra subtle steam condensation on lower-right glass behind the tea cup
+            float steamFog = exp(-pow((uv.x - 0.67) * 4.2, 2.0)) * smoothstep(0.42, 0.82, uv.y) * 0.34;
+            // Edge condensation near cold window frame
+            float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+            float edgeFog = smoothstep(0.18, 0.0, edgeDist) * 0.30;
+
+            // Condensation blur amount (trails wipe glass clearer)
+            float fog = clamp(0.68 + steamFog + edgeFog - trail * 0.58, 0.10, 0.95);
+            float blurRadius = mix(3.0, 22.0, fog);
+
+            // Base glass view through condensation
+            vec3 glassCol = sampleBokeh(u_city, uv, blurRadius);
+
+            // Subtle frosted condensation tint + fine micro-grain
+            float grain = (hash(floor(uv * u_res * 0.65)) - 0.5) * 0.025 * fog;
+            vec3 mistTint = vec3(0.08, 0.12, 0.20) * (0.22 * fog + steamFog * 0.25);
+            glassCol = glassCol * (1.0 - 0.14 * fog) + mistTint + grain;
+
+            // Subtle warm interior room reflection on the glass (stronger left & bottom)
+            float roomGlow = exp(-pow((uv.x - 0.14) * 2.4, 2.0)) * exp(-pow((uv.y - 0.68) * 2.2, 2.0));
+            glassCol += vec3(0.14, 0.08, 0.03) * roomGlow * (0.45 + 0.3 * fog);
+
+            // Subtle drop underside shadow on the glass just below each droplet
+            vec4 shadowSample = texture2D(u_drops, clamp(uv - vec2(0.0, 3.2 / u_res.y), 0.0, 1.0));
+            float dropShadow = smoothstep(0.15, 0.65, shadowSample.b) * (1.0 - dropMask);
+            glassCol *= (1.0 - dropShadow * 0.28);
+
+            // Inside raindrop: sharp convex-lens refraction + chromatic dispersion + specular
+            if (dropMask > 0.005) {
+              // Invert/refract background through curved water lens
+              vec2 refrOffset = -normal * vec2(0.075, 0.115);
+              vec2 uvR = clamp(uv + refrOffset * 1.045, 0.003, 0.997);
+              vec2 uvG = clamp(uv + refrOffset * 1.000, 0.003, 0.997);
+              vec2 uvB = clamp(uv + refrOffset * 0.955, 0.003, 0.997);
+
+              vec3 refrCol;
+              refrCol.r = texture2D(u_city, uvR).r;
+              refrCol.g = texture2D(u_city, uvG).g;
+              refrCol.b = texture2D(u_city, uvB).b;
+
+              // Boost saturation & contrast slightly inside clear water lens
+              refrCol = pow(max(refrCol, 0.0), vec3(0.92)) * 1.24;
+
+              // 3D normal reconstruction for specular & Fresnel lighting
+              float nz = sqrt(max(0.04, 1.0 - clamp(dot(normal, normal), 0.0, 0.96)));
+              vec3 N = normalize(vec3(normal.x, -normal.y, nz));
+
+              // Key specular from cool city sky (top-right)
+              vec3 L1 = normalize(vec3(0.45, 0.65, 0.62));
+              float spec1 = pow(max(dot(N, L1), 0.0), 36.0);
+
+              // Secondary warm specular from interior desk lamp (left)
+              vec3 L2 = normalize(vec3(-0.68, 0.35, 0.64));
+              float spec2 = pow(max(dot(N, L2), 0.0), 22.0);
+
+              // Bottom internal caustic glow (water lens focuses sky light to bottom edge)
+              float bottomGlow = smoothstep(0.05, 0.72, normal.y) * 0.34;
+
+              // Fresnel rim
+              float fresnel = pow(1.0 - nz, 2.4);
+
+              refrCol += vec3(0.75, 0.88, 1.0) * spec1 * 0.85;
+              refrCol += vec3(1.0, 0.76, 0.45) * spec2 * 0.55;
+              refrCol += (refrCol * 0.6 + vec3(0.32, 0.48, 0.68)) * bottomGlow;
+              refrCol += vec3(0.45, 0.62, 0.82) * fresnel * 0.28;
+
+              // Crisp dark outer meniscus ring
+              float meniscus = smoothstep(0.06, 0.18, dropData.b) * (1.0 - smoothstep(0.22, 0.42, dropData.b));
+              refrCol *= (1.0 - meniscus * 0.32);
+
+              glassCol = mix(glassCol, refrCol, dropMask);
+            }
+
+            // Gentle cinematic color grade & subtle vignette
+            vec2 vigUV = uv * 2.0 - 1.0;
+            float vig = 1.0 - dot(vigUV * vec2(0.55, 0.65), vigUV * vec2(0.55, 0.65)) * 0.36;
+            glassCol *= clamp(vig, 0.45, 1.0);
+
+            // Soft filmic tone curve
+            glassCol = glassCol / (glassCol + vec3(0.85)) * 1.48;
+            gl_FragColor = vec4(clamp(glassCol, 0.0, 1.0), 1.0);
+          }
+        `;
+
+        const compile = (type, src) => {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+            console.error('Shader error:', gl.getShaderInfoLog(s));
+          }
+          return s;
+        };
+
+        const prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+        this.program = prog;
+
+        // Fullscreen quad
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+          -1, -1,  1, -1,  -1, 1,
+          -1,  1,  1, -1,   1, 1
+        ]), gl.STATIC_DRAW);
+
+        const posLoc = gl.getAttribLocation(prog, 'a_pos');
+        gl.enableVertexAttribArray(posLoc);
+        gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+        this.uRes = gl.getUniformLocation(prog, 'u_res');
+        this.uTime = gl.getUniformLocation(prog, 'u_time');
+
+        const makeTex = (unit, uniformName) => {
+          const tex = gl.createTexture();
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.uniform1i(gl.getUniformLocation(prog, uniformName), unit);
+          return tex;
+        };
+
+        this.texCity = makeTex(0, 'u_city');
+        this.texDrops = makeTex(1, 'u_drops');
+        this.texTrails = makeTex(2, 'u_trails');
+      }
+
+      resize(width, height) {
+        this.canvas.width = width;
+        this.canvas.height = height;
+        if (this.gl) {
+          this.gl.viewport(0, 0, width, height);
+        }
+      }
+
+      render(cityCanvas, dropCanvas, trailCanvas, time) {
+        if (!this.gl) {
+          // Graceful 2D fallback
+          const ctx = this.fallbackCtx;
+          ctx.drawImage(cityCanvas, 0, 0, this.canvas.width, this.canvas.height);
+          return;
+        }
+        const gl = this.gl;
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texCity);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, cityCanvas);
+
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texDrops);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, dropCanvas);
+
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.texTrails);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, trailCanvas);
+
+        gl.uniform2f(this.uRes, this.canvas.width, this.canvas.height);
+        gl.uniform1f(this.uTime, time);
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    }
+
+    // =========================================================================
+    // 5. FOREGROUND: WINDOW FRAME, WOODEN SILL, STEAMING CUP OF TEA
+    // =========================================================================
+    class ForegroundScene {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.w = 1;
+        this.h = 1;
+        this.dpr = 1;
+
+        // Cached static wood sill + window frame layer (rebuilt only on resize)
+        this.staticCanvas = document.createElement('canvas');
+        this.staticCtx = this.staticCanvas.getContext('2d');
+
+        // Soft radial steam puff sprite (pre-rendered once)
+        this.steamSprite = this.buildSteamSprite(128);
+
+        // Steam particles (pre-warmed so steam is already curling on frame 1)
+        this.rng = createRng(77319);
+        this.steam = [];
+        for (let i = 0; i < 46; i++) {
+          this.steam.push(this.spawnSteam(true));
+        }
+
+        // Pre-computed geometry anchors (updated on resize)
+        this.geom = {};
+      }
+
+      buildSteamSprite(size) {
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const ctx = c.getContext('2d');
+        const h = size * 0.5;
+        const g = ctx.createRadialGradient(h, h, size * 0.04, h, h, h);
+        g.addColorStop(0.0, 'rgba(235, 240, 248, 0.28)');
+        g.addColorStop(0.32, 'rgba(222, 232, 245, 0.16)');
+        g.addColorStop(0.68, 'rgba(205, 218, 238, 0.05)');
+        g.addColorStop(1.0, 'rgba(195, 210, 235, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, size, size);
+        return c;
+      }
+
+      spawnSteam(prewarm) {
+        const age = prewarm ? this.rng() : 0;
+        return {
+          age,
+          life: 3.8 + this.rng() * 3.0,
+          offsetX: (this.rng() - 0.5) * 0.58,
+          driftX: (this.rng() - 0.45) * 0.65,
+          riseSpeed: 0.72 + this.rng() * 0.48,
+          baseSize: 0.55 + this.rng() * 0.65,
+          phase: this.rng() * Math.PI * 2,
+          freq: 1.1 + this.rng() * 1.1,
+          swayAmp: 0.25 + this.rng() * 0.42,
+          rot: this.rng() * Math.PI * 2,
+          rotSpeed: (this.rng() - 0.5) * 0.35
+        };
+      }
+
+      resize(cssW, cssH, dpr) {
+        this.w = cssW;
+        this.h = cssH;
+        this.dpr = dpr;
+        this.canvas.width = Math.round(cssW * dpr);
+        this.canvas.height = Math.round(cssH * dpr);
+        this.staticCanvas.width = this.canvas.width;
+        this.staticCanvas.height = this.canvas.height;
+
+        // Compute responsive layout geometry
+        const frameSide = clamp(cssW * 0.032, 18, 54);
+        const frameTop = clamp(cssH * 0.036, 18, 48);
+        const sillTopY = cssH * 0.79;
+        const sillFrontY = cssH * 0.905;
+        const sashRailH = clamp(cssH * 0.032, 16, 36);
+        const mullionX = cssW * 0.27;
+        const mullionW = clamp(cssW * 0.015, 11, 22);
+
+        // Cup size scaled gracefully to viewport
+        const unit = Math.min(cssW, cssH * 1.45);
+        const cupW = clamp(unit * 0.145, 96, 182);
+        const cupH = cupW * 0.86;
+        const cupX = cssW * 0.68;
+        const cupBaseY = sillTopY + (sillFrontY - sillTopY) * 0.66;
+
+        this.geom = {
+          frameSide, frameTop, sillTopY, sillFrontY, sashRailH,
+          mullionX, mullionW, cupW, cupH, cupX, cupBaseY
+        };
+
+        this.bakeStaticLayer();
+      }
+
+      bakeStaticLayer() {
+        const ctx = this.staticCtx;
+        const w = this.w;
+        const h = this.h;
+        const g = this.geom;
+        const rng = createRng(314159);
+
+        ctx.save();
+        ctx.scale(this.dpr, this.dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        // --- A. Subtle window-corner condensation & cool glass frame shadow ---
+        const glassBottom = g.sillTopY - g.sashRailH;
+        const bottomShadow = ctx.createLinearGradient(0, glassBottom - 40, 0, glassBottom);
+        bottomShadow.addColorStop(0, 'rgba(6, 10, 20, 0)');
+        bottomShadow.addColorStop(1, 'rgba(6, 10, 20, 0.55)');
+        ctx.fillStyle = bottomShadow;
+        ctx.fillRect(0, glassBottom - 40, w, 40);
+
+        // --- B. Slender vertical window mullion (left-third architectural framing) ---
+        const mx = g.mullionX - g.mullionW * 0.5;
+        const mGrad = ctx.createLinearGradient(mx, 0, mx + g.mullionW, 0);
+        mGrad.addColorStop(0.0, '#1e1918');
+        mGrad.addColorStop(0.18, '#2b221e'); // warm interior lamp catch
+        mGrad.addColorStop(0.55, '#131319');
+        mGrad.addColorStop(0.88, '#1a202d'); // cool exterior bounce
+        mGrad.addColorStop(1.0, '#0b0c12');
+        ctx.fillStyle = mGrad;
+        ctx.fillRect(mx, g.frameTop, g.mullionW, glassBottom - g.frameTop + 4);
+
+        // Delicate bevel highlight on mullion
+        ctx.fillStyle = 'rgba(255, 198, 138, 0.12)';
+        ctx.fillRect(mx + 1.5, g.frameTop, 1.5, glassBottom - g.frameTop);
+        ctx.fillStyle = 'rgba(130, 180, 235, 0.10)';
+        ctx.fillRect(mx + g.mullionW - 2, g.frameTop, 1.5, glassBottom - g.frameTop);
+
+        // --- C. Outer window sash frame (left, right, top, bottom rail) ---
+        // Left jamb
+        const lGrad = ctx.createLinearGradient(0, 0, g.frameSide, 0);
+        lGrad.addColorStop(0, '#0c0b0e');
+        lGrad.addColorStop(0.75, '#1b1615');
+        lGrad.addColorStop(0.92, '#2d231d');
+        lGrad.addColorStop(1, '#09090d');
+        ctx.fillStyle = lGrad;
+        ctx.fillRect(0, 0, g.frameSide, g.sillTopY);
+
+        // Right jamb
+        const rGrad = ctx.createLinearGradient(w - g.frameSide, 0, w, 0);
+        rGrad.addColorStop(0, '#09090d');
+        rGrad.addColorStop(0.12, '#1d222e');
+        rGrad.addColorStop(0.4, '#15141a');
+        rGrad.addColorStop(1, '#0a0a0e');
+        ctx.fillStyle = rGrad;
+        ctx.fillRect(w - g.frameSide, 0, g.frameSide, g.sillTopY);
+
+        // Top header
+        const tGrad = ctx.createLinearGradient(0, 0, 0, g.frameTop);
+        tGrad.addColorStop(0, '#08090e');
+        tGrad.addColorStop(0.8, '#14151c');
+        tGrad.addColorStop(0.95, '#252633');
+        tGrad.addColorStop(1, '#090a10');
+        ctx.fillStyle = tGrad;
+        ctx.fillRect(0, 0, w, g.frameTop);
+
+        // Bottom sash rail (above wooden sill)
+        const railGrad = ctx.createLinearGradient(0, glassBottom, 0, g.sillTopY);
+        railGrad.addColorStop(0.0, '#0e121c');
+        railGrad.addColorStop(0.14, '#242938'); // cool window-light top bevel
+        railGrad.addColorStop(0.32, '#16161d');
+        railGrad.addColorStop(0.85, '#121013');
+        railGrad.addColorStop(1.0, '#070609');
+        ctx.fillStyle = railGrad;
+        ctx.fillRect(0, glassBottom, w, g.sashRailH + 2);
+
+        // Tiny pooled water beads sitting along the bottom window gasket
+        for (let i = 0; i < 42; i++) {
+          const bx = g.frameSide + rng() * (w - g.frameSide * 2);
+          if (Math.abs(bx - g.mullionX) < g.mullionW * 0.7) continue;
+          const br = 1.4 + rng() * 3.0;
+          ctx.fillStyle = 'rgba(175, 205, 240, 0.22)';
+          ctx.beginPath();
+          ctx.ellipse(bx, glassBottom - br * 0.35, br * 1.35, br * 0.65, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(255, 240, 215, 0.35)';
+          ctx.beginPath();
+          ctx.arc(bx - br * 0.3, glassBottom - br * 0.55, br * 0.28, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // --- D. Deep Wooden Window Sill (Top Ledge + Bullnose + Apron) ---
+        const sillH = g.sillFrontY - g.sillTopY;
+
+        // Top surface base walnut gradient (warm interior light on left, cooler on right)
+        const sillTopGrad = ctx.createLinearGradient(0, g.sillTopY, w, g.sillFrontY);
+        sillTopGrad.addColorStop(0.0, '#3a2518');
+        sillTopGrad.addColorStop(0.35, '#2b1c14');
+        sillTopGrad.addColorStop(0.70, '#211815');
+        sillTopGrad.addColorStop(1.0, '#171212');
+        ctx.fillStyle = sillTopGrad;
+        ctx.fillRect(0, g.sillTopY, w, sillH);
+
+        // Procedural horizontal wood grain streaks on the sill top
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, g.sillTopY, w, sillH);
+        ctx.clip();
+        for (let i = 0; i < 65; i++) {
+          const gy = g.sillTopY + rng() * sillH;
+          const thick = 0.6 + rng() * 2.2;
+          const dark = rng() < 0.65;
+          ctx.strokeStyle = dark
+            ? `rgba(10, 6, 4, ${(0.12 + rng() * 0.22).toFixed(3)})`
+            : `rgba(135, 86, 52, ${(0.06 + rng() * 0.11).toFixed(3)})`;
+          ctx.lineWidth = thick;
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          const wave = (rng() - 0.5) * 6;
+          ctx.bezierCurveTo(w * 0.33, gy + wave, w * 0.66, gy - wave * 0.7, w, gy + wave * 0.4);
+          ctx.stroke();
+        }
+
+        // Warm interior lamp pool on the left half of the wooden sill
+        const lampPool = ctx.createRadialGradient(
+          w * 0.18, g.sillTopY + sillH * 0.8, 10,
+          w * 0.26, g.sillTopY + sillH * 0.6, w * 0.56
+        );
+        lampPool.addColorStop(0.0, 'rgba(255, 174, 92, 0.26)');
+        lampPool.addColorStop(0.45, 'rgba(210, 124, 58, 0.11)');
+        lampPool.addColorStop(1.0, 'rgba(180, 95, 40, 0)');
+        ctx.fillStyle = lampPool;
+        ctx.fillRect(0, g.sillTopY, w, sillH);
+
+        // Contact shadow along the back seam where sill meets window sash
+        const seamShad = ctx.createLinearGradient(0, g.sillTopY, 0, g.sillTopY + 14);
+        seamShad.addColorStop(0, 'rgba(4, 3, 5, 0.78)');
+        seamShad.addColorStop(1, 'rgba(4, 3, 5, 0)');
+        ctx.fillStyle = seamShad;
+        ctx.fillRect(0, g.sillTopY, w, 14);
+        ctx.restore();
+
+        // Rounded bullnose front edge of the sill
+        const noseH = clamp(h * 0.018, 10, 18);
+        const noseGrad = ctx.createLinearGradient(0, g.sillFrontY - 2, 0, g.sillFrontY + noseH);
+        noseGrad.addColorStop(0.0, '#4a3122');
+        noseGrad.addColorStop(0.22, '#3b261b');
+        noseGrad.addColorStop(0.65, '#1c120e');
+        noseGrad.addColorStop(1.0, '#0c0808');
+        ctx.fillStyle = noseGrad;
+        ctx.fillRect(0, g.sillFrontY - 2, w, noseH + 2);
+
+        // Specular warm highlight line along the bullnose edge
+        const edgeSpec = ctx.createLinearGradient(0, 0, w, 0);
+        edgeSpec.addColorStop(0.0, 'rgba(255, 198, 130, 0.30)');
+        edgeSpec.addColorStop(0.45, 'rgba(255, 186, 118, 0.18)');
+        edgeSpec.addColorStop(0.85, 'rgba(145, 185, 230, 0.14)');
+        edgeSpec.addColorStop(1.0, 'rgba(110, 150, 200, 0.08)');
+        ctx.fillStyle = edgeSpec;
+        ctx.fillRect(0, g.sillFrontY - 1, w, 2);
+
+        // Dark interior wall / apron below sill
+        const apronGrad = ctx.createLinearGradient(0, g.sillFrontY + noseH, 0, h);
+        apronGrad.addColorStop(0.0, '#090709');
+        apronGrad.addColorStop(0.25, '#120e0f');
+        apronGrad.addColorStop(1.0, '#070608');
+        ctx.fillStyle = apronGrad;
+        ctx.fillRect(0, g.sillFrontY + noseH, w, h - (g.sillFrontY + noseH));
+
+        ctx.restore();
+      }
+
+      drawSillReflections(ctx, t) {
+        const g = this.geom;
+        const sillH = g.sillFrontY - g.sillTopY;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, g.sillTopY, this.w, sillH);
+        ctx.clip();
+        ctx.globalCompositeOperation = 'screen';
+
+        // Soft, shimmering city-light reflections on the satin-varnished sill
+        const refls = [
+          { x: this.w * 0.16, r: this.w * 0.14, col: '255, 168, 84', a: 0.10, p: 0.0 },
+          { x: this.w * 0.38, r: this.w * 0.16, col: '255, 132, 76', a: 0.09, p: 1.4 },
+          { x: this.w * 0.54, r: this.w * 0.14, col: '84, 182, 245', a: 0.09, p: 2.7 },
+          { x: this.w * 0.84, r: this.w * 0.15, col: '95, 165, 240', a: 0.08, p: 4.1 }
+        ];
+        for (let i = 0; i < refls.length; i++) {
+          const rf = refls[i];
+          const shimmer = 0.82 + 0.18 * Math.sin(t * 0.85 + rf.p);
+          const rx = rf.x + Math.sin(t * 0.35 + rf.p) * 14;
+          const rg = ctx.createRadialGradient(rx, g.sillTopY + sillH * 0.25, 2, rx, g.sillTopY + sillH * 0.35, rf.r);
+          rg.addColorStop(0, `rgba(${rf.col}, ${(rf.a * shimmer).toFixed(3)})`);
+          rg.addColorStop(1, `rgba(${rf.col}, 0)`);
+          ctx.fillStyle = rg;
+          ctx.fillRect(rx - rf.r, g.sillTopY, rf.r * 2, sillH);
+        }
+        ctx.restore();
+      }
+
+      drawTeaCup(ctx, t) {
+        const g = this.geom;
+        const cx = g.cupX;
+        const baseY = g.cupBaseY;
+        const cw = g.cupW;
+        const ch = g.cupH;
+        const topY = baseY - ch;
+
+        const topRx = cw * 0.48;
+        const topRy = cw * 0.145;
+        const botRx = cw * 0.35;
+        const botRy = cw * 0.105;
+
+        ctx.save();
+
+        // --- 1. Grounded cast shadow on the wooden sill (lamp is to the left) ---
+        const castShad = ctx.createRadialGradient(
+          cx + cw * 0.24, baseY + botRy * 0.55, cw * 0.12,
+          cx + cw * 0.34, baseY + botRy * 0.55, cw * 0.88
+        );
+        castShad.addColorStop(0.0, 'rgba(3, 2, 4, 0.78)');
+        castShad.addColorStop(0.52, 'rgba(4, 3, 6, 0.42)');
+        castShad.addColorStop(1.0, 'rgba(4, 3, 6, 0)');
+        ctx.fillStyle = castShad;
+        ctx.beginPath();
+        ctx.ellipse(cx + cw * 0.24, baseY + botRy * 0.55, cw * 0.88, botRy * 2.15, 0.04, 0, Math.PI * 2);
+        ctx.fill();
+
+        // --- 2. Dark stoneware saucer ---
+        const saucerRx = cw * 0.66;
+        const saucerRy = cw * 0.185;
+        const saucerY = baseY + botRy * 0.25;
+
+        // Saucer underside rim
+        ctx.fillStyle = '#121014';
+        ctx.beginPath();
+        ctx.ellipse(cx, saucerY + 4, saucerRx * 0.96, saucerRy * 0.96, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Saucer top dish
+        const saucGrad = ctx.createLinearGradient(cx - saucerRx, saucerY, cx + saucerRx, saucerY);
+        saucGrad.addColorStop(0.0, '#5a4a3f'); // warm lamp rim
+        saucGrad.addColorStop(0.28, '#383232');
+        saucGrad.addColorStop(0.75, '#22242c');
+        saucGrad.addColorStop(1.0, '#374255'); // cool city rim
+        ctx.fillStyle = saucGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, saucerY, saucerRx, saucerRy, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Saucer inner well shadow
+        const wellGrad = ctx.createRadialGradient(cx, saucerY, botRx * 0.4, cx, saucerY, saucerRx * 0.84);
+        wellGrad.addColorStop(0, 'rgba(4, 4, 8, 0.88)');
+        wellGrad.addColorStop(0.65, 'rgba(10, 9, 13, 0.55)');
+        wellGrad.addColorStop(1, 'rgba(20, 18, 22, 0)');
+        ctx.fillStyle = wellGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, saucerY, saucerRx * 0.85, saucerRy * 0.78, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle rim highlight on saucer front edge
+        ctx.strokeStyle = 'rgba(255, 214, 165, 0.22)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(cx, saucerY, saucerRx - 1, saucerRy - 1, 0, Math.PI * 0.12, Math.PI * 0.88);
+        ctx.stroke();
+
+        // --- 3. Ceramic handle (right side) ---
+        ctx.save();
+        const hx = cx + cw * 0.41;
+        const hyTop = topY + ch * 0.24;
+        const hyBot = topY + ch * 0.72;
+        const hOut = cw * 0.23;
+
+        // Outer handle stroke
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(hx - 4, hyTop);
+        ctx.bezierCurveTo(hx + hOut, hyTop - ch * 0.04, hx + hOut * 1.05, hyBot + ch * 0.04, hx - 9, hyBot);
+        ctx.strokeStyle = '#1b1d24';
+        ctx.lineWidth = clamp(cw * 0.105, 10, 18);
+        ctx.stroke();
+
+        // Handle glaze shading (cool window bounce on outer curve)
+        ctx.beginPath();
+        ctx.moveTo(hx - 3, hyTop);
+        ctx.bezierCurveTo(hx + hOut * 0.96, hyTop - ch * 0.03, hx + hOut, hyBot + ch * 0.03, hx - 8, hyBot);
+        const hGrad = ctx.createLinearGradient(hx, hyTop, hx + hOut, hyBot);
+        hGrad.addColorStop(0.0, '#444b5c');
+        hGrad.addColorStop(0.45, '#2b303c');
+        hGrad.addColorStop(1.0, '#181a22');
+        ctx.strokeStyle = hGrad;
+        ctx.lineWidth = clamp(cw * 0.072, 7, 13);
+        ctx.stroke();
+
+        // Crisp specular highlight along outer top of handle
+        ctx.beginPath();
+        ctx.moveTo(hx + 2, hyTop - 1);
+        ctx.bezierCurveTo(hx + hOut * 0.82, hyTop - ch * 0.02, hx + hOut * 0.92, hyTop + ch * 0.22, hx + hOut * 0.62, hyBot - ch * 0.08);
+        ctx.strokeStyle = 'rgba(175, 208, 245, 0.34)';
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+        ctx.restore();
+
+        // --- 4. Cup body silhouette (wheel-thrown tapered ceramic) ---
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(cx - topRx, topY);
+        ctx.bezierCurveTo(
+          cx - topRx * 1.02, topY + ch * 0.42,
+          cx - botRx * 1.18, baseY - ch * 0.14,
+          cx - botRx, baseY
+        );
+        ctx.ellipse(cx, baseY, botRx, botRy, 0, Math.PI, 0, true);
+        ctx.bezierCurveTo(
+          cx + botRx * 1.18, baseY - ch * 0.14,
+          cx + topRx * 1.02, topY + ch * 0.42,
+          cx + topRx, topY
+        );
+        ctx.closePath();
+
+        // Rich glazed stoneware body shading: warm interior light left, cool city light right
+        const bodyGrad = ctx.createLinearGradient(cx - topRx, topY, cx + topRx, topY);
+        bodyGrad.addColorStop(0.00, '#5a4332'); // warm tungsten bounce
+        bodyGrad.addColorStop(0.16, '#876b54'); // soft warm key highlight
+        bodyGrad.addColorStop(0.38, '#544740'); // stoneware midtone
+        bodyGrad.addColorStop(0.68, '#2b2a31'); // shadow core
+        bodyGrad.addColorStop(0.90, '#2a3344'); // cool blue city reflection
+        bodyGrad.addColorStop(1.00, '#4c627d'); // cool Fresnel rim
+        ctx.fillStyle = bodyGrad;
+        ctx.fill();
+
+        // Clip to body for subtle vertical lighting, clay foot, and ceramic glaze gloss
+        ctx.clip();
+
+        // Vertical grounding shadow toward bottom of cup
+        const vShad = ctx.createLinearGradient(0, topY, 0, baseY + botRy);
+        vShad.addColorStop(0.0, 'rgba(255, 232, 200, 0.06)');
+        vShad.addColorStop(0.62, 'rgba(0, 0, 0, 0.0)');
+        vShad.addColorStop(1.0, 'rgba(6, 5, 10, 0.52)');
+        ctx.fillStyle = vShad;
+        ctx.fillRect(cx - topRx - 4, topY, topRx * 2 + 8, ch + botRy + 4);
+
+        // Unglazed warm terracotta clay foot band at very bottom
+        ctx.fillStyle = 'rgba(135, 86, 58, 0.34)';
+        ctx.fillRect(cx - topRx, baseY - ch * 0.12, topRx * 2, ch * 0.25);
+
+        // Soft curved glossy highlight band on left side (from room lamp)
+        const glossGrad = ctx.createLinearGradient(cx - topRx * 0.72, topY, cx - topRx * 0.38, topY);
+        glossGrad.addColorStop(0.0, 'rgba(255, 224, 178, 0)');
+        glossGrad.addColorStop(0.5, 'rgba(255, 224, 178, 0.24)');
+        glossGrad.addColorStop(1.0, 'rgba(255, 224, 178, 0)');
+        ctx.fillStyle = glossGrad;
+        ctx.fillRect(cx - topRx * 0.76, topY + 4, topRx * 0.44, ch * 0.85);
+
+        // Subtle cool window-pane reflection strip on right side of glaze
+        const coolGloss = ctx.createLinearGradient(cx + topRx * 0.56, topY, cx + topRx * 0.88, topY);
+        coolGloss.addColorStop(0.0, 'rgba(140, 195, 255, 0)');
+        coolGloss.addColorStop(0.55, 'rgba(140, 195, 255, 0.18)');
+        coolGloss.addColorStop(1.0, 'rgba(140, 195, 255, 0)');
+        ctx.fillStyle = coolGloss;
+        ctx.fillRect(cx + topRx * 0.54, topY + 6, topRx * 0.38, ch * 0.78);
+        ctx.restore();
+
+        // --- 5. Cup rim & steeped amber tea surface ---
+        // Outer ceramic lip
+        const rimGrad = ctx.createLinearGradient(cx - topRx, topY, cx + topRx, topY);
+        rimGrad.addColorStop(0.0, '#c8ae94');
+        rimGrad.addColorStop(0.35, '#8c7a6c');
+        rimGrad.addColorStop(0.75, '#4b4c57');
+        rimGrad.addColorStop(1.0, '#7890ad');
+        ctx.fillStyle = rimGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, topY, topRx, topRy, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Inner ceramic wall (visible just above tea level)
+        const innerRx = topRx * 0.91;
+        const innerRy = topRy * 0.84;
+        const innerGrad = ctx.createLinearGradient(cx - innerRx, topY, cx + innerRx, topY);
+        innerGrad.addColorStop(0.0, '#2a221f');
+        innerGrad.addColorStop(0.5, '#4e423a');
+        innerGrad.addColorStop(0.85, '#8d7866');
+        innerGrad.addColorStop(1.0, '#6a5d54');
+        ctx.fillStyle = innerGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, topY + 1, innerRx, innerRy, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tea liquid surface (clipped to inner opening, slightly recessed)
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(cx, topY + 1, innerRx, innerRy, 0, 0, Math.PI * 2);
+        ctx.clip();
+
+        const teaY = topY + topRy * 0.34;
+        const teaGrad = ctx.createRadialGradient(
+          cx - innerRx * 0.18, teaY - 1, innerRx * 0.08,
+          cx, teaY, innerRx * 1.05
+        );
+        teaGrad.addColorStop(0.0, '#a8531b'); // glowing amber center
+        teaGrad.addColorStop(0.45, '#6b280e'); // rich steeped tea
+        teaGrad.addColorStop(0.85, '#331107'); // deep mahogany rim
+        teaGrad.addColorStop(1.0, '#1f0a05');
+        ctx.fillStyle = teaGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, teaY, innerRx * 0.99, innerRy * 0.92, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Gentle animated light shimmer on the hot tea surface
+        const shimX = cx + Math.sin(t * 0.9) * innerRx * 0.10;
+        const shimA = 0.20 + 0.08 * Math.sin(t * 1.7);
+        const teaSpec = ctx.createRadialGradient(shimX - innerRx * 0.22, teaY - innerRy * 0.12, 1, shimX - innerRx * 0.15, teaY, innerRx * 0.58);
+        teaSpec.addColorStop(0, `rgba(255, 224, 175, ${shimA.toFixed(3)})`);
+        teaSpec.addColorStop(0.5, `rgba(180, 212, 245, ${(shimA * 0.45).toFixed(3)})`);
+        teaSpec.addColorStop(1, 'rgba(255, 200, 140, 0)');
+        ctx.fillStyle = teaSpec;
+        ctx.beginPath();
+        ctx.ellipse(cx, teaY, innerRx * 0.95, innerRy * 0.85, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Fine golden meniscus ring along front edge of tea
+        ctx.strokeStyle = 'rgba(255, 188, 108, 0.36)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.ellipse(cx, teaY, innerRx * 0.96, innerRy * 0.88, 0, Math.PI * 0.1, Math.PI * 0.9);
+        ctx.stroke();
+        ctx.restore();
+
+        // --- 6. Subtle tea-bag string & small cream paper tag draped over left rim ---
+        const tagSwing = Math.sin(t * 0.75) * 1.5;
+        const strStartX = cx - topRx * 0.62;
+        const strStartY = topY + topRy * 0.45;
+        const tagX = cx - topRx * 0.88 + tagSwing * 0.4;
+        const tagY = topY + ch * 0.44;
+
+        ctx.strokeStyle = 'rgba(225, 212, 192, 0.65)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(strStartX, strStartY);
+        ctx.quadraticCurveTo(cx - topRx * 0.96, topY + ch * 0.12, tagX, tagY);
+        ctx.stroke();
+
+        // Paper tea tag
+        ctx.save();
+        ctx.translate(tagX, tagY);
+        ctx.rotate(0.08 + tagSwing * 0.015);
+        const tw = clamp(cw * 0.135, 14, 22);
+        const th = tw * 1.22;
+        ctx.fillStyle = '#d8ccb9';
+        ctx.strokeStyle = 'rgba(70, 52, 38, 0.45)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(-tw * 0.35, 0);
+        ctx.lineTo(tw * 0.35, 0);
+        ctx.lineTo(tw * 0.5, th * 0.24);
+        ctx.lineTo(tw * 0.5, th);
+        ctx.lineTo(-tw * 0.5, th);
+        ctx.lineTo(-tw * 0.5, th * 0.24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // Tiny leaf emblem on tag
+        ctx.fillStyle = 'rgba(110, 82, 56, 0.55)';
+        ctx.beginPath();
+        ctx.ellipse(0, th * 0.58, tw * 0.16, th * 0.16, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.restore();
+      }
+
+      updateAndDrawSteam(ctx, dt, t) {
+        const g = this.geom;
+        const cx = g.cupX;
+        const topY = g.cupBaseY - g.cupH;
+        const cw = g.cupW;
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+
+        // 1. Soft billowing steam puffs
+        for (let i = 0; i < this.steam.length; i++) {
+          const p = this.steam[i];
+          p.age += dt / p.life;
+          if (p.age >= 1) {
+            this.steam[i] = this.spawnSteam(false);
+            continue;
+          }
+
+          const u = p.age; // 0..1 lifetime
+          const riseH = Math.min(this.h * 0.46, cw * 2.65);
+          const y = topY - u * riseH * p.riseSpeed;
+          const sway = Math.sin(u * Math.PI * 2.1 * p.freq + p.phase + t * 0.55) * cw * 0.32 * p.swayAmp * (0.3 + u);
+          const x = cx + p.offsetX * cw * 0.55 + p.driftX * cw * 0.55 * u + sway;
+
+          // Fade in quickly above tea, linger gracefully, dissolve softly
+          const fadeIn = clamp(u / 0.16, 0, 1);
+          const fadeOut = Math.pow(1 - u, 1.45);
+          const alpha = fadeIn * fadeOut * 0.72;
+
+          const size = cw * (0.28 + u * 0.95) * p.baseSize;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(p.rot + t * p.rotSpeed);
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(this.steamSprite, -size * 0.5, -size * 0.5, size, size);
+          ctx.restore();
+        }
+
+        // 2. Delicate curling volumetric vapor ribbons (layered soft strokes, no slow filter)
+        const ribbonCount = 4;
+        const ribbonH = Math.min(this.h * 0.38, cw * 2.25);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (let r = 0; r < ribbonCount; r++) {
+          const seed = r * 1.73;
+          const baseOff = (r - (ribbonCount - 1) * 0.5) * cw * 0.14;
+
+          ctx.beginPath();
+          const steps = 20;
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps;
+            const ry = topY - 4 - u * ribbonH;
+            const curl =
+              Math.sin(u * 5.2 - t * 1.15 + seed) * cw * 0.16 * (0.2 + u * 1.1) +
+              Math.cos(u * 2.8 - t * 0.65 + seed * 1.7) * cw * 0.08 * u;
+            const rx = cx + baseOff * (1 - u * 0.35) + curl - u * cw * 0.08;
+            if (s === 0) ctx.moveTo(rx, ry);
+            else ctx.lineTo(rx, ry);
+          }
+
+          const baseW = cw * (0.085 + r * 0.014);
+          const passes = [
+            { mult: 2.3, a1: 0.028, a2: 0.018 },
+            { mult: 1.35, a1: 0.048, a2: 0.032 },
+            { mult: 0.65, a1: 0.068, a2: 0.042 }
+          ];
+          for (let p = 0; p < passes.length; p++) {
+            const ps = passes[p];
+            const rGrad = ctx.createLinearGradient(cx, topY, cx, topY - ribbonH);
+            rGrad.addColorStop(0.0, 'rgba(255, 232, 204, 0)');
+            rGrad.addColorStop(0.14, `rgba(242, 236, 230, ${ps.a1})`);
+            rGrad.addColorStop(0.58, `rgba(210, 224, 245, ${ps.a2})`);
+            rGrad.addColorStop(1.0, 'rgba(195, 215, 245, 0)');
+            ctx.strokeStyle = rGrad;
+            ctx.lineWidth = baseW * ps.mult;
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      render(dt, t) {
+        const ctx = this.ctx;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+        // Draw cached window frame & wooden sill
+        ctx.drawImage(this.staticCanvas, 0, 0);
+
+        // Switch to CSS pixel coordinates for dynamic layers
+        ctx.scale(this.dpr, this.dpr);
+
+        this.drawSillReflections(ctx, t);
+        this.drawTeaCup(ctx, t);
+        this.updateAndDrawSteam(ctx, dt, t);
+
+        ctx.restore();
+      }
+    }
+
+    // =========================================================================
+    // 6. MAIN INITIALIZATION & ANIMATION LOOP
+    // =========================================================================
+    const glCanvas = document.getElementById('gl-canvas');
+    const fgCanvas = document.getElementById('fg-canvas');
+
+    const SIM_W = 640;
+    const SIM_H = 360;
+
+    const city = new CityBackdrop(SIM_W, SIM_H);
+    const rain = new RainSimulation(SIM_W, SIM_H);
+    const glass = new RainGlassRenderer(glCanvas);
+    const fg = new ForegroundScene(fgCanvas);
+
+    function handleResize() {
+      const cssW = window.innerWidth;
+      const cssH = window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      // Keep WebGL viewport crisp yet lightweight on high-DPI laptops
+      const glScale = Math.min(dpr, 1.5);
+      glass.resize(Math.round(cssW * glScale), Math.round(cssH * glScale));
+      fg.resize(cssW, cssH, dpr);
+    }
+
+    window.addEventListener('resize', handleResize);
+    handleResize();
+
+    // Paint frame 0 immediately so the scene looks finished on first paint
+    let elapsed = 0;
+    city.update(0, 0);
+    rain.renderDrops();
+    glass.render(city.canvas, rain.dropCanvas, rain.trailCanvas, 0);
+    fg.render(0, 0);
+
+    let lastTime = performance.now();
+    function frame(now) {
+      const dt = Math.min((now - lastTime) * 0.001, 0.05);
+      lastTime = now;
+      elapsed += dt;
+
+      city.update(dt, elapsed);
+      rain.step(dt);
+      rain.renderDrops();
+      glass.render(city.canvas, rain.dropCanvas, rain.trailCanvas, elapsed);
+      fg.render(dt, elapsed);
+
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>

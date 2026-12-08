@@ -1,0 +1,2090 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>The Watermelon — An Animated Short</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #14110f;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Georgia, serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #stage-wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at center, #221b15 0%, #0d0a08 100%);
+  }
+  canvas#film {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #hud {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(20, 15, 12, 0.46);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 245, 225, 0.14);
+    color: rgba(255, 248, 236, 0.9);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    opacity: 0.28;
+    transition: opacity 0.35s ease;
+    z-index: 10;
+  }
+  #hud:hover, body.hud-active #hud {
+    opacity: 0.96;
+  }
+  .hud-btn {
+    appearance: none;
+    border: none;
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff8ec;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    transition: background 0.2s ease, transform 0.15s ease;
+  }
+  .hud-btn:hover { background: rgba(255, 255, 255, 0.24); transform: scale(1.06); }
+  #chapter-label {
+    min-width: 126px;
+    font-family: Georgia, "Times New Roman", serif;
+    font-style: italic;
+    font-size: 12.5px;
+    color: rgba(255, 240, 214, 0.92);
+    white-space: nowrap;
+  }
+  #scrubber {
+    position: relative;
+    width: 180px;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+  }
+  #scrub-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.2);
+    overflow: hidden;
+  }
+  #scrub-fill {
+    width: 0%;
+    height: 100%;
+    background: linear-gradient(90deg, #ff7a6b, #ffd275);
+    border-radius: 999px;
+  }
+  #time-label {
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    opacity: 0.8;
+    min-width: 68px;
+    text-align: right;
+  }
+  @media (max-width: 640px) {
+    #scrubber { width: 100px; }
+    #chapter-label { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="stage-wrap">
+  <canvas id="film"></canvas>
+</div>
+
+<div id="hud" aria-label="Playback controls">
+  <button id="btn-play" class="hud-btn" title="Play / Pause" aria-label="Play or Pause">&#10074;&#10074;</button>
+  <button id="btn-restart" class="hud-btn" title="Restart" aria-label="Restart">&#8634;</button>
+  <span id="chapter-label">I. The Discovery</span>
+  <div id="scrubber" title="Seek">
+    <div id="scrub-track"><div id="scrub-fill"></div></div>
+  </div>
+  <span id="time-label">0:00 / 0:38</span>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('film');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Logical reference coordinate system: 1280 x 720 (16:9), scaled crisply to fill viewport
+  const REF_W = 1280;
+  const REF_H = 720;
+  const GROUND_Y = 548;
+  const TOTAL_DURATION = 38.0; // seconds per full seamless loop
+
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(viewW * dpr);
+    canvas.height = Math.round(viewH * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------- Math, Easing & Color Utilities ----------------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const smoothstep = (t) => {
+    t = clamp(t, 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const smootherstep = (t) => {
+    t = clamp(t, 0, 1);
+    return t * t * t * (t * (t * 6 - 15) + 10);
+  };
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInOutCubic = (t) => {
+    t = clamp(t, 0, 1);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  };
+  const easeOutBack = (t) => {
+    t = clamp(t, 0, 1);
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+  const easeOutBounce = (t) => {
+    t = clamp(t, 0, 1);
+    const n1 = 7.5625, d1 = 2.75;
+    if (t < 1 / d1) return n1 * t * t;
+    if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+    if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+    return n1 * (t -= 2.625 / d1) * t + 0.984375;
+  };
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function lerpRGB(c1, c2, t) {
+    t = clamp(t, 0, 1);
+    const r = Math.round(lerp(c1[0], c2[0], t));
+    const g = Math.round(lerp(c1[1], c2[1], t));
+    const b = Math.round(lerp(c1[2], c2[2], t));
+    return `rgb(${r},${g},${b})`;
+  }
+  function lerpRGBA(c1, c2, t, a) {
+    t = clamp(t, 0, 1);
+    const r = Math.round(lerp(c1[0], c2[0], t));
+    const g = Math.round(lerp(c1[1], c2[1], t));
+    const b = Math.round(lerp(c1[2], c2[2], t));
+    return `rgba(${r},${g},${b},${a})`;
+  }
+
+  // World coordinates span x in [-420, 1750]
+  // Anthill lives around x = 60; Watermelon lands at x = 980; Picnic blanket edge at x = 1360
+  const ANTHILL_X = 80;
+  const MELON_LAND_X = 975;
+
+  // ---------------- Placeholder Sections (Filled in Steps 2-4) ----------------
+  // ---------------- Environment & World Data ----------------
+  const rng = mulberry32(42079);
+
+  // Stars for twilight/dusk
+  const stars = Array.from({ length: 65 }, () => ({
+    x: rng() * REF_W,
+    y: 24 + rng() * 290,
+    r: 0.7 + rng() * 1.7,
+    phase: rng() * Math.PI * 2,
+    speed: 1.2 + rng() * 2.2
+  }));
+
+  // Soft clouds
+  const clouds = [
+    { x: 140, y: 112, s: 1.15, speed: 6 },
+    { x: 520, y: 84, s: 0.9, speed: 4.5 },
+    { x: 910, y: 128, s: 1.3, speed: 5.2 },
+    { x: 1320, y: 92, s: 1.0, speed: 4.0 }
+  ];
+
+  // Background grass tufts (behind actors)
+  const backGrass = Array.from({ length: 160 }, () => ({
+    x: -420 + rng() * 2240,
+    h: 22 + rng() * 44,
+    lean: (rng() - 0.5) * 14,
+    w: 2.2 + rng() * 2.5,
+    hueShift: rng(),
+    phase: rng() * Math.PI * 2
+  }));
+
+  // Flowers & clovers in the meadow
+  const flowers = Array.from({ length: 34 }, () => ({
+    x: -360 + rng() * 2100,
+    y: GROUND_Y - 4 + (rng() - 0.5) * 14,
+    h: 18 + rng() * 34,
+    kind: rng() < 0.45 ? 'daisy' : (rng() < 0.78 ? 'dandelion' : 'clover'),
+    phase: rng() * Math.PI * 2,
+    scale: 0.75 + rng() * 0.5
+  })).filter(f => Math.abs(f.x - ANTHILL_X) > 95 && Math.abs(f.x - MELON_LAND_X) > 105);
+
+  // Pebbles along the dirt path
+  const pebbles = Array.from({ length: 90 }, () => ({
+    x: -380 + rng() * 2160,
+    y: GROUND_Y + 6 + rng() * 120,
+    rx: 2 + rng() * 5.5,
+    ry: 1.2 + rng() * 2.6,
+    rot: (rng() - 0.5) * 0.4,
+    shade: rng()
+  }));
+
+  // Foreground out-of-focus silhouette grass blades (parallax > 1)
+  const foreGrass = Array.from({ length: 42 }, () => ({
+    x: -460 + rng() * 2380,
+    h: 58 + rng() * 88,
+    w: 7 + rng() * 8,
+    lean: (rng() - 0.5) * 28,
+    phase: rng() * Math.PI * 2
+  }));
+
+  // Floating golden pollen motes
+  const pollen = Array.from({ length: 44 }, () => ({
+    x: rng() * REF_W,
+    y: 90 + rng() * 460,
+    r: 1.1 + rng() * 2.2,
+    speedX: 6 + rng() * 12,
+    bobAmp: 8 + rng() * 14,
+    phase: rng() * Math.PI * 2
+  }));
+
+  // Fireflies for Act 4-5 dusk
+  const fireflies = Array.from({ length: 28 }, () => ({
+    x: -160 + rng() * 1400,
+    y: 230 + rng() * 290,
+    r: 2.2 + rng() * 2.2,
+    phase: rng() * Math.PI * 2,
+    dx: 16 + rng() * 28,
+    dy: 10 + rng() * 20,
+    freq: 0.5 + rng() * 0.7
+  }));
+
+  // Sky palettes: day (0) -> sunset (0.55) -> dusk (1.0)
+  function getSkyColors(tod) {
+    const dayTop = [110, 186, 232];
+    const dayMid = [184, 224, 240];
+    const dayHor = [255, 240, 198];
+
+    const sunTop = [92, 88, 148];
+    const sunMid = [228, 128, 114];
+    const sunHor = [255, 200, 122];
+
+    const duskTop = [19, 25, 58];
+    const duskMid = [46, 52, 98];
+    const duskHor = [126, 86, 116];
+
+    if (tod <= 0.55) {
+      const k = smoothstep(tod / 0.55);
+      return {
+        top: lerpRGB(dayTop, sunTop, k),
+        mid: lerpRGB(dayMid, sunMid, k),
+        hor: lerpRGB(dayHor, sunHor, k)
+      };
+    } else {
+      const k = smoothstep((tod - 0.55) / 0.45);
+      return {
+        top: lerpRGB(sunTop, duskTop, k),
+        mid: lerpRGB(sunMid, duskMid, k),
+        hor: lerpRGB(sunHor, duskHor, k)
+      };
+    }
+  }
+
+  function drawSkyAndSun(ctx, t, tod, camX) {
+    const sky = getSkyColors(tod);
+    const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    g.addColorStop(0, sky.top);
+    g.addColorStop(0.58, sky.mid);
+    g.addColorStop(1, sky.hor);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, REF_W, GROUND_Y + 40);
+
+    // Twinkling stars in dusk
+    const starAlpha = smoothstep(invLerp(0.58, 0.92, tod));
+    if (starAlpha > 0.01) {
+      ctx.save();
+      for (const s of stars) {
+        const tw = 0.55 + 0.45 * Math.sin(t * s.speed + s.phase);
+        ctx.fillStyle = `rgba(255, 248, 224, ${(starAlpha * tw * 0.9).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc((s.x - camX * 0.03 + REF_W * 2) % REF_W, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Crescent moon rising softly in dusk
+    const moonAlpha = smoothstep(invLerp(0.65, 0.95, tod));
+    if (moonAlpha > 0.01) {
+      const mx = 1040 - camX * 0.04;
+      const my = lerp(165, 108, moonAlpha);
+      ctx.save();
+      ctx.globalAlpha = moonAlpha;
+      const mg = ctx.createRadialGradient(mx, my, 8, mx, my, 68);
+      mg.addColorStop(0, 'rgba(255, 248, 214, 0.42)');
+      mg.addColorStop(1, 'rgba(255, 248, 214, 0)');
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.arc(mx, my, 68, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff6d6';
+      ctx.beginPath();
+      ctx.arc(mx, my, 24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sky.top;
+      ctx.beginPath();
+      ctx.arc(mx + 9, my - 5, 21, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Sun descending across the afternoon into sunset
+    const sunVis = 1 - smoothstep(invLerp(0.68, 0.92, tod));
+    if (sunVis > 0.01) {
+      const sunX = 960 - camX * 0.06 - tod * 160;
+      const sunY = lerp(132, 435, smoothstep(invLerp(0, 0.85, tod)));
+      const sunR = lerp(46, 62, tod);
+
+      // Halo
+      const halo = ctx.createRadialGradient(sunX, sunY, sunR * 0.4, sunX, sunY, sunR * 4.8);
+      halo.addColorStop(0, lerpRGBA([255, 250, 218], [255, 176, 102], tod, 0.65 * sunVis));
+      halo.addColorStop(0.4, lerpRGBA([255, 232, 168], [255, 134, 92], tod, 0.22 * sunVis));
+      halo.addColorStop(1, 'rgba(255, 180, 100, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, sunR * 4.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Sun disc
+      ctx.fillStyle = lerpRGBA([255, 252, 232], [255, 212, 135], tod, 0.95 * sunVis);
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Soft sunbeams (god rays) during warm afternoon/sunset
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < 4; i++) {
+        const angle = 2.05 + i * 0.16 + Math.sin(t * 0.25 + i) * 0.02;
+        const len = 760;
+        const spread = 0.055 + (i % 2) * 0.025;
+        const rg = ctx.createLinearGradient(sunX, sunY, sunX + Math.cos(angle) * len, sunY + Math.sin(angle) * len);
+        rg.addColorStop(0, `rgba(255, 238, 186, ${(0.085 * sunVis).toFixed(3)})`);
+        rg.addColorStop(1, 'rgba(255, 238, 186, 0)');
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.moveTo(sunX, sunY);
+        ctx.lineTo(sunX + Math.cos(angle - spread) * len, sunY + Math.sin(angle - spread) * len);
+        ctx.lineTo(sunX + Math.cos(angle + spread) * len, sunY + Math.sin(angle + spread) * len);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Soft painterly clouds
+    const cloudAlpha = lerp(0.86, 0.22, smoothstep(invLerp(0.45, 0.95, tod)));
+    const cloudFill = tod < 0.55
+      ? lerpRGB([255, 252, 244], [255, 206, 178], tod / 0.55)
+      : lerpRGB([255, 206, 178], [94, 86, 136], (tod - 0.55) / 0.45);
+    ctx.save();
+    ctx.fillStyle = cloudFill;
+    ctx.globalAlpha = cloudAlpha;
+    for (const c of clouds) {
+      const cx = ((c.x + t * c.speed - camX * 0.12) % (REF_W + 340) + (REF_W + 340)) % (REF_W + 340) - 170;
+      const cy = c.y;
+      const s = c.s;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 62 * s, 22 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - 34 * s, cy + 5 * s, 38 * s, 17 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 36 * s, cy + 6 * s, 42 * s, 16 * s, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 8 * s, cy - 12 * s, 34 * s, 20 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawShootingStar(ctx, t) {
+    // Appears gently in Act 5 around t = 31.8..33.4
+    const p = invLerp(31.8, 33.2, t);
+    if (p <= 0 || p >= 1) return;
+    const x = lerp(980, 560, easeOutCubic(p));
+    const y = lerp(74, 218, easeOutCubic(p));
+    const alpha = Math.sin(p * Math.PI);
+    ctx.save();
+    const grad = ctx.createLinearGradient(x, y, x + 110, y - 38);
+    grad.addColorStop(0, `rgba(255, 252, 228, ${(alpha * 0.95).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(255, 252, 228, 0)');
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + 110, y - 38);
+    ctx.stroke();
+
+    ctx.fillStyle = `rgba(255, 255, 240, ${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHills(ctx, tod, camX) {
+    // Far rolling hills
+    const farColor = tod < 0.55
+      ? lerpRGB([134, 184, 134], [148, 126, 132], tod / 0.55)
+      : lerpRGB([148, 126, 132], [44, 52, 84], (tod - 0.55) / 0.45);
+    ctx.fillStyle = farColor;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y + 20);
+    for (let x = 0; x <= REF_W; x += 20) {
+      const wx = x + camX * 0.22;
+      const y = 418 + Math.sin(wx * 0.0032) * 34 + Math.cos(wx * 0.0071) * 14;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(REF_W, GROUND_Y + 20);
+    ctx.closePath();
+    ctx.fill();
+
+    // Mid hills
+    const midColor = tod < 0.55
+      ? lerpRGB([102, 162, 92], [116, 108, 92], tod / 0.55)
+      : lerpRGB([116, 108, 92], [32, 48, 62], (tod - 0.55) / 0.45);
+    ctx.fillStyle = midColor;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y + 20);
+    for (let x = 0; x <= REF_W; x += 18) {
+      const wx = x + camX * 0.48;
+      const y = 468 + Math.sin(wx * 0.0045 + 1.4) * 26 + Math.cos(wx * 0.009) * 10;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(REF_W, GROUND_Y + 20);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawWorldBackground(ctx, t, tod) {
+    // Meadow ground base
+    const grassTop = tod < 0.55
+      ? lerpRGB([120, 178, 76], [118, 128, 66], tod / 0.55)
+      : lerpRGB([118, 128, 66], [34, 58, 52], (tod - 0.55) / 0.45);
+    const grassBot = tod < 0.55
+      ? lerpRGB([74, 126, 52], [72, 82, 44], tod / 0.55)
+      : lerpRGB([72, 82, 44], [20, 36, 36], (tod - 0.55) / 0.45);
+
+    const gg = ctx.createLinearGradient(0, GROUND_Y - 38, 0, REF_H + 40);
+    gg.addColorStop(0, grassTop);
+    gg.addColorStop(1, grassBot);
+    ctx.fillStyle = gg;
+    ctx.fillRect(-520, GROUND_Y - 32, 2480, REF_H - GROUND_Y + 90);
+
+    // Warm dirt path where the ants march
+    const dirtTop = tod < 0.55
+      ? lerpRGB([194, 152, 104], [166, 118, 86], tod / 0.55)
+      : lerpRGB([166, 118, 86], [62, 54, 62], (tod - 0.55) / 0.45);
+    const dirtBot = tod < 0.55
+      ? lerpRGB([148, 108, 68], [122, 82, 58], tod / 0.55)
+      : lerpRGB([122, 82, 58], [40, 35, 44], (tod - 0.55) / 0.45);
+
+    const dg = ctx.createLinearGradient(0, GROUND_Y - 4, 0, REF_H + 20);
+    dg.addColorStop(0, dirtTop);
+    dg.addColorStop(1, dirtBot);
+    ctx.fillStyle = dg;
+    ctx.beginPath();
+    ctx.moveTo(-520, GROUND_Y + 2);
+    for (let x = -520; x <= 1960; x += 60) {
+      ctx.lineTo(x, GROUND_Y - 2 + Math.sin(x * 0.012) * 3.5);
+    }
+    ctx.lineTo(1960, REF_H + 40);
+    ctx.lineTo(-520, REF_H + 40);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle pebbles on dirt path
+    for (const p of pebbles) {
+      ctx.fillStyle = tod < 0.65
+        ? `rgba(110, 74, 44, ${(0.18 + p.shade * 0.16).toFixed(2)})`
+        : `rgba(25, 22, 32, ${(0.22 + p.shade * 0.16).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, p.rx, p.ry, p.rot, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Checkered picnic blanket corner on far right (story clue!)
+    drawPicnicBlanket(ctx, tod);
+
+    // Swaying background grass blades
+    const wind = Math.sin(t * 1.45) * 4.5 + Math.sin(t * 0.65) * 2.5;
+    for (const b of backGrass) {
+      const sway = wind + Math.sin(t * 2.2 + b.phase) * 3.2;
+      const gColor = tod < 0.55
+        ? lerpRGB([86 + b.hueShift * 36, 154 + b.hueShift * 28, 56], [96 + b.hueShift * 24, 108 + b.hueShift * 18, 50], tod / 0.55)
+        : lerpRGB([96 + b.hueShift * 24, 108 + b.hueShift * 18, 50], [26 + b.hueShift * 14, 50 + b.hueShift * 16, 44], (tod - 0.55) / 0.45);
+      ctx.strokeStyle = gColor;
+      ctx.lineWidth = b.w;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(b.x, GROUND_Y - 2);
+      ctx.quadraticCurveTo(b.x + (b.lean + sway) * 0.45, GROUND_Y - b.h * 0.55, b.x + b.lean + sway, GROUND_Y - b.h);
+      ctx.stroke();
+    }
+
+    // Meadow flowers & clovers
+    for (const f of flowers) {
+      const sway = wind * 0.8 + Math.sin(t * 1.9 + f.phase) * 2.5;
+      const tipX = f.x + sway;
+      const tipY = f.y - f.h;
+      ctx.strokeStyle = tod < 0.6 ? '#4e8a3c' : '#234438';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(f.x, f.y);
+      ctx.quadraticCurveTo(f.x + sway * 0.4, f.y - f.h * 0.5, tipX, tipY);
+      ctx.stroke();
+
+      const dim = lerp(1, 0.52, smoothstep(invLerp(0.5, 1, tod)));
+      ctx.save();
+      ctx.translate(tipX, tipY);
+      ctx.scale(f.scale, f.scale);
+      if (f.kind === 'daisy') {
+        ctx.fillStyle = `rgb(${Math.round(255 * dim)},${Math.round(250 * dim)},${Math.round(238 * dim)})`;
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.ellipse(Math.cos(a) * 5.2, Math.sin(a) * 5.2, 4.2, 2.2, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = `rgb(${Math.round(248 * dim)},${Math.round(196 * dim)},${Math.round(52 * dim)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (f.kind === 'dandelion') {
+        ctx.fillStyle = `rgba(${Math.round(255 * dim)},${Math.round(252 * dim)},${Math.round(240 * dim)},0.75)`;
+        ctx.beginPath();
+        ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = `rgb(${Math.round(220 * dim)},${Math.round(210 * dim)},${Math.round(170 * dim)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = tod < 0.6 ? '#5fa346' : '#285242';
+        for (let i = 0; i < 3; i++) {
+          const a = (i / 3) * Math.PI * 2 - Math.PI / 2;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * 4.2, Math.sin(a) * 4.2, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Cozy Anthill on the left
+    drawAnthill(ctx, t, tod);
+  }
+
+  function drawPicnicBlanket(ctx, tod) {
+    const dim = lerp(1, 0.45, smoothstep(invLerp(0.5, 1, tod)));
+    ctx.save();
+    ctx.translate(1285, GROUND_Y - 12);
+    ctx.beginPath();
+    ctx.moveTo(0, 12);
+    ctx.quadraticCurveTo(90, -18, 260, -24);
+    ctx.lineTo(420, -24);
+    ctx.lineTo(420, 34);
+    ctx.quadraticCurveTo(170, 38, 0, 12);
+    ctx.closePath();
+    ctx.clip();
+
+    // White cloth base
+    ctx.fillStyle = `rgb(${Math.round(252 * dim)},${Math.round(244 * dim)},${Math.round(232 * dim)})`;
+    ctx.fillRect(0, -30, 420, 75);
+
+    // Red gingham checks
+    ctx.fillStyle = `rgba(${Math.round(218 * dim)},${Math.round(62 * dim)},${Math.round(64 * dim)},0.85)`;
+    for (let x = 0; x < 420; x += 28) {
+      ctx.fillRect(x, -30, 14, 75);
+    }
+    ctx.fillStyle = `rgba(${Math.round(205 * dim)},${Math.round(48 * dim)},${Math.round(52 * dim)},0.55)`;
+    for (let y = -28; y < 44; y += 20) {
+      ctx.fillRect(0, y, 420, 10);
+    }
+    ctx.restore();
+  }
+
+  function drawAnthill(ctx, t, tod) {
+    const x = ANTHILL_X;
+    const y = GROUND_Y + 6;
+
+    // Soft ground shadow
+    ctx.fillStyle = 'rgba(28, 18, 10, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(x + 8, y + 4, 128, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Terracotta earth mound
+    const moundTop = tod < 0.55
+      ? lerpRGB([198, 134, 84], [176, 104, 72], tod / 0.55)
+      : lerpRGB([176, 104, 72], [72, 52, 56], (tod - 0.55) / 0.45);
+    const moundBot = tod < 0.55
+      ? lerpRGB([140, 86, 48], [116, 68, 44], tod / 0.55)
+      : lerpRGB([116, 68, 44], [42, 30, 36], (tod - 0.55) / 0.45);
+
+    const mg = ctx.createLinearGradient(x - 100, y - 105, x + 90, y + 10);
+    mg.addColorStop(0, moundTop);
+    mg.addColorStop(1, moundBot);
+    ctx.fillStyle = mg;
+
+    ctx.beginPath();
+    ctx.moveTo(x - 122, y + 2);
+    ctx.bezierCurveTo(x - 86, y - 48, x - 52, y - 104, x - 6, y - 106);
+    ctx.bezierCurveTo(x + 44, y - 108, x + 76, y - 50, x + 118, y + 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle sunlit ridge highlight
+    ctx.strokeStyle = lerpRGBA([255, 228, 182], [255, 166, 110], tod, lerp(0.32, 0.08, tod));
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x - 42, y - 78);
+    ctx.quadraticCurveTo(x - 4, y - 104, x + 36, y - 76);
+    ctx.stroke();
+
+    // Cozy arched doorway
+    const doorX = x + 12;
+    const doorY = y - 2;
+    const lanternGlow = smoothstep(invLerp(0.45, 0.85, tod));
+
+    // Warm glowing interior at sunset/dusk
+    if (lanternGlow > 0.02) {
+      const flicker = 0.92 + 0.08 * Math.sin(t * 7.3);
+      const glow = ctx.createRadialGradient(doorX, doorY - 16, 4, doorX, doorY - 12, 74);
+      glow.addColorStop(0, `rgba(255, 206, 108, ${(0.75 * lanternGlow * flicker).toFixed(3)})`);
+      glow.addColorStop(0.5, `rgba(255, 152, 68, ${(0.28 * lanternGlow * flicker).toFixed(3)})`);
+      glow.addColorStop(1, 'rgba(255, 140, 60, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(doorX, doorY - 14, 74, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = lanternGlow > 0.05
+      ? lerpRGB([48, 26, 16], [238, 162, 68], lanternGlow * 0.72)
+      : '#311b10';
+    ctx.beginPath();
+    ctx.moveTo(doorX - 22, doorY + 2);
+    ctx.lineTo(doorX - 22, doorY - 22);
+    ctx.arc(doorX, doorY - 22, 22, Math.PI, 0);
+    ctx.lineTo(doorX + 22, doorY + 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Inner rim shadow
+    ctx.strokeStyle = 'rgba(30, 14, 6, 0.55)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Tiny wooden welcome signpost next to anthill
+    ctx.save();
+    ctx.translate(x - 76, y - 4);
+    ctx.rotate(-0.08);
+    ctx.fillStyle = tod < 0.65 ? '#6e472b' : '#3a261e';
+    ctx.fillRect(-2.5, -34, 5, 36);
+    ctx.fillStyle = tod < 0.65 ? '#8f5e38' : '#4d3528';
+    ctx.beginPath();
+    ctx.roundRect(-20, -40, 40, 14, 3);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawForegroundParallax(ctx, t, tod, camX) {
+    const wind = Math.sin(t * 1.6) * 7 + Math.sin(t * 0.7) * 4;
+    const fgColor = tod < 0.55
+      ? lerpRGB([34, 68, 26], [38, 42, 24], tod / 0.55)
+      : lerpRGB([38, 42, 24], [10, 18, 22], (tod - 0.55) / 0.45);
+    ctx.save();
+    ctx.fillStyle = fgColor;
+    ctx.globalAlpha = 0.85;
+    for (const b of foreGrass) {
+      const sx = b.x - camX * 1.32;
+      if (sx < -120 || sx > REF_W + 120) continue;
+      const sway = wind + Math.sin(t * 2.4 + b.phase) * 5;
+      ctx.beginPath();
+      ctx.moveTo(sx - b.w * 0.5, REF_H + 14);
+      ctx.quadraticCurveTo(sx + (b.lean + sway) * 0.4, REF_H - b.h * 0.5, sx + b.lean + sway, REF_H - b.h);
+      ctx.quadraticCurveTo(sx + b.w * 0.5 + (b.lean + sway) * 0.4, REF_H - b.h * 0.5, sx + b.w * 0.5, REF_H + 14);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawAtmosphericParticles(ctx, t, tod, camX) {
+    // Floating sunlit pollen during day/sunset
+    const pollenVis = 1 - smoothstep(invLerp(0.6, 0.9, tod));
+    if (pollenVis > 0.02) {
+      ctx.save();
+      for (const p of pollen) {
+        const px = ((p.x + t * p.speedX - camX * 0.35) % REF_W + REF_W) % REF_W;
+        const py = p.y + Math.sin(t * 0.9 + p.phase) * p.bobAmp;
+        const tw = 0.45 + 0.55 * Math.sin(t * 1.8 + p.phase);
+        ctx.fillStyle = `rgba(255, 246, 206, ${(pollenVis * tw * 0.55).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(px, py, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Glowing fireflies at sunset/dusk
+    const flyVis = smoothstep(invLerp(0.52, 0.82, tod));
+    if (flyVis > 0.02) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (const f of fireflies) {
+        const fx = f.x + Math.sin(t * f.freq + f.phase) * f.dx - camX;
+        const fy = f.y + Math.cos(t * f.freq * 0.8 + f.phase) * f.dy;
+        if (fx < -40 || fx > REF_W + 40) continue;
+        const pulse = 0.35 + 0.65 * Math.pow(0.5 + 0.5 * Math.sin(t * 3.1 + f.phase * 2), 2);
+        const a = flyVis * pulse;
+        const g = ctx.createRadialGradient(fx, fy, 0.5, fx, fy, f.r * 6.5);
+        g.addColorStop(0, `rgba(255, 246, 150, ${(a * 0.95).toFixed(3)})`);
+        g.addColorStop(0.35, `rgba(218, 242, 92, ${(a * 0.38).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(180, 230, 80, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(fx, fy, f.r * 6.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+  // ---------------- Characters & Props Renderers ----------------
+  function drawAnt(ctx, opts) {
+    const {
+      x = 0,
+      y = GROUND_Y,
+      dir = 1,          // 1 right, -1 left
+      scale = 1,
+      walkPhase = 0,
+      speed = 0,        // 0 = idle, >0 = walking/running
+      pose = 'walk',    // 'walk' | 'push' | 'lift' | 'jump' | 'eat' | 'sleep' | 'cheer'
+      isScout = false,
+      emotion = null,   // 'surprised' | 'happy' | 'strain' | 'sleep' | 'determined'
+      lookY = 0,        // eye look offset
+      carryCube = false,
+      bellyFull = 0,    // 0..1 plumpness after feast
+      t = 0,
+      tod = 0
+    } = opts;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Ground contact shadow (only if near ground)
+    const heightAboveGround = Math.max(0, GROUND_Y - y);
+    if (heightAboveGround < 90 && pose !== 'sleep') {
+      const shScale = clamp(1 - heightAboveGround / 100, 0.25, 1);
+      ctx.fillStyle = `rgba(22, 12, 6, ${(0.24 * shScale).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, heightAboveGround + 2, 17 * scale * shScale, 4.2 * scale * shScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.scale(dir * scale, scale);
+
+    // Body tilt & bobbing
+    let bob = speed > 0.05 ? Math.abs(Math.sin(walkPhase)) * -2.6 : Math.sin(t * 2.6 + x * 0.03) * 0.6;
+    let bodyRot = 0;
+    if (pose === 'push') {
+      bodyRot = 0.28 + Math.sin(t * 26) * 0.04;
+      bob = Math.sin(t * 32) * 0.8;
+    } else if (pose === 'lift') {
+      bodyRot = -0.06;
+      bob = Math.abs(Math.sin(walkPhase)) * -1.8 + 1.5;
+    } else if (pose === 'cheer') {
+      bodyRot = -0.35;
+      bob = -2;
+    } else if (pose === 'eat') {
+      bodyRot = 0.22 + Math.sin(t * 14) * 0.06;
+      bob = 1;
+    } else if (pose === 'sleep') {
+      bodyRot = -0.12;
+      bob = 4;
+    }
+
+    ctx.translate(0, -11 + bob);
+    ctx.rotate(bodyRot);
+
+    // Lighting warmth adjustment for dusk
+    const bodyDark = tod < 0.65 ? '#2d1812' : '#1b1116';
+    const bodyMid = tod < 0.65 ? '#5c2c1e' : '#3a2026';
+    const bodyHi = tod < 0.65 ? '#9c5238' : '#6b3b42';
+
+    // --- 6 Articulated Legs (3 back, 3 front) ---
+    ctx.strokeStyle = bodyDark;
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const legAnchors = [-6, 0, 6];
+    for (let layer = 0; layer < 2; layer++) {
+      // layer 0 = far legs (slightly darker/offset), layer 1 = near legs
+      ctx.strokeStyle = layer === 0 ? '#1e0f0a' : bodyDark;
+      for (let i = 0; i < 3; i++) {
+        const ax = legAnchors[i];
+        const ay = 2;
+        const tripod = ((i + layer) % 2 === 0) ? 0 : Math.PI;
+        const swing = speed > 0.05 ? Math.sin(walkPhase + tripod) * 6.5 : 0;
+        const lift = speed > 0.05 ? Math.max(0, Math.cos(walkPhase + tripod)) * -3.5 : 0;
+
+        let fx = ax + (i - 1) * 5 + swing;
+        let fy = 11 + lift;
+        let kx = (ax + fx) * 0.5 + (i - 1) * 2;
+        let ky = 4.5 + lift * 0.5;
+
+        if (pose === 'push' && i === 2) {
+          // Front legs braced against the watermelon
+          fx = 16; fy = -2;
+          kx = 10; ky = -5;
+        } else if (pose === 'lift' && i === 2) {
+          // Front legs raised holding watermelon overhead
+          fx = 8; fy = -16;
+          kx = 11; ky = -8;
+        } else if (pose === 'cheer' && i === 2) {
+          // Waving front legs in excitement
+          fx = 14; fy = -14 + Math.sin(t * 16 + layer) * 4;
+          kx = 10; ky = -6;
+        } else if (pose === 'jump') {
+          fx = ax + (i - 1) * 7;
+          fy = 9;
+          kx = ax + (i - 1) * 4;
+          ky = 3;
+        } else if (pose === 'sleep') {
+          fx = ax + (i - 1) * 3;
+          fy = 7;
+          kx = ax + (i - 1) * 2;
+          ky = 5;
+        }
+
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(kx, ky);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+      }
+
+      if (layer === 0) {
+        // --- Body Segments (drawn between far legs and near legs) ---
+        // 1. Abdomen (gaster) - slightly larger if bellyFull > 0
+        const abRx = 9.5 + bellyFull * 3.5;
+        const abRy = 6.8 + bellyFull * 3.2;
+        const abX = -12.5;
+        const abY = -1.5 - bellyFull * 1.5;
+
+        const abGrad = ctx.createRadialGradient(abX - 2, abY - 3, 1.5, abX, abY, abRx * 1.2);
+        abGrad.addColorStop(0, bodyHi);
+        abGrad.addColorStop(0.55, bodyMid);
+        abGrad.addColorStop(1, bodyDark);
+        ctx.fillStyle = abGrad;
+        ctx.beginPath();
+        ctx.ellipse(abX, abY, abRx, abRy, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Cute subtle stripes on abdomen
+        ctx.strokeStyle = 'rgba(255, 220, 185, 0.14)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(abX - 1, abY, abRy * 0.72, -1.1, 1.0);
+        ctx.stroke();
+
+        // 2. Thorax
+        const thGrad = ctx.createRadialGradient(-1, -3, 1, 0, 0, 8);
+        thGrad.addColorStop(0, bodyHi);
+        thGrad.addColorStop(0.6, bodyMid);
+        thGrad.addColorStop(1, bodyDark);
+        ctx.fillStyle = thGrad;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 6.4, 4.6, 0.08, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 3. Head
+        const hx = 10.5;
+        const hy = -4.2;
+        const hGrad = ctx.createRadialGradient(hx - 1.5, hy - 2.5, 1, hx, hy, 8.5);
+        hGrad.addColorStop(0, bodyHi);
+        hGrad.addColorStop(0.58, bodyMid);
+        hGrad.addColorStop(1, bodyDark);
+        ctx.fillStyle = hGrad;
+        ctx.beginPath();
+        ctx.ellipse(hx, hy, 6.8, 6.0, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Glossy specular dot on head & abdomen
+        ctx.fillStyle = 'rgba(255, 238, 220, 0.34)';
+        ctx.beginPath();
+        ctx.ellipse(abX - 2.5, abY - 2.8, 3.2, 1.5, -0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(hx - 1.5, hy - 2.8, 2.2, 1.1, -0.3, 0, Math.PI * 2);
+        ctx.fill();
+
+        // --- Antennae ---
+        const antTwitch = Math.sin(t * (emotion === 'surprised' ? 18 : 6) + x * 0.05) * (emotion === 'surprised' ? 3.5 : 1.5);
+        const antLift = emotion === 'surprised' ? -5 : (pose === 'sleep' ? 5 : 0);
+        ctx.strokeStyle = bodyDark;
+        ctx.lineWidth = 1.5;
+        for (let a = 0; a < 2; a++) {
+          const off = a * 2.5;
+          ctx.beginPath();
+          ctx.moveTo(hx + 3, hy - 4.5);
+          ctx.quadraticCurveTo(hx + 8 + off, hy - 13 + antLift, hx + 13 + off + antTwitch * 0.4, hy - 11 + antLift + antTwitch);
+          ctx.stroke();
+          ctx.fillStyle = bodyMid;
+          ctx.beginPath();
+          ctx.arc(hx + 13 + off + antTwitch * 0.4, hy - 11 + antLift + antTwitch, 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // --- Scout Leaf Cap (signature look for protagonist!) ---
+        if (isScout) {
+          ctx.save();
+          ctx.translate(hx - 1, hy - 5.8);
+          ctx.rotate(-0.22);
+          ctx.fillStyle = '#5eb846';
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 6.2, 3.2, -0.1, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#367527';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(-5.5, 0.4);
+          ctx.quadraticCurveTo(0, -1.2, 5.5, 0);
+          ctx.stroke();
+          // Tiny stem
+          ctx.beginPath();
+          ctx.moveTo(-5.5, 0.4);
+          ctx.lineTo(-8.2, -1.6);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // --- Expressive Eye ---
+        const ex = hx + 3.2;
+        const ey = hy - 0.8;
+        const blink = (Math.sin(t * 0.9 + x * 0.1) > 0.97) && emotion !== 'surprised';
+
+        if (pose === 'sleep' || emotion === 'sleep') {
+          ctx.strokeStyle = '#fff5e6';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(ex, ey + 0.5, 2.3, 0.15 * Math.PI, 0.85 * Math.PI);
+          ctx.stroke();
+        } else if (emotion === 'happy' || pose === 'eat') {
+          ctx.strokeStyle = '#fff8ee';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(ex, ey + 1.2, 2.4, 1.15 * Math.PI, 1.85 * Math.PI);
+          ctx.stroke();
+        } else if (emotion === 'strain') {
+          ctx.strokeStyle = '#fff5e6';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(ex - 2, ey - 1.5);
+          ctx.lineTo(ex + 2, ey + 0.2);
+          ctx.lineTo(ex - 2, ey + 1.8);
+          ctx.stroke();
+        } else if (blink) {
+          ctx.strokeStyle = '#fff5e6';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(ex - 2.2, ey);
+          ctx.lineTo(ex + 2.2, ey);
+          ctx.stroke();
+        } else {
+          const eyeR = emotion === 'surprised' ? 3.4 : 2.6;
+          ctx.fillStyle = '#fffaf2';
+          ctx.beginPath();
+          ctx.arc(ex, ey, eyeR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#1b0f0a';
+          ctx.beginPath();
+          ctx.arc(ex + 0.8, ey + clamp(lookY, -1.2, 1.2), eyeR * 0.52, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(ex + 1.3, ey - 0.8 + clamp(lookY, -1, 1), 0.7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Cute tiny smile when happy/cheering
+        if (emotion === 'happy' || pose === 'cheer') {
+          ctx.strokeStyle = '#ffdfc4';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.arc(hx + 4.4, hy + 2.1, 2.1, 0.1 * Math.PI, 0.75 * Math.PI);
+          ctx.stroke();
+        }
+
+        // Optional ruby watermelon cube carried overhead
+        if (carryCube) {
+          ctx.save();
+          ctx.translate(4, -18);
+          ctx.rotate(Math.sin(walkPhase) * 0.12);
+          ctx.fillStyle = '#ff4b5c';
+          ctx.beginPath();
+          ctx.roundRect(-6.5, -6.5, 13, 13, 3);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(255, 220, 225, 0.5)';
+          ctx.beginPath();
+          ctx.roundRect(-4.5, -4.5, 4.5, 3, 1);
+          ctx.fill();
+          ctx.fillStyle = '#241410';
+          ctx.beginPath();
+          ctx.ellipse(2, 1.5, 1.4, 2.1, 0.3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------- Watermelon Slice Renderer ----------------
+  // Wedge oriented as a happy smile/boat: curved green rind on bottom, flat red top edge
+  // Local semicircle space: y = 0 is flat top edge, y = +R is bottom of curved green rind
+  const MELON_R = 104;
+
+  const MELON_SEEDS = [
+    { x: -58, y: 24, rot: -0.35 },
+    { x: -34, y: 34, rot: -0.18 },
+    { x: -12, y: 22, rot: -0.05 },
+    { x: 12,  y: 36, rot: 0.08 },
+    { x: 36,  y: 25, rot: 0.22 },
+    { x: 56,  y: 30, rot: 0.36 },
+    { x: -24, y: 56, rot: -0.12 },
+    { x: 24,  y: 54, rot: 0.15 },
+    { x: 0,   y: 62, rot: 0.02 }
+  ];
+
+  // Pre-defined bite circles along the red flesh for Act 4 feast progression (in semicircle space)
+  const MELON_BITES = [
+    { x: -66, y: 10, r: 28 },
+    { x: 64,  y: 10, r: 28 },
+    { x: -32, y: 8,  r: 30 },
+    { x: 28,  y: 8,  r: 30 },
+    { x: -2,  y: 10, r: 32 },
+    { x: -48, y: 36, r: 28 },
+    { x: 46,  y: 36, r: 28 },
+    { x: -16, y: 40, r: 30 },
+    { x: 18,  y: 40, r: 30 },
+    { x: 0,   y: 58, r: 36 }
+  ];
+
+  function drawWatermelon(ctx, opts) {
+    const {
+      x = MELON_LAND_X,
+      y = GROUND_Y,
+      rot = 0,
+      scale = 1,
+      sx = 1,
+      sy = 1,
+      eaten = 0,     // 0 = fresh full slice, 1 = completely eaten down to rind boat
+      t = 0,
+      tod = 0
+    } = opts;
+
+    const R = MELON_R;
+    const centerOffsetY = -R; // places bottom of curved green rind right at y
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Ground shadow
+    const heightAboveGround = Math.max(0, GROUND_Y - y);
+    const shAlpha = clamp(0.32 - heightAboveGround * 0.0018, 0.08, 0.32);
+    const shScale = clamp(1 - heightAboveGround * 0.0022, 0.55, 1.15);
+    ctx.fillStyle = `rgba(24, 12, 8, ${shAlpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(0, heightAboveGround + 4, 88 * scale * shScale, 13 * scale * shScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(rot);
+    ctx.scale(scale * sx, scale * sy);
+    ctx.translate(0, centerOffsetY);
+
+    // Dusk lighting tint factor
+    const dim = lerp(1, 0.62, smoothstep(invLerp(0.55, 1, tod)));
+
+    // 1. Outer Dark Green Rind (semicircle from 0 to PI)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, R, 0.04, Math.PI - 0.04);
+    ctx.closePath();
+    const rindGrad = ctx.createLinearGradient(0, 0, 0, R);
+    rindGrad.addColorStop(0, `rgb(${Math.round(52 * dim)},${Math.round(146 * dim)},${Math.round(62 * dim)})`);
+    rindGrad.addColorStop(1, `rgb(${Math.round(28 * dim)},${Math.round(92 * dim)},${Math.round(38 * dim)})`);
+    ctx.fillStyle = rindGrad;
+    ctx.fill();
+
+    // Dark botanical rind stripes clipped to outer rind
+    ctx.clip();
+    ctx.strokeStyle = `rgba(${Math.round(16 * dim)},${Math.round(58 * dim)},${Math.round(24 * dim)},0.55)`;
+    ctx.lineWidth = 8;
+    for (let i = -3; i <= 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(i * 30, -10);
+      ctx.quadraticCurveTo(i * 34 + 6, R * 0.55, i * 28 - 4, R + 10);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. Crisp Creamy-White Inner Rind
+    ctx.beginPath();
+    ctx.arc(0, 0, R - 13, 0.05, Math.PI - 0.05);
+    ctx.closePath();
+    ctx.fillStyle = `rgb(${Math.round(242 * dim)},${Math.round(248 * dim)},${Math.round(224 * dim)})`;
+    ctx.fill();
+
+    // 3. Juicy Ruby-Red Flesh (with progressive bite marks!)
+    if (eaten < 0.995) {
+      ctx.save();
+      // Clip to the inner red flesh semicircle
+      ctx.beginPath();
+      ctx.arc(0, 0, R - 20, 0.06, Math.PI - 0.06);
+      ctx.closePath();
+      ctx.clip();
+
+      // If partially eaten, carve out scalloped bite holes using even-odd path
+      const numBites = Math.floor(eaten * MELON_BITES.length);
+      const fracBite = (eaten * MELON_BITES.length) - numBites;
+
+      ctx.beginPath();
+      ctx.rect(-R, -R, R * 2, R * 2.2);
+      for (let i = 0; i < MELON_BITES.length; i++) {
+        let br = 0;
+        if (i < numBites) br = MELON_BITES[i].r;
+        else if (i === numBites && fracBite > 0.01) br = MELON_BITES[i].r * easeOutBack(fracBite);
+        if (br > 0.5) {
+          const b = MELON_BITES[i];
+          ctx.moveTo(b.x + br, b.y);
+          ctx.arc(b.x, b.y, br, 0, Math.PI * 2, true);
+        }
+      }
+      ctx.clip('evenodd');
+
+      // Rich juicy ruby gradient
+      const fleshGrad = ctx.createRadialGradient(-18, 16, 12, 0, 32, R);
+      fleshGrad.addColorStop(0, `rgb(${Math.round(255 * dim)},${Math.round(98 * dim)},${Math.round(108 * dim)})`);
+      fleshGrad.addColorStop(0.55, `rgb(${Math.round(236 * dim)},${Math.round(52 * dim)},${Math.round(70 * dim)})`);
+      fleshGrad.addColorStop(1, `rgb(${Math.round(192 * dim)},${Math.round(32 * dim)},${Math.round(52 * dim)})`);
+      ctx.fillStyle = fleshGrad;
+      ctx.fillRect(-R, -10, R * 2, R + 20);
+
+      // Subtle glossy juice highlight band along top
+      ctx.fillStyle = `rgba(255, 210, 215, ${(0.24 * dim).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(-22, 14, 48, 10, -0.05, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Glossy black teardrop seeds
+      for (const s of MELON_SEEDS) {
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate(s.rot);
+        ctx.fillStyle = '#231412';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 3.8, 6.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.beginPath();
+        ctx.ellipse(-1.1, -1.8, 1.1, 2.0, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Sparkling juice glint on fresh watermelon
+      if (eaten < 0.2) {
+        const glint = 0.5 + 0.5 * Math.sin(t * 4.5);
+        drawSparkle(ctx, -44, 18, 5 + glint * 3, `rgba(255, 250, 236, ${(0.75 * glint).toFixed(2)})`);
+        drawSparkle(ctx, 32, 26, 4 + (1 - glint) * 3, `rgba(255, 244, 224, ${(0.65 * (1 - glint)).toFixed(2)})`);
+      }
+
+      ctx.restore();
+    } else {
+      // Clean empty rind boat interior (hollowed crescent!)
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, R - 20, 0.06, Math.PI - 0.06);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(${Math.round(32 * dim)},${Math.round(44 * dim)},${Math.round(62 * dim)}, 0.55)`;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawSparkle(ctx, x, y, size, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, -size);
+    ctx.quadraticCurveTo(size * 0.18, -size * 0.18, size, 0);
+    ctx.quadraticCurveTo(size * 0.18, size * 0.18, 0, size);
+    ctx.quadraticCurveTo(-size * 0.18, size * 0.18, -size, 0);
+    ctx.quadraticCurveTo(-size * 0.18, -size * 0.18, 0, -size);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawEmotionBubble(ctx, x, y, kind, alpha, t) {
+    if (alpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y + Math.sin(t * 5) * 2.5);
+
+    if (kind === 'exclaim') {
+      // Glowing golden exclamation spark
+      ctx.fillStyle = '#ffe066';
+      ctx.strokeStyle = '#6b3a12';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-4.5, -24, 9, 17, 4.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 1, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (kind === 'melon-thought') {
+      // Cozy speech/thought cloud with mini watermelon inside!
+      ctx.fillStyle = 'rgba(255, 252, 244, 0.94)';
+      ctx.strokeStyle = 'rgba(84, 52, 34, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(-14, -18, 16, 0, Math.PI * 2);
+      ctx.arc(8, -22, 19, 0, Math.PI * 2);
+      ctx.arc(22, -14, 14, 0, Math.PI * 2);
+      ctx.arc(2, -10, 17, 0, Math.PI * 2);
+      ctx.fill();
+      // Little trailing dots
+      ctx.beginPath();
+      ctx.arc(-4, 11, 4.5, 0, Math.PI * 2);
+      ctx.arc(-9, 19, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tiny watermelon slice icon inside bubble
+      ctx.save();
+      ctx.translate(4, -22);
+      ctx.beginPath();
+      ctx.arc(0, 0, 15, 0.05, Math.PI - 0.05);
+      ctx.closePath();
+      ctx.fillStyle = '#2d8a3e';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 0, 12, 0.05, Math.PI - 0.05);
+      ctx.closePath();
+      ctx.fillStyle = '#f2f7dc';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 0, 10.5, 0.05, Math.PI - 0.05);
+      ctx.closePath();
+      ctx.fillStyle = '#f24455';
+      ctx.fill();
+      ctx.fillStyle = '#221412';
+      ctx.beginPath();
+      ctx.arc(-3.5, 4.5, 1.2, 0, Math.PI * 2);
+      ctx.arc(2.5, 5.5, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (kind === 'sweat') {
+      // Animated flying sweat drop
+      const p = (t * 2.2) % 1;
+      ctx.translate(p * 10, -p * 12 + p * p * 16);
+      ctx.globalAlpha = alpha * (1 - p);
+      ctx.fillStyle = '#9ce4ff';
+      ctx.beginPath();
+      ctx.moveTo(0, -6);
+      ctx.quadraticCurveTo(4.5, 1, 0, 5);
+      ctx.quadraticCurveTo(-4.5, 1, 0, -6);
+      ctx.fill();
+    } else if (kind === 'music') {
+      const p = (t * 0.9) % 1;
+      ctx.translate(Math.sin(p * Math.PI * 2) * 5, -p * 26);
+      ctx.globalAlpha = alpha * Math.sin(p * Math.PI);
+      ctx.fillStyle = '#ffe588';
+      ctx.strokeStyle = '#ffe588';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(-3, 2, 4, 3, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(0.5, 1);
+      ctx.lineTo(0.5, -12);
+      ctx.lineTo(8, -14);
+      ctx.stroke();
+    } else if (kind === 'zzz') {
+      ctx.font = 'italic bold 14px Georgia, serif';
+      ctx.fillStyle = '#e8f0ff';
+      for (let i = 0; i < 3; i++) {
+        const p = (t * 0.45 + i * 0.33) % 1;
+        ctx.save();
+        ctx.globalAlpha = alpha * Math.sin(p * Math.PI);
+        ctx.translate(i * 6 + p * 12, -p * 34);
+        const s = 0.7 + p * 0.55;
+        ctx.scale(s, s);
+        ctx.fillText('z', 0, 0);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawSprout(ctx, x, y, growth, t) {
+    if (growth <= 0.01) return;
+    const g = easeOutCubic(growth);
+    const sway = Math.sin(t * 2.5) * 3 * g;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Little watermelon seed nestled in soil
+    ctx.fillStyle = '#241410';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 4.5, 2.8, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Growing tender green stem
+    const h = 30 * g;
+    ctx.strokeStyle = '#7ad65a';
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(sway * 0.4, -h * 0.5, sway, -h);
+    ctx.stroke();
+
+    // Two unfurling cotyledon leaves
+    if (g > 0.25) {
+      const leafG = easeOutBack(invLerp(0.25, 1, g));
+      ctx.save();
+      ctx.translate(sway, -h);
+      ctx.fillStyle = '#8ee667';
+      ctx.beginPath();
+      ctx.ellipse(-7 * leafG, -2 * leafG, 8 * leafG, 4.2 * leafG, -0.45, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#6ec94d';
+      ctx.beginPath();
+      ctx.ellipse(7 * leafG, -2.5 * leafG, 8 * leafG, 4.2 * leafG, 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Soft golden dawn sparkle on the sprout
+    if (g > 0.65) {
+      const sp = invLerp(0.65, 1, g);
+      drawSparkle(ctx, sway + 10, -h - 8, 5 * sp, `rgba(255, 248, 195, ${(0.85 * sp).toFixed(2)})`);
+    }
+    ctx.restore();
+  }
+  // ---------------- 5-Act Storyboard Choreography ----------------
+  const COLONY_COUNT = 12;
+
+  function getChapterTitle(t) {
+    if (t < 6.4) return 'I. The Discovery';
+    if (t < 11.8) return 'II. The Rally';
+    if (t < 16.5) return 'III. All Together';
+    if (t < 24.0) return 'IV. The Great March';
+    if (t < 31.2) return 'V. The Twilight Feast';
+    return 'VI. A Seed for Tomorrow';
+  }
+
+  function drawDustBurst(ctx, x, y, progress) {
+    if (progress <= 0 || progress >= 1) return;
+    const p = easeOutCubic(progress);
+    const alpha = (1 - progress) * 0.55;
+    ctx.save();
+    ctx.fillStyle = `rgba(232, 206, 172, ${alpha.toFixed(3)})`;
+    for (let i = 0; i < 10; i++) {
+      const side = i < 5 ? -1 : 1;
+      const idx = i % 5;
+      const spread = (26 + idx * 24) * p * side;
+      const lift = -Math.sin(progress * Math.PI) * (10 + (idx % 3) * 11);
+      const r = (7 + (idx % 3) * 4) * (0.6 + p * 0.8);
+      ctx.beginPath();
+      ctx.arc(x + spread, y + lift, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawEffortBurst(ctx, x, y, progress) {
+    if (progress <= 0 || progress >= 1) return;
+    const alpha = Math.sin(progress * Math.PI);
+    ctx.save();
+    for (let i = 0; i < 8; i++) {
+      const a = -Math.PI + (i / 7) * Math.PI;
+      const dist = 60 + easeOutCubic(progress) * 75;
+      const sx = x + Math.cos(a) * dist;
+      const sy = y - 24 + Math.sin(a) * dist * 0.65;
+      drawSparkle(ctx, sx, sy, 6 * alpha + 2, `rgba(255, 236, 138, ${(alpha * 0.9).toFixed(2)})`);
+    }
+    ctx.restore();
+  }
+
+  function drawStoryFrame(ctx, t) {
+    // 1. Time-of-day curve (0 = golden afternoon, 0.55 = sunset, 0.95 = starry dusk, then softens to dawn at end)
+    let tod = 0.05;
+    if (t < 16.5) {
+      tod = lerp(0.04, 0.14, smoothstep(t / 16.5));
+    } else if (t < 24.5) {
+      tod = lerp(0.14, 0.62, smoothstep((t - 16.5) / 8.0));
+    } else if (t < 31.5) {
+      tod = lerp(0.62, 0.96, smoothstep((t - 24.5) / 7.0));
+    } else if (t < 35.5) {
+      tod = 0.96;
+    } else {
+      tod = lerp(0.96, 0.18, smoothstep((t - 35.5) / 2.5));
+    }
+
+    // 2. Watermelon state
+    let melonX = MELON_LAND_X;
+    let melonY = GROUND_Y;
+    let melonRot = 0;
+    let melonSx = 1;
+    let melonSy = 1;
+    let melonEaten = 0;
+    let melonVisible = true;
+    let dustProgress = 0;
+    let effortProgress = 0;
+
+    if (t < 1.85) {
+      melonVisible = false;
+    } else if (t < 2.35) {
+      // Dramatic drop from the sky!
+      const p = invLerp(1.85, 2.22, t);
+      const dropY = lerp(-240, GROUND_Y, p * p);
+      melonY = Math.min(dropY, GROUND_Y);
+      if (t >= 2.22) {
+        const b = invLerp(2.22, 2.55, t);
+        const sq = Math.sin(b * Math.PI) * 0.16;
+        melonSx = 1 + sq;
+        melonSy = 1 - sq;
+        dustProgress = invLerp(2.22, 2.95, t);
+      }
+    } else if (t < 2.95) {
+      const b = invLerp(2.22, 2.55, t);
+      if (b < 1) {
+        const sq = Math.sin(b * Math.PI) * 0.14;
+        melonSx = 1 + sq;
+        melonSy = 1 - sq;
+      }
+      dustProgress = invLerp(2.22, 2.95, t);
+    } else if (t >= 12.4 && t < 14.3) {
+      // Straining ants wobble the watermelon slightly
+      const strain = Math.sin((t - 12.4) * 18);
+      melonRot = strain * 0.032;
+      melonX = MELON_LAND_X + Math.abs(strain) * 2.5;
+    } else if (t >= 15.6 && t < 16.5) {
+      // HEAVE! Lifting the watermelon onto their backs
+      const p = easeOutBack(invLerp(15.6, 16.35, t));
+      melonY = lerp(GROUND_Y, GROUND_Y - 26, p);
+      melonRot = Math.sin(p * Math.PI) * -0.05;
+      effortProgress = invLerp(15.75, 16.55, t);
+    } else if (t >= 16.5 && t < 23.6) {
+      // The Great March Home!
+      const p = smootherstep(invLerp(16.5, 23.6, t));
+      melonX = lerp(MELON_LAND_X, 315, p);
+      melonY = GROUND_Y - 26 + Math.abs(Math.sin(t * 9.5)) * -3.5;
+      melonRot = Math.sin(t * 4.75) * 0.025;
+      effortProgress = invLerp(15.75, 16.55, t);
+    } else if (t >= 23.6 && t < 24.3) {
+      // Gently setting watermelon down beside the anthill
+      const p = easeOutCubic(invLerp(23.6, 24.2, t));
+      melonX = 315;
+      melonY = lerp(GROUND_Y - 26, GROUND_Y, p);
+      const sq = Math.sin(p * Math.PI) * 0.06;
+      melonSx = 1 + sq;
+      melonSy = 1 - sq;
+    } else if (t >= 24.3) {
+      melonX = 315;
+      melonY = GROUND_Y;
+      // Progressive feast bites during Act IV
+      melonEaten = smoothstep(invLerp(24.7, 30.9, t));
+      if (t >= 31.1) melonEaten = 1.0;
+    }
+
+    // 3. Camera System (world-space X of viewport center, zoom, shake)
+    let camTargetX = 690;
+    let camZoom = 1.0;
+    let shakeX = 0, shakeY = 0;
+
+    if (t < 5.1) {
+      // Act I: Follow Scout discovering the watermelon
+      camTargetX = lerp(660, 865, smootherstep(invLerp(0.4, 3.2, t)));
+      camZoom = lerp(1.0, 1.06, smootherstep(invLerp(2.1, 4.4, t)));
+    } else if (t < 11.4) {
+      // Act II: Pan smoothly left to the Anthill for the Rally, then track colony heading right
+      if (t < 7.0) {
+        camTargetX = lerp(865, 250, smootherstep(invLerp(5.1, 6.9, t)));
+        camZoom = lerp(1.06, 1.04, smootherstep(invLerp(5.1, 6.9, t)));
+      } else if (t < 9.3) {
+        camTargetX = 250;
+        camZoom = 1.04;
+      } else {
+        camTargetX = lerp(250, 860, smootherstep(invLerp(9.3, 12.2, t)));
+        camZoom = lerp(1.04, 1.0, smootherstep(invLerp(9.3, 12.2, t)));
+      }
+    } else if (t < 16.5) {
+      // Act IIIa: Struggle & Lift at the watermelon
+      camTargetX = lerp(250, 860, smootherstep(invLerp(9.3, 12.2, t)));
+      camZoom = lerp(1.0, 1.07, smootherstep(invLerp(13.8, 16.2, t)));
+    } else if (t < 24.0) {
+      // Act IIIb: Track the glorious watermelon march home
+      camTargetX = melonX - 30;
+      camZoom = lerp(1.07, 1.02, smootherstep(invLerp(16.5, 22.0, t)));
+    } else {
+      // Act IV & V: Cozy framing of Anthill + Watermelon Feast + Seed Sprout
+      camTargetX = lerp(285, 255, smootherstep(invLerp(24.0, 32.0, t)));
+      camZoom = lerp(1.02, 1.09, smootherstep(invLerp(24.5, 33.5, t)));
+    }
+
+    // Impact shake when watermelon lands
+    if (t >= 2.22 && t < 2.65) {
+      const decay = 1 - invLerp(2.22, 2.65, t);
+      shakeX = Math.sin(t * 78) * 7 * decay;
+      shakeY = Math.cos(t * 64) * 5.5 * decay;
+    }
+
+    const camX = camTargetX - REF_W * 0.5;
+
+    // 4. Draw Sky, Stars, Moon, Sun, Clouds, Shooting Star, Parallax Hills
+    drawSkyAndSun(ctx, t, tod, camX);
+    drawShootingStar(ctx, t);
+    drawHills(ctx, tod, camX);
+
+    // 5. Enter World Space (Camera Zoom + Pan + Shake)
+    ctx.save();
+    ctx.translate(REF_W * 0.5 + shakeX, REF_H * 0.54 + shakeY);
+    ctx.scale(camZoom, camZoom);
+    ctx.translate(-camTargetX, -REF_H * 0.54);
+
+    // Draw World Ground, Path, Blanket, Grass, Flowers, Anthill
+    drawWorldBackground(ctx, t, tod);
+
+    // Draw Dust Puff behind/around melon landing
+    if (dustProgress > 0 && dustProgress < 1) {
+      drawDustBurst(ctx, MELON_LAND_X, GROUND_Y + 2, dustProgress);
+    }
+
+    // 6. Compute & Draw Colony Ants (back layer / under melon)
+    drawColonyAnts(ctx, t, tod, melonX, melonY, melonEaten);
+
+    // 7. Draw Watermelon
+    if (melonVisible) {
+      drawWatermelon(ctx, {
+        x: melonX,
+        y: melonY,
+        rot: melonRot,
+        scale: 1,
+        sx: melonSx,
+        sy: melonSy,
+        eaten: melonEaten,
+        t,
+        tod
+      });
+    }
+
+    // Effort golden sparkles on lift
+    if (effortProgress > 0 && effortProgress < 1) {
+      drawEffortBurst(ctx, melonX, melonY, effortProgress);
+    }
+
+    // 8. Draw Scout Ant (protagonist, drawn in front / on top of melon when riding!)
+    drawScoutAnt(ctx, t, tod, melonX, melonY, melonEaten);
+
+    // 9. Epilogue Seed & Sprout (Act V)
+    if (t >= 31.0) {
+      const sproutGrowth = smoothstep(invLerp(33.2, 37.0, t));
+      drawSprout(ctx, 442, GROUND_Y + 4, sproutGrowth, t);
+    }
+
+    ctx.restore();
+
+    // 10. Foreground Parallax Grass Silhouettes & Atmospheric Pollen / Fireflies
+    drawForegroundParallax(ctx, t, tod, camX);
+    drawAtmosphericParticles(ctx, t, tod, camX);
+
+    // 11. Soft Film Vignette & Storybook Title / Closing Credit
+    drawFilmFinish(ctx, t, tod);
+  }
+
+  // ---------------- Scout Ant Choreography ----------------
+  function drawScoutAnt(ctx, t, tod, melonX, melonY, melonEaten) {
+    let x = 520;
+    let y = GROUND_Y;
+    let dir = 1;
+    let speed = 0;
+    let pose = 'walk';
+    let emotion = null;
+    let lookY = 0;
+    let bellyFull = 0;
+    let bubble = null;
+    let bubbleAlpha = 0;
+
+    if (t < 2.25) {
+      // Marching briskly across the sunlit meadow
+      const p = invLerp(0, 2.25, t);
+      x = lerp(490, 815, p);
+      dir = 1;
+      speed = 1;
+    } else if (t < 3.45) {
+      // Startled! Watermelon just landed right in front of it!
+      x = 815;
+      dir = 1;
+      emotion = 'surprised';
+      lookY = -1.0;
+      const hop = invLerp(2.25, 2.55, t);
+      if (hop < 1) {
+        y = GROUND_Y - Math.sin(hop * Math.PI) * 18;
+        pose = 'jump';
+      }
+      bubble = 'exclaim';
+      bubbleAlpha = smoothstep(invLerp(2.3, 2.55, t)) * (1 - smoothstep(invLerp(3.2, 3.45, t)));
+    } else if (t < 4.9) {
+      // Approaches, sniffs, jumps twice with pure joy!
+      const walkP = invLerp(3.45, 4.0, t);
+      x = lerp(815, 855, easeOutCubic(walkP));
+      dir = 1;
+      speed = walkP < 1 ? 0.7 : 0;
+      emotion = 'happy';
+      if (t >= 4.05) {
+        const j = ((t - 4.05) / 0.42) % 1;
+        y = GROUND_Y - Math.sin(j * Math.PI) * 22;
+        pose = 'jump';
+      }
+    } else if (t < 6.85) {
+      // Dashes left back to the anthill!
+      const p = smootherstep(invLerp(4.9, 6.85, t));
+      x = lerp(855, ANTHILL_X + 62, p);
+      dir = -1;
+      speed = 2.0;
+      emotion = 'determined';
+    } else if (t < 8.7) {
+      // Rallies the colony outside the anthill with watermelon thought bubble!
+      x = ANTHILL_X + 62;
+      dir = -1;
+      pose = 'cheer';
+      emotion = 'happy';
+      bubble = 'melon-thought';
+      bubbleAlpha = smoothstep(invLerp(6.95, 7.3, t)) * (1 - smoothstep(invLerp(8.35, 8.7, t)));
+    } else if (t < 12.4) {
+      // Leads the colony marching rightward back to the watermelon
+      const p = smootherstep(invLerp(8.7, 12.4, t));
+      x = lerp(ANTHILL_X + 62, 845, p);
+      dir = 1;
+      speed = 1.65;
+      emotion = 'happy';
+    } else if (t < 14.3) {
+      // Watches the first 3 ants strain, then gets an idea!
+      x = 810;
+      dir = 1;
+      emotion = t > 13.7 ? 'surprised' : null;
+      if (t > 13.7) {
+        bubble = 'exclaim';
+        bubbleAlpha = smoothstep(invLerp(13.7, 13.9, t)) * (1 - smoothstep(invLerp(14.15, 14.3, t)));
+      }
+    } else if (t < 14.9) {
+      // Leaps gracefully up onto the flat top of the watermelon!
+      const p = invLerp(14.3, 14.9, t);
+      x = lerp(810, MELON_LAND_X, p);
+      y = lerp(GROUND_Y, GROUND_Y - MELON_R, p) - Math.sin(p * Math.PI) * 58;
+      dir = 1;
+      pose = 'jump';
+      emotion = 'happy';
+    } else if (t < 16.5) {
+      // Directing the colony from atop the watermelon!
+      x = melonX;
+      y = melonY - MELON_R;
+      dir = -1;
+      pose = 'cheer';
+      emotion = 'happy';
+    } else if (t < 23.6) {
+      // Proud captain riding the watermelon all the way home!
+      x = melonX;
+      y = melonY - MELON_R;
+      dir = -1;
+      pose = 'cheer';
+      emotion = 'happy';
+      bubble = 'music';
+      bubbleAlpha = 0.85;
+    } else if (t < 24.5) {
+      // Hops down beside the watermelon for the feast
+      const p = invLerp(23.6, 24.25, t);
+      x = lerp(melonX, melonX - 64, p);
+      y = lerp(melonY - MELON_R, GROUND_Y, p) - Math.sin(p * Math.PI) * 32;
+      dir = 1;
+      pose = p < 1 ? 'jump' : 'walk';
+      emotion = 'happy';
+    } else if (t < 30.6) {
+      // Feasting happily!
+      x = melonX - 64 + Math.sin(t * 2) * 3;
+      y = GROUND_Y;
+      dir = 1;
+      pose = 'eat';
+      emotion = 'happy';
+      bellyFull = smoothstep(invLerp(25.2, 30.4, t));
+    } else if (t < 31.3) {
+      // Hops into the clean green rind crescent boat
+      const p = invLerp(30.6, 31.25, t);
+      x = lerp(melonX - 64, melonX, p);
+      y = lerp(GROUND_Y, GROUND_Y - 22, p) - Math.sin(p * Math.PI) * 44;
+      dir = 1;
+      pose = 'jump';
+      emotion = 'happy';
+      bellyFull = 1;
+    } else {
+      // Curled up sleeping peacefully in the watermelon-rind boat under the stars!
+      x = melonX + 2;
+      y = GROUND_Y - 22;
+      dir = 1;
+      pose = 'sleep';
+      emotion = 'sleep';
+      bellyFull = 1;
+      bubble = 'zzz';
+      bubbleAlpha = smoothstep(invLerp(31.8, 32.8, t)) * (1 - smoothstep(invLerp(36.2, 37.4, t)));
+    }
+
+    drawAnt(ctx, {
+      x,
+      y,
+      dir,
+      scale: 1.08,
+      walkPhase: t * (speed > 1.3 ? 19 : 13),
+      speed,
+      pose,
+      isScout: true,
+      emotion,
+      lookY,
+      bellyFull,
+      t,
+      tod
+    });
+
+    if (bubble && bubbleAlpha > 0.01) {
+      drawEmotionBubble(ctx, x + dir * 10, y - 34, bubble, bubbleAlpha, t);
+    }
+  }
+
+  // ---------------- Colony Ants Choreography ----------------
+  function drawColonyAnts(ctx, t, tod, melonX, melonY, melonEaten) {
+    // Colony emerges starting at t = 7.4s
+    if (t < 7.3) return;
+
+    for (let i = 0; i < COLONY_COUNT; i++) {
+      const stagger = i * 0.16;
+      const scale = 0.86 + (i % 3) * 0.08;
+      let visible = true;
+      let x = ANTHILL_X + 12;
+      let y = GROUND_Y;
+      let dir = 1;
+      let speed = 0;
+      let pose = 'walk';
+      let emotion = null;
+      let carryCube = false;
+      let bellyFull = 0;
+      let showSweat = false;
+
+      if (t < 7.45 + stagger) {
+        visible = false;
+      } else if (t < 12.2 + stagger * 0.6) {
+        // Pouring out of anthill and marching right toward watermelon
+        const startT = 7.45 + stagger;
+        const endT = 12.2 + stagger * 0.6;
+        const p = smootherstep(invLerp(startT, endT, t));
+        const targetX = i < 3 ? (MELON_LAND_X - 102 - i * 24) : (MELON_LAND_X - 168 - (i - 3) * 28);
+        x = lerp(ANTHILL_X + 12, targetX, p);
+        dir = 1;
+        speed = 1.5;
+        emotion = 'happy';
+      } else if (t < 14.3) {
+        // First 3 ants strain to push the watermelon; others watch & cheer
+        if (i < 3) {
+          x = MELON_LAND_X - 102 - i * 20;
+          dir = 1;
+          pose = 'push';
+          emotion = 'strain';
+          showSweat = (i === 0);
+        } else {
+          x = MELON_LAND_X - 168 - (i - 3) * 28;
+          dir = 1;
+          pose = 'walk';
+          speed = 0;
+        }
+      } else if (t < 15.65) {
+        // Everyone scurries underneath the curved green rind!
+        const p = smootherstep(invLerp(14.3, 15.55, t));
+        const fromX = i < 3 ? (MELON_LAND_X - 102 - i * 20) : (MELON_LAND_X - 168 - (i - 3) * 28);
+        const slotX = MELON_LAND_X - 78 + (i / (COLONY_COUNT - 1)) * 156;
+        x = lerp(fromX, slotX, p);
+        dir = p > 0.85 ? -1 : 1;
+        speed = p < 0.95 ? 1.7 : 0;
+      } else if (t < 23.6) {
+        // Lifting and marching the giant watermelon home in unison!
+        const slotOffset = -78 + (i / (COLONY_COUNT - 1)) * 156;
+        x = melonX + slotOffset;
+        y = GROUND_Y;
+        dir = -1;
+        pose = 'lift';
+        speed = t >= 16.5 ? 1.25 : 0;
+        emotion = t >= 16.5 ? 'happy' : 'strain';
+      } else if (t < 31.2) {
+        // Twilight Feast!
+        const feastT = t - 23.6;
+        bellyFull = smoothstep(invLerp(25.5, 30.2, t));
+        if (i % 3 === 0) {
+          // Carrying little ruby cubes back and forth into the glowing anthill!
+          const trip = ((feastT * 0.42 + i * 0.21) % 2);
+          if (trip < 1) {
+            x = lerp(melonX - 45, ANTHILL_X + 12, smootherstep(trip));
+            dir = -1;
+            carryCube = true;
+            speed = 1.1;
+          } else {
+            x = lerp(ANTHILL_X + 12, melonX - 45, smootherstep(trip - 1));
+            dir = 1;
+            carryCube = false;
+            speed = 1.2;
+          }
+          emotion = 'happy';
+          if (t > 30.2 && x < ANTHILL_X + 26) visible = false;
+        } else {
+          // Nibbling around the watermelon, then heading home to sleep around 30.2..31.2
+          const seatX = melonX - 72 + (i / (COLONY_COUNT - 1)) * 148;
+          if (t < 29.8 + (i % 4) * 0.2) {
+            x = seatX;
+            dir = seatX < melonX ? 1 : -1;
+            pose = 'eat';
+            emotion = 'happy';
+          } else {
+            const retP = smootherstep(invLerp(29.8 + (i % 4) * 0.2, 31.1 + (i % 4) * 0.15, t));
+            x = lerp(seatX, ANTHILL_X + 12, retP);
+            dir = -1;
+            speed = 0.9;
+            emotion = 'happy';
+            if (retP > 0.96) visible = false;
+          }
+        }
+      } else {
+        // All colony ants tucked cozily inside the glowing anthill for the night!
+        visible = false;
+      }
+
+      if (!visible) continue;
+
+      drawAnt(ctx, {
+        x,
+        y,
+        dir,
+        scale,
+        walkPhase: t * (speed > 1.3 ? 18 : 13) + i * 1.1,
+        speed,
+        pose,
+        isScout: false,
+        emotion,
+        carryCube,
+        bellyFull,
+        t,
+        tod
+      });
+
+      if (showSweat) {
+        drawEmotionBubble(ctx, x - 6, y - 28, 'sweat', 0.9, t);
+      }
+    }
+  }
+
+  // ---------------- Cinematic Vignette & Title Cards ----------------
+  function drawFilmFinish(ctx, t, tod) {
+    // Subtle warm/cool atmospheric vignette
+    const vig = ctx.createRadialGradient(REF_W * 0.5, REF_H * 0.48, REF_W * 0.34, REF_W * 0.5, REF_H * 0.5, REF_W * 0.72);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, tod > 0.6 ? 'rgba(6, 8, 22, 0.48)' : 'rgba(28, 18, 8, 0.28)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, REF_W, REF_H);
+
+    // Subtle opening storybook title (0.3s - 3.3s) — never obscures the center action
+    const titleAlpha = smoothstep(invLerp(0.25, 1.0, t)) * (1 - smoothstep(invLerp(2.4, 3.3, t)));
+    if (titleAlpha > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = titleAlpha;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#fff9ee';
+      ctx.shadowColor = 'rgba(40, 24, 10, 0.38)';
+      ctx.shadowBlur = 16;
+      ctx.font = 'italic 600 42px Georgia, "Times New Roman", serif';
+      ctx.fillText('The Watermelon', 64, 96);
+      ctx.font = '400 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.fillStyle = 'rgba(255, 246, 226, 0.86)';
+      ctx.fillText('A TINY TALE OF TEAMWORK', 68, 124);
+      ctx.restore();
+    }
+
+    // Gentle closing credit in Epilogue (33.0s - 36.8s)
+    const endAlpha = smoothstep(invLerp(33.0, 34.0, t)) * (1 - smoothstep(invLerp(36.0, 37.0, t)));
+    if (endAlpha > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = endAlpha;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#fff8e8';
+      ctx.shadowColor = 'rgba(8, 10, 26, 0.65)';
+      ctx.shadowBlur = 14;
+      ctx.font = 'italic 500 30px Georgia, "Times New Roman", serif';
+      ctx.fillText('Every frame drawn with JavaScript', REF_W * 0.5, 128);
+      ctx.font = '400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.fillStyle = 'rgba(255, 242, 214, 0.72)';
+      ctx.fillText('— FIN —', REF_W * 0.5, 158);
+      ctx.restore();
+    }
+
+    // Gentle seamless warm fade at loop boundary (last 0.75s -> first 0.55s)
+    let loopFade = 0;
+    if (t > TOTAL_DURATION - 0.75) {
+      loopFade = smoothstep(invLerp(TOTAL_DURATION - 0.75, TOTAL_DURATION, t));
+    } else if (t < 0.5) {
+      loopFade = 1 - smoothstep(invLerp(0, 0.5, t));
+    }
+    if (loopFade > 0.005) {
+      ctx.fillStyle = `rgba(24, 18, 14, ${(loopFade * 0.85).toFixed(3)})`;
+      ctx.fillRect(0, 0, REF_W, REF_H);
+    }
+  }
+
+  // ---------------- Playback & HUD ----------------
+  let storyTime = 0;
+  let playing = true;
+  let lastNow = performance.now();
+
+  const btnPlay = document.getElementById('btn-play');
+  const btnRestart = document.getElementById('btn-restart');
+  const chapterLabel = document.getElementById('chapter-label');
+  const scrubFill = document.getElementById('scrub-fill');
+  const scrubber = document.getElementById('scrubber');
+  const timeLabel = document.getElementById('time-label');
+
+  function formatTime(sec) {
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}:${rem < 10 ? '0' : ''}${rem}`;
+  }
+
+  btnPlay.addEventListener('click', () => {
+    playing = !playing;
+    btnPlay.innerHTML = playing ? '&#10074;&#10074;' : '&#9654;';
+  });
+  btnRestart.addEventListener('click', () => {
+    storyTime = 0;
+    if (!playing) {
+      playing = true;
+      btnPlay.innerHTML = '&#10074;&#10074;';
+    }
+  });
+  scrubber.addEventListener('click', (e) => {
+    const rect = scrubber.getBoundingClientRect();
+    const frac = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    storyTime = frac * TOTAL_DURATION;
+  });
+
+  let hudTimer = null;
+  window.addEventListener('mousemove', () => {
+    document.body.classList.add('hud-active');
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => document.body.classList.remove('hud-active'), 2200);
+  });
+
+  function renderFrame(t) {
+    // Cover-fit 1280x720 into viewport cleanly
+    const scale = Math.max(viewW / REF_W, viewH / REF_H);
+    const offsetX = (viewW - REF_W * scale) * 0.5;
+    const offsetY = (viewH - REF_H * scale) * 0.5;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#14110f';
+    ctx.fillRect(0, 0, viewW, viewH);
+
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    if (typeof drawStoryFrame === 'function') {
+      drawStoryFrame(ctx, t);
+    }
+
+    ctx.restore();
+
+    // Update HUD
+    const pct = (t / TOTAL_DURATION) * 100;
+    scrubFill.style.width = `${pct.toFixed(2)}%`;
+    timeLabel.textContent = `${formatTime(t)} / ${formatTime(TOTAL_DURATION)}`;
+    if (typeof getChapterTitle === 'function') {
+      chapterLabel.textContent = getChapterTitle(t);
+    }
+  }
+
+  function tick(now) {
+    const dt = Math.min((now - lastNow) / 1000, 0.05);
+    lastNow = now;
+    if (playing) {
+      storyTime += dt;
+      if (storyTime >= TOTAL_DURATION) storyTime -= TOTAL_DURATION;
+    }
+    renderFrame(storyTime);
+    requestAnimationFrame(tick);
+  }
+
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

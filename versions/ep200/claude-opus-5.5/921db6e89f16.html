@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Brasswick: a city that plays a waltz</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#070914}
+  body{background:radial-gradient(ellipse at 50% 80%,#3b2a4a 0%,#191b3a 45%,#070914 100%)}
+  canvas{display:block}
+  #cap{position:fixed;left:30px;bottom:26px;color:#f3e3c3;pointer-events:none;
+       opacity:0;animation:fade 1.4s .25s forwards;text-shadow:0 2px 18px rgba(0,0,0,.6)}
+  #cap h1{font:italic 400 28px/1.1 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;margin:0 0 7px}
+  #cap p{font:500 10.5px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;letter-spacing:.2em;
+         text-transform:uppercase;opacity:.62;margin:0}
+  #bar{font-variant-numeric:tabular-nums}
+  #snd{position:fixed;right:26px;bottom:26px;padding:9px 16px;border-radius:999px;
+       font:500 11px/1 ui-sans-serif,system-ui,-apple-system,sans-serif;letter-spacing:.16em;
+       text-transform:uppercase;color:#f6e7c8;background:rgba(20,16,34,.55);
+       border:1px solid rgba(246,231,200,.25);backdrop-filter:blur(6px);cursor:pointer;
+       opacity:0;transition:opacity .6s;pointer-events:none}
+  #snd.show{opacity:1;pointer-events:auto;animation:pulse 2.4s ease-in-out infinite}
+  @keyframes fade{to{opacity:1}}
+  @keyframes pulse{50%{border-color:rgba(246,231,200,.6)}}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="cap">
+  <h1>The Brasswick Waltz</h1>
+  <p>every tower plucks a steel tooth &middot; synthesized live &middot; <span id="bar">bar 1 / 16</span></p>
+</div>
+<div id="snd">&#9835;&nbsp; tap anywhere for sound</div>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* ---------- The waltz: an original 16-bar tune in 3/4 ---------- */
+const BPM = 138, BEAT = 60 / BPM, BARS = 16, T = BARS * 3 * BEAT;
+const CH = {
+  C:  [48, [64, 67]], Am: [45, [60, 64]], F:  [53, [60, 65]], G:  [55, [59, 62]],
+  Dm: [50, [62, 65]], G7: [55, [59, 65]], Em: [52, [59, 64]]
+};
+const PROG = ['C','Am','F','G','C','Am','Dm','G7','F','G','Em','Am','F','G7','C','C'];
+const MEL = [
+  [[0,79],[2,76]],
+  [[0,81],[1,79],[2,76]],
+  [[0,77],[1,76],[1.5,74],[2,72]],
+  [[0,74],[2,79]],
+  [[0,79],[2,84]],
+  [[0,83],[1,81],[2,76]],
+  [[0,77],[1,81],[2,84]],
+  [[0,83],[2,79]],
+  [[0,81],[1,77],[2,72]],
+  [[0,74],[1,79],[2,83]],
+  [[0,83],[1,79],[2,76]],
+  [[0,76],[1,81],[1.5,79],[2,76]],
+  [[0,77],[1,81],[2,84]],
+  [[0,83],[1,77],[2,74]],
+  [[0,72],[1,76],[2,79]],
+  [[0,84],[2,74]]
+];
+const notes = [];
+PROG.forEach((c, b) => {
+  const [bass, pair] = CH[c], t0 = b * 3 * BEAT;
+  notes.push({ t: t0, m: bass, v: 0.85, role: 2 });
+  const beats = b === 15 ? [1] : [1, 2];
+  for (const bt of beats) for (const m of pair) notes.push({ t: t0 + bt * BEAT, m, v: 0.42, role: 1 });
+  for (const [bt, m] of MEL[b]) notes.push({ t: t0 + bt * BEAT, m, v: 0.95, role: 0 });
+});
+notes.sort((a, b) => a.t - b.t);
+const teeth = [...new Set(notes.map(n => n.m))].sort((a, b) => a - b);
+const N = teeth.length;
+notes.forEach(n => { n.col = teeth.indexOf(n.m); n.phi = 2 * Math.PI * n.t / T; });
+
+/* ---------- Renderer, sky, light ---------- */
+const R = 6.5, SP = 0.7, H0 = 3.2, RP = R + H0;
+const SPAN = N * SP, L = SPAN + 0.6;
+const colX = i => (i - (N - 1) / 2) * SP;
+const rand = (() => { let s = 20261206; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); })();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const DPR = Math.min(devicePixelRatio, 1.5);
+renderer.setPixelRatio(DPR);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x1b1834, 34, 95);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 800);
+camera.position.set(13, 13, 20);
+
+const sky = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 16), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  vertexShader: `varying vec3 vD; void main(){ vD = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `varying vec3 vD; void main(){
+    float y = vD.y;
+    vec3 zen = vec3(0.025,0.03,0.09), mid = vec3(0.10,0.08,0.20), hor = vec3(0.42,0.20,0.26);
+    vec3 c = mix(vec3(0.035,0.03,0.07), hor, smoothstep(-0.3, 0.0, y));
+    c = mix(c, mid, smoothstep(0.02, 0.25, y));
+    c = mix(c, zen, smoothstep(0.2, 0.85, y));
+    c += vec3(0.35,0.16,0.10) * pow(max(0., 1. - abs(y + 0.02) * 4.), 3.) * (0.6 + 0.4 * vD.z);
+    gl_FragColor = vec4(c, 1.); }`
+}));
+scene.add(sky);
+
+{ // stars
+  const n = 1800, p = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = rand() * 2 * Math.PI, v = 0.05 + rand() * 0.95, r = 380;
+    const c = Math.sqrt(1 - v * v);
+    p.set([Math.cos(u) * c * r, v * r, Math.sin(u) * c * r], i * 3);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xdfe6ff, size: 1.4, sizeAttenuation: false, fog: false, transparent: true, opacity: 0.85 })));
+  const moon = new THREE.Mesh(new THREE.SphereGeometry(7, 32, 16), new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 2.0, 1.6), fog: false, toneMapped: false }));
+  moon.position.set(-115, 30, -250); scene.add(moon);
+}
+
+scene.add(new THREE.HemisphereLight(0x8a96ff, 0x2a1810, 0.55));
+const key = new THREE.DirectionalLight(0xffd6a8, 2.1);
+key.position.set(-12, 22, 14); key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -16, right: 16, top: 16, bottom: -16, near: 1, far: 70 });
+key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x7f9cff, 1.3); rim.position.set(14, 8, -18); scene.add(rim);
+const combGlow = new THREE.PointLight(0xffb060, 0, 9, 1.6); combGlow.position.set(0, RP + 0.8, 0.4); scene.add(combGlow);
+
+/* ---------- The drum ---------- */
+const brass = new THREE.MeshStandardMaterial({ color: 0xc39a52, metalness: 0.92, roughness: 0.34, envMapIntensity: 0.55 });
+const steel = new THREE.MeshStandardMaterial({ color: 0xd3d7de, metalness: 1, roughness: 0.22, envMapIntensity: 0.8 });
+const drum = new THREE.Group(); scene.add(drum);
+
+const streetTex = (() => {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 2048;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#8a6a3a'; g.fillRect(0, 0, 256, 2048);
+  for (let i = 0; i < 2048; i += 3) { g.fillStyle = `rgba(255,230,170,${0.03 + Math.random() * 0.05})`; g.fillRect(0, i, 256, 1); }
+  for (let i = 0; i < N - 1; i++) {
+    const y = ((colX(i) + SP / 2) + L / 2) / L * 2048, w = SP * 0.36 / L * 2048;
+    g.fillStyle = '#2b2520'; g.fillRect(0, y - w / 2, 256, w);
+    g.fillStyle = 'rgba(255,214,140,.55)';
+    for (let x = 0; x < 256; x += 32) g.fillRect(x, y - 0.6, 14, 1.2);
+  }
+  const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(10, 1);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+})();
+const drumBody = new THREE.Mesh(new THREE.CylinderGeometry(R, R, L, 160, 1, true),
+  new THREE.MeshStandardMaterial({ map: streetTex, metalness: 0.6, roughness: 0.55, envMapIntensity: 0.5 }));
+drumBody.rotation.z = Math.PI / 2; drumBody.receiveShadow = true; drum.add(drumBody);
+
+for (const s of [-1, 1]) {
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(R + 0.3, R + 0.3, 0.3, 160), brass);
+  cap.rotation.z = Math.PI / 2; cap.position.x = s * (L / 2 + 0.15); cap.castShadow = cap.receiveShadow = true; drum.add(cap);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.4, 0.5, 48), brass);
+  hub.rotation.z = Math.PI / 2; hub.position.x = s * (L / 2 + 0.45); drum.add(hub);
+  for (const rr of [R - 1.2, R - 2.8]) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(rr, 0.05, 8, 160), brass);
+    ring.rotation.y = Math.PI / 2; ring.position.x = s * (L / 2 + 0.31); drum.add(ring);
+  }
+}
+{ // gear teeth on the right end cap
+  const n = 96, gm = new THREE.InstancedMesh(new THREE.BoxGeometry(0.28, 0.32, 0.22), brass, n), m = new THREE.Matrix4(), q = new THREE.Quaternion();
+  for (let i = 0; i < n; i++) {
+    const a = i / n * Math.PI * 2;
+    q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), a);
+    m.compose(new THREE.Vector3(L / 2 + 0.15, Math.cos(a) * (R + 0.42), Math.sin(a) * (R + 0.42)), q, new THREE.Vector3(1, 1, 1));
+    gm.setMatrixAt(i, m);
+  }
+  drum.add(gm);
+}
+
+/* ---------- The city ---------- */
+const X = new THREE.Vector3(1, 0, 0), _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3(), _s = new THREE.Vector3();
+function place(mesh, i, x, phi, r0, sx, sy, sz) {
+  _q.setFromAxisAngle(X, phi);
+  _p.set(x, Math.cos(phi) * r0, Math.sin(phi) * r0);
+  _s.set(sx, sy, sz);
+  mesh.setMatrixAt(i, _m.compose(_p, _q, _s));
+}
+
+const nSlots = Math.floor(2 * Math.PI * R / 0.36), dPhi = 2 * Math.PI / nSlots;
+const occ = Array.from({ length: N }, () => new Uint8Array(nSlots));
+for (const n of notes) {
+  const s = Math.round(n.phi / dPhi) % nSlots;
+  occ[n.col][s] = 2; occ[n.col][(s + 1) % nSlots] ||= 1; occ[n.col][(s - 1 + nSlots) % nSlots] ||= 1;
+}
+
+const blds = [];   // {x, phi, w, h, d, seed, glowOf}
+const trees = [];
+const PAL = [0x9a8c7c, 0x76808e, 0xa0715b, 0x7f8e7d, 0xb3a28c, 0x666c80, 0x8d6f78, 0xa89a7a];
+notes.forEach((n, k) => {
+  const hb = (n.role === 0 ? 1.7 : n.role === 2 ? 1.2 : 0.95) + rand() * 0.9;
+  n.top = hb;
+  blds.push({ x: colX(n.col), phi: n.phi, w: 0.46, h: hb * 0.62, d: 0.32, seed: rand(), note: k, col: PAL[(rand() * 8) | 0] });
+  blds.push({ x: colX(n.col), phi: n.phi, w: 0.32, h: hb, d: 0.22, seed: rand(), note: k, col: PAL[(rand() * 8) | 0] });
+});
+for (let c = 0; c < N; c++) for (let s = 0; s < nSlots; s++) {
+  if (occ[c][s] === 2) continue;
+  const phi = s * dPhi + (rand() - 0.5) * dPhi * 0.15;
+  const r = rand();
+  if (r < 0.8) {
+    const dist = 0.5 + 0.5 * Math.sin(phi * 3 + c * 0.45) * Math.cos(phi * 2 - c * 0.3);
+    let h = 0.22 + rand() * 0.45 + dist * dist * 1.25;
+    if (occ[c][s] === 1) h = Math.min(h, 0.7);
+    blds.push({ x: colX(c) + (rand() - 0.5) * 0.05, phi, w: 0.36 + rand() * 0.1, h, d: 0.22 + rand() * 0.08, seed: rand(), note: -1, col: PAL[(rand() * 8) | 0] });
+  } else trees.push({ x: colX(c) + (rand() - 0.5) * 0.15, phi, h: 0.3 + rand() * 0.25 });
+}
+
+const boxG = new THREE.BoxGeometry(1, 1, 1); boxG.translate(0, 0.5, 0);
+const bGeo = boxG.clone();
+const aSize = new Float32Array(blds.length * 3), aSeed = new Float32Array(blds.length), aGlow = new Float32Array(blds.length);
+blds.forEach((b, i) => { aSize.set([b.w, b.h, b.d], i * 3); aSeed[i] = b.seed; });
+bGeo.setAttribute('aSize', new THREE.InstancedBufferAttribute(aSize, 3));
+bGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(aSeed, 1));
+const glowAttr = new THREE.InstancedBufferAttribute(aGlow, 1); glowAttr.setUsage(THREE.DynamicDrawUsage);
+bGeo.setAttribute('aGlow', glowAttr);
+
+const bMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0.05, envMapIntensity: 0.4 });
+bMat.onBeforeCompile = sh => {
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', `#include <common>
+      attribute vec3 aSize; attribute float aSeed; attribute float aGlow;
+      varying vec3 vLoc; varying vec3 vNl; varying float vSeed; varying float vGlow;`)
+    .replace('#include <begin_vertex>', `#include <begin_vertex>
+      vLoc = position * aSize; vNl = normal; vSeed = aSeed; vGlow = aGlow;`);
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', `#include <common>
+      varying vec3 vLoc; varying vec3 vNl; varying float vSeed; varying float vGlow;
+      float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }`)
+    .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        vec3 an = abs(vNl);
+        float side = 1.0 - step(0.5, an.y);
+        float u = an.x > 0.5 ? vLoc.z : vLoc.x;
+        float v = vLoc.y - 0.06;
+        vec2 cell = vec2(floor(u / 0.085), floor(v / 0.12));
+        vec2 fr = vec2(fract(u / 0.085), fract(v / 0.12));
+        float win = step(0.24, fr.x) * step(fr.x, 0.76) * step(0.3, fr.y) * step(fr.y, 0.78) * step(0.0, v);
+        float r = h21(cell + vec2(vSeed * 91.7, an.x > 0.5 ? 7.3 : 0.0));
+        float lit = step(0.5, r);
+        vec3 wc = mix(vec3(1.0, 0.62, 0.28), vec3(1.0, 0.88, 0.66), h21(cell + 3.7 + vSeed));
+        totalEmissiveRadiance += side * win * (lit * (0.55 + 0.9 * r) + vGlow * 2.6) * wc * 1.25;
+        totalEmissiveRadiance += vGlow * 0.10 * vec3(1.0, 0.55, 0.25);
+        diffuseColor.rgb *= mix(1.0, 0.25, side * win);
+      }`);
+};
+const bMesh = new THREE.InstancedMesh(bGeo, bMat, blds.length);
+const _c = new THREE.Color();
+blds.forEach((b, i) => { place(bMesh, i, b.x, b.phi, R, b.w, b.h, b.d); bMesh.setColorAt(i, _c.setHex(b.col)); });
+bMesh.castShadow = bMesh.receiveShadow = true;
+drum.add(bMesh);
+const noteBlds = notes.map(() => []);
+blds.forEach((b, i) => { if (b.note >= 0) noteBlds[b.note].push(i); });
+
+// spires that reach exactly to the comb line, with a glowing striker tip
+const spireG = new THREE.CylinderGeometry(0.022, 0.05, 1, 8); spireG.translate(0, 0.5, 0);
+const spires = new THREE.InstancedMesh(spireG, steel, notes.length);
+const tips = new THREE.InstancedMesh(new THREE.SphereGeometry(0.075, 12, 8), new THREE.MeshBasicMaterial({ toneMapped: false }), notes.length);
+const ROLE_COL = [new THREE.Color(1.0, 0.72, 0.32), new THREE.Color(0.45, 0.85, 1.0), new THREE.Color(1.0, 0.45, 0.55)];
+notes.forEach((n, k) => {
+  place(spires, k, colX(n.col), n.phi, R + n.top, 1, RP - R - n.top, 1);
+  place(tips, k, colX(n.col), n.phi, RP, 1, 1, 1);
+  tips.setColorAt(k, _c.copy(ROLE_COL[n.role]).multiplyScalar(0.5));
+});
+spires.castShadow = true;
+drum.add(spires, tips);
+
+// trees
+const treeG = new THREE.ConeGeometry(0.15, 1, 6); treeG.translate(0, 0.5, 0);
+const treeM = new THREE.InstancedMesh(treeG, new THREE.MeshStandardMaterial({ color: 0x3f6b4a, roughness: 0.9 }), trees.length);
+trees.forEach((t, i) => place(treeM, i, t.x, t.phi, R, 1, t.h, 1));
+treeM.castShadow = true; drum.add(treeM);
+
+// little cars with headlights circling the ring roads
+const cars = [];
+for (let i = 0; i < N - 1; i++) for (let k = 0; k < 6; k++)
+  cars.push({ x: colX(i) + SP / 2 + (k % 2 ? 0.05 : -0.05), phi: rand() * Math.PI * 2, sp: (k % 2 ? 1 : -1) * (0.05 + rand() * 0.05) });
+const carM = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.04, 0.11), new THREE.MeshBasicMaterial({ toneMapped: false }), cars.length);
+carM.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+cars.forEach((c, i) => carM.setColorAt(i, c.sp > 0 ? _c.setRGB(2.2, 1.9, 1.4) : _c.setRGB(2.0, 0.25, 0.2)));
+drum.add(carM);
+
+/* ---------- The steel comb ---------- */
+const TL = 2.6, TZ0 = -TL + 0.05;
+const teethObjs = teeth.map((m, i) => {
+  const pivot = new THREE.Group();
+  pivot.position.set(colX(i), RP + 0.06, TZ0);
+  const mat = steel.clone(); mat.emissive = new THREE.Color(0xffb35a); mat.emissiveIntensity = 0;
+  const w = 0.5 - i * 0.004;
+  const tooth = new THREE.Mesh(new THREE.BoxGeometry(w, 0.08, TL), mat);
+  tooth.position.z = TL / 2; tooth.castShadow = true;
+  pivot.add(tooth);
+  if (i < 9) { // lead tuning weights under the low teeth
+    const hw = 0.06 + (9 - i) * 0.006;
+    const wt = new THREE.Mesh(new THREE.BoxGeometry(w * 0.9, hw, 0.5), new THREE.MeshStandardMaterial({ color: 0x55585e, metalness: 0.6, roughness: 0.5 }));
+    wt.position.set(0, -0.04 - hw / 2, 0.3); pivot.add(wt);
+  }
+  scene.add(pivot);
+  return { pivot, mat, m };
+});
+const frameX = L / 2 + 0.85;
+{
+  const comb = new THREE.Mesh(new THREE.BoxGeometry(frameX * 2 + 0.5, 0.5, 1.1), steel);
+  comb.position.set(0, RP + 0.12, TZ0 - 0.5); comb.castShadow = true; scene.add(comb);
+  const screwG = new THREE.CylinderGeometry(0.09, 0.09, 0.08, 16);
+  for (let i = 0; i < 9; i++) {
+    const s = new THREE.Mesh(screwG, brass);
+    s.position.set((i - 4) * SPAN / 8.5, RP + 0.4, TZ0 - 0.55); scene.add(s);
+  }
+}
+const wood = (() => {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 512; const g = cv.getContext('2d');
+  g.fillStyle = '#4a2a17'; g.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 220; i++) {
+    const y = Math.random() * 512;
+    g.strokeStyle = `rgba(${Math.random() < 0.5 ? '20,8,2' : '120,70,36'},${0.1 + Math.random() * 0.25})`;
+    g.lineWidth = 0.5 + Math.random() * 2.5; g.beginPath(); g.moveTo(0, y);
+    for (let x = 0; x <= 512; x += 32) g.lineTo(x, y + Math.sin(x * 0.01 + i) * 6);
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(2, 1);
+  return new THREE.MeshStandardMaterial({ map: t, roughness: 0.55, metalness: 0.0, envMapIntensity: 0.6 });
+})();
+const BASE_Y = -RP - 0.6;
+{
+  const base = new THREE.Mesh(new THREE.BoxGeometry(frameX * 2 + 3, 1.6, RP * 2 + 7), wood);
+  base.position.y = BASE_Y - 0.8; base.receiveShadow = true; scene.add(base);
+  const trim = new THREE.Mesh(new THREE.BoxGeometry(frameX * 2 + 3.2, 0.14, RP * 2 + 7.2), brass);
+  trim.position.y = BASE_Y; scene.add(trim);
+  for (const s of [-1, 1]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.5, -BASE_Y + 0.8, 1.4), brass);
+    post.position.set(s * frameX, BASE_Y / 2 + 0.4, 0); post.castShadow = true; scene.add(post);
+    const bearing = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.75, 0.6, 32), steel);
+    bearing.rotation.z = Math.PI / 2; bearing.position.set(s * frameX, 0, 0); scene.add(bearing);
+    const col = new THREE.Mesh(new THREE.BoxGeometry(0.5, RP - BASE_Y + 0.3, 0.6), brass);
+    col.position.set(s * (frameX + 0.05), (RP + BASE_Y) / 2 + 0.15, TZ0 - 0.5); col.castShadow = true; scene.add(col);
+  }
+  const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, frameX * 2 + 1.2, 24), steel);
+  axle.rotation.z = Math.PI / 2; scene.add(axle);
+}
+// a spinning air-brake governor beside the drum
+const governor = new THREE.Group();
+{
+  governor.position.set(frameX + 1.1, BASE_Y, -4.5);
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 4, 12), steel); shaft.position.y = 2; governor.add(shaft);
+  for (const s of [-1, 1]) {
+    const vane = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.7, 0.03), brass);
+    vane.position.set(s * 0.5, 3.4, 0); governor.add(vane);
+  }
+  scene.add(governor);
+}
+
+/* ---------- Audio: every sound is synthesized here ---------- */
+const AC = window.AudioContext || window.webkitAudioContext;
+const ctx = new AC({ latencyHint: 'interactive' });
+const master = ctx.createGain(); master.gain.value = 0.9;
+const comp = ctx.createDynamicsCompressor();
+comp.threshold.value = -16; comp.ratio.value = 3; comp.attack.value = 0.004; comp.release.value = 0.25;
+master.connect(comp); comp.connect(ctx.destination);
+const dry = ctx.createGain(); dry.gain.value = 0.85; dry.connect(master);
+const verb = ctx.createConvolver();
+{ // synthetic hall impulse: stereo noise with an exponential tail
+  const len = Math.floor(ctx.sampleRate * 3.2), ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = ir.getChannelData(ch); let lp = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / ctx.sampleRate;
+      lp += (Math.random() * 2 - 1 - lp) * (0.55 - 0.4 * Math.min(1, t / 3));
+      d[i] = lp * Math.exp(-t * 2.1) * (t < 0.012 ? t / 0.012 : 1);
+    }
+  }
+  verb.buffer = ir;
+}
+const wet = ctx.createGain(); wet.gain.value = 0.42;
+const wetTone = ctx.createBiquadFilter(); wetTone.type = 'lowpass'; wetTone.frequency.value = 5200;
+verb.connect(wetTone); wetTone.connect(wet); wet.connect(master);
+const send = ctx.createGain(); send.gain.value = 1; send.connect(verb);
+const noiseBuf = (() => {
+  const b = ctx.createBuffer(1, ctx.sampleRate * 0.25, ctx.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return b;
+})();
+
+// cantilevered steel tooth: strong fundamental plus the beam's inharmonic modes
+const PARTIALS = [[1, 1, 1], [1.0021, 0.28, 0.85], [2, 0.11, 0.45], [3.0, 0.045, 0.28], [5.404, 0.05, 0.14], [6.267, 0.06, 0.1], [9.85, 0.02, 0.06]];
+function pluck(when, m, vel, pan) {
+  const f = 440 * Math.pow(2, (m - 69) / 12);
+  const out = ctx.createGain(); out.gain.value = vel * 0.2;
+  const p = ctx.createStereoPanner(); p.pan.value = pan;
+  out.connect(p); p.connect(dry); p.connect(send);
+  const tau = 0.35 + 0.75 * Math.pow(440 / f, 0.55);
+  let end = when;
+  for (const [ratio, amp, dk] of PARTIALS) {
+    const fr = f * ratio; if (fr > 15000) continue;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.value = fr;
+    const tt = tau * dk, stop = when + tt * 7 + 0.05;
+    g.gain.setValueAtTime(0, when);
+    g.gain.linearRampToValueAtTime(amp, when + 0.0025);
+    g.gain.setTargetAtTime(0, when + 0.0025, tt);
+    o.connect(g); g.connect(out); o.start(when); o.stop(stop);
+    end = Math.max(end, stop);
+  }
+  // the pin snapping off the tooth tip
+  const n = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), ng = ctx.createGain();
+  n.buffer = noiseBuf; bp.type = 'bandpass'; bp.frequency.value = Math.min(9000, f * 7); bp.Q.value = 3;
+  ng.gain.setValueAtTime(0.35, when); ng.gain.setTargetAtTime(0, when, 0.006);
+  n.connect(bp); bp.connect(ng); ng.connect(out); n.start(when); n.stop(when + 0.06);
+  setTimeout(() => p.disconnect(), (end - ctx.currentTime + 0.5) * 1000);
+}
+// faint mechanism whirr under the music
+{
+  const src = ctx.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+  const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 420; bp.Q.value = 0.8;
+  const g = ctx.createGain(); g.gain.value = 0.012;
+  src.connect(bp); bp.connect(g); g.connect(master); src.start();
+}
+
+const snd = document.getElementById('snd');
+const unlock = () => { ctx.resume().then(() => { if (ctx.state === 'running') snd.classList.remove('show'); }); };
+['pointerdown', 'keydown', 'touchstart'].forEach(e => addEventListener(e, unlock, { passive: true }));
+ctx.resume().catch(() => {});
+setTimeout(() => { if (ctx.state !== 'running') snd.classList.add('show'); }, 900);
+
+/* ---------- Post, clock, animation ---------- */
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(DPR);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.55, 1.0);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+});
+
+const barEl = document.getElementById('bar');
+const toothAmp = new Float32Array(N), toothLift = new Float32Array(N), toothHeat = new Float32Array(N);
+const camLook = new THREE.Vector3(0, 6.2, -1.2);
+let songT = 0, clock = 0, last = performance.now(), schedT = null, lastBar = -1;
+
+function scheduleAudio() {
+  if (ctx.state !== 'running') { schedT = null; return; }
+  if (schedT === null) schedT = songT;
+  const end = songT + 0.16;
+  for (let k = Math.floor(schedT / T); k <= Math.floor(end / T); k++) {
+    for (const n of notes) {
+      const abs = k * T + n.t;
+      if (abs > schedT && abs <= end)
+        pluck(ctx.currentTime + 0.02 + (abs - songT), n.m, n.v, (colX(n.col) / (SPAN / 2)) * 0.6);
+    }
+  }
+  schedT = end;
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  songT += dt; clock += dt;
+  const tm = songT % T;
+  drum.rotation.x = -2 * Math.PI * tm / T;
+
+  toothAmp.fill(0); toothLift.fill(0); toothHeat.fill(0);
+  let flash = 0;
+  for (let k = 0; k < notes.length; k++) {
+    const n = notes[k];
+    const since = (tm - n.t + T) % T, until = (n.t - tm + T) % T;
+    let g = 0;
+    if (since < 2.4) {
+      const e = Math.exp(-since * 3.2);
+      toothAmp[n.col] += e * Math.sin(since * 70) * 0.05 * n.v;
+      toothHeat[n.col] = Math.max(toothHeat[n.col], Math.exp(-since * 5));
+      g = Math.exp(-since * 2.4);
+      flash = Math.max(flash, Math.exp(-since * 8) * n.v);
+    }
+    if (until < 0.12) toothLift[n.col] = Math.max(toothLift[n.col], (1 - until / 0.12) * 0.035);
+    for (const bi of noteBlds[k]) aGlow[bi] = g;
+    tips.setColorAt(k, _c.copy(ROLE_COL[n.role]).multiplyScalar(0.5 + g * 5));
+  }
+  glowAttr.needsUpdate = true; tips.instanceColor.needsUpdate = true;
+  for (let i = 0; i < N; i++) {
+    const t = teethObjs[i];
+    t.pivot.rotation.x = -(toothLift[i] + toothAmp[i]);
+    t.mat.emissiveIntensity = toothHeat[i] * 1.6;
+  }
+  combGlow.intensity = 6 * flash;
+
+  for (let i = 0; i < cars.length; i++) {
+    const c = cars[i];
+    place(carM, i, c.x, c.phi + c.sp * clock, R + 0.02, 1, 1, 1);
+  }
+  carM.instanceMatrix.needsUpdate = true;
+  governor.rotation.y = clock * 9;
+
+  const a = 0.62 + Math.sin(clock * 0.045) * 0.42;
+  const rad = 23 + Math.sin(clock * 0.033 + 1) * 4;
+  camera.position.set(Math.sin(a) * rad, 12.5 + Math.sin(clock * 0.06) * 2.5, Math.cos(a) * rad);
+  camera.lookAt(camLook);
+
+  const bar = Math.floor(tm / (3 * BEAT)) + 1;
+  if (bar !== lastBar) { barEl.textContent = `bar ${bar} / ${BARS}`; lastBar = bar; }
+
+  scheduleAudio();
+  composer.render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

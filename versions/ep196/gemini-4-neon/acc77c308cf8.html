@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jelly Squid</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 44%, #fbfdfe 0%, #f1f6f8 58%, #e4edf1 100%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #canvas-container {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      cursor: grab;
+    }
+
+    #canvas-container:active {
+      cursor: grabbing;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // -------------------------------------------------------------------------
+    // 1. Scene, Renderer & Procedural Studio Softbox Environment
+    // -------------------------------------------------------------------------
+    const container = document.getElementById('canvas-container');
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf3f7f9);
+
+    const camera = new THREE.PerspectiveCamera(
+      36,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100
+    );
+    camera.position.set(0.4, 0.35, 8.8);
+    camera.lookAt(0, -0.32, 0);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    // Build a crisp procedural studio environment map for realistic jelly refraction & glossy highlights
+    function createStudioEnvironment(renderer) {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+
+      const envScene = new THREE.Scene();
+      envScene.background = new THREE.Color(0xf4f8fa);
+
+      const addPanel = (color, intensity, w, h, pos, rot) => {
+        const mat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(color).multiplyScalar(intensity),
+          side: THREE.DoubleSide
+        });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+        mesh.position.set(...pos);
+        mesh.rotation.set(...rot);
+        envScene.add(mesh);
+      };
+
+      // Overhead key softbox
+      addPanel(0xffffff, 2.4, 14, 14, [0, 9, 2], [Math.PI / 2, 0, 0]);
+      // Left cool-white specular strip
+      addPanel(0xeaffff, 2.1, 6, 12, [-10, 2, 4], [0, Math.PI / 2.6, 0]);
+      // Right warm-white rim strip
+      addPanel(0xfffaf2, 1.9, 5, 11, [10, 1.5, 3], [0, -Math.PI / 2.6, 0]);
+      // Back bright bounce for transmissive glow
+      addPanel(0xe4fbfa, 1.7, 16, 12, [0, 1, -10], [0, 0, 0]);
+      // Bottom subtle studio floor bounce
+      addPanel(0xdceef2, 0.9, 20, 20, [0, -8, 0], [-Math.PI / 2, 0, 0]);
+
+      const envRT = pmrem.fromScene(envScene, 0.035);
+      pmrem.dispose();
+      return envRT.texture;
+    }
+
+    scene.environment = createStudioEnvironment(renderer);
+    scene.environmentIntensity = 1.05;
+
+    // Studio lighting rig
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0xcbe8ea, 0.95);
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55);
+    keyLight.position.set(4.5, 7.5, 5.5);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.near = 1;
+    keyLight.shadow.camera.far = 22;
+    keyLight.shadow.camera.left = -4.5;
+    keyLight.shadow.camera.right = 4.5;
+    keyLight.shadow.camera.top = 4.5;
+    keyLight.shadow.camera.bottom = -4.5;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.radius = 6;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0xbefcf5, 1.15);
+    rimLight.position.set(-5.0, 3.0, -4.5);
+    scene.add(rimLight);
+
+    const underFill = new THREE.PointLight(0x5ff5e6, 0.9, 14);
+    underFill.position.set(0, -3.2, 2.2);
+    scene.add(underFill);
+
+    // Soft studio floor shadow catcher
+    const shadowFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.ShadowMaterial({ opacity: 0.11, color: 0x165e63 })
+    );
+    shadowFloor.rotation.x = -Math.PI / 2;
+    shadowFloor.position.y = -3.15;
+    shadowFloor.receiveShadow = true;
+    scene.add(shadowFloor);
+
+    // Subtle colored caustic-like teal glow disc on the studio floor beneath the squid
+    function createCausticTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(128, 128, 8, 128, 128, 124);
+      g.addColorStop(0.0, 'rgba(30, 214, 198, 0.24)');
+      g.addColorStop(0.45, 'rgba(20, 185, 178, 0.10)');
+      g.addColorStop(1.0, 'rgba(20, 185, 178, 0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+      const tex = new THREE.CanvasTexture(c);
+      return tex;
+    }
+
+    const causticDisc = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.6, 4.6),
+      new THREE.MeshBasicMaterial({
+        map: createCausticTexture(),
+        transparent: true,
+        depthWrite: false
+      })
+    );
+    causticDisc.rotation.x = -Math.PI / 2;
+    causticDisc.position.y = -3.14;
+    scene.add(causticDisc);
+
+    // -------------------------------------------------------------------------
+    // 2. Translucent Teal Jelly Materials & Procedural Squid Anatomy
+    // -------------------------------------------------------------------------
+    const jellyMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x14c9b8),
+      emissive: new THREE.Color(0x045454),
+      emissiveIntensity: 0.22,
+      roughness: 0.10,
+      metalness: 0.0,
+      transmission: 0.72,
+      ior: 1.43,
+      thickness: 2.2,
+      attenuationColor: new THREE.Color(0x026b6e),
+      attenuationDistance: 0.95,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      sheen: 0.4,
+      sheenColor: new THREE.Color(0x9efff5),
+      sheenRoughness: 0.3,
+      envMapIntensity: 1.35
+    });
+
+    const tentacleMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x14c4b5),
+      emissive: new THREE.Color(0x055c5c),
+      emissiveIntensity: 0.26,
+      roughness: 0.12,
+      metalness: 0.0,
+      transmission: 0.62,
+      ior: 1.42,
+      thickness: 1.6,
+      attenuationColor: new THREE.Color(0x026e70),
+      attenuationDistance: 0.62,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      sheen: 0.35,
+      sheenColor: new THREE.Color(0xa6fff6),
+      sheenRoughness: 0.35,
+      envMapIntensity: 1.25
+    });
+
+    const coreMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x2ae3d2),
+      emissive: new THREE.Color(0x0aa09a),
+      emissiveIntensity: 0.32,
+      roughness: 0.35,
+      metalness: 0.0,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false
+    });
+
+    const bubbleMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0xc8fff9),
+      roughness: 0.06,
+      metalness: 0.0,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false
+    });
+
+    const squidRoot = new THREE.Group();
+    scene.add(squidRoot);
+
+    // --- Mantle (Plump Torpedo-Dome Jelly Squid Body) ---
+    function createMantleGeometry(radialSegs = 56, heightSegs = 44) {
+      const geo = new THREE.BufferGeometry();
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      for (let iy = 0; iy <= heightSegs; iy++) {
+        const v = iy / heightSegs; // 0 = bottom head base, 1 = top rounded apex
+        let r;
+        let y;
+        if (v < 0.10) {
+          // Soft rounded underside where tentacles emerge
+          const t = v / 0.10;
+          r = 0.22 + 0.48 * Math.sin(t * Math.PI * 0.5);
+          y = -0.82 + 0.18 * (1 - Math.cos(t * Math.PI * 0.5));
+        } else {
+          const t = (v - 0.10) / 0.90; // 0 -> 1
+          y = -0.64 + t * 2.74; // reaches y = +2.10
+          // Cute plump squid torpedo-dome: gentle neck collar, fuller belly, smooth tapered crown
+          const collarFlare = 0.07 * Math.exp(-Math.pow((t - 0.12) / 0.07, 2));
+          const neckPinch = 1.0 - 0.08 * Math.exp(-Math.pow((t - 0.04) / 0.06, 2));
+          const dome = Math.pow(Math.sin(Math.pow(1 - t, 0.78) * Math.PI * 0.5), 0.92);
+          const fullness = 1.0 + 0.22 * Math.sin(t * Math.PI);
+          r = (0.76 * dome * fullness * neckPinch) + collarFlare;
+          if (iy === heightSegs) r = 0.0001;
+        }
+
+        for (let ix = 0; ix <= radialSegs; ix++) {
+          const u = ix / radialSegs;
+          const theta = u * Math.PI * 2;
+          // Subtle 8-lobe organic jelly scallop near the bottom collar
+          const collarMask = Math.exp(-Math.pow((v - 0.14) / 0.10, 2));
+          const scallop = 1.0 + 0.035 * collarMask * Math.cos(theta * 8);
+          const rx = r * scallop * 1.03;
+          const rz = r * scallop * 0.96;
+
+          const x = Math.cos(theta) * rx;
+          const z = Math.sin(theta) * rz;
+          positions.push(x, y, z);
+          uvs.push(u, v);
+        }
+      }
+
+      const stride = radialSegs + 1;
+      for (let iy = 0; iy < heightSegs; iy++) {
+        for (let ix = 0; ix < radialSegs; ix++) {
+          const a = iy * stride + ix;
+          const b = a + 1;
+          const c = a + stride;
+          const d = c + 1;
+          indices.push(a, b, d);
+          indices.push(a, d, c);
+        }
+      }
+
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+      return geo;
+    }
+
+    const mantleGeo = createMantleGeometry(56, 44);
+    const mantleBasePos = new Float32Array(mantleGeo.attributes.position.array);
+    const mantleMesh = new THREE.Mesh(mantleGeo, jellyMat);
+    mantleMesh.castShadow = true;
+    mantleMesh.receiveShadow = false;
+    squidRoot.add(mantleMesh);
+
+    // Inner glowing translucent jelly core (gives rich subsurface depth inside the mantle)
+    const coreGeo = createMantleGeometry(28, 22);
+    coreGeo.scale(0.62, 0.70, 0.60);
+    coreGeo.translate(0, 0.28, 0);
+    const coreBasePos = new Float32Array(coreGeo.attributes.position.array);
+    const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+    squidRoot.add(coreMesh);
+
+    // Tiny subtle refractive micro-bubbles inside the jelly mantle
+    const bubbles = [];
+    const bubbleGeo = new THREE.SphereGeometry(1, 10, 10);
+    for (let i = 0; i < 18; i++) {
+      const h = -0.1 + Math.random() * 1.7;
+      const maxR = Math.max(0.10, 0.54 * Math.sin(((h + 0.65) / 2.75) * Math.PI));
+      const rad = Math.sqrt(Math.random()) * maxR * 0.78;
+      const ang = Math.random() * Math.PI * 2;
+      const size = 0.015 + Math.random() * 0.028;
+      const mesh = new THREE.Mesh(bubbleGeo, bubbleMat);
+      mesh.scale.setScalar(size);
+      const base = new THREE.Vector3(Math.cos(ang) * rad, h, Math.sin(ang) * rad);
+      mesh.position.copy(base);
+      squidRoot.add(mesh);
+      bubbles.push({ mesh, base, phase: Math.random() * Math.PI * 2, size });
+    }
+
+    // --- Sleek Translucent Arrowhead Squid Fins ---
+    function createFinGeometry(side) {
+      // side: +1 right, -1 left
+      const shape = new THREE.Shape();
+      // Smooth curved inner root that hugs the mantle cone, sweeping out to a soft jelly wingtip
+      shape.moveTo(0.02, 0.44);
+      shape.bezierCurveTo(0.28, 0.24, 0.80, -0.08, 0.84, -0.28);
+      shape.bezierCurveTo(0.86, -0.46, 0.44, -0.48, 0.14, -0.22);
+      shape.quadraticCurveTo(0.06, 0.10, 0.02, 0.44);
+      shape.closePath();
+
+      const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+        depth: 0.04,
+        bevelEnabled: true,
+        bevelThickness: 0.045,
+        bevelSize: 0.036,
+        bevelSegments: 5,
+        curveSegments: 20
+      });
+
+      extrudeGeo.computeBoundingBox();
+      const zCenter = (extrudeGeo.boundingBox.min.z + extrudeGeo.boundingBox.max.z) * 0.5;
+      const pos = extrudeGeo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const lx = pos.getX(i);
+        const ly = pos.getY(i);
+        const tipNorm = THREE.MathUtils.clamp(lx / 0.88, 0, 1);
+        const tipTaper = 1.0 - 0.55 * tipNorm;
+        const lz = (pos.getZ(i) - zCenter) * tipTaper;
+        pos.setXYZ(i, lx * side, ly, lz);
+      }
+      extrudeGeo.computeVertexNormals();
+      return extrudeGeo;
+    }
+
+    const finLeftGeo = createFinGeometry(-1);
+    const finLeftBase = new Float32Array(finLeftGeo.attributes.position.array);
+    const finLeft = new THREE.Mesh(finLeftGeo, tentacleMat);
+    finLeft.position.set(-0.34, 1.32, -0.06);
+    finLeft.castShadow = true;
+    squidRoot.add(finLeft);
+
+    const finRightGeo = createFinGeometry(1);
+    const finRightBase = new Float32Array(finRightGeo.attributes.position.array);
+    const finRight = new THREE.Mesh(finRightGeo, tentacleMat);
+    finRight.position.set(0.34, 1.32, -0.06);
+    finRight.castShadow = true;
+    squidRoot.add(finRight);
+
+    // --- Cute Glossy Eyes ---
+    const eyesGroup = new THREE.Group();
+    squidRoot.add(eyesGroup);
+
+    const eyeDarkMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x042428),
+      roughness: 0.05,
+      metalness: 0.06,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.02
+    });
+    const eyeCatchMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const eyeRimMat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(0x16d2c0),
+      roughness: 0.12,
+      transmission: 0.55,
+      ior: 1.4,
+      thickness: 0.5,
+      clearcoat: 1.0
+    });
+
+    function buildEye(side) {
+      const g = new THREE.Group();
+      const socket = new THREE.Mesh(new THREE.SphereGeometry(0.17, 20, 16), eyeRimMat);
+      socket.scale.set(1.04, 1.04, 0.72);
+      g.add(socket);
+
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.125, 20, 16), eyeDarkMat);
+      pupil.position.set(side * 0.014, 0.0, 0.052);
+      pupil.scale.set(1.0, 1.06, 0.82);
+      g.add(pupil);
+
+      const glint1 = new THREE.Mesh(new THREE.SphereGeometry(0.034, 12, 10), eyeCatchMat);
+      glint1.position.set(side * 0.014 - 0.038, 0.048, 0.142);
+      g.add(glint1);
+
+      const glint2 = new THREE.Mesh(new THREE.SphereGeometry(0.016, 10, 8), eyeCatchMat);
+      glint2.position.set(side * 0.014 + 0.04, -0.034, 0.14);
+      g.add(glint2);
+
+      g.position.set(side * 0.34, -0.36, 0.68);
+      g.rotation.y = side * 0.38;
+      g.rotation.x = 0.06;
+      return g;
+    }
+
+    const leftEye = buildEye(-1);
+    const rightEye = buildEye(1);
+    eyesGroup.add(leftEye, rightEye);
+
+    // --- 10 Dynamic Soft-Body Tentacles (8 arms + 2 longer clubbed feeding tentacles) ---
+    const TENTACLE_COUNT = 10;
+    const CHAIN_NODES = 13;
+    const TUBE_RINGS = 22;
+    const RADIAL_SIDES = 10;
+
+    function createDynamicTentacleMesh() {
+      const ringCount = TUBE_RINGS + 1;
+      const vertCount = ringCount * (RADIAL_SIDES + 1) + 1;
+      const positions = new Float32Array(vertCount * 3);
+      const normals = new Float32Array(vertCount * 3);
+      const indices = [];
+
+      const stride = RADIAL_SIDES + 1;
+      for (let r = 0; r < TUBE_RINGS; r++) {
+        for (let s = 0; s < RADIAL_SIDES; s++) {
+          const a = r * stride + s;
+          const b = a + 1;
+          const c = a + stride;
+          const d = c + 1;
+          indices.push(a, b, c);
+          indices.push(b, d, c);
+        }
+      }
+      const tipCenterIdx = vertCount - 1;
+      const lastRingStart = TUBE_RINGS * stride;
+      for (let s = 0; s < RADIAL_SIDES; s++) {
+        indices.push(lastRingStart + s, lastRingStart + s + 1, tipCenterIdx);
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      geo.setIndex(indices);
+
+      const mesh = new THREE.Mesh(geo, tentacleMat);
+      mesh.castShadow = true;
+      mesh.frustumCulled = false;
+      squidRoot.add(mesh);
+      return mesh;
+    }
+
+    const tentacles = [];
+    const suckerGeo = new THREE.SphereGeometry(0.030, 8, 6);
+    suckerGeo.scale(1.0, 0.65, 1.0);
+
+    for (let i = 0; i < TENTACLE_COUNT; i++) {
+      const isLongClub = (i === 4 || i === 9);
+      const angle = (i / TENTACLE_COUNT) * Math.PI * 2 + 0.18;
+      const ringRadius = isLongClub ? 0.44 : 0.39;
+      const totalLength = isLongClub ? 2.25 : (1.68 + (i % 2) * 0.14);
+      const segLen = totalLength / (CHAIN_NODES - 1);
+      const baseRadius = isLongClub ? 0.105 : 0.135;
+
+      const anchor = new THREE.Vector3(
+        Math.cos(angle) * ringRadius,
+        -0.66,
+        Math.sin(angle) * ringRadius
+      );
+
+      const nodes = [];
+      const prevNodes = [];
+      for (let n = 0; n < CHAIN_NODES; n++) {
+        const frac = n / (CHAIN_NODES - 1);
+        // Graceful S-curved jelly tentacle initial posture
+        const flare = Math.sin(frac * Math.PI * 0.9) * (isLongClub ? 0.52 : 0.38) + frac * frac * 0.22;
+        const swirl = Math.sin(frac * Math.PI * 1.4 + i) * 0.14;
+        const p = new THREE.Vector3(
+          anchor.x + Math.cos(angle) * flare - Math.sin(angle) * swirl,
+          anchor.y - n * segLen * 0.94,
+          anchor.z + Math.sin(angle) * flare + Math.cos(angle) * swirl
+        );
+        nodes.push(p.clone());
+        prevNodes.push(p.clone());
+      }
+
+      const mesh = createDynamicTentacleMesh();
+
+      // Subtle translucent suction cups along the inner side
+      const suckers = [];
+      const suckerCount = isLongClub ? 5 : 4;
+      for (let k = 0; k < suckerCount; k++) {
+        const sm = new THREE.Mesh(suckerGeo, tentacleMat);
+        squidRoot.add(sm);
+        suckers.push({
+          mesh: sm,
+          t: isLongClub ? (0.72 + k * 0.05) : (0.30 + k * 0.14)
+        });
+      }
+
+      tentacles.push({
+        index: i,
+        angle,
+        isLongClub,
+        anchor,
+        segLen,
+        baseRadius,
+        nodes,
+        prevNodes,
+        mesh,
+        suckers,
+        phase: i * 0.72 + (isLongClub ? 1.1 : 0)
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Soft-Body Jelly Physics, Tentacle Verlet Chains & Autonomous Motion
+    // -------------------------------------------------------------------------
+    const jellyState = {
+      // Volume-preserving vertical squash/stretch spring
+      squash: 0.08,
+      squashVel: 0.0,
+      // Top-dome lateral shear wobble springs
+      shearX: 0.0,
+      shearXVel: 0.0,
+      shearZ: 0.0,
+      shearZVel: 0.0,
+      // Surface gelatin jiggle amplitude
+      jiggle: 0.35,
+      jiggleVel: 0.0,
+      // Local poke impulse
+      pokePoint: new THREE.Vector3(0, 0.3, 0.8),
+      pokeAmp: 0.0,
+      pokeVel: 0.0,
+      // Fin flap spring
+      finAngle: 0.0,
+      finVel: 0.0,
+      // Blink timer
+      blink: 0.0,
+      nextBlink: 2.6
+    };
+
+    // Reusable scratch vectors to avoid GC churn at 60fps
+    const _vA = new THREE.Vector3();
+    const _vB = new THREE.Vector3();
+    const _vC = new THREE.Vector3();
+    const _tan = new THREE.Vector3();
+    const _norm = new THREE.Vector3();
+    const _binorm = new THREE.Vector3();
+    const _prevTan = new THREE.Vector3();
+    const _rotAxis = new THREE.Vector3();
+    const _quat = new THREE.Quaternion();
+
+    // Evaluate soft-body deformation at any local point (bx, by, bz) on the mantle
+    function deformMantlePoint(bx, by, bz, t, out) {
+      // Normalized height from bottom collar (-0.78) to apex (+1.88)
+      const hNorm = THREE.MathUtils.clamp((by + 0.78) / 2.66, 0, 1);
+
+      // Volume-preserving squash & stretch
+      const sy = 1.0 + jellyState.squash;
+      const sr = 1.0 / Math.sqrt(Math.max(0.45, sy));
+
+      // Traveling gelatin breathing wave along mantle height
+      const wave1 = Math.sin(hNorm * 5.2 - t * 6.4) * (0.032 + jellyState.jiggle * 0.045);
+      const wave2 = Math.cos(hNorm * 8.5 + t * 9.2) * (0.012 + jellyState.jiggle * 0.025);
+      const radialBoost = sr * (1.0 + (wave1 + wave2) * Math.sin(hNorm * Math.PI));
+
+      // Subtle azimuthal jelly wobble (m=2 and m=3 modes)
+      const theta = Math.atan2(bz, bx);
+      const azim =
+        1.0 +
+        (0.018 + jellyState.jiggle * 0.032) *
+          Math.sin(hNorm * Math.PI) *
+          Math.sin(2.0 * theta + t * 5.1) +
+        (0.010 + jellyState.jiggle * 0.018) *
+          Math.sin(hNorm * Math.PI) *
+          Math.cos(3.0 * theta - t * 6.8);
+
+      let x = bx * radialBoost * azim;
+      let z = bz * radialBoost * azim;
+      let y = (by + 0.15) * sy - 0.15;
+
+      // Quadratic shear wobble so the top of the jelly dome sways elastically
+      const h2 = hNorm * hNorm;
+      x += jellyState.shearX * h2 * 0.72;
+      z += jellyState.shearZ * h2 * 0.72;
+
+      // Local poke indentation + spring rebound ripple
+      if (Math.abs(jellyState.pokeAmp) > 0.001) {
+        const dx = bx - jellyState.pokePoint.x;
+        const dy = by - jellyState.pokePoint.y;
+        const dz = bz - jellyState.pokePoint.z;
+        const dist2 = dx * dx + dy * dy + dz * dz;
+        const falloff = Math.exp(-dist2 * 3.8);
+        const ripple = Math.cos(Math.sqrt(dist2) * 9.0 - t * 18.0);
+        const disp = -jellyState.pokeAmp * falloff * (0.65 + 0.35 * ripple);
+        const rLen = Math.hypot(bx, by - 0.35, bz) || 1;
+        x += (bx / rLen) * disp;
+        y += ((by - 0.35) / rLen) * disp;
+        z += (bz / rLen) * disp;
+      }
+
+      out.set(x, y, z);
+      return out;
+    }
+
+    function updateMantleAndCore(t) {
+      const mPos = mantleGeo.attributes.position;
+      const mArr = mPos.array;
+      for (let i = 0; i < mPos.count; i++) {
+        const idx = i * 3;
+        deformMantlePoint(
+          mantleBasePos[idx],
+          mantleBasePos[idx + 1],
+          mantleBasePos[idx + 2],
+          t,
+          _vA
+        );
+        mArr[idx] = _vA.x;
+        mArr[idx + 1] = _vA.y;
+        mArr[idx + 2] = _vA.z;
+      }
+      mPos.needsUpdate = true;
+      mantleGeo.computeVertexNormals();
+
+      // Deform inner core slightly phase-lagged for rich internal jelly refraction
+      const cPos = coreGeo.attributes.position;
+      const cArr = cPos.array;
+      for (let i = 0; i < cPos.count; i++) {
+        const idx = i * 3;
+        deformMantlePoint(
+          coreBasePos[idx],
+          coreBasePos[idx + 1],
+          coreBasePos[idx + 2],
+          t - 0.08,
+          _vA
+        );
+        cArr[idx] = _vA.x;
+        cArr[idx + 1] = _vA.y;
+        cArr[idx + 2] = _vA.z;
+      }
+      cPos.needsUpdate = true;
+      coreGeo.computeVertexNormals();
+
+      // Update suspended micro-bubbles inside the mantle
+      for (let i = 0; i < bubbles.length; i++) {
+        const b = bubbles[i];
+        const driftY = Math.sin(t * 1.6 + b.phase) * 0.035;
+        deformMantlePoint(b.base.x, b.base.y + driftY, b.base.z, t - 0.04, _vA);
+        b.mesh.position.copy(_vA);
+        const s = b.size * (1.0 + Math.sin(t * 4.5 + b.phase) * 0.06);
+        b.mesh.scale.set(s, s * (1 + jellyState.squash * 0.4), s);
+      }
+
+      // Attach eyes cleanly to deformed front-lower mantle
+      const sy = 1.0 + jellyState.squash;
+      const sr = 1.0 / Math.sqrt(Math.max(0.45, sy));
+      eyesGroup.position.set(
+        jellyState.shearX * 0.08,
+        (-0.28 + 0.15) * sy - 0.15 + 0.28,
+        (sr - 1.0) * 0.62 + jellyState.shearZ * 0.08
+      );
+      eyesGroup.scale.set(
+        1.0 + (sr - 1.0) * 0.55,
+        1.0 + jellyState.squash * 0.45,
+        1.0
+      );
+
+      // Cute occasional blink
+      const blinkScaleY = 1.0 - jellyState.blink * 0.88;
+      leftEye.scale.y = blinkScaleY;
+      rightEye.scale.y = blinkScaleY;
+    }
+
+    function updateFins(t) {
+      const sy = 1.0 + jellyState.squash;
+      const sr = 1.0 / Math.sqrt(Math.max(0.55, sy));
+      const rootY = (1.32 + 0.15) * sy - 0.15;
+      const rootX = 0.34 * sr;
+
+      finLeft.position.set(-rootX + jellyState.shearX * 0.42, rootY, -0.06 + jellyState.shearZ * 0.42);
+      finRight.position.set(rootX + jellyState.shearX * 0.42, rootY, -0.06 + jellyState.shearZ * 0.42);
+
+      const updateOneFin = (geo, base, side) => {
+        const pos = geo.attributes.position;
+        const arr = pos.array;
+        for (let i = 0; i < pos.count; i++) {
+          const idx = i * 3;
+          const bx = base[idx];
+          const by = base[idx + 1];
+          const bz = base[idx + 2];
+          const span = Math.max(0, bx * side + 0.14);
+          const spanNorm = Math.min(1, span / 0.96);
+
+          // Traveling silicone ripple + spring flap along fin span
+          const flap =
+            jellyState.finAngle * spanNorm * 0.65 +
+            Math.sin(t * 4.6 - spanNorm * 2.8 + by * 1.3) * (0.12 + jellyState.jiggle * 0.11) * spanNorm;
+          const curlZ =
+            Math.cos(t * 3.9 - spanNorm * 2.4) * (0.09 + jellyState.jiggle * 0.08) * spanNorm * spanNorm;
+
+          arr[idx] = bx * (1.0 - 0.06 * Math.abs(flap));
+          arr[idx + 1] = by + flap * 0.42;
+          arr[idx + 2] = bz + curlZ;
+        }
+        pos.needsUpdate = true;
+        geo.computeVertexNormals();
+      };
+
+      updateOneFin(finLeftGeo, finLeftBase, -1);
+      updateOneFin(finRightGeo, finRightBase, 1);
+    }
+
+    // Catmull-Rom interpolation along a tentacle's node chain
+    function sampleChain(nodes, u, out) {
+      const n = nodes.length - 1;
+      const f = THREE.MathUtils.clamp(u, 0, 1) * n;
+      const i1 = Math.min(n - 1, Math.floor(f));
+      const t = f - i1;
+      const p0 = nodes[Math.max(0, i1 - 1)];
+      const p1 = nodes[i1];
+      const p2 = nodes[Math.min(n, i1 + 1)];
+      const p3 = nodes[Math.min(n, i1 + 2)];
+
+      const t2 = t * t;
+      const t3 = t2 * t;
+      out.set(
+        0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+        0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+        0.5 * ((2 * p1.z) + (-p0.z + p2.z) * t + (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * t2 + (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * t3)
+      );
+      return out;
+    }
+
+    function updateTentacles(dt, t, bodyAccelX, bodyAccelY, bodyAccelZ, pulseWave) {
+      const damping = Math.pow(0.89, dt * 60);
+      const dt2 = dt * dt;
+
+      for (let ti = 0; ti < tentacles.length; ti++) {
+        const tent = tentacles[ti];
+        const nodes = tent.nodes;
+        const prev = tent.prevNodes;
+
+        // Anchor root directly to the deformed mantle collar
+        deformMantlePoint(tent.anchor.x, tent.anchor.y, tent.anchor.z, t, nodes[0]);
+        prev[0].copy(nodes[0]);
+
+        const cosA = Math.cos(tent.angle);
+        const sinA = Math.sin(tent.angle);
+
+        // Verlet integration for nodes 1..CHAIN_NODES-1
+        for (let n = 1; n < CHAIN_NODES; n++) {
+          const frac = n / (CHAIN_NODES - 1);
+          const cur = nodes[n];
+          const old = prev[n];
+
+          const vx = (cur.x - old.x) * damping;
+          const vy = (cur.y - old.y) * damping;
+          const vz = (cur.z - old.z) * damping;
+
+          old.copy(cur);
+
+          // Organic buoyant gravity + outward gelatinous splay + undulating underwater current
+          const wave = Math.sin(t * 3.4 - frac * 5.2 + tent.phase);
+          const wave2 = Math.cos(t * 2.6 - frac * 3.6 + tent.phase * 1.3);
+          const curlOut = (1.65 + pulseWave * 2.4 + jellyState.jiggle * 0.9) * Math.sin(frac * Math.PI * 0.88) + frac * frac * 0.75;
+
+          // Tangential swirl + inertial drag from squid body movement
+          const fx =
+            cosA * (curlOut + wave * 2.15) -
+            sinA * (wave2 * 1.45) -
+            bodyAccelX * (0.45 + frac * 0.65);
+          const fy = -5.2 - bodyAccelY * (0.55 + frac * 0.45) + pulseWave * 1.1 * frac;
+          const fz =
+            sinA * (curlOut + wave * 2.15) +
+            cosA * (wave2 * 1.45) -
+            bodyAccelZ * (0.45 + frac * 0.65);
+
+          cur.x += vx + fx * dt2;
+          cur.y += vy + fy * dt2;
+          cur.z += vz + fz * dt2;
+        }
+
+        // Distance + soft-bending constraints (4 iterations)
+        for (let iter = 0; iter < 4; iter++) {
+          for (let n = 1; n < CHAIN_NODES; n++) {
+            const pA = nodes[n - 1];
+            const pB = nodes[n];
+            const dx = pB.x - pA.x;
+            const dy = pB.y - pA.y;
+            const dz = pB.z - pA.z;
+            const dist = Math.hypot(dx, dy, dz) || 0.0001;
+            const diff = (dist - tent.segLen) / dist;
+
+            if (n === 1) {
+              pB.x -= dx * diff;
+              pB.y -= dy * diff;
+              pB.z -= dz * diff;
+            } else {
+              pA.x += dx * diff * 0.42;
+              pA.y += dy * diff * 0.42;
+              pA.z += dz * diff * 0.42;
+              pB.x -= dx * diff * 0.58;
+              pB.y -= dy * diff * 0.58;
+              pB.z -= dz * diff * 0.58;
+            }
+          }
+        }
+
+        // Rebuild smooth tubular mesh along the chain using parallel-transport frames
+        const geo = tent.mesh.geometry;
+        const posArr = geo.attributes.position.array;
+        const normArr = geo.attributes.normal.array;
+        const stride = RADIAL_SIDES + 1;
+
+        // Initial reference frame at root
+        sampleChain(nodes, 0.0, _vA);
+        sampleChain(nodes, 1 / TUBE_RINGS, _vB);
+        _prevTan.subVectors(_vB, _vA).normalize();
+        // Choose initial normal pointing radially outward from squid center
+        _norm.set(cosA, 0, sinA);
+        _norm.addScaledVector(_prevTan, -_norm.dot(_prevTan)).normalize();
+        if (_norm.lengthSq() < 0.001) _norm.set(1, 0, 0);
+
+        for (let r = 0; r <= TUBE_RINGS; r++) {
+          const u = r / TUBE_RINGS;
+          sampleChain(nodes, u, _vA);
+
+          if (r < TUBE_RINGS) {
+            sampleChain(nodes, Math.min(1, u + 0.03), _vB);
+            _tan.subVectors(_vB, _vA).normalize();
+          } else {
+            sampleChain(nodes, Math.max(0, u - 0.03), _vB);
+            _tan.subVectors(_vA, _vB).normalize();
+          }
+
+          // Parallel transport normal from _prevTan to _tan
+          _rotAxis.crossVectors(_prevTan, _tan);
+          const axisLen = _rotAxis.length();
+          if (axisLen > 1e-5) {
+            _rotAxis.divideScalar(axisLen);
+            const angle = Math.acos(THREE.MathUtils.clamp(_prevTan.dot(_tan), -1, 1));
+            _quat.setFromAxisAngle(_rotAxis, angle);
+            _norm.applyQuaternion(_quat).normalize();
+          }
+          _prevTan.copy(_tan);
+          _binorm.crossVectors(_tan, _norm).normalize();
+
+          // Radius profile: smooth taper, rounded bulbous tip, and flared club for the 2 long tentacles
+          let radius = tent.baseRadius * (1.0 - 0.74 * Math.pow(u, 0.85));
+          if (tent.isLongClub) {
+            const club = Math.exp(-Math.pow((u - 0.84) / 0.11, 2));
+            radius += 0.055 * club;
+          }
+          // Soft rounded tip taper on last 2 rings
+          if (u > 0.92) {
+            const tipT = (u - 0.92) / 0.08;
+            radius *= Math.sqrt(Math.max(0.02, 1.0 - tipT * tipT * 0.85));
+          }
+          // Subtle gelatinous pulse ripple traveling down each tentacle
+          radius *= 1.0 + 0.06 * Math.sin(u * 10.0 - t * 6.0 + tent.phase);
+
+          for (let s = 0; s <= RADIAL_SIDES; s++) {
+            const phi = (s / RADIAL_SIDES) * Math.PI * 2;
+            const cPhi = Math.cos(phi);
+            const sPhi = Math.sin(phi);
+            const nx = _norm.x * cPhi + _binorm.x * sPhi;
+            const ny = _norm.y * cPhi + _binorm.y * sPhi;
+            const nz = _norm.z * cPhi + _binorm.z * sPhi;
+
+            const vIdx = (r * stride + s) * 3;
+            posArr[vIdx] = _vA.x + nx * radius;
+            posArr[vIdx + 1] = _vA.y + ny * radius;
+            posArr[vIdx + 2] = _vA.z + nz * radius;
+
+            normArr[vIdx] = nx;
+            normArr[vIdx + 1] = ny;
+            normArr[vIdx + 2] = nz;
+          }
+        }
+
+        // Tip cap center vertex
+        const tipIdx = (TUBE_RINGS + 1) * stride * 3;
+        posArr[tipIdx] = _vA.x + _tan.x * 0.02;
+        posArr[tipIdx + 1] = _vA.y + _tan.y * 0.02;
+        posArr[tipIdx + 2] = _vA.z + _tan.z * 0.02;
+        normArr[tipIdx] = _tan.x;
+        normArr[tipIdx + 1] = _tan.y;
+        normArr[tipIdx + 2] = _tan.z;
+
+        geo.attributes.position.needsUpdate = true;
+        geo.attributes.normal.needsUpdate = true;
+
+        // Place tiny suction cups along the inner side of each tentacle
+        for (let k = 0; k < tent.suckers.length; k++) {
+          const sk = tent.suckers[k];
+          sampleChain(nodes, sk.t, _vA);
+          sampleChain(nodes, Math.min(1, sk.t + 0.03), _vB);
+          _tan.subVectors(_vB, _vA).normalize();
+          // Point inward toward center axis
+          _vC.set(-cosA, 0, -sinA);
+          _vC.addScaledVector(_tan, -_vC.dot(_tan)).normalize();
+          const radAtT = tent.baseRadius * (1.0 - 0.74 * Math.pow(sk.t, 0.85)) + (tent.isLongClub ? 0.04 : 0);
+          sk.mesh.position.copy(_vA).addScaledVector(_vC, radAtT * 0.88);
+          sk.mesh.scale.setScalar(tent.isLongClub ? 0.85 : (1.05 - sk.t * 0.45));
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Subtle Interactive Orbit & Satisfying Jelly Poke (Zero Input Required)
+    // -------------------------------------------------------------------------
+    const orbit = {
+      theta: 0.28,
+      phi: 0.08,
+      targetTheta: 0.28,
+      targetPhi: 0.08,
+      radius: 8.8,
+      dragging: false,
+      lastX: 0,
+      lastY: 0,
+      downX: 0,
+      downY: 0,
+      autoRotateSpeed: 0.16,
+      userInteracting: false
+    };
+
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+
+    function triggerJellyPoke(localHitPoint) {
+      jellyState.pokePoint.copy(localHitPoint);
+      jellyState.pokeAmp = 0.24;
+      jellyState.pokeVel = 1.6;
+      jellyState.squashVel -= 2.2;
+      jellyState.jiggle = Math.min(1.25, jellyState.jiggle + 0.65);
+      jellyState.shearXVel += (Math.random() - 0.5) * 3.8;
+      jellyState.shearZVel += (Math.random() - 0.5) * 3.8;
+      jellyState.finVel += 4.2;
+    }
+
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      orbit.dragging = true;
+      orbit.userInteracting = true;
+      orbit.lastX = e.clientX;
+      orbit.lastY = e.clientY;
+      orbit.downX = e.clientX;
+      orbit.downY = e.clientY;
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!orbit.dragging) return;
+      const dx = e.clientX - orbit.lastX;
+      const dy = e.clientY - orbit.lastY;
+      orbit.lastX = e.clientX;
+      orbit.lastY = e.clientY;
+      orbit.targetTheta -= dx * 0.0065;
+      orbit.targetPhi = THREE.MathUtils.clamp(orbit.targetPhi + dy * 0.005, -0.55, 0.72);
+    });
+
+    window.addEventListener('pointerup', (e) => {
+      if (!orbit.dragging) return;
+      orbit.dragging = false;
+      const moved = Math.hypot(e.clientX - orbit.downX, e.clientY - orbit.downY);
+      if (moved < 6) {
+        // Click/tap -> poke the jelly squid!
+        pointerNdc.x = (e.clientX / window.innerWidth) * 2 - 1;
+        pointerNdc.y = -(e.clientY / window.innerHeight) * 2 + 1;
+        raycaster.setFromCamera(pointerNdc, camera);
+        const hits = raycaster.intersectObject(mantleMesh, false);
+        if (hits.length > 0) {
+          const localPt = squidRoot.worldToLocal(hits[0].point.clone());
+          triggerJellyPoke(localPt);
+        } else {
+          // Gentle impulse even if clicking near the tentacles
+          triggerJellyPoke(new THREE.Vector3(0, 0.25, 0.75));
+        }
+      }
+      setTimeout(() => {
+        if (!orbit.dragging) orbit.userInteracting = false;
+      }, 1800);
+    });
+
+    window.addEventListener('wheel', (e) => {
+      orbit.radius = THREE.MathUtils.clamp(orbit.radius + e.deltaY * 0.0035, 5.0, 11.5);
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // -------------------------------------------------------------------------
+    // 5. Autonomous Swimming Choreography & 60fps Main Loop
+    // -------------------------------------------------------------------------
+    const pulsePeriod = 2.4;
+
+    function getTargetBodyPos(t, out) {
+      const targetX = Math.sin(t * 0.65) * 0.42;
+      const targetZ = Math.sin(t * 0.42) * 0.26;
+      const targetY =
+        0.58 +
+        Math.sin(t * ((Math.PI * 2) / pulsePeriod) - 1.1) * 0.24 +
+        Math.sin(t * 0.9) * 0.08;
+      return out.set(targetX, targetY, targetZ);
+    }
+
+    const prevBodyPos = getTargetBodyPos(0, new THREE.Vector3());
+    const prevBodyVel = new THREE.Vector3(0, 0, 0);
+    const curBodyPos = prevBodyPos.clone();
+    const curBodyVel = new THREE.Vector3(0, 0, 0);
+
+    let lastTime = performance.now();
+    let elapsed = 0;
+
+    function stepSimulation(dt) {
+      elapsed += dt;
+      const t = elapsed;
+
+      // Periodic rhythmic squid jet-propulsion pulse (every ~2.4s)
+      const cycle = (t % pulsePeriod) / pulsePeriod;
+      const pulseForce =
+        Math.exp(-Math.pow((cycle - 0.18) / 0.085, 2)) * 1.0 -
+        Math.exp(-Math.pow((cycle - 0.36) / 0.13, 2)) * 0.42;
+
+      getTargetBodyPos(t, curBodyPos);
+      curBodyVel.subVectors(curBodyPos, prevBodyPos).divideScalar(dt);
+      const ax = THREE.MathUtils.clamp((curBodyVel.x - prevBodyVel.x) / dt, -8, 8);
+      const ay = THREE.MathUtils.clamp((curBodyVel.y - prevBodyVel.y) / dt, -8, 8);
+      const az = THREE.MathUtils.clamp((curBodyVel.z - prevBodyVel.z) / dt, -8, 8);
+      prevBodyPos.copy(curBodyPos);
+      prevBodyVel.copy(curBodyVel);
+
+      squidRoot.position.copy(curBodyPos);
+      squidRoot.rotation.z = -curBodyVel.x * 0.16 + Math.sin(t * 1.3) * 0.045;
+      squidRoot.rotation.x = curBodyVel.z * 0.16 + Math.cos(t * 1.1) * 0.04;
+      squidRoot.rotation.y = Math.sin(t * 0.38) * 0.32;
+
+      // 1) Volume-preserving vertical squash & stretch
+      const squashTarget = THREE.MathUtils.clamp(-pulseForce * 0.13 - ay * 0.026, -0.20, 0.22);
+      const squashStiff = 54.0;
+      const squashDamp = 5.2;
+      jellyState.squashVel += ((squashTarget - jellyState.squash) * squashStiff - jellyState.squashVel * squashDamp) * dt;
+      jellyState.squash = THREE.MathUtils.clamp(jellyState.squash + jellyState.squashVel * dt, -0.24, 0.26);
+
+      // 2) Lateral top-dome shear wobble driven by horizontal inertia
+      const shearStiff = 46.0;
+      const shearDamp = 4.6;
+      const targetShearX = THREE.MathUtils.clamp(-ax * 0.07 + Math.sin(t * 2.6) * 0.06, -0.35, 0.35);
+      const targetShearZ = THREE.MathUtils.clamp(-az * 0.07 + Math.cos(t * 2.2) * 0.05, -0.35, 0.35);
+      jellyState.shearXVel += ((targetShearX - jellyState.shearX) * shearStiff - jellyState.shearXVel * shearDamp) * dt;
+      jellyState.shearX += jellyState.shearXVel * dt;
+      jellyState.shearZVel += ((targetShearZ - jellyState.shearZ) * shearStiff - jellyState.shearZVel * shearDamp) * dt;
+      jellyState.shearZ += jellyState.shearZVel * dt;
+
+      // 3) Fin spring follow-through
+      const finTarget = -curBodyVel.y * 0.65 - pulseForce * 0.45;
+      jellyState.finVel += ((finTarget - jellyState.finAngle) * 38.0 - jellyState.finVel * 4.8) * dt;
+      jellyState.finAngle += jellyState.finVel * dt;
+
+      // 4) Surface gelatin jiggle energy
+      const pulseJiggleBoost = Math.max(0, pulseForce) * 0.45;
+      jellyState.jiggle += (0.28 + pulseJiggleBoost - jellyState.jiggle) * Math.min(1, dt * 2.8);
+
+      // 5) Poke spring oscillation
+      if (Math.abs(jellyState.pokeAmp) > 0.0005 || Math.abs(jellyState.pokeVel) > 0.0005) {
+        jellyState.pokeVel += (-jellyState.pokeAmp * 115.0 - jellyState.pokeVel * 6.2) * dt;
+        jellyState.pokeAmp += jellyState.pokeVel * dt;
+      } else {
+        jellyState.pokeAmp = 0;
+        jellyState.pokeVel = 0;
+      }
+
+      // 6) Cute autonomous eye blink
+      if (t > jellyState.nextBlink) {
+        const blinkElapsed = t - jellyState.nextBlink;
+        if (blinkElapsed < 0.16) {
+          jellyState.blink = Math.sin((blinkElapsed / 0.16) * Math.PI);
+        } else {
+          jellyState.blink = 0;
+          jellyState.nextBlink = t + 3.2 + Math.random() * 2.8;
+        }
+      }
+
+      // Apply soft-body deformations
+      updateMantleAndCore(t);
+      updateFins(t);
+      updateTentacles(dt, t, ax, ay, az, Math.max(0, pulseForce));
+
+      // Sync subtle studio floor caustic disc with squid hover position & height
+      causticDisc.position.x = curBodyPos.x * 0.85;
+      causticDisc.position.z = curBodyPos.z * 0.85;
+      const causticScale = 1.0 + (curBodyPos.y - 0.58) * 0.25 - jellyState.squash * 0.35;
+      causticDisc.scale.setScalar(causticScale);
+
+      // Gentle autonomous studio camera orbit
+      if (!orbit.userInteracting) {
+        orbit.targetTheta += orbit.autoRotateSpeed * dt;
+        orbit.targetPhi = 0.08 + Math.sin(t * 0.25) * 0.08;
+      }
+      orbit.theta += (orbit.targetTheta - orbit.theta) * Math.min(1, dt * 6.0);
+      orbit.phi += (orbit.targetPhi - orbit.phi) * Math.min(1, dt * 6.0);
+
+      const lookY = -0.22;
+      camera.position.x = Math.sin(orbit.theta) * Math.cos(orbit.phi) * orbit.radius;
+      camera.position.y = lookY + Math.sin(orbit.phi) * orbit.radius + 0.35;
+      camera.position.z = Math.cos(orbit.theta) * Math.cos(orbit.phi) * orbit.radius;
+      camera.lookAt(0, lookY, 0);
+    }
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.033, Math.max(0.004, (now - lastTime) / 1000));
+      lastTime = now;
+      stepSimulation(dt);
+      renderer.render(scene, camera);
+    }
+
+    // Warm up the spring-chain physics for 24 frames so the squid starts mid-wobble with flowing tentacles on frame 0
+    for (let i = 0; i < 24; i++) {
+      stepSimulation(1 / 60);
+    }
+    renderer.render(scene, camera);
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

@@ -1,0 +1,1714 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Roche Limit — Frozen Earth, Jupiter &amp; Orbital Station</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #020308;
+    font-family: 'SF Mono', 'Fira Code', ui-monospace, Menlo, Consolas, monospace;
+    color: #d8e6f8;
+    user-select: none;
+  }
+  #canvas-wrap {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  /* Subtle cinema letterbox */
+  .letterbox {
+    position: fixed;
+    left: 0;
+    right: 0;
+    height: clamp(18px, 4.5vh, 48px);
+    background: linear-gradient(to bottom, #000 65%, rgba(0,0,0,0));
+    pointer-events: none;
+    z-index: 5;
+  }
+  .letterbox.top { top: 0; }
+  .letterbox.bottom {
+    bottom: 0;
+    background: linear-gradient(to top, #000 65%, rgba(0,0,0,0));
+  }
+  /* Subtle vignette */
+  #vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 4;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 56%, rgba(0,2,8,0.58) 100%);
+  }
+  /* Loop fade veil */
+  #fade-veil {
+    position: fixed;
+    inset: 0;
+    background: #000;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 8;
+    transition: opacity 0.08s linear;
+  }
+  /* Minimal unobtrusive telemetry HUD */
+  #hud {
+    position: fixed;
+    left: 24px;
+    right: 24px;
+    bottom: 14px;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(196, 220, 248, 0.58);
+    pointer-events: none;
+  }
+  #hud .tag {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #hud .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #ff2a2a;
+    box-shadow: 0 0 8px #ff2a2a;
+  }
+  #progress-track {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.08);
+    z-index: 11;
+    pointer-events: none;
+  }
+  #progress-fill {
+    width: 0%;
+    height: 100%;
+    background: linear-gradient(90deg, #58c4ff 0%, #b8e4ff 65%, #ff3333 100%);
+    box-shadow: 0 0 8px rgba(100, 196, 255, 0.7);
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.168.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.168.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="canvas-wrap"></div>
+<div id="vignette"></div>
+<div class="letterbox top"></div>
+<div class="letterbox bottom"></div>
+<div id="fade-veil"></div>
+<div id="hud">
+  <div class="tag"><span class="dot"></span><span id="hud-label">ROCHE LIMIT // NAVIGATOR STATION 2.5 KM</span></div>
+  <div id="hud-time">00:00.0 / 00:28.0</div>
+</div>
+<div id="progress-track"><div id="progress-fill"></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// ============================================================================
+// CORE SCENE, RENDERER & POST-PROCESSING
+// ============================================================================
+const DURATION = 28.0;
+const wrap = document.getElementById('canvas-wrap');
+const hudTime = document.getElementById('hud-time');
+const hudLabel = document.getElementById('hud-label');
+const progressFill = document.getElementById('progress-fill');
+const fadeVeil = document.getElementById('fade-veil');
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020308);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.05, 1600);
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  alpha: false
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+wrap.appendChild(renderer.domElement);
+
+// Bloom post-processing
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.58,  // strength
+  0.52,  // radius
+  0.96   // high threshold so only HDR emissives (engines, stream, eye, strobes) bloom, never planet clouds
+);
+composer.addPass(bloomPass);
+
+// Sun direction (upper-left-front so Earth, Jupiter & Station share dramatic lighting)
+const SUN_DIR = new THREE.Vector3(-0.72, 0.42, 0.55).normalize();
+
+const sunLight = new THREE.DirectionalLight(0xfff4e6, 3.1);
+sunLight.position.copy(SUN_DIR).multiplyScalar(300);
+scene.add(sunLight);
+
+// Subtle warm bounce from Jupiter (right) and cool cyan bounce from Earth/stream (left-back)
+const jupiterBounce = new THREE.DirectionalLight(0xd98a55, 0.85);
+jupiterBounce.position.set(80, -15, -120);
+scene.add(jupiterBounce);
+
+const streamFill = new THREE.DirectionalLight(0x55b8ff, 0.65);
+streamFill.position.set(-40, 12, -60);
+scene.add(streamFill);
+
+const ambientLight = new THREE.AmbientLight(0x131c2e, 0.55);
+scene.add(ambientLight);
+
+// ============================================================================
+// UTILITY: SOFT RADIAL GLOW TEXTURE
+// ============================================================================
+function createGlowTexture(innerColor = 'rgba(255,255,255,1)', midColor = 'rgba(130,210,255,0.45)', outerColor = 'rgba(0,0,0,0)') {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0.0, innerColor);
+  g.addColorStop(0.32, midColor);
+  g.addColorStop(1.0, outerColor);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const glowTexBlue = createGlowTexture('rgba(235,250,255,1)', 'rgba(80,190,255,0.42)', 'rgba(0,40,120,0)');
+const glowTexRed = createGlowTexture('rgba(255,230,220,1)', 'rgba(255,35,25,0.5)', 'rgba(120,0,0,0)');
+
+// ============================================================================
+// DEEP SPACE BACKDROP & MULTI-LAYER STARFIELD
+// ============================================================================
+function createStarfield() {
+  const group = new THREE.Group();
+
+  // Subtle cosmic backdrop dome
+  const skyGeo = new THREE.SphereGeometry(750, 32, 24);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      float hash(vec3 p) {
+        p = fract(p * 0.3183099 + 0.1);
+        p *= 17.0;
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      }
+      float noise(vec3 x) {
+        vec3 i = floor(x);
+        vec3 f = fract(x);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+          mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
+          f.z
+        );
+      }
+      void main() {
+        vec3 d = normalize(vDir);
+        // Tilted galactic band
+        float band = exp(-pow((d.y * 0.85 + d.x * 0.45 + d.z * 0.25) * 3.8, 2.0));
+        float n = noise(d * 6.0) * 0.6 + noise(d * 14.0) * 0.4;
+        vec3 base = vec3(0.008, 0.011, 0.024);
+        vec3 milky = vec3(0.032, 0.048, 0.088) * band * (0.45 + 0.85 * n);
+        vec3 warmDust = vec3(0.04, 0.022, 0.018) * band * smoothstep(0.55, 0.9, n);
+        gl_FragColor = vec4(base + milky + warmDust, 1.0);
+      }
+    `
+  });
+  group.add(new THREE.Mesh(skyGeo, skyMat));
+
+  // 5500 crisp stars with realistic color temperatures
+  const count = 5500;
+  const positions = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
+  const phases = new Float32Array(count);
+
+  const palette = [
+    new THREE.Color(0xcad8ff), // B/A blue-white
+    new THREE.Color(0xf4f7ff), // F white
+    new THREE.Color(0xfff2dc), // G warm white
+    new THREE.Color(0xffd2a1), // K orange-tint
+    new THREE.Color(0x9bbcff)  // O blue
+  ];
+
+  for (let i = 0; i < count; i++) {
+    const u = Math.random();
+    const v = Math.random();
+    const theta = u * 2.0 * Math.PI;
+    const phi = Math.acos(2.0 * v - 1.0);
+    const r = 340 + Math.random() * 340;
+    positions[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+    positions[i * 3 + 1] = r * Math.cos(phi);
+    positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+
+    const col = palette[Math.floor(Math.random() * palette.length)];
+    const bright = 0.45 + Math.pow(Math.random(), 2.2) * 0.95;
+    colors[i * 3]     = col.r * bright;
+    colors[i * 3 + 1] = col.g * bright;
+    colors[i * 3 + 2] = col.b * bright;
+
+    sizes[i] = 0.7 + Math.pow(Math.random(), 3.0) * 2.8;
+    phases[i] = Math.random() * Math.PI * 2.0;
+  }
+
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  starGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  starGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+  starGeo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+
+  const starMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() }
+    },
+    vertexShader: `
+      attribute float aSize;
+      attribute float aPhase;
+      attribute vec3 color;
+      varying vec3 vColor;
+      varying float vTwinkle;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      void main() {
+        vColor = color;
+        vTwinkle = 0.78 + 0.22 * sin(uTime * 1.8 + aPhase);
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (340.0 / max(-mvPosition.z, 1.0));
+        gl_Position = projectionMatrix * mvPosition;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vTwinkle;
+      void main() {
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        float core = exp(-d * d * 24.0);
+        gl_FragColor = vec4(vColor * vTwinkle * core * 1.4, core);
+      }
+    `
+  });
+
+  const stars = new THREE.Points(starGeo, starMat);
+  group.add(stars);
+  scene.add(group);
+  return { group, starMat };
+}
+
+const starfield = createStarfield();
+
+// ============================================================================
+// SHARED GLSL NOISE FUNCTIONS
+// ============================================================================
+const GLSL_NOISE = `
+  float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+  }
+  float noise3(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(hash31(i + vec3(0,0,0)), hash31(i + vec3(1,0,0)), f.x),
+          mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),
+      mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
+          mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),
+      f.z
+    );
+  }
+  float fbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 5; i++) {
+      v += a * noise3(p);
+      p = p * 2.03 + vec3(17.1, 31.7, 11.3);
+      a *= 0.5;
+    }
+    return v;
+  }
+`;
+
+// ============================================================================
+// JUPITER + GREAT RED SPOT + ATMOSPHERIC HALO
+// ============================================================================
+const JUPITER_POS = new THREE.Vector3(96, -12, -168);
+const JUPITER_R = 96.0;
+const GRS_DIR = new THREE.Vector3(-0.46, 0.05, 0.886).normalize();
+const GRS_WORLD = JUPITER_POS.clone().addScaledVector(GRS_DIR, JUPITER_R);
+
+function createJupiter() {
+  const group = new THREE.Group();
+  group.position.copy(JUPITER_POS);
+
+  const geo = new THREE.SphereGeometry(JUPITER_R, 96, 64);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSunDir: { value: SUN_DIR },
+      uGrsDir: { value: GRS_DIR }
+    },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalDir;
+      void main() {
+        vLocalDir = normalize(position);
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      ${GLSL_NOISE}
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalDir;
+      uniform float uTime;
+      uniform vec3 uSunDir;
+      uniform vec3 uGrsDir;
+
+      void main() {
+        vec3 p = normalize(vLocalDir);
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        // Latitude & longitude with subtle axial tilt
+        float lat = p.y;
+        float lon = atan(p.x, p.z);
+
+        // Domain-warped zonal bands
+        vec3 flowPos = vec3(p.x * 2.6 + uTime * 0.012, p.y * 10.5, p.z * 2.6);
+        float warp1 = fbm3(flowPos);
+        float warp2 = fbm3(flowPos * 2.2 + vec3(warp1 * 1.6, -warp1 * 0.8, 0.0));
+        float bandCoord = lat * 12.0 + (warp1 - 0.5) * 1.45 + (warp2 - 0.5) * 0.55;
+
+        // Multi-band Jovian color palette (rich, filmic contrast, below bloom threshold)
+        vec3 cream     = vec3(0.68, 0.59, 0.47);
+        vec3 ochre     = vec3(0.56, 0.36, 0.20);
+        vec3 rust      = vec3(0.42, 0.17, 0.09);
+        vec3 paleAmber = vec3(0.62, 0.49, 0.34);
+        vec3 polarBlue = vec3(0.20, 0.24, 0.31);
+
+        float b1 = 0.5 + 0.5 * sin(bandCoord * 1.45);
+        float b2 = 0.5 + 0.5 * cos(bandCoord * 2.85 + warp2 * 2.4);
+        vec3 col = mix(ochre, cream, smoothstep(0.22, 0.78, b1));
+        col = mix(col, rust, smoothstep(0.50, 0.90, b2) * 0.72);
+        col = mix(col, paleAmber, fbm3(p * 8.0 + vec3(uTime * 0.02, 0.0, 0.0)) * 0.32);
+
+        // Polar darkening / cool storms
+        col = mix(col, polarBlue, smoothstep(0.68, 0.96, abs(lat)));
+
+        // Great Red Spot positioned at uGrsDir
+        vec3 grsN = normalize(uGrsDir);
+        vec3 upRef = vec3(0.0, 1.0, 0.0);
+        vec3 grsRight = normalize(cross(upRef, grsN));
+        vec3 grsUp = normalize(cross(grsN, grsRight));
+        float dx = dot(p - grsN, grsRight);
+        float dy = dot(p - grsN, grsUp);
+        // Oval proportions (wider horizontally)
+        vec2 grsUV = vec2(dx / 0.25, dy / 0.16);
+        float grsR = length(grsUV);
+        float grsAngle = atan(grsUV.y, grsUV.x);
+
+        if (grsR < 1.65) {
+          float swirl = grsAngle + (1.45 - min(grsR, 1.45)) * 4.5 - uTime * 0.35;
+          float sNoise = fbm3(vec3(cos(swirl) * grsR * 3.0, sin(swirl) * grsR * 3.0, uTime * 0.05));
+          vec3 grsCore = vec3(0.66, 0.10, 0.04);
+          vec3 grsMid  = vec3(0.80, 0.24, 0.09);
+          vec3 grsRim  = vec3(0.76, 0.64, 0.50);
+
+          float spotMask = 1.0 - smoothstep(0.66, 1.08, grsR + (sNoise - 0.5) * 0.16);
+          float collarMask = smoothstep(0.76, 1.08, grsR) * (1.0 - smoothstep(1.08, 1.50, grsR));
+          vec3 spotCol = mix(grsCore, grsMid, smoothstep(0.15, 0.85, grsR + sNoise * 0.25));
+          spotCol *= 0.80 + 0.34 * sin(swirl * 3.0 + sNoise * 4.0);
+
+          col = mix(col, grsRim, collarMask * 0.52);
+          col = mix(col, spotCol, spotMask * 0.98);
+
+          // Ionized blue-white shockwave glow where Earth's atmosphere impacts the Great Red Spot
+          float impact = exp(-grsR * grsR * 12.0) * (0.65 + 0.35 * sin(uTime * 3.2 + swirl * 2.0));
+          col += vec3(0.35, 0.78, 1.2) * impact * 0.48;
+        }
+
+        // Lighting: soft gas-giant terminator + limb darkening
+        float ndl = dot(N, normalize(uSunDir));
+        float lit = smoothstep(-0.18, 0.52, ndl);
+        float ndv = max(dot(N, V), 0.0);
+        float limbDark = pow(ndv, 0.42);
+
+        vec3 shaded = col * (0.045 + 0.955 * lit) * limbDark;
+
+        // Warm atmospheric Rayleigh scatter on sunlit limb
+        float rim = pow(1.0 - ndv, 3.8);
+        vec3 atmoRim = vec3(0.78, 0.52, 0.30) * rim * smoothstep(-0.25, 0.45, ndl) * 0.65;
+        // Subtle blue-cyan scatter from Earth's incoming atmospheric stream near GRS
+        float grsGlow = exp(-pow(distance(p, grsN) * 3.5, 2.0));
+        vec3 streamScatter = vec3(0.24, 0.62, 1.0) * grsGlow * 0.28;
+
+        gl_FragColor = vec4(shaded + atmoRim + streamScatter, 1.0);
+      }
+    `
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  group.add(mesh);
+
+  // Soft outer atmospheric halo shell (silky falloff to zero at silhouette edge)
+  const haloGeo = new THREE.SphereGeometry(JUPITER_R * 1.08, 64, 48);
+  const haloMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: { uSunDir: { value: SUN_DIR } },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      void main() {
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      uniform vec3 uSunDir;
+      void main() {
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        // BackSide normal faces outward; -dot(N,V) is 0 at outer edge and increases inward
+        float glow = pow(clamp(-dot(N, V), 0.0, 1.0), 3.6);
+        float sunSide = smoothstep(-0.35, 0.55, dot(N, normalize(uSunDir)));
+        vec3 col = mix(vec3(0.18, 0.36, 0.65), vec3(0.88, 0.56, 0.30), sunSide);
+        gl_FragColor = vec4(col * glow * (0.22 + 0.55 * sunSide), glow * 0.65);
+      }
+    `
+  });
+  group.add(new THREE.Mesh(haloGeo, haloMat));
+
+  scene.add(group);
+  return { group, mat };
+}
+
+const jupiter = createJupiter();
+
+// ============================================================================
+// FROZEN EARTH + PLANETARY ENGINES
+// ============================================================================
+const EARTH_POS = new THREE.Vector3(-44, 11, -82);
+const EARTH_R = 13.5;
+
+function createFrozenEarth() {
+  const group = new THREE.Group();
+  group.position.copy(EARTH_POS);
+
+  const geo = new THREE.SphereGeometry(EARTH_R, 72, 54);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSunDir: { value: SUN_DIR }
+    },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalDir;
+      void main() {
+        vLocalDir = normalize(position);
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      ${GLSL_NOISE}
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalDir;
+      uniform float uTime;
+      uniform vec3 uSunDir;
+
+      void main() {
+        vec3 p = normalize(vLocalDir);
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        // Procedural frozen continents & sea ice
+        float cont = fbm3(p * 3.1 + vec3(1.4, -0.7, 2.2));
+        float detail = fbm3(p * 11.0);
+        float cracks = abs(noise3(p * 18.0) - 0.5);
+
+        vec3 frozenOcean = mix(vec3(0.10, 0.19, 0.32), vec3(0.26, 0.40, 0.54), detail);
+        vec3 iceLand     = mix(vec3(0.46, 0.58, 0.70), vec3(0.68, 0.76, 0.84), detail);
+        vec3 ridgeIce    = vec3(0.76, 0.84, 0.90);
+
+        float landMask = smoothstep(0.47, 0.56, cont);
+        vec3 surface = mix(frozenOcean, iceLand, landMask);
+        // Sea-ice pressure cracks
+        surface = mix(surface, ridgeIce, (1.0 - smoothstep(0.0, 0.045, cracks)) * 0.32);
+
+        // Specular glacial sheen
+        vec3 L = normalize(uSunDir);
+        vec3 H = normalize(L + V);
+        float spec = pow(max(dot(N, H), 0.0), 48.0) * (1.0 - landMask * 0.5) * 0.32;
+
+        float ndl = dot(N, L);
+        float lit = smoothstep(-0.14, 0.42, ndl);
+        vec3 shaded = surface * (0.04 + 0.96 * lit) + vec3(0.65, 0.82, 0.96) * spec * lit;
+
+        // Subtle atmospheric Fresnel glow (brighter on Jupiter-facing side where gas is stripped)
+        float ndv = max(dot(N, V), 0.0);
+        float rim = pow(1.0 - ndv, 3.2);
+        float jupPull = smoothstep(-0.1, 0.85, dot(N, normalize(vec3(0.85, -0.22, -0.1))));
+        vec3 atmo = vec3(0.28, 0.74, 1.0) * rim * (0.35 + 0.75 * lit + 0.55 * jupPull);
+
+        // Faintly glowing planetary engine clusters embedded on the frozen surface (HDR > 1.0 for subtle bloom)
+        float engNoise = noise3(p * 16.0);
+        float engDot = smoothstep(0.84, 0.93, engNoise) * landMask;
+        float pulse = 0.78 + 0.22 * sin(uTime * 2.4 + engNoise * 40.0);
+        vec3 engineGlow = vec3(0.55, 0.95, 1.35) * engDot * pulse * (1.5 - 0.35 * lit);
+
+        gl_FragColor = vec4(shaded + atmo + engineGlow, 1.0);
+      }
+    `
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  group.add(mesh);
+
+  // Outer frozen-atmosphere halo (soft falloff to zero at outer silhouette)
+  const haloGeo = new THREE.SphereGeometry(EARTH_R * 1.18, 48, 36);
+  const haloMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: { uSunDir: { value: SUN_DIR } },
+    vertexShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      void main() {
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+      uniform vec3 uSunDir;
+      void main() {
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        float glow = pow(clamp(-dot(N, V), 0.0, 1.0), 3.4);
+        float lit = smoothstep(-0.3, 0.6, dot(N, normalize(uSunDir)));
+        gl_FragColor = vec4(vec3(0.30, 0.78, 1.0) * glow * (0.35 + 0.65 * lit), glow * 0.75);
+      }
+    `
+  });
+  group.add(new THREE.Mesh(haloGeo, haloMat));
+
+  // 3D Planetary Engines dotted across Earth's surface (glowing cyan plasma beacons + tiny thrust pillars)
+  const engineCount = 58;
+  const engPositions = new Float32Array(engineCount * 3);
+  const engSizes = new Float32Array(engineCount);
+  const engPhases = new Float32Array(engineCount);
+
+  const plumeGeo = new THREE.CylinderGeometry(0.02, 0.16, 1.45, 6, 1, true);
+  plumeGeo.translate(0, 0.725, 0);
+  const plumeMat = new THREE.MeshBasicMaterial({
+    color: 0x7fd8ff,
+    transparent: true,
+    opacity: 0.42,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  const plumeInst = new THREE.InstancedMesh(plumeGeo, plumeMat, engineCount);
+  const dummy = new THREE.Object3D();
+  const upVec = new THREE.Vector3(0, 1, 0);
+
+  // Deterministic pseudo-random distribution focused on the visible hemisphere
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  for (let i = 0; i < engineCount; i++) {
+    // Concentrate engines across northern & equatorial belts visible to camera
+    const lat = (rand() - 0.35) * 1.45;
+    const lon = (rand() - 0.5) * 2.5 + 0.35;
+    const dir = new THREE.Vector3(
+      Math.cos(lat) * Math.sin(lon),
+      Math.sin(lat),
+      Math.cos(lat) * Math.cos(lon)
+    ).normalize();
+
+    const pos = dir.clone().multiplyScalar(EARTH_R * 1.006);
+    engPositions[i * 3]     = pos.x;
+    engPositions[i * 3 + 1] = pos.y;
+    engPositions[i * 3 + 2] = pos.z;
+    engSizes[i] = 1.6 + rand() * 2.2;
+    engPhases[i] = rand() * Math.PI * 2;
+
+    dummy.position.copy(pos);
+    dummy.quaternion.setFromUnitVectors(upVec, dir);
+    const s = 0.55 + rand() * 0.85;
+    dummy.scale.set(s, 0.7 + rand() * 1.1, s);
+    dummy.updateMatrix();
+    plumeInst.setMatrixAt(i, dummy.matrix);
+  }
+  group.add(plumeInst);
+
+  const engGeo = new THREE.BufferGeometry();
+  engGeo.setAttribute('position', new THREE.BufferAttribute(engPositions, 3));
+  engGeo.setAttribute('aSize', new THREE.BufferAttribute(engSizes, 1));
+  engGeo.setAttribute('aPhase', new THREE.BufferAttribute(engPhases, 1));
+
+  const engMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() }
+    },
+    vertexShader: `
+      attribute float aSize;
+      attribute float aPhase;
+      varying float vPulse;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      void main() {
+        vPulse = 0.72 + 0.28 * sin(uTime * 2.6 + aPhase);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (185.0 / max(-mv.z, 1.0));
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      varying float vPulse;
+      void main() {
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        float core = exp(-d * d * 26.0);
+        float halo = exp(-d * d * 6.5) * 0.55;
+        vec3 col = mix(vec3(0.32, 0.78, 1.0), vec3(0.92, 0.98, 1.0), core);
+        gl_FragColor = vec4(col * (core + halo) * vPulse * 1.6, core + halo);
+      }
+    `
+  });
+  group.add(new THREE.Points(engGeo, engMat));
+
+  scene.add(group);
+  return { group, mat, engMat };
+}
+
+const earth = createFrozenEarth();
+
+// ============================================================================
+// TORN ATMOSPHERE STREAM (ROCHE-LIMIT LIGHT RIBBON INTO GREAT RED SPOT)
+// ============================================================================
+function createAtmosphereStream() {
+  const group = new THREE.Group();
+
+  // Curved tidal path from Earth's Jupiter-facing limb into Jupiter's Great Red Spot
+  const p0 = EARTH_POS.clone().add(new THREE.Vector3(EARTH_R * 0.88, -1.2, 2.5));
+  const p1 = new THREE.Vector3(-22, 6.2, -76);
+  const p2 = new THREE.Vector3(-4, 1.8, -79);
+  const p3 = new THREE.Vector3(14, -4.4, -84);
+  const p4 = GRS_WORLD.clone().addScaledVector(GRS_DIR, 1.5);
+
+  const curve = new THREE.CatmullRomCurve3([p0, p1, p2, p3, p4]);
+
+  // 1. Layered Volumetric Plasma Ribbons (tapered custom tube geometry)
+  function buildTaperedRibbon(radiusScale, phaseOffset, speed, opacity) {
+    const tubularSegments = 120;
+    const radialSegments = 16;
+    const frames = curve.computeFrenetFrames(tubularSegments, false);
+    const positions = [];
+    const normals = [];
+    const uvs = [];
+    const indices = [];
+
+    for (let i = 0; i <= tubularSegments; i++) {
+      const t = i / tubularSegments;
+      const center = curve.getPointAt(t);
+      const N = frames.normals[i];
+      const B = frames.binormals[i];
+
+      // Wide funnel at Earth, pinched mid-stream, flaring slightly into vortex at GRS
+      const pinch = 1.0 - 0.52 * Math.sin(t * Math.PI);
+      const endFlare = 1.0 + 0.65 * Math.pow(t, 4.0);
+      const startFlare = 1.0 + 0.85 * Math.pow(1.0 - t, 3.0);
+      const r = 1.35 * radiusScale * pinch * Math.max(startFlare * 0.6, endFlare * 0.55);
+
+      for (let j = 0; j <= radialSegments; j++) {
+        const v = (j / radialSegments) * Math.PI * 2;
+        const twist = v + t * 5.0 + phaseOffset;
+        const sin = Math.sin(twist);
+        const cos = Math.cos(twist);
+
+        const nx = cos * N.x + sin * B.x;
+        const ny = cos * N.y + sin * B.y;
+        const nz = cos * N.z + sin * B.z;
+
+        // Slight elliptical ribbon cross-section
+        const rx = r * (1.0 + 0.25 * Math.cos(v * 2.0));
+        positions.push(center.x + rx * nx, center.y + rx * ny, center.z + rx * nz);
+        normals.push(nx, ny, nz);
+        uvs.push(t, j / radialSegments);
+      }
+    }
+
+    for (let i = 0; i < tubularSegments; i++) {
+      for (let j = 0; j < radialSegments; j++) {
+        const a = i * (radialSegments + 1) + j;
+        const b = (i + 1) * (radialSegments + 1) + j;
+        const c = (i + 1) * (radialSegments + 1) + (j + 1);
+        const d = i * (radialSegments + 1) + (j + 1);
+        indices.push(a, b, d, b, c, d);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uSpeed: { value: speed },
+        uPhase: { value: phaseOffset },
+        uOpacity: { value: opacity }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vWorldPos;
+        void main() {
+          vUv = uv;
+          vNormal = normalize(mat3(modelMatrix) * normal);
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        ${GLSL_NOISE}
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vWorldPos;
+        uniform float uTime;
+        uniform float uSpeed;
+        uniform float uPhase;
+        uniform float uOpacity;
+
+        void main() {
+          vec3 N = normalize(vNormal);
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          // Soft edge falloff so ribbon looks gaseous, never hard-edged
+          float edge = pow(abs(dot(N, V)), 1.35);
+
+          // Flowing filament streaks rushing from Earth (u=0) toward Jupiter (u=1)
+          float flowU = vUv.x * 5.5 - uTime * uSpeed;
+          float n1 = fbm3(vec3(flowU, vUv.y * 6.0 + uPhase, uTime * 0.25));
+          float n2 = noise3(vec3(flowU * 2.4, vUv.y * 14.0 - uPhase, uTime * 0.4));
+          float streaks = smoothstep(0.28, 0.85, n1 * 0.65 + n2 * 0.45);
+
+          // Fade cleanly at both endpoints
+          float endFade = smoothstep(0.0, 0.12, vUv.x) * (1.0 - smoothstep(0.88, 1.0, vUv.x));
+
+          // Color evolution: icy cyan -> bright electric blue-white -> heated plasma shock at Jupiter
+          vec3 cStart = vec3(0.35, 0.84, 1.0);
+          vec3 cMid   = vec3(0.62, 0.90, 1.0);
+          vec3 cEnd   = vec3(0.95, 0.78, 0.62);
+          vec3 col = mix(cStart, cMid, smoothstep(0.1, 0.65, vUv.x));
+          col = mix(col, cEnd, smoothstep(0.75, 0.98, vUv.x));
+
+          float alpha = edge * (0.28 + 0.92 * streaks) * endFade * uOpacity;
+          gl_FragColor = vec4(col * alpha * 1.45, alpha);
+        }
+      `
+    });
+    return { mesh: new THREE.Mesh(geo, mat), mat };
+  }
+
+  const ribbonCore = buildTaperedRibbon(0.72, 0.0, 0.95, 0.68);
+  const ribbonOuter = buildTaperedRibbon(1.55, 2.1, 0.62, 0.34);
+  const ribbonWisp = buildTaperedRibbon(2.35, 4.4, 0.44, 0.16);
+  group.add(ribbonCore.mesh, ribbonOuter.mesh, ribbonWisp.mesh);
+
+  // 2. 9,000 Streaming Ionized Gas Particles rushing into the Great Red Spot
+  const pCount = 9000;
+  const pT = new Float32Array(pCount);
+  const pRadius = new Float32Array(pCount);
+  const pAngle = new Float32Array(pCount);
+  const pSpeed = new Float32Array(pCount);
+  const pSize = new Float32Array(pCount);
+  const pPos = new Float32Array(pCount * 3);
+
+  // Sample curve lookup table for super-fast GPU/CPU-free particle animation?
+  // Even better: bake a 64-point curve table into uniforms or update smoothly on CPU?
+  // With 9000 particles, let's compute the cubic Bezier / Catmull position directly in the VERTEX SHADER!
+  // That gives 60fps with ZERO per-frame CPU loop!
+  for (let i = 0; i < pCount; i++) {
+    pT[i] = Math.random();
+    pRadius[i] = Math.pow(Math.random(), 1.6) * 3.8;
+    pAngle[i] = Math.random() * Math.PI * 2.0;
+    pSpeed[i] = 0.08 + Math.random() * 0.14;
+    pSize[i] = 0.8 + Math.pow(Math.random(), 2.2) * 3.2;
+  }
+
+  const partGeo = new THREE.BufferGeometry();
+  partGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  partGeo.setAttribute('aT', new THREE.BufferAttribute(pT, 1));
+  partGeo.setAttribute('aRadius', new THREE.BufferAttribute(pRadius, 1));
+  partGeo.setAttribute('aAngle', new THREE.BufferAttribute(pAngle, 1));
+  partGeo.setAttribute('aSpeed', new THREE.BufferAttribute(pSpeed, 1));
+  partGeo.setAttribute('aSize', new THREE.BufferAttribute(pSize, 1));
+
+  // Cubic Bezier control points closely matching the CatmullRomCurve3
+  const b0 = p0.clone();
+  const b1 = new THREE.Vector3(-18, 6.5, -75);
+  const b2 = new THREE.Vector3(10, -4.5, -83);
+  const b3 = p4.clone();
+
+  const partMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+      uB0: { value: b0 },
+      uB1: { value: b1 },
+      uB2: { value: b2 },
+      uB3: { value: b3 }
+    },
+    vertexShader: `
+      attribute float aT;
+      attribute float aRadius;
+      attribute float aAngle;
+      attribute float aSpeed;
+      attribute float aSize;
+      varying float vT;
+      varying float vAlpha;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      uniform vec3 uB0;
+      uniform vec3 uB1;
+      uniform vec3 uB2;
+      uniform vec3 uB3;
+
+      vec3 bezier(float t) {
+        float u = 1.0 - t;
+        return u*u*u*uB0 + 3.0*u*u*t*uB1 + 3.0*u*t*t*uB2 + t*t*t*uB3;
+      }
+      vec3 bezierTangent(float t) {
+        float u = 1.0 - t;
+        return normalize(3.0*u*u*(uB1 - uB0) + 6.0*u*t*(uB2 - uB1) + 3.0*t*t*(uB3 - uB2));
+      }
+
+      void main() {
+        // Accelerate slightly as particles approach Jupiter's gravity well
+        float rawT = fract(aT + uTime * aSpeed);
+        float t = pow(rawT, 0.88);
+        vT = t;
+
+        vec3 center = bezier(t);
+        vec3 tang = bezierTangent(t);
+        vec3 up = vec3(0.0, 1.0, 0.0);
+        vec3 right = normalize(cross(tang, up));
+        vec3 bitang = normalize(cross(right, tang));
+
+        // Helical swirl + funnel pinch in middle + vortex flare at Great Red Spot
+        float pinch = 1.0 - 0.55 * sin(t * 3.14159);
+        float flare = 1.0 + 0.9 * pow(t, 4.0) + 0.7 * pow(1.0 - t, 3.0);
+        float r = aRadius * pinch * flare * 0.65;
+        float ang = aAngle + t * 11.0 + uTime * 1.4;
+
+        vec3 pos = center + (right * cos(ang) + bitang * sin(ang)) * r;
+        vAlpha = smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.9, 1.0, t));
+
+        vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (135.0 / max(-mv.z, 1.0));
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      varying float vT;
+      varying float vAlpha;
+      void main() {
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        float core = exp(-d * d * 20.0);
+        vec3 c1 = vec3(0.42, 0.88, 1.0);
+        vec3 c2 = vec3(0.95, 0.98, 1.0);
+        vec3 c3 = vec3(1.0, 0.76, 0.52);
+        vec3 col = mix(c1, c2, smoothstep(0.2, 0.7, vT));
+        col = mix(col, c3, smoothstep(0.78, 0.98, vT));
+        gl_FragColor = vec4(col * core * 1.3, core * vAlpha * 0.85);
+      }
+    `
+  });
+  const particles = new THREE.Points(partGeo, partMat);
+  particles.frustumCulled = false;
+  group.add(particles);
+
+  // 3. Swirling Aurora/Shockwave Vortex right above Jupiter's Great Red Spot
+  const vortexGeo = new THREE.PlaneGeometry(24, 24);
+  const vortexMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: { uTime: { value: 0 } },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      ${GLSL_NOISE}
+      varying vec2 vUv;
+      uniform float uTime;
+      void main() {
+        vec2 p = (vUv - 0.5) * 2.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float ang = atan(p.y, p.x) + (1.0 - r) * 5.2 - uTime * 1.3;
+        float n = fbm3(vec3(cos(ang) * r * 3.5, sin(ang) * r * 3.5, uTime * 0.4));
+        float spiral = pow(max(0.0, 0.5 + 0.5 * sin(ang * 3.0 + n * 3.0)), 1.8);
+        float falloff = exp(-r * r * 6.5) * (1.0 - smoothstep(0.65, 1.0, r));
+        vec3 col = mix(vec3(0.32, 0.78, 1.0), vec3(0.95, 0.82, 0.65), exp(-r * 3.5));
+        gl_FragColor = vec4(col * (0.4 + 0.85 * spiral) * falloff * 0.62, falloff * 0.65);
+      }
+    `
+  });
+  const vortex = new THREE.Mesh(vortexGeo, vortexMat);
+  vortex.position.copy(GRS_WORLD).addScaledVector(GRS_DIR, 1.8);
+  vortex.lookAt(GRS_WORLD.clone().addScaledVector(GRS_DIR, 20.0));
+  group.add(vortex);
+
+  scene.add(group);
+  return {
+    group,
+    update(t) {
+      ribbonCore.mat.uniforms.uTime.value = t;
+      ribbonOuter.mat.uniforms.uTime.value = t;
+      ribbonWisp.mat.uniforms.uTime.value = t;
+      partMat.uniforms.uTime.value = t;
+      vortexMat.uniforms.uTime.value = t;
+    }
+  };
+}
+
+const atmosphereStream = createAtmosphereStream();
+
+// ============================================================================
+// 2.5 KM SPACE STATION (TWO COUNTER-ROTATING RINGS) + RED ROBOT EYE
+// ============================================================================
+function createProceduralHullTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#3a424e';
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Panel seams & industrial hull plating
+  ctx.strokeStyle = '#1b2028';
+  ctx.lineWidth = 2;
+  for (let y = 0; y < 512; y += 32) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(512, y); ctx.stroke();
+    for (let x = 0; x < 512; x += 64) {
+      const shade = 52 + ((x * 7 + y * 13) % 24);
+      ctx.fillStyle = `rgb(${shade}, ${shade + 6}, ${shade + 14})`;
+      ctx.fillRect(x + 2, y + 2, 60, 28);
+      ctx.strokeRect(x, y, 64, 32);
+    }
+  }
+  // Subtle micro-rivets and trim lines
+  ctx.fillStyle = 'rgba(210, 225, 245, 0.14)';
+  for (let y = 8; y < 512; y += 32) {
+    for (let x = 8; x < 512; x += 64) {
+      ctx.fillRect(x, y, 3, 3);
+      ctx.fillRect(x + 48, y + 14, 3, 3);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 2);
+  return tex;
+}
+
+function createSpaceStation() {
+  const root = new THREE.Group();
+  // Slight dramatic cant so both rings catch sunlight and silhouette cleanly against Earth + Jupiter
+  root.rotation.set(0.08, -0.14, 0.04);
+
+  const hullTex = createProceduralHullTexture();
+
+  // Shared PBR materials
+  const hullLightMat = new THREE.MeshStandardMaterial({
+    color: 0xaab6c6,
+    map: hullTex,
+    metalness: 0.72,
+    roughness: 0.36
+  });
+  const hullDarkMat = new THREE.MeshStandardMaterial({
+    color: 0x3b4452,
+    map: hullTex,
+    metalness: 0.82,
+    roughness: 0.32
+  });
+  const titaniumMat = new THREE.MeshStandardMaterial({
+    color: 0x222730,
+    metalness: 0.9,
+    roughness: 0.24
+  });
+  const obsidianMat = new THREE.MeshStandardMaterial({
+    color: 0x101318,
+    metalness: 0.86,
+    roughness: 0.28
+  });
+  const accentGoldMat = new THREE.MeshStandardMaterial({
+    color: 0xc99648,
+    metalness: 0.85,
+    roughness: 0.28
+  });
+  const windowWarmMat = new THREE.MeshBasicMaterial({ color: 0xffd79a });
+  const windowCoolMat = new THREE.MeshBasicMaterial({ color: 0x9ce0ff });
+  const cyanStripMat  = new THREE.MeshBasicMaterial({ color: 0x4fd2ff });
+  const navRedMat     = new THREE.MeshBasicMaterial({ color: 0xff2b2b });
+  const navWhiteMat   = new THREE.MeshBasicMaterial({ color: 0xeaf6ff });
+
+  // Helper to build a detailed counter-rotating ring
+  function buildRing({ radius, tubeThick, moduleCount, spokeCount, zOffset, isOuter }) {
+    const ringGroup = new THREE.Group();
+    ringGroup.position.z = zOffset;
+
+    // Twin structural rails
+    const railOffset = isOuter ? 0.42 : 0.32;
+    const railGeo = new THREE.TorusGeometry(radius, tubeThick * 0.24, 10, 96);
+    const railFront = new THREE.Mesh(railGeo, hullDarkMat);
+    railFront.position.z = railOffset;
+    const railBack = new THREE.Mesh(railGeo, hullDarkMat);
+    railBack.position.z = -railOffset;
+    ringGroup.add(railFront, railBack);
+
+    // Inner backbone torus
+    const backbone = new THREE.Mesh(
+      new THREE.TorusGeometry(radius - (isOuter ? 0.36 : 0.28), tubeThick * 0.22, 10, 96),
+      titaniumMat
+    );
+    ringGroup.add(backbone);
+
+    // Segmented pressurized habitation / centrifuge modules around the perimeter
+    const modArcLen = (2 * Math.PI * radius) / moduleCount * 0.78;
+    const modGeo = new THREE.BoxGeometry(modArcLen, tubeThick * 1.15, tubeThick * 1.38);
+    const ribGeo = new THREE.BoxGeometry(modArcLen * 0.16, tubeThick * 1.32, tubeThick * 1.54);
+    const winGeo = new THREE.BoxGeometry(modArcLen * 0.52, tubeThick * 0.14, tubeThick * 1.42);
+    const stripGeo = new THREE.BoxGeometry(modArcLen * 0.7, tubeThick * 0.06, 0.05);
+
+    for (let i = 0; i < moduleCount; i++) {
+      const a = (i / moduleCount) * Math.PI * 2;
+      const modHolder = new THREE.Group();
+      modHolder.position.set(Math.cos(a) * radius, Math.sin(a) * radius, 0);
+      modHolder.rotation.z = a + Math.PI / 2;
+
+      const body = new THREE.Mesh(modGeo, (i % 3 === 0) ? hullDarkMat : hullLightMat);
+      modHolder.add(body);
+
+      const rib = new THREE.Mesh(ribGeo, titaniumMat);
+      modHolder.add(rib);
+
+      // Lit viewport windows on habitation bays
+      if (i % 2 === 0) {
+        const win = new THREE.Mesh(winGeo, (i % 4 === 0) ? windowWarmMat : windowCoolMat);
+        win.position.y = (i % 6 === 0) ? 0.12 : -0.1;
+        modHolder.add(win);
+      }
+
+      // Subtle glowing perimeter strip on every 4th module
+      if (i % 4 === 0) {
+        const strip = new THREE.Mesh(stripGeo, isOuter ? cyanStripMat : windowWarmMat);
+        strip.position.set(0, tubeThick * 0.62, tubeThick * 0.68);
+        modHolder.add(strip);
+      }
+
+      // Occasional outer docking/sensor pod
+      if (i % 6 === 0) {
+        const pod = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.24, 0.65, 8),
+          isOuter ? accentGoldMat : hullDarkMat
+        );
+        pod.position.y = tubeThick * 0.85;
+        modHolder.add(pod);
+      }
+
+      ringGroup.add(modHolder);
+    }
+
+    // Radial truss spokes connecting the ring to the central bearing collar
+    const innerHubR = isOuter ? 1.85 : 1.65;
+    const spokeLen = radius - innerHubR - 0.3;
+    const spokeMainGeo = new THREE.BoxGeometry(0.28, spokeLen, 0.34);
+    const spokeRailGeo = new THREE.BoxGeometry(0.08, spokeLen, 0.08);
+
+    for (let s = 0; s < spokeCount; s++) {
+      const a = (s / spokeCount) * Math.PI * 2 + (isOuter ? 0 : Math.PI / 4);
+      const spoke = new THREE.Group();
+      spoke.rotation.z = a;
+
+      const core = new THREE.Mesh(spokeMainGeo, hullDarkMat);
+      core.position.y = innerHubR + spokeLen * 0.5;
+      spoke.add(core);
+
+      // Twin truss rails flanking the spoke
+      const r1 = new THREE.Mesh(spokeRailGeo, hullLightMat);
+      r1.position.set(0.26, innerHubR + spokeLen * 0.5, 0.2);
+      const r2 = new THREE.Mesh(spokeRailGeo, hullLightMat);
+      r2.position.set(-0.26, innerHubR + spokeLen * 0.5, -0.2);
+      spoke.add(r1, r2);
+
+      // Docking collar at spoke-ring junction
+      const node = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.72, 12), hullLightMat);
+      node.rotation.x = Math.PI / 2;
+      node.position.y = radius - 0.55;
+      spoke.add(node);
+
+      ringGroup.add(spoke);
+    }
+
+    // Rotating bearing collar at center
+    const collar = new THREE.Mesh(
+      new THREE.CylinderGeometry(innerHubR + 0.15, innerHubR + 0.15, 0.72, 32),
+      hullDarkMat
+    );
+    collar.rotation.x = Math.PI / 2;
+    ringGroup.add(collar);
+
+    return ringGroup;
+  }
+
+  // Outer Ring (rotates clockwise) & Inner Ring (rotates counter-clockwise)
+  const outerRing = buildRing({
+    radius: 8.8,
+    tubeThick: 0.62,
+    moduleCount: 36,
+    spokeCount: 6,
+    zOffset: 0.2,
+    isOuter: true
+  });
+  const innerRing = buildRing({
+    radius: 6.15,
+    tubeThick: 0.52,
+    moduleCount: 28,
+    spokeCount: 4,
+    zOffset: -1.75,
+    isOuter: false
+  });
+  root.add(outerRing, innerRing);
+
+  // ==========================================================================
+  // CENTRAL AXIAL SPINE, RADIATOR ARRAYS & STROBES (NON-ROTATING)
+  // ==========================================================================
+  const spineGroup = new THREE.Group();
+
+  // Main central cylindrical hull
+  const mainHub = new THREE.Mesh(new THREE.CylinderGeometry(1.62, 1.82, 4.6, 36), hullLightMat);
+  mainHub.rotation.x = Math.PI / 2;
+  mainHub.position.z = -0.35;
+  spineGroup.add(mainHub);
+
+  // Armored forward shroud tapering toward the AI eye module
+  const frontCone = new THREE.Mesh(new THREE.CylinderGeometry(1.18, 1.62, 0.95, 36), hullDarkMat);
+  frontCone.rotation.x = Math.PI / 2;
+  frontCone.position.z = 2.05;
+  spineGroup.add(frontCone);
+
+  // Glowing counter-rotation bearing seams
+  const seam1 = new THREE.Mesh(new THREE.TorusGeometry(1.76, 0.035, 8, 48), cyanStripMat);
+  seam1.position.z = 0.65;
+  const seam2 = new THREE.Mesh(new THREE.TorusGeometry(1.76, 0.035, 8, 48), windowWarmMat);
+  seam2.position.z = -1.25;
+  spineGroup.add(seam1, seam2);
+
+  // Rear reactor spine & cooling radiator wings
+  const rearSpine = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.35, 6.2, 24), titaniumMat);
+  rearSpine.rotation.x = Math.PI / 2;
+  rearSpine.position.z = -5.4;
+  spineGroup.add(rearSpine);
+
+  const finMat = new THREE.MeshStandardMaterial({
+    color: 0x1e2836,
+    metalness: 0.78,
+    roughness: 0.35,
+    emissive: new THREE.Color(0x0b1628),
+    emissiveIntensity: 0.6
+  });
+  for (let f = 0; f < 4; f++) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.06, 4.2, 3.6), finMat);
+    const a = (f / 4) * Math.PI * 2 + Math.PI / 4;
+    fin.position.set(Math.cos(a) * 2.6, Math.sin(a) * 2.6, -5.8);
+    fin.rotation.z = a + Math.PI / 2;
+    spineGroup.add(fin);
+  }
+
+  // Forward telemetry masts
+  for (let m = 0; m < 4; m++) {
+    const a = (m / 4) * Math.PI * 2 + Math.PI / 4;
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.04, 1.35, 6), hullLightMat);
+    mast.rotation.x = Math.PI / 2;
+    mast.position.set(Math.cos(a) * 1.48, Math.sin(a) * 1.48, 2.35);
+    spineGroup.add(mast);
+  }
+
+  // Blinking navigation strobe lights
+  const strobes = [];
+  const strobeCoords = [
+    [0, 9.6, 0.2], [0, -9.6, 0.2],
+    [9.6, 0, 0.2], [-9.6, 0, 0.2]
+  ];
+  strobeCoords.forEach(([x, y, z], idx) => {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: idx % 2 === 0 ? glowTexRed : glowTexBlue,
+      color: idx % 2 === 0 ? 0xff3b3b : 0xbbe6ff,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    }));
+    sp.position.set(x, y, z);
+    sp.scale.set(0.85, 0.85, 1);
+    outerRing.add(sp);
+    strobes.push({ sprite: sp, phase: idx * 1.5 });
+  });
+
+  root.add(spineGroup);
+
+  // ==========================================================================
+  // THE RED ROBOT EYE (MOSS / AI OPTICAL CORE — HERO MACRO SUBJECT)
+  // ==========================================================================
+  const eyeGroup = new THREE.Group();
+  eyeGroup.position.set(0, 0, 2.52);
+
+  // 1. Heavy chamfered armored housing bezel
+  const outerBezel = new THREE.Mesh(
+    new THREE.TorusGeometry(1.06, 0.14, 20, 64),
+    obsidianMat
+  );
+  eyeGroup.add(outerBezel);
+
+  const midBezel = new THREE.Mesh(
+    new THREE.TorusGeometry(0.88, 0.075, 18, 64),
+    titaniumMat
+  );
+  midBezel.position.z = 0.04;
+  eyeGroup.add(midBezel);
+
+  const innerRingBezel = new THREE.Mesh(
+    new THREE.TorusGeometry(0.71, 0.032, 14, 64),
+    accentGoldMat
+  );
+  innerRingBezel.position.z = 0.07;
+  eyeGroup.add(innerRingBezel);
+
+  // 16 precision machined hex fasteners around the bezel
+  const boltGeo = new THREE.CylinderGeometry(0.035, 0.035, 0.08, 6);
+  boltGeo.rotateX(Math.PI / 2);
+  for (let b = 0; b < 16; b++) {
+    const a = (b / 16) * Math.PI * 2;
+    const bolt = new THREE.Mesh(boltGeo, hullLightMat);
+    bolt.position.set(Math.cos(a) * 1.06, Math.sin(a) * 1.06, 0.12);
+    eyeGroup.add(bolt);
+  }
+
+  // Recessed dark chamber backing
+  const chamber = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.86, 0.86, 0.28, 48),
+    obsidianMat
+  );
+  chamber.rotation.x = Math.PI / 2;
+  chamber.position.z = -0.14;
+  eyeGroup.add(chamber);
+
+  // 2. 12 Animated Mechanical Aperture / Iris Blades
+  const irisBlades = [];
+  const bladeGeo = new THREE.BoxGeometry(0.46, 0.17, 0.024);
+  for (let k = 0; k < 12; k++) {
+    const a = (k / 12) * Math.PI * 2;
+    const pivot = new THREE.Group();
+    pivot.rotation.z = a;
+    const blade = new THREE.Mesh(bladeGeo, titaniumMat);
+    blade.position.set(0.54, 0.16, 0.04 + (k % 2) * 0.008);
+    blade.rotation.z = -0.52;
+    pivot.add(blade);
+    eyeGroup.add(pivot);
+    irisBlades.push(blade);
+  }
+
+  // 3. Glowing Crimson Optical Sensor Core (Custom GLSL Shader)
+  const lensMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uFocus: { value: 0.0 } // intensifies as camera zooms in
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec2 vUv;
+      uniform float uTime;
+      uniform float uFocus;
+
+      void main() {
+        vec2 p = (vUv - 0.5) * 2.0;
+        float r = length(p);
+        float ang = atan(p.y, p.x);
+
+        // Deep crimson optical chamber base
+        vec3 col = vec3(0.03, 0.0, 0.0);
+
+        // Breathing optical pulse
+        float pulse = 0.88 + 0.12 * sin(uTime * 2.8) + 0.25 * uFocus;
+
+        // Hot central pinhole core (MOSS / HAL signature)
+        float pinhole = exp(-r * r * 58.0);
+        float innerGlow = exp(-r * r * 9.5);
+        float outerGlow = exp(-r * r * 2.6);
+
+        // Concentric machined lens rings & subtle HUD reticle ticks
+        float ring1 = smoothstep(0.025, 0.0, abs(r - 0.30));
+        float ring2 = smoothstep(0.018, 0.0, abs(r - 0.54));
+        float ring3 = smoothstep(0.015, 0.0, abs(r - 0.78));
+
+        // Rotating segmented telemetry arc
+        float segAngle = mod(ang + uTime * 0.45, 6.28318);
+        float segMask = step(0.35, fract(segAngle * 1.9098)) * smoothstep(0.022, 0.0, abs(r - 0.65));
+
+        // Fine radial iris striations
+        float radial = 0.5 + 0.5 * sin(ang * 36.0 + sin(r * 10.0) * 0.5);
+        float irisBand = smoothstep(0.22, 0.35, r) * (1.0 - smoothstep(0.68, 0.88, r));
+
+        // Compose rich crimson-scarlet-amber optical spectrum
+        col += vec3(0.85, 0.03, 0.01) * outerGlow * 0.95 * pulse;
+        col += vec3(1.45, 0.12, 0.03) * innerGlow * 1.35 * pulse;
+        col += vec3(2.8, 1.15, 0.55) * pinhole * 1.55 * pulse;
+
+        col += vec3(1.1, 0.09, 0.04) * irisBand * radial * 0.24 * pulse;
+        col += vec3(1.6, 0.18, 0.08) * (ring1 * 0.75 + ring2 * 0.45 + ring3 * 0.35);
+        col += vec3(1.8, 0.25, 0.1) * segMask * (0.45 + 0.55 * uFocus);
+
+        // Subtle circular aperture clip
+        float edgeClip = 1.0 - smoothstep(0.92, 1.0, r);
+        gl_FragColor = vec4(col * edgeClip, 1.0);
+      }
+    `
+  });
+  const lensDisc = new THREE.Mesh(new THREE.CircleGeometry(0.70, 64), lensMat);
+  lensDisc.position.z = 0.01;
+  eyeGroup.add(lensDisc);
+
+  // 4. Curved Optical Glass Dome (reflects sunlight & blue atmospheric stream)
+  const domeGeo = new THREE.SphereGeometry(0.71, 48, 32, 0, Math.PI * 2, 0, Math.PI * 0.36);
+  domeGeo.rotateX(Math.PI / 2);
+  const domeMat = new THREE.MeshPhysicalMaterial({
+    color: 0x180406,
+    metalness: 0.08,
+    roughness: 0.04,
+    transmission: 0.65,
+    transparent: true,
+    opacity: 0.36,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    reflectivity: 1.0
+  });
+  const glassDome = new THREE.Mesh(domeGeo, domeMat);
+  glassDome.position.z = -0.28;
+  eyeGroup.add(glassDome);
+
+  // 5. Local crimson spill light & subtle anamorphic horizontal red streak
+  const eyeLight = new THREE.PointLight(0xff1e14, 3.2, 6.5, 1.8);
+  eyeLight.position.set(0, 0, 0.45);
+  eyeGroup.add(eyeLight);
+
+  const flareSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTexRed,
+    color: 0xff281c,
+    transparent: true,
+    opacity: 0.55,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  }));
+  flareSprite.position.z = 0.22;
+  flareSprite.scale.set(2.4, 0.42, 1);
+  eyeGroup.add(flareSprite);
+
+  root.add(eyeGroup);
+  scene.add(root);
+
+  return {
+    root,
+    outerRing,
+    innerRing,
+    eyeGroup,
+    lensMat,
+    irisBlades,
+    eyeLight,
+    flareSprite,
+    strobes
+  };
+}
+
+const station = createSpaceStation();
+
+// ============================================================================
+// 28-SECOND CHOREOGRAPHED CAMERA & ANIMATION LOOP
+// ============================================================================
+station.root.updateMatrixWorld(true);
+const eyeWorldPos = new THREE.Vector3();
+const eyeForwardDir = new THREE.Vector3();
+station.eyeGroup.getWorldPosition(eyeWorldPos);
+station.eyeGroup.getWorldDirection(eyeForwardDir);
+
+// Keyframe spline points for the 28-second continuous single-take camera move
+const camWaypoints = [
+  // t=0.0s: Grand cosmic establishing shot (Earth left, stream center, Jupiter/GRS right, station foreground)
+  { t: 0.0,  pos: new THREE.Vector3(-19.0, 5.2, 38.5), look: new THREE.Vector3(3.0, -0.5, -24.0), fov: 45 },
+  // t=6.5s: Slow majestic glide inward-right
+  { t: 6.5,  pos: new THREE.Vector3(-7.5, 3.6, 26.5),  look: new THREE.Vector3(1.0, -0.2, -10.0), fov: 43 },
+  // t=13.5s: Sweeping parallax across the two counter-rotating rings
+  { t: 13.5, pos: new THREE.Vector3(7.4, 2.3, 18.2),   look: new THREE.Vector3(0.2, 0.0, -2.0),   fov: 42 },
+  // t=19.5s: Aligning onto the central hub optical axis
+  { t: 19.5, pos: eyeWorldPos.clone().addScaledVector(eyeForwardDir, 6.8).add(new THREE.Vector3(0.4, 0.2, 0)),
+             look: eyeWorldPos.clone(), fov: 39 },
+  // t=24.5s: Close approach to the Red Robot Eye
+  { t: 24.5, pos: eyeWorldPos.clone().addScaledVector(eyeForwardDir, 2.55),
+             look: eyeWorldPos.clone(), fov: 35 },
+  // t=28.0s: Extreme macro hold on the pulsing crimson optical core
+  { t: 28.0, pos: eyeWorldPos.clone().addScaledVector(eyeForwardDir, 1.72),
+             look: eyeWorldPos.clone(), fov: 33 }
+];
+
+const camPosCurve = new THREE.CatmullRomCurve3(camWaypoints.map(w => w.pos), false, 'centripetal', 0.5);
+const camLookCurve = new THREE.CatmullRomCurve3(camWaypoints.map(w => w.look), false, 'centripetal', 0.5);
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+// Map elapsed seconds [0..28] to normalized spline parameter u [0..1] respecting keyframe timings
+function timeToSplineU(sec) {
+  const n = camWaypoints.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = camWaypoints[i];
+    const b = camWaypoints[i + 1];
+    if (sec <= b.t || i === n - 1) {
+      const local = Math.max(0, Math.min(1, (sec - a.t) / (b.t - a.t)));
+      // Gentle ease inside each act while keeping velocity continuous
+      const eased = local * 0.72 + (local * local * (3 - 2 * local)) * 0.28;
+      return (i + eased) / n;
+    }
+  }
+  return 1.0;
+}
+
+function sampleFov(sec) {
+  const n = camWaypoints.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = camWaypoints[i];
+    const b = camWaypoints[i + 1];
+    if (sec <= b.t || i === n - 1) {
+      const f = smoothstep(a.t, b.t, sec);
+      return a.fov + (b.fov - a.fov) * f;
+    }
+  }
+  return 33;
+}
+
+const tmpPos = new THREE.Vector3();
+const tmpLook = new THREE.Vector3();
+let startTime = null;
+// Optional URL hash seek (?t=12.0) for deterministic frame inspection; defaults to 0s auto-play
+const urlT = parseFloat(new URLSearchParams(window.location.search).get('t') || '0');
+const initialOffset = Number.isFinite(urlT) && urlT > 0 ? urlT : 0;
+
+function updateScene(elapsed) {
+  const safeElapsed = Math.max(0, elapsed);
+  const cycleT = safeElapsed % DURATION;
+  const u = timeToSplineU(cycleT);
+
+  // Camera position & target with ultra-subtle cinematic drift
+  camPosCurve.getPoint(u, tmpPos);
+  camLookCurve.getPoint(u, tmpLook);
+
+  // Dampen micro-drift as we enter macro close-up on the eye
+  const driftAmp = 0.08 * (1.0 - smoothstep(18.0, 25.0, cycleT));
+  tmpPos.x += Math.sin(elapsed * 0.7) * driftAmp;
+  tmpPos.y += Math.cos(elapsed * 0.53) * driftAmp * 0.7;
+
+  camera.position.copy(tmpPos);
+  camera.lookAt(tmpLook);
+
+  const targetFov = sampleFov(cycleT);
+  if (Math.abs(camera.fov - targetFov) > 0.01) {
+    camera.fov = targetFov;
+    camera.updateProjectionMatrix();
+  }
+
+  // Two rings spinning in opposite directions (unmistakable counter-rotation)
+  station.outerRing.rotation.z = -elapsed * 0.22; // clockwise
+  station.innerRing.rotation.z =  elapsed * 0.36; // counter-clockwise
+
+  // Slow majestic planetary rotation & shader updates
+  earth.group.rotation.y = elapsed * 0.015;
+  earth.mat.uniforms.uTime.value = elapsed;
+  earth.engMat.uniforms.uTime.value = elapsed;
+
+  jupiter.mat.uniforms.uTime.value = elapsed;
+  atmosphereStream.update(elapsed);
+  starfield.starMat.uniforms.uTime.value = elapsed;
+
+  // Navigation strobes blinking
+  for (const s of station.strobes) {
+    const blink = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 3.8 + s.phase), 6.0);
+    s.sprite.material.opacity = 0.15 + 0.85 * blink;
+  }
+
+  // Red Robot Eye focus & mechanical iris blade animation during zoom-in
+  const eyeFocus = smoothstep(17.5, 25.5, cycleT);
+  station.lensMat.uniforms.uTime.value = elapsed;
+  station.lensMat.uniforms.uFocus.value = eyeFocus;
+
+  const irisContract = 0.06 * Math.sin(elapsed * 1.9) + 0.14 * eyeFocus;
+  for (let i = 0; i < station.irisBlades.length; i++) {
+    station.irisBlades[i].rotation.z = -0.52 - irisContract;
+    station.irisBlades[i].position.x = 0.54 - irisContract * 0.22;
+  }
+
+  const eyePulse = 0.88 + 0.12 * Math.sin(elapsed * 2.8);
+  station.eyeLight.intensity = (2.8 + 2.4 * eyeFocus) * eyePulse;
+  station.flareSprite.material.opacity = (0.45 + 0.38 * eyeFocus) * eyePulse;
+  station.flareSprite.scale.set(2.2 + eyeFocus * 1.1, 0.36 + eyeFocus * 0.18, 1);
+
+  // Subtle fade at loop seam (0.0–0.45s fade in, 27.3–28.0s fade out)
+  let veil = 0;
+  if (cycleT < 0.45) {
+    veil = 1.0 - smoothstep(0.0, 0.45, cycleT);
+  } else if (cycleT > 27.3) {
+    veil = smoothstep(27.3, 28.0, cycleT);
+  }
+  fadeVeil.style.opacity = veil.toFixed(3);
+
+  // Minimal HUD telemetry update
+  const secs = cycleT.toFixed(1).padStart(4, '0');
+  hudTime.textContent = `00:${secs} / 00:28.0`;
+  progressFill.style.width = `${(cycleT / DURATION) * 100}%`;
+
+  if (cycleT < 8.5) {
+    hudLabel.textContent = 'ROCHE LIMIT // ATMOSPHERIC TRANSFER TO JUPITER';
+  } else if (cycleT < 18.5) {
+    hudLabel.textContent = 'NAVIGATOR STATION 2.5 KM // COUNTER-ROTATING RINGS';
+  } else {
+    hudLabel.textContent = 'OPTICAL CORE LOCK // AUTONOMOUS AI SENSOR';
+  }
+}
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (startTime === null) startTime = now;
+  const elapsed = initialOffset + Math.max(0, (now - startTime) * 0.001);
+  updateScene(elapsed);
+  composer.render();
+}
+
+// Render frame 0 immediately so the scene looks finished instantaneously on load
+updateScene(initialOffset || 0.5);
+composer.render();
+requestAnimationFrame(animate);
+
+// Responsive resize handling
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloomPass.resolution.set(w, h);
+});
+
+</script>
+</body>
+</html>

@@ -1,0 +1,1869 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Golden Hour Village</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #2b1d2e;
+      font-family: Georgia, "Times New Roman", serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse at center,
+        rgba(0, 0, 0, 0) 58%,
+        rgba(28, 14, 22, 0.38) 100%
+      );
+    }
+    .title-card {
+      position: fixed;
+      left: 28px;
+      bottom: 24px;
+      pointer-events: none;
+      color: rgba(255, 240, 214, 0.88);
+      text-shadow: 0 2px 14px rgba(32, 14, 10, 0.65);
+      letter-spacing: 0.08em;
+      user-select: none;
+      transition: opacity 2.2s ease;
+    }
+    .title-card h1 {
+      font-size: 18px;
+      font-weight: 400;
+      margin-bottom: 3px;
+    }
+    .title-card p {
+      font-size: 11px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: rgba(255, 220, 175, 0.72);
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="vignette"></div>
+  <div class="title-card" id="titleCard">
+    <h1>Alderbrook</h1>
+    <p>Golden Hour</p>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // ------------------------------------------------------------
+    // Seeded PRNG for deterministic, art-directed village layout
+    // ------------------------------------------------------------
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rand = mulberry32(42197);
+    const randRange = (min, max) => min + rand() * (max - min);
+    const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+
+    // ------------------------------------------------------------
+    // Renderer, Scene & Camera
+    // ------------------------------------------------------------
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0xe49d6c, 0.0098);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      360
+    );
+
+    // ------------------------------------------------------------
+    // Golden Hour Sky Dome & Sun
+    // ------------------------------------------------------------
+    const sunDirection = new THREE.Vector3(-0.78, 0.21, -0.59).normalize();
+
+    const skyGeo = new THREE.SphereGeometry(240, 32, 24);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uSunDir: { value: sunDirection.clone() },
+        uZenith: { value: new THREE.Color(0x2c365e) },
+        uMidSky: { value: new THREE.Color(0x9b6478) },
+        uHorizon: { value: new THREE.Color(0xf6a464) },
+        uSunGlow: { value: new THREE.Color(0xffe19c) }
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vWorldPos;
+        uniform vec3 uSunDir;
+        uniform vec3 uZenith;
+        uniform vec3 uMidSky;
+        uniform vec3 uHorizon;
+        uniform vec3 uSunGlow;
+
+        void main() {
+          vec3 dir = normalize(vWorldPos);
+          float h = clamp(dir.y, 0.0, 1.0);
+
+          vec3 col = mix(uHorizon, uMidSky, smoothstep(0.0, 0.34, h));
+          col = mix(col, uZenith, smoothstep(0.28, 0.88, h));
+
+          float sunAmt = max(dot(dir, uSunDir), 0.0);
+          // Warm Mie scattering halo
+          col += uSunGlow * pow(sunAmt, 6.0) * 0.42;
+          col += vec3(1.0, 0.78, 0.48) * pow(sunAmt, 36.0) * 0.55;
+          // Crisp solar disc
+          float disc = smoothstep(0.9978, 0.9992, sunAmt);
+          col = mix(col, vec3(1.0, 0.96, 0.84), disc);
+
+          // Warm horizon haze band
+          float horizonBand = exp(-abs(dir.y) * 9.5);
+          col = mix(col, vec3(0.96, 0.66, 0.44), horizonBand * 0.25);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    scene.add(skyMesh);
+
+    // ------------------------------------------------------------
+    // Lighting
+    // ------------------------------------------------------------
+    const sunLight = new THREE.DirectionalLight(0xffb163, 3.2);
+    sunLight.position.copy(sunDirection).multiplyScalar(75);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.near = 15;
+    sunLight.shadow.camera.far = 165;
+    const d = 52;
+    sunLight.shadow.camera.left = -d;
+    sunLight.shadow.camera.right = d;
+    sunLight.shadow.camera.top = d;
+    sunLight.shadow.camera.bottom = -d;
+    sunLight.shadow.bias = -0.0005;
+    sunLight.shadow.normalBias = 0.035;
+    scene.add(sunLight);
+
+    const hemiLight = new THREE.HemisphereLight(0xffcfa0, 0x3b354b, 0.95);
+    scene.add(hemiLight);
+
+    // Soft cool-lavender sky bounce from opposite the sun
+    const fillLight = new THREE.DirectionalLight(0x8b7eb8, 0.45);
+    fillLight.position.set(45, 28, 40);
+    scene.add(fillLight);
+
+    // ------------------------------------------------------------
+    // Terrain & Stream Math Helpers
+    // ------------------------------------------------------------
+    const WATER_LEVEL = -0.82;
+
+    function streamCenterX(z) {
+      return Math.sin(z * 0.055) * 6.2 + Math.sin(z * 0.022 + 0.8) * 3.2;
+    }
+
+    function streamHalfWidth(z) {
+      // Narrow slightly right under the stone bridge around z = 0
+      const bridgePinch = Math.exp(-(z * z) / 55) * 0.65;
+      return 3.55 - bridgePinch + Math.sin(z * 0.09) * 0.35;
+    }
+
+    function getTerrainHeight(x, z) {
+      const distFromCenter = Math.hypot(x, z);
+      // Gentle rolling pasture undulation
+      let h =
+        Math.sin(x * 0.065) * Math.cos(z * 0.055) * 0.55 +
+        Math.sin((x + z) * 0.035) * 0.35;
+
+      // Flatten slightly inside the cozy village core
+      const coreFlat = Math.exp(-(distFromCenter * distFromCenter) / 680);
+      h *= 1.0 - coreFlat * 0.65;
+
+      // Surrounding golden hills beyond radius 32
+      const hillFactor = Math.max(0, (distFromCenter - 30) / 58);
+      const hills =
+        hillFactor *
+        hillFactor *
+        (11.5 +
+          Math.sin(x * 0.06 + 1.2) * 3.2 +
+          Math.cos(z * 0.055 - 0.6) * 2.8);
+      h += hills;
+
+      // Carve the stream bed smoothly
+      const sx = streamCenterX(z);
+      const sw = streamHalfWidth(z);
+      const distStream = Math.abs(x - sx);
+      if (distStream < sw * 2.3) {
+        const t = Math.min(1, distStream / (sw * 2.1));
+        const smooth = t * t * (3 - 2 * t);
+        const bedDepth = -2.15;
+        h = THREE.MathUtils.lerp(bedDepth, h, smooth);
+      }
+
+      return h;
+    }
+
+    // ------------------------------------------------------------
+    // Build Terrain Mesh with Vertex Colors
+    // ------------------------------------------------------------
+    const terrainSize = 210;
+    const terrainSegs = 150;
+    const terrainGeo = new THREE.PlaneGeometry(
+      terrainSize,
+      terrainSize,
+      terrainSegs,
+      terrainSegs
+    );
+    terrainGeo.rotateX(-Math.PI / 2);
+
+    const posAttr = terrainGeo.attributes.position;
+    const colors = new Float32Array(posAttr.count * 3);
+
+    const cMeadow = new THREE.Color(0x6b8444);
+    const cWarmGrass = new THREE.Color(0x889248);
+    const cHill = new THREE.Color(0x556f3b);
+    const cBank = new THREE.Color(0x8c7753);
+    const cBed = new THREE.Color(0x4a4337);
+    const cTmp = new THREE.Color();
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const y = getTerrainHeight(x, z);
+      posAttr.setY(i, y);
+
+      const sx = streamCenterX(z);
+      const sw = streamHalfWidth(z);
+      const ds = Math.abs(x - sx);
+
+      const grassNoise =
+        0.5 + 0.5 * Math.sin(x * 0.17 + Math.cos(z * 0.14) * 2.0);
+      cTmp.copy(cMeadow).lerp(cWarmGrass, grassNoise * 0.65);
+
+      if (y > 2.2) {
+        cTmp.lerp(cHill, Math.min(1, (y - 2.2) / 8.0) * 0.55);
+      }
+      if (ds < sw * 1.45) {
+        const bankMix = 1.0 - Math.min(1, Math.max(0, (ds - sw * 0.75) / (sw * 0.7)));
+        cTmp.lerp(cBank, bankMix * 0.85);
+      }
+      if (y < WATER_LEVEL - 0.15) {
+        const bedMix = Math.min(1, (WATER_LEVEL - 0.15 - y) / 1.0);
+        cTmp.lerp(cBed, bedMix * 0.9);
+      }
+
+      colors[i * 3] = cTmp.r;
+      colors[i * 3 + 1] = cTmp.g;
+      colors[i * 3 + 2] = cTmp.b;
+    }
+
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    terrainGeo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.02,
+      flatShading: false
+    });
+    const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    terrainMesh.receiveShadow = true;
+    scene.add(terrainMesh);
+
+    // ------------------------------------------------------------
+    // Animated Golden-Hour Stream Ribbon
+    // ------------------------------------------------------------
+    function createStream() {
+      const zMin = -100;
+      const zMax = 100;
+      const zSegs = 140;
+      const xSegs = 10;
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      for (let iz = 0; iz <= zSegs; iz++) {
+        const v = iz / zSegs;
+        const z = THREE.MathUtils.lerp(zMin, zMax, v);
+        const cx = streamCenterX(z);
+        const hw = streamHalfWidth(z) * 1.18;
+
+        for (let ix = 0; ix <= xSegs; ix++) {
+          const u = ix / xSegs;
+          const x = cx + (u - 0.5) * 2.0 * hw;
+          positions.push(x, WATER_LEVEL, z);
+          uvs.push(u, v * 26.0);
+        }
+      }
+
+      const stride = xSegs + 1;
+      for (let iz = 0; iz < zSegs; iz++) {
+        for (let ix = 0; ix < xSegs; ix++) {
+          const a = iz * stride + ix;
+          const b = a + 1;
+          const c = a + stride;
+          const dIdx = c + 1;
+          indices.push(a, c, b, b, c, dIdx);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        uniforms: {
+          uTime: { value: 0 },
+          uSunDir: { value: sunDirection.clone() },
+          uDeepColor: { value: new THREE.Color(0x2c5660) },
+          uShallowColor: { value: new THREE.Color(0x5b8278) },
+          uSkyReflect: { value: new THREE.Color(0xf6b174) },
+          uFogColor: { value: scene.fog.color },
+          uFogDensity: { value: scene.fog.density }
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vWorldPos;
+          uniform float uTime;
+
+          void main() {
+            vUv = uv;
+            vec3 p = position;
+            p.y += sin(uv.y * 4.5 - uTime * 2.2 + uv.x * 6.0) * 0.025;
+            p.y += cos(uv.y * 8.0 - uTime * 3.1 - uv.x * 5.0) * 0.015;
+            vec4 wp = modelMatrix * vec4(p, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          varying vec2 vUv;
+          varying vec3 vWorldPos;
+          uniform float uTime;
+          uniform vec3 uSunDir;
+          uniform vec3 uDeepColor;
+          uniform vec3 uShallowColor;
+          uniform vec3 uSkyReflect;
+          uniform vec3 uFogColor;
+          uniform float uFogDensity;
+
+          void main() {
+            float flow = vUv.y - uTime * 0.55;
+            float w1 = sin(flow * 11.0 + vUv.x * 9.0);
+            float w2 = cos(flow * 17.0 - vUv.x * 13.0 + uTime * 0.7);
+            float w3 = sin(flow * 27.0 + vUv.x * 5.0 - uTime * 1.1);
+            vec3 normal = normalize(vec3(
+              (w1 * 0.06 + w2 * 0.045),
+              1.0,
+              (w2 * 0.05 + w3 * 0.035)
+            ));
+
+            vec3 viewDir = normalize(cameraPosition - vWorldPos);
+            float fresnel = pow(1.0 - max(dot(viewDir, normal), 0.0), 3.0);
+
+            float edgeDist = min(vUv.x, 1.0 - vUv.x);
+            vec3 baseCol = mix(uShallowColor, uDeepColor, smoothstep(0.05, 0.35, edgeDist));
+
+            // Golden sky reflection
+            vec3 col = mix(baseCol, uSkyReflect, clamp(fresnel * 0.85 + 0.16, 0.0, 0.88));
+
+            // Sparkling golden sun specular glints
+            vec3 halfVec = normalize(uSunDir + viewDir);
+            float spec = pow(max(dot(normal, halfVec), 0.0), 80.0);
+            col += vec3(1.0, 0.88, 0.62) * spec * 1.45;
+
+            // Gentle edge foam / bank ripples
+            float foam = smoothstep(0.14, 0.02, edgeDist) * (0.45 + 0.55 * sin(flow * 14.0));
+            col = mix(col, vec3(0.98, 0.89, 0.76), foam * 0.32);
+
+            // Exponential fog match
+            float dist = length(cameraPosition - vWorldPos);
+            float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+            col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+            float alpha = smoothstep(0.0, 0.06, edgeDist) * 0.92;
+            gl_FragColor = vec4(col, alpha);
+          }
+        `
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      scene.add(mesh);
+      return mat;
+    }
+    const waterMaterial = createStream();
+
+    // ------------------------------------------------------------
+    // Shared Materials & Helpers
+    // ------------------------------------------------------------
+    const matStoneDark = new THREE.MeshStandardMaterial({ color: 0x6f6860, roughness: 0.94 });
+    const matStoneMid = new THREE.MeshStandardMaterial({ color: 0x8b8175, roughness: 0.9 });
+    const matStoneLight = new THREE.MeshStandardMaterial({ color: 0xa69b8d, roughness: 0.88 });
+    const matTimber = new THREE.MeshStandardMaterial({ color: 0x523927, roughness: 0.88 });
+    const matWoodWarm = new THREE.MeshStandardMaterial({ color: 0x7a5436, roughness: 0.85 });
+    const matIron = new THREE.MeshStandardMaterial({ color: 0x2b292c, roughness: 0.55, metalness: 0.6 });
+    const matWindowGlow = new THREE.MeshStandardMaterial({
+      color: 0xffd584,
+      emissive: 0xffa63d,
+      emissiveIntensity: 1.75,
+      roughness: 0.25
+    });
+    const matLanternGlow = new THREE.MeshStandardMaterial({
+      color: 0xfff0c2,
+      emissive: 0xffb347,
+      emissiveIntensity: 2.6,
+      roughness: 0.2
+    });
+
+    // ------------------------------------------------------------
+    // Stone Arch Bridge & Walk-Height Helper
+    // ------------------------------------------------------------
+    const BRIDGE_Z = 0.0;
+    const BRIDGE_CX = streamCenterX(BRIDGE_Z);
+    const BRIDGE_SPAN = 11.4; // total length along X
+    const BRIDGE_HALF_LEN = BRIDGE_SPAN * 0.5;
+    const BRIDGE_WIDTH = 3.4;
+    const BRIDGE_BASE_Y = Math.max(
+      getTerrainHeight(BRIDGE_CX - BRIDGE_HALF_LEN, BRIDGE_Z),
+      getTerrainHeight(BRIDGE_CX + BRIDGE_HALF_LEN, BRIDGE_Z)
+    ) + 0.06;
+    const BRIDGE_ARCH_RISE = 1.65;
+
+    function bridgeDeckY(x) {
+      const u = THREE.MathUtils.clamp((x - BRIDGE_CX) / BRIDGE_HALF_LEN, -1, 1);
+      // Smooth cosine arch peaking at center
+      const arch = Math.cos(u * Math.PI * 0.5);
+      return BRIDGE_BASE_Y + arch * arch * BRIDGE_ARCH_RISE;
+    }
+
+    function getWalkHeight(x, z) {
+      if (
+        Math.abs(z - BRIDGE_Z) <= BRIDGE_WIDTH * 0.62 &&
+        Math.abs(x - BRIDGE_CX) <= BRIDGE_HALF_LEN + 0.4
+      ) {
+        return bridgeDeckY(x);
+      }
+      return getTerrainHeight(x, z);
+    }
+
+    function buildStoneBridge() {
+      const bridge = new THREE.Group();
+      const segs = 18;
+      const segLen = BRIDGE_SPAN / segs;
+
+      for (let i = 0; i < segs; i++) {
+        const x0 = BRIDGE_CX - BRIDGE_HALF_LEN + i * segLen;
+        const x1 = x0 + segLen;
+        const xm = (x0 + x1) * 0.5;
+        const y0 = bridgeDeckY(x0);
+        const y1 = bridgeDeckY(x1);
+        const ym = (y0 + y1) * 0.5;
+        const angle = Math.atan2(y1 - y0, segLen);
+        const pieceLen = Math.hypot(segLen, y1 - y0) + 0.06;
+
+        // Roadway slab
+        const deck = new THREE.Mesh(
+          new THREE.BoxGeometry(pieceLen, 0.36, BRIDGE_WIDTH),
+          i % 2 === 0 ? matStoneMid : matStoneLight
+        );
+        deck.position.set(xm, ym - 0.18, BRIDGE_Z);
+        deck.rotation.z = angle;
+        deck.castShadow = true;
+        deck.receiveShadow = true;
+        bridge.add(deck);
+
+        // Arch masonry under-spandrel filling down toward water on ends
+        const u = Math.abs((xm - BRIDGE_CX) / BRIDGE_HALF_LEN);
+        const archUnderY = WATER_LEVEL + 0.1 + Math.cos(u * Math.PI * 0.5) * 1.45;
+        const spandrelH = Math.max(0.45, ym - 0.3 - archUnderY);
+        if (spandrelH > 0.15) {
+          const spandrel = new THREE.Mesh(
+            new THREE.BoxGeometry(segLen + 0.05, spandrelH, BRIDGE_WIDTH - 0.18),
+            matStoneDark
+          );
+          spandrel.position.set(xm, ym - 0.32 - spandrelH * 0.5, BRIDGE_Z);
+          spandrel.castShadow = true;
+          spandrel.receiveShadow = true;
+          bridge.add(spandrel);
+        }
+
+        // Low stone parapets on both sides of the bridge
+        for (const side of [-1, 1]) {
+          const wall = new THREE.Mesh(
+            new THREE.BoxGeometry(pieceLen, 0.78, 0.34),
+            matStoneMid
+          );
+          wall.position.set(
+            xm,
+            ym + 0.34,
+            BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.16)
+          );
+          wall.rotation.z = angle;
+          wall.castShadow = true;
+          wall.receiveShadow = true;
+          bridge.add(wall);
+
+          // Capstone
+          const cap = new THREE.Mesh(
+            new THREE.BoxGeometry(pieceLen + 0.03, 0.14, 0.44),
+            matStoneLight
+          );
+          cap.position.set(
+            xm,
+            ym + 0.76,
+            BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.16)
+          );
+          cap.rotation.z = angle;
+          cap.castShadow = true;
+          cap.receiveShadow = true;
+          bridge.add(cap);
+        }
+      }
+
+      // Sturdy stone piers & abutment posts at both ends
+      for (const end of [-1, 1]) {
+        const px = BRIDGE_CX + end * (BRIDGE_HALF_LEN - 0.35);
+        const py = bridgeDeckY(px);
+
+        const pier = new THREE.Mesh(
+          new THREE.BoxGeometry(1.5, 3.2, BRIDGE_WIDTH + 0.5),
+          matStoneDark
+        );
+        pier.position.set(px, py - 1.65, BRIDGE_Z);
+        pier.castShadow = true;
+        pier.receiveShadow = true;
+        bridge.add(pier);
+
+        for (const side of [-1, 1]) {
+          const post = new THREE.Mesh(
+            new THREE.BoxGeometry(0.58, 1.25, 0.58),
+            matStoneLight
+          );
+          post.position.set(
+            px,
+            py + 0.52,
+            BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.12)
+          );
+          post.castShadow = true;
+          post.receiveShadow = true;
+          bridge.add(post);
+
+          // Warm wrought-iron lantern atop the two front bridge posts
+          if (side === 1) {
+            const lanternStand = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.05, 0.06, 0.75, 6),
+              matIron
+            );
+            lanternStand.position.set(
+              px,
+              py + 1.48,
+              BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.12)
+            );
+            bridge.add(lanternStand);
+
+            const lanternGlass = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.2, 0),
+              matLanternGlow
+            );
+            lanternGlass.position.set(
+              px,
+              py + 1.9,
+              BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.12)
+            );
+            bridge.add(lanternGlass);
+
+            const capRoof = new THREE.Mesh(
+              new THREE.ConeGeometry(0.28, 0.2, 6),
+              matIron
+            );
+            capRoof.position.set(
+              px,
+              py + 2.12,
+              BRIDGE_Z + side * (BRIDGE_WIDTH * 0.5 - 0.12)
+            );
+            bridge.add(capRoof);
+          }
+        }
+      }
+
+      // Warm glow light over the stone bridge
+      const bridgeLight = new THREE.PointLight(0xffb55a, 4.2, 16, 1.8);
+      bridgeLight.position.set(BRIDGE_CX, BRIDGE_BASE_Y + BRIDGE_ARCH_RISE + 2.1, BRIDGE_Z + 1.2);
+      scene.add(bridgeLight);
+
+      scene.add(bridge);
+    }
+    buildStoneBridge();
+
+    // ------------------------------------------------------------
+    // Cobblestone Lanes
+    // ------------------------------------------------------------
+    const lanePaths = [
+      // Main village road crossing the bridge East-West
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-26, 0, -5),
+        new THREE.Vector3(-17, 0, -2.5),
+        new THREE.Vector3(BRIDGE_CX - BRIDGE_HALF_LEN - 0.5, 0, BRIDGE_Z),
+        new THREE.Vector3(BRIDGE_CX + BRIDGE_HALF_LEN + 0.5, 0, BRIDGE_Z),
+        new THREE.Vector3(16, 0, 1.5),
+        new THREE.Vector3(24, 0, 5.5)
+      ]),
+      // West-side lane curving north & south past cottages
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-14, 0, -20),
+        new THREE.Vector3(-12.5, 0, -10),
+        new THREE.Vector3(-11, 0, -1.2),
+        new THREE.Vector3(-12.5, 0, 9),
+        new THREE.Vector3(-15, 0, 18)
+      ]),
+      // East-side lane curving past the square and east cottages
+      new THREE.CatmullRomCurve3([
+        new THREE.Vector3(13, 0, -18),
+        new THREE.Vector3(12, 0, -8),
+        new THREE.Vector3(11.5, 0, 0.5),
+        new THREE.Vector3(13, 0, 10),
+        new THREE.Vector3(10, 0, 19)
+      ])
+    ];
+
+    function buildCobblestoneLanes() {
+      const cobbleGeo = new THREE.CylinderGeometry(0.45, 0.52, 0.11, 7);
+      const cobbleMatA = new THREE.MeshStandardMaterial({ color: 0x9b8b77, roughness: 0.92 });
+      const cobbleMatB = new THREE.MeshStandardMaterial({ color: 0x867867, roughness: 0.94 });
+
+      const matricesA = [];
+      const matricesB = [];
+      const dummy = new THREE.Object3D();
+
+      for (const curve of lanePaths) {
+        const len = curve.getLength();
+        const steps = Math.floor(len * 1.45);
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const pt = curve.getPointAt(t);
+          // Skip bridge interior (bridge already has stone deck)
+          if (
+            Math.abs(pt.z - BRIDGE_Z) < BRIDGE_WIDTH * 0.65 &&
+            Math.abs(pt.x - BRIDGE_CX) < BRIDGE_HALF_LEN - 0.1
+          ) {
+            continue;
+          }
+          const tan = curve.getTangentAt(t);
+          const perp = new THREE.Vector3(-tan.z, 0, tan.x).normalize();
+
+          for (let row = -1; row <= 1; row++) {
+            const jitterX = (rand() - 0.5) * 0.35;
+            const jitterZ = (rand() - 0.5) * 0.35;
+            const cx = pt.x + perp.x * row * 0.72 + jitterX;
+            const cz = pt.z + perp.z * row * 0.72 + jitterZ;
+            const cy = getTerrainHeight(cx, cz) + 0.02;
+
+            dummy.position.set(cx, cy, cz);
+            dummy.rotation.set(
+              (rand() - 0.5) * 0.08,
+              rand() * Math.PI * 2,
+              (rand() - 0.5) * 0.08
+            );
+            const sx = randRange(0.75, 1.25);
+            const sz = randRange(0.7, 1.15);
+            dummy.scale.set(sx, 1, sz);
+            dummy.updateMatrix();
+            if (rand() > 0.48) {
+              matricesA.push(dummy.matrix.clone());
+            } else {
+              matricesB.push(dummy.matrix.clone());
+            }
+          }
+        }
+      }
+
+      const instA = new THREE.InstancedMesh(cobbleGeo, cobbleMatA, matricesA.length);
+      matricesA.forEach((m, i) => instA.setMatrixAt(i, m));
+      instA.receiveShadow = true;
+      scene.add(instA);
+
+      const instB = new THREE.InstancedMesh(cobbleGeo, cobbleMatB, matricesB.length);
+      matricesB.forEach((m, i) => instB.setMatrixAt(i, m));
+      instB.receiveShadow = true;
+      scene.add(instB);
+    }
+    buildCobblestoneLanes();
+
+    // ------------------------------------------------------------
+    // Cozy Cottages with Glowing Windows & Chimneys
+    // ------------------------------------------------------------
+    const chimneyTops = [];
+
+    const wallPalette = [0xf0dfc4, 0xe8cfb0, 0xdcb896, 0xd8d2be, 0xe6c4a4, 0xcfd1bd];
+    const roofPalette = [0x8b4a33, 0x6b4b3e, 0xa15a38, 0x5c5358, 0x996b3d, 0x774336];
+    const shutterPalette = [0x4c6852, 0x5b4965, 0x8a483a, 0x455c6e];
+
+    function createCottage({
+      x,
+      z,
+      rotY = 0,
+      w = 4.2,
+      d = 3.4,
+      h = 2.6,
+      roofH = 2.1,
+      wallColor,
+      roofColor,
+      hasLight = false
+    }) {
+      const group = new THREE.Group();
+      const groundY = getTerrainHeight(x, z);
+      group.position.set(x, groundY, z);
+      group.rotation.y = rotY;
+
+      const matWall = new THREE.MeshStandardMaterial({
+        color: wallColor || pick(wallPalette),
+        roughness: 0.9
+      });
+      const matRoof = new THREE.MeshStandardMaterial({
+        color: roofColor || pick(roofPalette),
+        roughness: 0.86
+      });
+      const matShutter = new THREE.MeshStandardMaterial({
+        color: pick(shutterPalette),
+        roughness: 0.82
+      });
+
+      // Stone foundation plinth extending slightly below ground so cottages never float
+      const plinth = new THREE.Mesh(
+        new THREE.BoxGeometry(w + 0.3, 1.35, d + 0.3),
+        matStoneDark
+      );
+      plinth.position.y = -0.35;
+      plinth.castShadow = true;
+      plinth.receiveShadow = true;
+      group.add(plinth);
+
+      // Main plastered walls
+      const walls = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), matWall);
+      walls.position.y = 0.32 + h * 0.5;
+      walls.castShadow = true;
+      walls.receiveShadow = true;
+      group.add(walls);
+
+      // Timber-frame corner posts and horizontal beams
+      const postGeo = new THREE.BoxGeometry(0.18, h + 0.04, 0.18);
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const post = new THREE.Mesh(postGeo, matTimber);
+          post.position.set(sx * (w * 0.5 - 0.04), 0.32 + h * 0.5, sz * (d * 0.5 - 0.04));
+          post.castShadow = true;
+          group.add(post);
+        }
+      }
+      const midBeamFB = new THREE.Mesh(new THREE.BoxGeometry(w + 0.08, 0.14, d + 0.08), matTimber);
+      midBeamFB.position.y = 0.32 + h * 0.56;
+      group.add(midBeamFB);
+
+      // Pitched gable roof built from extruded triangular prism
+      const roofShape = new THREE.Shape();
+      const overX = 0.42;
+      const overZ = 0.45;
+      roofShape.moveTo(-(w * 0.5 + overX), 0);
+      roofShape.lineTo(0, roofH);
+      roofShape.lineTo(w * 0.5 + overX, 0);
+      roofShape.closePath();
+
+      const roofGeo = new THREE.ExtrudeGeometry(roofShape, {
+        depth: d + overZ * 2,
+        bevelEnabled: false
+      });
+      roofGeo.translate(0, 0, -(d * 0.5 + overZ));
+      const roof = new THREE.Mesh(roofGeo, matRoof);
+      roof.position.y = 0.32 + h - 0.06;
+      roof.castShadow = true;
+      roof.receiveShadow = true;
+      group.add(roof);
+
+      // Ridge timber beam
+      const ridge = new THREE.Mesh(
+        new THREE.BoxGeometry(0.22, 0.22, d + overZ * 2 + 0.16),
+        matTimber
+      );
+      ridge.position.set(0, 0.32 + h + roofH - 0.04, 0);
+      ridge.castShadow = true;
+      group.add(ridge);
+
+      // Gable plaster triangles (front & back)
+      const gableShape = new THREE.Shape();
+      gableShape.moveTo(-w * 0.5, 0);
+      gableShape.lineTo(0, roofH - 0.15);
+      gableShape.lineTo(w * 0.5, 0);
+      gableShape.closePath();
+      const gableGeo = new THREE.ExtrudeGeometry(gableShape, { depth: 0.08, bevelEnabled: false });
+      for (const sz of [-1, 1]) {
+        const gMesh = new THREE.Mesh(gableGeo, matWall);
+        gMesh.position.set(0, 0.32 + h - 0.05, sz * (d * 0.5 - 0.02));
+        group.add(gMesh);
+      }
+
+      // Front wooden door & stone step
+      const door = new THREE.Mesh(new THREE.BoxGeometry(0.78, 1.38, 0.12), matWoodWarm);
+      door.position.set(-w * 0.18, 0.32 + 0.69, d * 0.5 + 0.02);
+      door.castShadow = true;
+      group.add(door);
+
+      const step = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.26, 0.55), matStoneLight);
+      step.position.set(-w * 0.18, 0.22, d * 0.5 + 0.26);
+      step.receiveShadow = true;
+      group.add(step);
+
+      // Small porch overhang above door
+      const awning = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.1, 0.65), matTimber);
+      awning.position.set(-w * 0.18, 0.32 + 1.54, d * 0.5 + 0.28);
+      awning.rotation.x = 0.28;
+      awning.castShadow = true;
+      group.add(awning);
+
+      // Helper to add a warm glowing casement window with shutters & flower box
+      function addWindow(wx, wy, wz, ry = 0, withFlowers = true) {
+        const winGroup = new THREE.Group();
+        winGroup.position.set(wx, wy, wz);
+        winGroup.rotation.y = ry;
+
+        const pane = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.82, 0.08), matWindowGlow);
+        winGroup.add(pane);
+
+        // Timber frame & cross mullions
+        const frameV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.88, 0.12), matTimber);
+        const frameH = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.08, 0.12), matTimber);
+        winGroup.add(frameV, frameH);
+
+        // Shutters
+        for (const s of [-1, 1]) {
+          const sh = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.84, 0.06), matShutter);
+          sh.position.set(s * 0.53, 0, 0.02);
+          winGroup.add(sh);
+        }
+
+        // Flower box
+        if (withFlowers) {
+          const box = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.18, 0.24), matWoodWarm);
+          box.position.set(0, -0.48, 0.1);
+          winGroup.add(box);
+
+          const flowerCols = [0xe86b58, 0xf3c65f, 0xd97ea8, 0xf5efe0];
+          for (let f = -1; f <= 1; f++) {
+            const bloom = new THREE.Mesh(
+              new THREE.DodecahedronGeometry(0.11, 0),
+              new THREE.MeshStandardMaterial({ color: pick(flowerCols), roughness: 0.8 })
+            );
+            bloom.position.set(f * 0.24, -0.34, 0.12);
+            winGroup.add(bloom);
+          }
+        }
+        group.add(winGroup);
+      }
+
+      // Front, side, and gable windows
+      addWindow(w * 0.24, 0.32 + h * 0.45, d * 0.5 + 0.03, 0, true);
+      addWindow(0, 0.32 + h + roofH * 0.36, d * 0.5 + 0.04, 0, false);
+      addWindow(w * 0.5 + 0.03, 0.32 + h * 0.48, 0, Math.PI / 2, true);
+      addWindow(-(w * 0.5 + 0.03), 0.32 + h * 0.48, 0, -Math.PI / 2, false);
+      addWindow(0, 0.32 + h * 0.48, -(d * 0.5 + 0.03), Math.PI, false);
+
+      // Stone Chimney Stack
+      const chimSide = rand() > 0.5 ? 1 : -1;
+      const chimX = chimSide * (w * 0.32);
+      const chimZ = -d * 0.18;
+      const chimH = h + roofH + 1.15;
+      const chimney = new THREE.Mesh(
+        new THREE.BoxGeometry(0.68, chimH, 0.68),
+        matStoneMid
+      );
+      chimney.position.set(chimX, 0.32 + chimH * 0.5, chimZ);
+      chimney.castShadow = true;
+      chimney.receiveShadow = true;
+      group.add(chimney);
+
+      const chimCap = new THREE.Mesh(
+        new THREE.BoxGeometry(0.84, 0.16, 0.84),
+        matStoneLight
+      );
+      chimCap.position.set(chimX, 0.32 + chimH + 0.06, chimZ);
+      group.add(chimCap);
+
+      const chimPot = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.16, 0.2, 0.34, 7),
+        new THREE.MeshStandardMaterial({ color: 0x9c553b, roughness: 0.85 })
+      );
+      chimPot.position.set(chimX, 0.32 + chimH + 0.28, chimZ);
+      group.add(chimPot);
+
+      // Record exact world position of chimney top for smoke emitters
+      group.updateMatrixWorld(true);
+      const topLocal = new THREE.Vector3(chimX, 0.32 + chimH + 0.52, chimZ);
+      const topWorld = topLocal.applyMatrix4(group.matrixWorld);
+      chimneyTops.push(topWorld);
+
+      // Warm window bounce light for select focal cottages
+      if (hasLight) {
+        const winLight = new THREE.PointLight(0xffb454, 3.0, 11, 2.0);
+        winLight.position.set(w * 0.2, 0.32 + h * 0.5, d * 0.5 + 1.1);
+        group.add(winLight);
+      }
+
+      scene.add(group);
+      return group;
+    }
+
+    // Art-directed cottage placement on both banks of the stream
+    const cottageSpecs = [
+      // West bank cottages
+      { x: -10.5, z: -8.5, rotY: 0.42, w: 4.5, d: 3.6, h: 2.7, roofH: 2.2, wallColor: 0xf0dfc4, roofColor: 0x8b4a33, hasLight: true },
+      { x: -16.8, z: -13.5, rotY: 0.85, w: 4.0, d: 3.3, h: 2.5, roofH: 2.0, wallColor: 0xe6c4a4, roofColor: 0x6b4b3e },
+      { x: -18.5, z: -4.2, rotY: 1.38, w: 4.8, d: 3.7, h: 2.9, roofH: 2.3, wallColor: 0xd8d2be, roofColor: 0x996b3d, hasLight: true },
+      { x: -9.8, z: 7.8, rotY: 2.55, w: 4.2, d: 3.4, h: 2.6, roofH: 2.1, wallColor: 0xe8cfb0, roofColor: 0xa15a38, hasLight: true },
+      { x: -17.5, z: 12.2, rotY: 1.92, w: 4.4, d: 3.5, h: 2.7, roofH: 2.15, wallColor: 0xcfd1bd, roofColor: 0x5c5358 },
+      { x: -9.2, z: -18.2, rotY: 0.15, w: 3.9, d: 3.2, h: 2.4, roofH: 1.95, wallColor: 0xdcb896, roofColor: 0x774336 },
+
+      // East bank cottages
+      { x: 11.2, z: -7.6, rotY: -0.58, w: 4.6, d: 3.6, h: 2.8, roofH: 2.25, wallColor: 0xf0dfc4, roofColor: 0xa15a38, hasLight: true },
+      { x: 18.2, z: -12.0, rotY: -1.1, w: 4.1, d: 3.4, h: 2.55, roofH: 2.05, wallColor: 0xd8d2be, roofColor: 0x6b4b3e },
+      { x: 17.6, z: 7.4, rotY: -2.05, w: 4.9, d: 3.8, h: 2.9, roofH: 2.35, wallColor: 0xe8cfb0, roofColor: 0x8b4a33, hasLight: true },
+      { x: 9.8, z: 10.6, rotY: -2.42, w: 4.0, d: 3.3, h: 2.5, roofH: 2.0, wallColor: 0xcfd1bd, roofColor: 0x996b3d },
+      { x: 19.8, z: -1.8, rotY: -1.62, w: 4.3, d: 3.5, h: 2.65, roofH: 2.1, wallColor: 0xdcb896, roofColor: 0x5c5358 },
+      { x: 14.5, z: 17.8, rotY: -2.8, w: 4.1, d: 3.3, h: 2.55, roofH: 2.0, wallColor: 0xf0dfc4, roofColor: 0x774336 }
+    ];
+    cottageSpecs.forEach(createCottage);
+
+    // ------------------------------------------------------------
+    // Hillside Village Windmill (Landmark Silhouette)
+    // ------------------------------------------------------------
+    function buildWindmill(x, z) {
+      const mill = new THREE.Group();
+      mill.position.set(x, getTerrainHeight(x, z) - 0.25, z);
+      mill.rotation.y = 0.65;
+
+      const base = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.1, 2.65, 3.2, 10),
+        matStoneMid
+      );
+      base.position.y = 1.6;
+      base.castShadow = true;
+      base.receiveShadow = true;
+      mill.add(base);
+
+      const tower = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.5, 2.1, 4.6, 10),
+        new THREE.MeshStandardMaterial({ color: 0xe8d4b7, roughness: 0.9 })
+      );
+      tower.position.y = 5.4;
+      tower.castShadow = true;
+      tower.receiveShadow = true;
+      mill.add(tower);
+
+      const cap = new THREE.Mesh(
+        new THREE.ConeGeometry(1.85, 2.3, 10),
+        new THREE.MeshStandardMaterial({ color: 0x6b4538, roughness: 0.85 })
+      );
+      cap.position.y = 8.8;
+      cap.castShadow = true;
+      mill.add(cap);
+
+      // Glowing windmill window
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.85, 0.2), matWindowGlow);
+      win.position.set(0, 4.6, 1.9);
+      mill.add(win);
+
+      // Rotating wooden sails hub
+      const sailsGroup = new THREE.Group();
+      sailsGroup.position.set(0, 7.25, 1.65);
+
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.7, 8), matTimber);
+      hub.rotation.x = Math.PI / 2;
+      sailsGroup.add(hub);
+
+      const sailClothMat = new THREE.MeshStandardMaterial({
+        color: 0xf4e4c8,
+        roughness: 0.88,
+        side: THREE.DoubleSide
+      });
+
+      for (let i = 0; i < 4; i++) {
+        const arm = new THREE.Group();
+        arm.rotation.z = (i * Math.PI) / 2;
+
+        const spar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 4.8, 0.12), matTimber);
+        spar.position.y = 2.4;
+        spar.castShadow = true;
+        arm.add(spar);
+
+        const cloth = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 3.65), sailClothMat);
+        cloth.position.set(0.52, 2.85, 0.03);
+        cloth.castShadow = true;
+        arm.add(cloth);
+
+        sailsGroup.add(arm);
+      }
+
+      mill.add(sailsGroup);
+      scene.add(mill);
+      return sailsGroup;
+    }
+    const windmillSails = buildWindmill(-24, -22);
+
+    // ------------------------------------------------------------
+    // Village Square Well, Market Stall & Street Lanterns
+    // ------------------------------------------------------------
+    function buildVillageProps() {
+      // Stone well on the east village green
+      const wellX = 9.2;
+      const wellZ = -1.6;
+      const well = new THREE.Group();
+      well.position.set(wellX, getTerrainHeight(wellX, wellZ), wellZ);
+
+      const wellBase = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.88, 0.96, 0.92, 10),
+        matStoneMid
+      );
+      wellBase.position.y = 0.45;
+      wellBase.castShadow = true;
+      wellBase.receiveShadow = true;
+      well.add(wellBase);
+
+      const wellWater = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.7, 0.7, 0.1, 10),
+        new THREE.MeshStandardMaterial({ color: 0x3b656e, roughness: 0.2 })
+      );
+      wellWater.position.y = 0.78;
+      well.add(wellWater);
+
+      for (const s of [-0.72, 0.72]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.55, 0.12), matTimber);
+        post.position.set(s, 1.5, 0);
+        post.castShadow = true;
+        well.add(post);
+      }
+      const wellRoof = new THREE.Mesh(
+        new THREE.ConeGeometry(1.3, 0.85, 4),
+        new THREE.MeshStandardMaterial({ color: 0x7c4632, roughness: 0.88 })
+      );
+      wellRoof.position.y = 2.55;
+      wellRoof.rotation.y = Math.PI / 4;
+      wellRoof.castShadow = true;
+      well.add(wellRoof);
+      scene.add(well);
+
+      // Market stall near the east lane
+      const stallX = 14.2;
+      const stallZ = 2.8;
+      const stall = new THREE.Group();
+      stall.position.set(stallX, getTerrainHeight(stallX, stallZ), stallZ);
+      stall.rotation.y = -0.35;
+
+      const counter = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.85, 1.15), matWoodWarm);
+      counter.position.y = 0.43;
+      counter.castShadow = true;
+      counter.receiveShadow = true;
+      stall.add(counter);
+
+      for (const sx of [-1.18, 1.18]) {
+        for (const sz of [-0.48, 0.48]) {
+          const p = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.2, 0.1), matTimber);
+          p.position.set(sx, 1.1, sz);
+          stall.add(p);
+        }
+      }
+
+      // Striped cloth canopy
+      const stripeCols = [0xc2543e, 0xf2dfc2];
+      for (let i = 0; i < 6; i++) {
+        const strip = new THREE.Mesh(
+          new THREE.BoxGeometry(0.46, 0.08, 1.55),
+          new THREE.MeshStandardMaterial({ color: stripeCols[i % 2], roughness: 0.85 })
+        );
+        strip.position.set(-1.15 + i * 0.46, 2.25, 0.05);
+        strip.rotation.x = 0.22;
+        strip.castShadow = true;
+        stall.add(strip);
+      }
+
+      // Crates of golden apples & pumpkins on counter
+      for (let c = 0; c < 3; c++) {
+        const crate = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.3, 0.45), matTimber);
+        crate.position.set(-0.75 + c * 0.75, 1.0, 0.1);
+        stall.add(crate);
+        const produce = new THREE.Mesh(
+          new THREE.DodecahedronGeometry(0.22, 0),
+          new THREE.MeshStandardMaterial({ color: c === 1 ? 0xd96b2b : 0x7b963d, roughness: 0.8 })
+        );
+        produce.position.set(-0.75 + c * 0.75, 1.18, 0.1);
+        stall.add(produce);
+      }
+      scene.add(stall);
+
+      // Street lantern posts along the lanes
+      const lanternCoords = [
+        [-10.5, -2.6],
+        [-11.8, 4.2],
+        [9.5, 2.4],
+        [12.4, -4.4],
+        [-15.2, -8.5],
+        [15.4, 11.2]
+      ];
+      lanternCoords.forEach(([lx, lz], idx) => {
+        const lamp = new THREE.Group();
+        lamp.position.set(lx, getTerrainHeight(lx, lz), lz);
+
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.08, 3.1, 6), matIron);
+        pole.position.y = 1.55;
+        pole.castShadow = true;
+        lamp.add(pole);
+
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.06, 0.06), matIron);
+        arm.position.set(0.24, 3.0, 0);
+        lamp.add(arm);
+
+        const bulb = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), matLanternGlow);
+        bulb.position.set(0.46, 2.82, 0);
+        lamp.add(bulb);
+
+        if (idx < 3) {
+          const ptLight = new THREE.PointLight(0xffb454, 2.6, 11, 2.0);
+          ptLight.position.set(0.46, 2.75, 0);
+          lamp.add(ptLight);
+        }
+        scene.add(lamp);
+      });
+    }
+    buildVillageProps();
+
+    // ------------------------------------------------------------
+    // Trees, Riverbank Rocks, Reeds & Sky Clouds
+    // ------------------------------------------------------------
+    const treeGroups = [];
+
+    function buildFoliageAndNature() {
+      const foliageColors = [0x597338, 0x6f843a, 0x9b7f36, 0xb86f34, 0x4c6838, 0xc7893a];
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c402c, roughness: 0.92 });
+      const foliageMats = foliageColors.map(
+        (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.86, flatShading: true })
+      );
+      const pineMat = new THREE.MeshStandardMaterial({ color: 0x3b5436, roughness: 0.88, flatShading: true });
+
+      function isNearCottageOrLane(x, z) {
+        for (const c of cottageSpecs) {
+          if (Math.hypot(x - c.x, z - c.z) < 5.3) return true;
+        }
+        if (Math.hypot(x - (-24), z - (-22)) < 6.0) return true;
+        if (Math.abs(x - streamCenterX(z)) < streamHalfWidth(z) + 1.8) return true;
+        if (Math.abs(z - BRIDGE_Z) < 4.5 && Math.abs(x - BRIDGE_CX) < 11) return true;
+        for (const curve of lanePaths) {
+          for (let t = 0; t <= 1; t += 0.08) {
+            const p = curve.getPointAt(t);
+            if (Math.hypot(x - p.x, z - p.z) < 2.9) return true;
+          }
+        }
+        return false;
+      }
+
+      // Cozy deciduous trees around the village
+      let placed = 0;
+      let attempts = 0;
+      while (placed < 88 && attempts < 550) {
+        attempts++;
+        const angle = rand() * Math.PI * 2;
+        const radius = randRange(9, 58);
+        const x = Math.cos(angle) * radius;
+        const z = Math.sin(angle) * radius;
+        if (isNearCottageOrLane(x, z)) continue;
+
+        const y = getTerrainHeight(x, z);
+        if (y < WATER_LEVEL + 0.5) continue;
+
+        const tree = new THREE.Group();
+        tree.position.set(x, y - 0.1, z);
+        const scale = randRange(0.75, 1.48);
+
+        if (radius > 28 && rand() > 0.45) {
+          // Slender hillside pine / cypress
+          const trunk = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.12 * scale, 0.22 * scale, 1.4 * scale, 6),
+            trunkMat
+          );
+          trunk.position.y = 0.7 * scale;
+          trunk.castShadow = true;
+          tree.add(trunk);
+
+          for (let layer = 0; layer < 3; layer++) {
+            const cone = new THREE.Mesh(
+              new THREE.ConeGeometry((1.45 - layer * 0.34) * scale, (2.2 - layer * 0.25) * scale, 7),
+              pineMat
+            );
+            cone.position.y = (2.1 + layer * 1.15) * scale;
+            cone.castShadow = true;
+            cone.receiveShadow = true;
+            tree.add(cone);
+          }
+        } else {
+          // Warm autumn-kissed broad-leaf village tree
+          const trunkH = randRange(1.6, 2.3) * scale;
+          const trunk = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.14 * scale, 0.26 * scale, trunkH, 6),
+            trunkMat
+          );
+          trunk.position.y = trunkH * 0.5;
+          trunk.rotation.z = (rand() - 0.5) * 0.14;
+          trunk.castShadow = true;
+          tree.add(trunk);
+
+          const mat = pick(foliageMats);
+          const puffs = 3 + Math.floor(rand() * 2);
+          for (let p = 0; p < puffs; p++) {
+            const r = randRange(0.95, 1.55) * scale;
+            const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 1), mat);
+            puff.position.set(
+              (rand() - 0.5) * 1.1 * scale,
+              trunkH + randRange(0.35, 1.15) * scale,
+              (rand() - 0.5) * 1.1 * scale
+            );
+            puff.scale.y = randRange(0.78, 0.96);
+            puff.castShadow = true;
+            puff.receiveShadow = true;
+            tree.add(puff);
+          }
+        }
+
+        tree.userData = {
+          phase: rand() * Math.PI * 2,
+          swayAmp: randRange(0.012, 0.026)
+        };
+        treeGroups.push(tree);
+        scene.add(tree);
+        placed++;
+      }
+
+      // Riverbank boulders & reeds
+      const rockGeo = new THREE.DodecahedronGeometry(0.55, 0);
+      const reedMat = new THREE.MeshStandardMaterial({ color: 0x6c7c3d, roughness: 0.9 });
+      for (let i = 0; i < 64; i++) {
+        const z = randRange(-42, 42);
+        if (Math.abs(z - BRIDGE_Z) < 3.4) continue;
+        const side = rand() > 0.5 ? 1 : -1;
+        const x = streamCenterX(z) + side * (streamHalfWidth(z) + randRange(-0.25, 0.85));
+        const y = getTerrainHeight(x, z);
+
+        const rock = new THREE.Mesh(rockGeo, rand() > 0.5 ? matStoneMid : matStoneDark);
+        rock.position.set(x, y + 0.08, z);
+        rock.scale.set(randRange(0.6, 1.6), randRange(0.45, 0.9), randRange(0.6, 1.4));
+        rock.rotation.set(rand(), rand(), rand());
+        rock.castShadow = true;
+        rock.receiveShadow = true;
+        scene.add(rock);
+
+        if (i % 2 === 0) {
+          for (let r = 0; r < 3; r++) {
+            const reed = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.025, 0.04, randRange(0.7, 1.25), 5),
+              reedMat
+            );
+            reed.position.set(
+              x + (rand() - 0.5) * 0.9,
+              y + 0.4,
+              z + (rand() - 0.5) * 0.9
+            );
+            reed.rotation.z = (rand() - 0.5) * 0.25;
+            scene.add(reed);
+          }
+        }
+      }
+    }
+    buildFoliageAndNature();
+
+    // Soft golden-tinted clouds drifting high overhead
+    const clouds = [];
+    function buildClouds() {
+      const cloudMat = new THREE.MeshStandardMaterial({
+        color: 0xffd5b0,
+        emissive: 0xd97d4f,
+        emissiveIntensity: 0.35,
+        roughness: 1.0,
+        transparent: true,
+        opacity: 0.82
+      });
+      for (let i = 0; i < 12; i++) {
+        const cloud = new THREE.Group();
+        const puffs = 4 + Math.floor(rand() * 3);
+        for (let p = 0; p < puffs; p++) {
+          const mesh = new THREE.Mesh(
+            new THREE.SphereGeometry(randRange(3.2, 6.2), 10, 8),
+            cloudMat
+          );
+          mesh.position.set(
+            (p - puffs * 0.5) * randRange(3.2, 4.4),
+            randRange(-0.8, 1.2),
+            (rand() - 0.5) * 3.5
+          );
+          mesh.scale.set(1.3, 0.52, 0.95);
+          cloud.add(mesh);
+        }
+        cloud.position.set(
+          randRange(-95, 95),
+          randRange(34, 52),
+          randRange(-95, 45)
+        );
+        cloud.userData.speed = randRange(0.35, 0.75);
+        clouds.push(cloud);
+        scene.add(cloud);
+      }
+    }
+    buildClouds();
+
+    // ------------------------------------------------------------
+    // Smoking Chimneys (Pre-warmed so smoke is visible immediately)
+    // ------------------------------------------------------------
+    const smokePuffs = [];
+    function buildChimneySmoke() {
+      const puffGeo = new THREE.IcosahedronGeometry(0.32, 1);
+      const puffsPerChimney = 9;
+
+      for (const origin of chimneyTops) {
+        for (let i = 0; i < puffsPerChimney; i++) {
+          const mat = new THREE.MeshStandardMaterial({
+            color: 0xf6e6d6,
+            emissive: 0xc28a66,
+            emissiveIntensity: 0.18,
+            roughness: 1.0,
+            transparent: true,
+            opacity: 0.45,
+            depthWrite: false
+          });
+          const mesh = new THREE.Mesh(puffGeo, mat);
+          scene.add(mesh);
+          smokePuffs.push({
+            mesh,
+            mat,
+            origin: origin.clone(),
+            age: i / puffsPerChimney, // staggered so full plume exists on frame 0
+            speed: randRange(0.11, 0.16),
+            swirlPhase: rand() * Math.PI * 2,
+            driftX: randRange(1.7, 2.5),
+            driftZ: randRange(-0.9, -0.3)
+          });
+        }
+      }
+    }
+    buildChimneySmoke();
+
+    function updateSmoke(dt, elapsed) {
+      for (const p of smokePuffs) {
+        p.age += dt * p.speed;
+        if (p.age >= 1.0) p.age -= 1.0;
+
+        const a = p.age;
+        const rise = a * 5.8;
+        const sway = Math.sin(elapsed * 1.1 + p.swirlPhase + a * 4.0) * (0.15 + a * 0.45);
+        p.mesh.position.set(
+          p.origin.x + p.driftX * a * a + sway,
+          p.origin.y + rise,
+          p.origin.z + p.driftZ * a * a + sway * 0.4
+        );
+        const s = 0.55 + a * 2.35;
+        p.mesh.scale.set(s, s * 0.88, s);
+        p.mesh.rotation.y = elapsed * 0.4 + p.swirlPhase;
+        // Fade in quickly at chimney mouth, fade out gently high up
+        const fadeIn = Math.min(1, a * 6.0);
+        const fadeOut = 1.0 - Math.pow(a, 1.6);
+        p.mat.opacity = fadeIn * fadeOut * 0.46;
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Villagers Walking the Lanes & Crossing the Bridge
+    // ------------------------------------------------------------
+    const villagers = [];
+
+    const villagerRoutes = [
+      // Route 0: Crosses stone bridge East <-> West & loops around square
+      new THREE.CatmullRomCurve3(
+        [
+          new THREE.Vector3(-14, 0, -2.5),
+          new THREE.Vector3(BRIDGE_CX - BRIDGE_HALF_LEN - 0.6, 0, BRIDGE_Z),
+          new THREE.Vector3(BRIDGE_CX, 0, BRIDGE_Z),
+          new THREE.Vector3(BRIDGE_CX + BRIDGE_HALF_LEN + 0.6, 0, BRIDGE_Z),
+          new THREE.Vector3(12.2, 0, 2.2),
+          new THREE.Vector3(12.6, 0, 10.5),
+          new THREE.Vector3(10.8, 0, 14.5),
+          new THREE.Vector3(12.5, 0, 6.2),
+          new THREE.Vector3(11.4, 0, 0.2),
+          new THREE.Vector3(BRIDGE_CX + BRIDGE_HALF_LEN + 0.6, 0, BRIDGE_Z + 0.45),
+          new THREE.Vector3(BRIDGE_CX, 0, BRIDGE_Z + 0.45),
+          new THREE.Vector3(BRIDGE_CX - BRIDGE_HALF_LEN - 0.6, 0, BRIDGE_Z + 0.35),
+          new THREE.Vector3(-11.5, 0, 6.5),
+          new THREE.Vector3(-12.2, 0, 11.5),
+          new THREE.Vector3(-11.2, 0, 2.5)
+        ],
+        true
+      ),
+      // Route 1: West bank lane stroll (North <-> South)
+      new THREE.CatmullRomCurve3(
+        [
+          new THREE.Vector3(-13.6, 0, -16.5),
+          new THREE.Vector3(-12.4, 0, -8.5),
+          new THREE.Vector3(-11.2, 0, -1.2),
+          new THREE.Vector3(-12.2, 0, 7.5),
+          new THREE.Vector3(-14.2, 0, 15.0),
+          new THREE.Vector3(-13.0, 0, 7.2),
+          new THREE.Vector3(-11.8, 0, -1.5),
+          new THREE.Vector3(-13.2, 0, -9.2)
+        ],
+        true
+      ),
+      // Route 2: East bank lane stroll past well, market stall & cottages
+      new THREE.CatmullRomCurve3(
+        [
+          new THREE.Vector3(12.6, 0, -14.8),
+          new THREE.Vector3(11.8, 0, -6.5),
+          new THREE.Vector3(11.4, 0, 0.6),
+          new THREE.Vector3(12.8, 0, 8.8),
+          new THREE.Vector3(11.0, 0, 15.8),
+          new THREE.Vector3(13.2, 0, 9.2),
+          new THREE.Vector3(12.4, 0, 1.0),
+          new THREE.Vector3(12.6, 0, -7.2)
+        ],
+        true
+      ),
+      // Route 3: Direct bridge & main road promenade
+      new THREE.CatmullRomCurve3(
+        [
+          new THREE.Vector3(-22.0, 0, -4.2),
+          new THREE.Vector3(-14.5, 0, -1.8),
+          new THREE.Vector3(BRIDGE_CX - BRIDGE_HALF_LEN, 0, BRIDGE_Z - 0.45),
+          new THREE.Vector3(BRIDGE_CX, 0, BRIDGE_Z - 0.45),
+          new THREE.Vector3(BRIDGE_CX + BRIDGE_HALF_LEN, 0, BRIDGE_Z - 0.45),
+          new THREE.Vector3(15.2, 0, 1.4),
+          new THREE.Vector3(21.5, 0, 4.6),
+          new THREE.Vector3(15.0, 0, 2.1),
+          new THREE.Vector3(BRIDGE_CX + BRIDGE_HALF_LEN, 0, BRIDGE_Z + 0.45),
+          new THREE.Vector3(BRIDGE_CX, 0, BRIDGE_Z + 0.45),
+          new THREE.Vector3(BRIDGE_CX - BRIDGE_HALF_LEN, 0, BRIDGE_Z + 0.45),
+          new THREE.Vector3(-14.8, 0, -0.8)
+        ],
+        true
+      )
+    ];
+
+    function createVillager(routeIndex, startT) {
+      const tunicColors = [0xa84632, 0x3f624d, 0x455a78, 0xc48b3b, 0x7c4a66, 0x8c5b3e, 0xd8c8a8];
+      const pantColors = [0x473a32, 0x3b3f4a, 0x59493a, 0x3a4a3f];
+      const skinColors = [0xf0c7a4, 0xe2b08a, 0xc9926b, 0xf5d4b8];
+      const hatColors = [0x593d2b, 0x8f6b43, 0x3e4c3b, 0x7a3b32];
+
+      const v = new THREE.Group();
+      const matTunic = new THREE.MeshStandardMaterial({ color: pick(tunicColors), roughness: 0.88 });
+      const matPants = new THREE.MeshStandardMaterial({ color: pick(pantColors), roughness: 0.92 });
+      const matSkin = new THREE.MeshStandardMaterial({ color: pick(skinColors), roughness: 0.82 });
+      const matHat = new THREE.MeshStandardMaterial({ color: pick(hatColors), roughness: 0.88 });
+
+      const body = new THREE.Group();
+      v.add(body);
+
+      // Torso / tunic
+      const torso = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.16, 0.22, 0.58, 7),
+        matTunic
+      );
+      torso.position.y = 0.72;
+      torso.castShadow = true;
+      body.add(torso);
+
+      // Head
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.155, 8, 8), matSkin);
+      head.position.y = 1.15;
+      head.castShadow = true;
+      body.add(head);
+
+      // Hat or hair cap
+      if (rand() > 0.35) {
+        const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.25, 0.04, 8), matHat);
+        brim.position.y = 1.24;
+        body.add(brim);
+        const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.16, 0.14, 8), matHat);
+        crown.position.y = 1.31;
+        body.add(crown);
+      } else {
+        const hair = new THREE.Mesh(new THREE.SphereGeometry(0.165, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.6), matHat);
+        hair.position.y = 1.17;
+        body.add(hair);
+      }
+
+      // Legs
+      const legGeo = new THREE.CylinderGeometry(0.055, 0.05, 0.44, 6);
+      const leftLeg = new THREE.Mesh(legGeo, matPants);
+      leftLeg.position.set(-0.08, 0.22, 0);
+      leftLeg.castShadow = true;
+      v.add(leftLeg);
+
+      const rightLeg = new THREE.Mesh(legGeo, matPants);
+      rightLeg.position.set(0.08, 0.22, 0);
+      rightLeg.castShadow = true;
+      v.add(rightLeg);
+
+      // Arms
+      const armGeo = new THREE.CylinderGeometry(0.045, 0.04, 0.4, 6);
+      const leftArm = new THREE.Mesh(armGeo, matTunic);
+      leftArm.position.set(-0.22, 0.76, 0);
+      leftArm.castShadow = true;
+      body.add(leftArm);
+
+      const rightArm = new THREE.Mesh(armGeo, matTunic);
+      rightArm.position.set(0.22, 0.76, 0);
+      rightArm.castShadow = true;
+      body.add(rightArm);
+
+      // Occasional warm handheld lantern
+      if (rand() > 0.65) {
+        const miniLantern = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.075, 0),
+          matLanternGlow
+        );
+        miniLantern.position.set(0.25, 0.54, 0.12);
+        body.add(miniLantern);
+      }
+
+      const scale = randRange(0.92, 1.08);
+      v.scale.setScalar(scale);
+      scene.add(v);
+
+      const curve = villagerRoutes[routeIndex];
+      const routeLen = curve.getLength();
+
+      villagers.push({
+        group: v,
+        body,
+        leftLeg,
+        rightLeg,
+        leftArm,
+        rightArm,
+        curve,
+        t: startT,
+        speed: randRange(1.15, 1.65) / routeLen,
+        walkPhase: rand() * Math.PI * 2,
+        laneOffset: randRange(-0.32, 0.32)
+      });
+    }
+
+    // Populate 15 villagers across the 4 routes
+    for (let i = 0; i < 15; i++) {
+      createVillager(i % villagerRoutes.length, (i * 0.23 + rand() * 0.08) % 1);
+    }
+
+    const _vPos = new THREE.Vector3();
+    const _vNext = new THREE.Vector3();
+
+    function updateVillagers(dt, elapsed) {
+      for (const vl of villagers) {
+        vl.t = (vl.t + dt * vl.speed) % 1.0;
+        const nextT = (vl.t + 0.004) % 1.0;
+
+        vl.curve.getPointAt(vl.t, _vPos);
+        vl.curve.getPointAt(nextT, _vNext);
+
+        const dx = _vNext.x - _vPos.x;
+        const dz = _vNext.z - _vPos.z;
+        const len = Math.hypot(dx, dz) || 1;
+        const px = -dz / len;
+        const pz = dx / len;
+
+        const wx = _vPos.x + px * vl.laneOffset;
+        const wz = _vPos.z + pz * vl.laneOffset;
+        const wy = getWalkHeight(wx, wz);
+
+        vl.group.position.set(wx, wy, wz);
+        vl.group.rotation.y = Math.atan2(dx, dz);
+
+        // Lively cozy walk cycle
+        const stride = elapsed * 6.4 + vl.walkPhase;
+        const swing = Math.sin(stride) * 0.52;
+        vl.leftLeg.rotation.x = swing;
+        vl.rightLeg.rotation.x = -swing;
+        vl.leftArm.rotation.x = -swing * 0.7;
+        vl.rightArm.rotation.x = swing * 0.7;
+        vl.body.position.y = Math.abs(Math.sin(stride)) * 0.055;
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Silhouetted Birds Gliding Over the Rooftops
+    // ------------------------------------------------------------
+    const birds = [];
+    function buildBirds() {
+      const birdMat = new THREE.MeshStandardMaterial({
+        color: 0x35252e,
+        roughness: 0.9,
+        side: THREE.DoubleSide
+      });
+      const wingGeo = new THREE.PlaneGeometry(0.55, 0.22);
+      wingGeo.translate(0.275, 0, 0);
+
+      for (let i = 0; i < 8; i++) {
+        const bird = new THREE.Group();
+        const leftWing = new THREE.Mesh(wingGeo, birdMat);
+        leftWing.rotation.x = -Math.PI / 2;
+        leftWing.scale.x = -1;
+        bird.add(leftWing);
+
+        const rightWing = new THREE.Mesh(wingGeo, birdMat);
+        rightWing.rotation.x = -Math.PI / 2;
+        bird.add(rightWing);
+
+        scene.add(bird);
+        birds.push({
+          group: bird,
+          leftWing,
+          rightWing,
+          radius: randRange(18, 34),
+          height: randRange(15, 24),
+          speed: randRange(0.14, 0.22),
+          angle: (i / 8) * Math.PI * 2 + randRange(-0.2, 0.2),
+          flapPhase: rand() * Math.PI * 2,
+          centerX: randRange(-6, 6),
+          centerZ: randRange(-6, 6)
+        });
+      }
+    }
+    buildBirds();
+
+    function updateBirds(dt, elapsed) {
+      for (const b of birds) {
+        b.angle += dt * b.speed;
+        const x = b.centerX + Math.cos(b.angle) * b.radius;
+        const z = b.centerZ + Math.sin(b.angle) * b.radius;
+        const y = b.height + Math.sin(elapsed * 0.7 + b.flapPhase) * 1.1;
+        b.group.position.set(x, y, z);
+        b.group.rotation.y = -b.angle;
+
+        const flap = Math.sin(elapsed * 7.2 + b.flapPhase) * 0.55;
+        b.leftWing.rotation.z = -flap;
+        b.rightWing.rotation.z = flap;
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Golden Dust Motes / Fireflies Drifting in the Sunbeams
+    // ------------------------------------------------------------
+    function buildFireflies() {
+      const count = 130;
+      const positions = new Float32Array(count * 3);
+      const phases = new Float32Array(count);
+
+      for (let i = 0; i < count; i++) {
+        const x = randRange(-26, 26);
+        const z = randRange(-24, 24);
+        const y = getTerrainHeight(x, z) + randRange(0.6, 7.5);
+        positions[i * 3] = x;
+        positions[i * 3 + 1] = y;
+        positions[i * 3 + 2] = z;
+        phases[i] = rand() * Math.PI * 2;
+      }
+
+      // Soft circular glow sprite
+      const spriteCanvas = document.createElement('canvas');
+      spriteCanvas.width = 32;
+      spriteCanvas.height = 32;
+      const ctx = spriteCanvas.getContext('2d');
+      const grad = ctx.createRadialGradient(16, 16, 1, 16, 16, 16);
+      grad.addColorStop(0, 'rgba(255, 244, 196, 1)');
+      grad.addColorStop(0.35, 'rgba(255, 196, 98, 0.75)');
+      grad.addColorStop(1, 'rgba(255, 160, 60, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 32, 32);
+
+      const spriteTex = new THREE.CanvasTexture(spriteCanvas);
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.PointsMaterial({
+        map: spriteTex,
+        size: 0.42,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+
+      const points = new THREE.Points(geo, mat);
+      scene.add(points);
+      return { geo, basePos: positions.slice(), phases };
+    }
+    const fireflies = buildFireflies();
+
+    function updateFireflies(elapsed) {
+      const pos = fireflies.geo.attributes.position.array;
+      const base = fireflies.basePos;
+      const phases = fireflies.phases;
+      for (let i = 0; i < phases.length; i++) {
+        const ph = phases[i];
+        pos[i * 3] = base[i * 3] + Math.sin(elapsed * 0.45 + ph) * 0.65;
+        pos[i * 3 + 1] = base[i * 3 + 1] + Math.sin(elapsed * 0.8 + ph * 1.7) * 0.42;
+        pos[i * 3 + 2] = base[i * 3 + 2] + Math.cos(elapsed * 0.4 + ph * 1.3) * 0.65;
+      }
+      fireflies.geo.attributes.position.needsUpdate = true;
+    }
+
+    // ------------------------------------------------------------
+    // Cinematic Slow Rooftop Camera Drift
+    // ------------------------------------------------------------
+    const cameraPath = new THREE.CatmullRomCurve3(
+      [
+        new THREE.Vector3(24, 12.2, 22),
+        new THREE.Vector3(6, 10.6, 25),
+        new THREE.Vector3(-16, 11.4, 20),
+        new THREE.Vector3(-25, 13.8, 3),
+        new THREE.Vector3(-19, 13.2, -16),
+        new THREE.Vector3(2, 11.8, -23),
+        new THREE.Vector3(22, 12.6, -15),
+        new THREE.Vector3(28, 11.5, 4)
+      ],
+      true
+    );
+
+    const lookPath = new THREE.CatmullRomCurve3(
+      [
+        new THREE.Vector3(0, 2.2, 0),
+        new THREE.Vector3(-2, 2.4, -1),
+        new THREE.Vector3(-3, 2.8, -2),
+        new THREE.Vector3(-1, 2.6, 1),
+        new THREE.Vector3(1, 2.4, 2),
+        new THREE.Vector3(2, 2.2, 0),
+        new THREE.Vector3(0, 2.5, -1),
+        new THREE.Vector3(-1, 2.3, 1)
+      ],
+      true
+    );
+
+    const camPos = new THREE.Vector3();
+    const camTarget = new THREE.Vector3();
+
+    // Place camera immediately at starting vista before first paint
+    cameraPath.getPointAt(0, camPos);
+    lookPath.getPointAt(0, camTarget);
+    camera.position.copy(camPos);
+    camera.lookAt(camTarget);
+
+    // ------------------------------------------------------------
+    // Main Animation Loop
+    // ------------------------------------------------------------
+    const clock = new THREE.Clock();
+    let elapsed = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      elapsed += dt;
+
+      // Water ripples
+      waterMaterial.uniforms.uTime.value = elapsed;
+
+      // Chimney smoke
+      updateSmoke(dt, elapsed);
+
+      // Villagers walking the lanes & crossing the bridge
+      updateVillagers(dt, elapsed);
+
+      // Windmill sails turning gently in the evening breeze
+      windmillSails.rotation.z -= dt * 0.42;
+
+      // Gentle tree canopy sway
+      for (let i = 0; i < treeGroups.length; i++) {
+        const tg = treeGroups[i];
+        tg.rotation.z = Math.sin(elapsed * 0.9 + tg.userData.phase) * tg.userData.swayAmp;
+      }
+
+      // Drifting clouds
+      for (const c of clouds) {
+        c.position.x += dt * c.userData.speed;
+        if (c.position.x > 110) c.position.x = -110;
+      }
+
+      // Gliding birds & fireflies
+      updateBirds(dt, elapsed);
+      updateFireflies(elapsed);
+
+      // Slow serene rooftop camera drift (full orbit ~95 seconds)
+      const camT = (elapsed * 0.0105) % 1.0;
+      cameraPath.getPointAt(camT, camPos);
+      lookPath.getPointAt(camT, camTarget);
+      camPos.y += Math.sin(elapsed * 0.28) * 0.55;
+      camera.position.copy(camPos);
+      camera.lookAt(camTarget);
+
+      renderer.render(scene, camera);
+    }
+
+    // Warm up one tick of villagers & smoke so frame 0 looks completely alive
+    updateSmoke(0.016, 0.016);
+    updateVillagers(0.016, 0.016);
+    animate();
+
+    // ------------------------------------------------------------
+    // Resize Handler & Fade Title
+    // ------------------------------------------------------------
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    setTimeout(() => {
+      const card = document.getElementById('titleCard');
+      if (card) card.style.opacity = '0.52';
+    }, 5500);
+  </script>
+</body>
+</html>

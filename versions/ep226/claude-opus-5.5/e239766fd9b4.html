@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lantern River</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0c1226}
+  canvas{display:block}
+  #fade{position:fixed;inset:0;background:#04060d;pointer-events:none;transition:opacity 1.2s ease}
+  #fade.off{opacity:0}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="fade"></div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- core ----------
+const FOG = [0.047, 0.071, 0.149];
+const FOG_DENS = 0.0115;
+const fogV = new THREE.Vector3(...FOG);
+const moonDir = new THREE.Vector3(-0.35, 0.26, -1).normalize();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(new THREE.Color().setRGB(...FOG, THREE.SRGBColorSpace), FOG_DENS);
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 1200);
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const uTime = { value: 0 };
+const uScale = { value: 1 };
+function updateScale() {
+  const v = new THREE.Vector2(); renderer.getDrawingBufferSize(v);
+  uScale.value = v.y / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+updateScale();
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0x22325e, 0x7a4416, 1.5));
+const moonLight = new THREE.DirectionalLight(0xa8b8e8, 0.7);
+moonLight.position.copy(moonDir).multiplyScalar(100);
+scene.add(moonLight);
+
+// ---------- sky ----------
+const skyGroup = new THREE.Group();
+scene.add(skyGroup);
+const SKY_FN = `
+  vec3 skyCol(vec3 d, vec3 fogc){
+    float h = d.y;
+    vec3 zen = vec3(0.006, 0.010, 0.035);
+    vec3 c = mix(fogc, zen, smoothstep(-0.02, 0.55, h));
+    c += vec3(0.09, 0.045, 0.015) * exp(-max(h, 0.0) * 18.0) * 0.35;
+    return c;
+  }`;
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(500, 48, 24),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { uFog: { value: fogV }, uMoon: { value: moonDir } },
+    vertexShader: `varying vec3 vD; void main(){ vD = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }`,
+    fragmentShader: `uniform vec3 uFog, uMoon; varying vec3 vD; ${SKY_FN}
+      void main(){
+        vec3 d = normalize(vD);
+        vec3 c = skyCol(d, uFog);
+        float m = max(dot(d, uMoon), 0.0);
+        c += vec3(0.30, 0.35, 0.50) * pow(m, 80.0) * 0.6 + vec3(0.15, 0.18, 0.30) * pow(m, 8.0) * 0.12;
+        float disc = smoothstep(0.99955, 0.99972, m);
+        vec2 q = (d.xy - uMoon.xy) * 140.0;
+        float crat = 0.9 + 0.1 * sin(q.x * 0.9 + 1.3) * sin(q.y * 1.1 - 0.4) - 0.06 * smoothstep(0.3, 0.9, sin(q.x * 0.5 - q.y * 0.7 + 2.0));
+        c = mix(c, vec3(1.0, 0.96, 0.85) * crat, disc);
+        gl_FragColor = vec4(c, 1.0);
+      }`
+  })
+);
+sky.renderOrder = -10;
+skyGroup.add(sky);
+
+{ // stars
+  const n = 1800, pos = new Float32Array(n * 3), sz = new Float32Array(n), sd = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const u = Math.random() * Math.PI * 2, v = Math.pow(Math.random(), 0.8) * 0.48 * Math.PI + 0.03;
+    pos.set([Math.cos(u) * Math.cos(v) * 450, Math.sin(v) * 450, Math.sin(u) * Math.cos(v) * 450], i * 3);
+    sz[i] = Math.random() < 0.06 ? rand(2.2, 3.2) : rand(0.8, 1.8); sd[i] = Math.random();
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(sz, 1));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(sd, 1));
+  const stars = new THREE.Points(g, new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, fog: false, blending: THREE.AdditiveBlending,
+    uniforms: { uTime },
+    vertexShader: `attribute float aSize, aSeed; uniform float uTime; varying float vA;
+      void main(){ vec4 mv = modelViewMatrix * vec4(position,1.); gl_Position = projectionMatrix * mv;
+        gl_PointSize = aSize * ${Math.min(devicePixelRatio, 1.5).toFixed(2)};
+        float h = normalize(position).y;
+        vA = smoothstep(0.02, 0.25, h) * (0.6 + 0.4 * sin(uTime * (1.0 + aSeed * 3.0) + aSeed * 40.0)); }`,
+    fragmentShader: `varying float vA; void main(){ float r = length(gl_PointCoord - 0.5) * 2.0;
+        gl_FragColor = vec4(vec3(0.75, 0.82, 1.0) * vA * smoothstep(1.0, 0.0, r), 1.0); }`
+  }));
+  stars.renderOrder = -9;
+  skyGroup.add(stars);
+}
+
+// ---------- water ----------
+const waterMat = new THREE.ShaderMaterial({
+  fog: false, depthWrite: false,
+  uniforms: { uTime, uMoon: { value: moonDir }, uFog: { value: fogV }, uDens: { value: FOG_DENS } },
+  vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position,1.); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: `uniform float uTime, uDens; uniform vec3 uMoon, uFog; varying vec3 vW; ${SKY_FN}
+    void main(){
+      vec2 p = vW.xz; p.y += uTime * 1.9;
+      float dx = 0.0, dz = 0.0;
+      #define W(dir,k,a,s) { vec2 dd = normalize(dir); float ph = dot(dd, p) * k + uTime * s; float c = cos(ph) * a * k; dx += dd.x * c; dz += dd.y * c; }
+      W(vec2(0.3, 1.0), 0.9, 0.030, 1.1)
+      W(vec2(-0.6, 1.0), 1.7, 0.014, 1.7)
+      W(vec2(1.0, 0.2), 2.9, 0.007, 2.3)
+      W(vec2(-0.2, -1.0), 4.7, 0.0045, 3.1)
+      W(vec2(0.8, -0.5), 7.3, 0.003, 4.0)
+      W(vec2(-0.9, 0.4), 11.9, 0.0018, 5.3)
+      vec3 n = normalize(vec3(-dx, 1.0, -dz));
+      vec3 V = normalize(cameraPosition - vW);
+      vec3 R = reflect(-V, n); R.y = abs(R.y);
+      float fr = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
+      vec3 col = vec3(0.004, 0.008, 0.018);
+      col += skyCol(R, uFog) * fr * 1.3;
+      float m = max(dot(R, uMoon), 0.0);
+      col += vec3(0.95, 0.9, 0.75) * (pow(m, 1500.0) * 1.4 + pow(m, 300.0) * 0.06);
+      float edge = smoothstep(14.0, 21.0, abs(vW.x));
+      col += vec3(0.022, 0.009, 0.002) * (1.0 - edge * 0.6);
+      float d = length(cameraPosition - vW);
+      col = mix(col, uFog, 1.0 - exp(-d * d * uDens * uDens));
+      gl_FragColor = vec4(col, 1.0);
+    }`
+});
+const water = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), waterMat);
+water.rotation.x = -Math.PI / 2;
+water.renderOrder = -1; // drawn after banks/bridge, writes no depth so reflections sit on top
+scene.add(water);
+
+// ---------- banks (periodic segments) ----------
+const TAU = Math.PI * 2, SEG = 160;
+function hz(z, s) {
+  const k = TAU * z / SEG;
+  return Math.sin(k + s) + Math.sin(k * 3 + s * 2.1) * 0.6 + Math.sin(k * 7 + s * 1.3) * 0.3 + Math.sin(k * 13 + s * 0.7) * 0.15;
+}
+function bankEdge(x, z) { const s = x < 0 ? 0 : 2.5; return Math.abs(x) - 19.5 + hz(z, s + 1) * 1.1; }
+function bankH(x, z) {
+  const s = x < 0 ? 0 : 2.5, e = bankEdge(x, z);
+  const ss = THREE.MathUtils.smoothstep(e, 0, 4);
+  return -0.6 + ss * 1.7 + Math.max(0, e - 6) * 0.33 * (1 + 0.45 * hz(z, s)) + Math.sin(x * 0.7 + z * 0.4) * 0.12 * ss;
+}
+const bankMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, flatShading: true });
+const treeGeo = new THREE.ConeGeometry(1, 1, 6); treeGeo.translate(0, 0.5, 0);
+const treeMat = new THREE.MeshStandardMaterial({ color: 0x0c160f, roughness: 1, flatShading: true });
+const postGeo = new THREE.BoxGeometry(0.5, 1.4, 0.5); postGeo.translate(0, 0.7, 0);
+const postMat = new THREE.MeshStandardMaterial({ color: 0x55585e, roughness: 0.9 });
+
+function makeBankGeo(side) {
+  const g = new THREE.PlaneGeometry(92, SEG, 60, 110);
+  g.rotateX(-Math.PI / 2);
+  const p = g.attributes.position, cols = [];
+  const cWet = new THREE.Color(0x0e1012), cStone = new THREE.Color(0x3a3d40), cGrass = new THREE.Color(0x18241a), cHill = new THREE.Color(0x111a16), t = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i) + side * 63, z = p.getZ(i);
+    p.setX(i, x); p.setY(i, bankH(x, z));
+    const e = bankEdge(x, z);
+    if (e < 0.6) t.copy(cWet); else if (e < 3) t.copy(cStone).lerp(cGrass, (e - 0.6) / 2.4);
+    else t.copy(cGrass).lerp(cHill, Math.min(1, (e - 3) / 30));
+    t.offsetHSL(0, 0, (Math.random() - 0.5) * 0.02);
+    cols.push(t.r, t.g, t.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  g.computeVertexNormals();
+  return g;
+}
+const bankGeos = [makeBankGeo(-1), makeBankGeo(1)];
+
+// shared tree / lamp layout (identical in every segment so the banks tile seamlessly)
+const treeLayout = [], lampLayout = [];
+for (let i = 0; i < 260; i++) {
+  const side = i % 2 ? 1 : -1, z = rand(-SEG / 2, SEG / 2);
+  const off = 4 + Math.pow(Math.random(), 1.6) * 55;
+  let x = side * 20; for (let k = 0; k < 4; k++) x += side * (off - bankEdge(x, z)); // solve edge distance
+  const h = rand(4, 11) * (off < 8 ? 0.7 : 1);
+  treeLayout.push([x, bankH(x, z) - 0.3, z, h, rand(0.28, 0.38) * h]);
+}
+for (let i = 0; i < 10; i++) {
+  const side = i % 2 ? 1 : -1, z = -SEG / 2 + (i + 0.5) * SEG / 10 + rand(-4, 4);
+  let x = side * 20; for (let k = 0; k < 4; k++) x += side * (2.6 - bankEdge(x, z));
+  lampLayout.push([x, bankH(x, z), z]);
+}
+
+const segments = [];
+for (let s = 0; s < 3; s++) {
+  const grp = new THREE.Group();
+  grp.add(new THREE.Mesh(bankGeos[0], bankMat), new THREE.Mesh(bankGeos[1], bankMat));
+  const trees = new THREE.InstancedMesh(treeGeo, treeMat, treeLayout.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), c = new THREE.Color();
+  treeLayout.forEach((t, i) => {
+    m.compose(new THREE.Vector3(t[0], t[1], t[2]), q, new THREE.Vector3(t[4], t[3], t[4]));
+    trees.setMatrixAt(i, m);
+    trees.setColorAt(i, c.setHSL(0.36 + Math.random() * 0.06, 0.25, 0.06 + Math.random() * 0.05));
+  });
+  grp.add(trees);
+  const posts = new THREE.InstancedMesh(postGeo, postMat, lampLayout.length);
+  lampLayout.forEach((l, i) => { m.makeTranslation(l[0], l[1] - 0.1, l[2]); posts.setMatrixAt(i, m); });
+  grp.add(posts);
+  grp.position.z = -s * SEG;
+  grp.renderOrder = -2;
+  scene.add(grp);
+  segments.push(grp);
+}
+
+// ---------- stone bridge ----------
+function stoneTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const g = c.getContext('2d');
+  g.fillStyle = '#2a2b2f'; g.fillRect(0, 0, 512, 512);
+  const rows = 8, rh = 512 / rows;
+  for (let r = 0; r < rows; r++) {
+    let x = -rand(10, 60);
+    while (x < 512) {
+      const w = rand(55, 110), l = rand(30, 46);
+      g.fillStyle = `hsl(${rand(205, 235)},${rand(4, 11)}%,${l}%)`;
+      for (const ox of [0, 512, -512]) g.fillRect(x + ox + 3, r * rh + 3, w - 6, rh - 6);
+      x += w;
+    }
+  }
+  for (let i = 0; i < 14000; i++) {
+    const v = Math.random() < 0.5 ? 0 : 255;
+    g.fillStyle = `rgba(${v},${v},${v},${rand(0.02, 0.08)})`;
+    g.fillRect(Math.random() * 512, Math.random() * 512, rand(1, 3), rand(1, 3));
+  }
+  for (let i = 0; i < 40; i++) { // moss / water stains
+    const gr = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gr.addColorStop(0, 'rgba(40,60,35,0.35)'); gr.addColorStop(1, 'rgba(40,60,35,0)');
+    g.save(); g.translate(Math.random() * 512, Math.random() * 512); g.scale(rand(10, 40), rand(10, 40));
+    g.fillStyle = gr; g.fillRect(-1, -1, 2, 2); g.restore();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return t;
+}
+const stoneMap = stoneTexture();
+stoneMap.repeat.set(1 / 12, 1 / 6);
+const stoneMat = new THREE.MeshStandardMaterial({ map: stoneMap, bumpMap: stoneMap, bumpScale: 0.06, roughness: 0.92, color: 0xd8dce6 });
+
+const bridge = new THREE.Group();
+{
+  const shape = new THREE.Shape();
+  shape.moveTo(-50, -4); shape.lineTo(50, -4); shape.lineTo(50, 10); shape.lineTo(-50, 10); shape.lineTo(-50, -4);
+  const hole = new THREE.Path();
+  const N = 48;
+  for (let i = 0; i <= N; i++) {
+    const a = (i / N) * Math.PI, x = Math.cos(a) * 21.5, y = -3 + Math.sin(a) * 10.5;
+    i === 0 ? hole.moveTo(x, y) : hole.lineTo(x, y);
+  }
+  hole.lineTo(21.5, -3);
+  shape.holes.push(hole);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 6, bevelEnabled: false, curveSegments: 1 });
+  geo.translate(0, 0, -3);
+  bridge.add(new THREE.Mesh(geo, stoneMat));
+
+  // keystone ring (voussoirs) on both faces
+  const vGeo = new THREE.BoxGeometry(1.0, 1.5, 0.3);
+  const vous = new THREE.InstancedMesh(vGeo, stoneMat, 2 * 23);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  let k = 0;
+  for (const zf of [3.1, -3.1]) for (let i = 0; i < 23; i++) {
+    const a = ((i + 0.5) / 23) * Math.PI;
+    const nx = Math.cos(a) / 21.5, ny = Math.sin(a) / 10.5, ang = Math.atan2(ny, nx);
+    const x = Math.cos(a) * 22.2, y = -3 + Math.sin(a) * 11.2;
+    q.setFromEuler(e.set(0, 0, ang - Math.PI / 2));
+    m.compose(new THREE.Vector3(x, y, zf), q, new THREE.Vector3(1, i === 11 ? 1.5 : 1, 1));
+    vous.setMatrixAt(k++, m);
+  }
+  bridge.add(vous);
+
+  // parapets, coping and lamp posts
+  for (const z of [2.6, -2.6]) {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(100, 1.2, 0.7), stoneMat);
+    wall.position.set(0, 10.6, z); bridge.add(wall);
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(100.4, 0.25, 0.95), stoneMat);
+    cap.position.set(0, 11.32, z); bridge.add(cap);
+    for (const x of [-26, -13, 0, 13, 26]) {
+      const p = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.9, 0.9), stoneMat);
+      p.position.set(x, 11.0, z); bridge.add(p);
+    }
+  }
+  const course = new THREE.Mesh(new THREE.BoxGeometry(100, 0.35, 6.5), stoneMat);
+  course.position.set(0, 9.85, 0); bridge.add(course);
+}
+bridge.position.z = -58;
+bridge.renderOrder = -2;
+scene.add(bridge);
+
+// ---------- glow + reflection shaders ----------
+const GLOW_VS = `
+  attribute vec3 aColor; attribute float aSize, aSeed;
+  uniform float uTime, uScale, uDens, uFogK;
+  varying vec3 vC; varying float vA, vS;
+  void main(){
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float d = -mv.z;
+    gl_PointSize = clamp(aSize * uScale / max(d, 0.1), 0.0, 700.0);
+    float fl = 0.86 + 0.09 * sin(uTime * 7.0 + aSeed * 20.0) + 0.05 * sin(uTime * 13.1 + aSeed * 7.0);
+    vA = fl * exp(-d * d * uDens * uDens * uFogK) * step(0.0, d);
+    vC = aColor; vS = aSeed;
+  }`;
+const glowMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime, uScale, uDens: { value: FOG_DENS }, uFogK: { value: 0.55 } },
+  vertexShader: GLOW_VS,
+  fragmentShader: `varying vec3 vC; varying float vA, vS;
+    void main(){
+      float r = length(gl_PointCoord - 0.5) * 2.0;
+      float a = exp(-r * r * 6.0) * 0.42 + exp(-r * r * 45.0) * 0.55;
+      a *= smoothstep(1.0, 0.75, r);
+      gl_FragColor = vec4(vC * a * vA, 1.0);
+    }`
+});
+const reflMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime, uScale, uDens: { value: FOG_DENS }, uFogK: { value: 1.8 } },
+  vertexShader: GLOW_VS,
+  fragmentShader: `uniform float uTime; varying vec3 vC; varying float vA, vS;
+    void main(){
+      vec2 c = gl_PointCoord;
+      float y = c.y;
+      float t = max(y - 0.5, 0.0) * 2.0;
+      float x = c.x - 0.5;
+      x += sin(y * 26.0 - uTime * 2.4 + vS * 6.0) * 0.03 * t + sin(y * 63.0 + uTime * 3.6 + vS * 3.0) * 0.014;
+      float w = 0.035 + 0.06 * t;
+      float streak = exp(-x * x / (w * w)) * smoothstep(0.44, 0.52, y) * (1.0 - smoothstep(0.5, 1.0, y));
+      float bands = 0.45 + 0.55 * smoothstep(-0.3, 0.8, sin(y * 85.0 - uTime * 4.5 + vS * 10.0));
+      float pool = exp(-(x * x * 14.0 + pow(y - 0.56, 2.0) * 60.0)) * 0.35;
+      gl_FragColor = vec4(vC * (streak * bands * 0.5 + pool * 0.3) * vA, 1.0);
+    }`
+});
+function makePoints(posArr, colArr, sizeArr, seedArr, mat) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  g.setAttribute('aColor', new THREE.BufferAttribute(colArr, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(sizeArr, 1));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seedArr, 1));
+  const p = new THREE.Points(g, mat);
+  p.frustumCulled = false;
+  return p;
+}
+
+// static lamps: bridge lamps + bank lamps
+{
+  const lamps = [];
+  for (const z of [2.6, -2.6]) for (const x of [-26, -13, 0, 13, 26]) lamps.push([x, 12.35, z]);
+  const n = lamps.length, P = new Float32Array(n * 3), C = new Float32Array(n * 3), S = new Float32Array(n), D = new Float32Array(n);
+  lamps.forEach((l, i) => { P.set(l, i * 3); C.set([1.0, 0.62, 0.28], i * 3); S[i] = 3.2; D[i] = Math.random(); });
+  bridge.add(makePoints(P, C, S, D, glowMat));
+  const lampMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 0.6, 0.45), new THREE.MeshBasicMaterial({ color: 0xffc070 }), n);
+  lamps.forEach((l, i) => lampMesh.setMatrixAt(i, new THREE.Matrix4().makeTranslation(l[0], l[1], l[2])));
+  bridge.add(lampMesh);
+}
+for (const seg of segments) {
+  const n = lampLayout.length;
+  const P = new Float32Array(n * 3), C = new Float32Array(n * 3), S = new Float32Array(n), D = new Float32Array(n);
+  const RP = new Float32Array(n * 3), RS = new Float32Array(n);
+  lampLayout.forEach((l, i) => {
+    P.set([l[0], l[1] + 1.5, l[2]], i * 3); RP.set([l[0] * 0.96, 0.03, l[2]], i * 3);
+    C.set([1.0, 0.58, 0.25], i * 3); S[i] = 2.6; RS[i] = 9; D[i] = Math.random();
+  });
+  seg.add(makePoints(P, C, S, D, glowMat));
+  seg.add(makePoints(RP, C.slice(), RS, D.slice(), reflMat));
+}
+
+// ---------- lanterns ----------
+const N = 440, AHEAD = 175, BEHIND = 14;
+const L = { x: new Float32Array(N), z: new Float32Array(N), sp: new Float32Array(N), seed: new Float32Array(N) };
+const lanGeo = new THREE.CylinderGeometry(0.3, 0.25, 0.52, 4, 1, false);
+lanGeo.rotateY(Math.PI / 4); lanGeo.translate(0, 0.26, 0);
+const lanCol = new Float32Array(N * 3);
+const palette = [[1.0, 0.55, 0.18], [1.0, 0.68, 0.28], [1.0, 0.45, 0.2], [1.0, 0.36, 0.24], [1.0, 0.78, 0.42]];
+for (let i = 0; i < N; i++) {
+  L.x[i] = rand(-17.5, 17.5); L.z[i] = rand(-AHEAD, BEHIND);
+  L.sp[i] = rand(1.75, 2.35); L.seed[i] = Math.random();
+  const p = palette[Math.random() < 0.55 ? 0 : (Math.random() * palette.length) | 0];
+  lanCol.set(p, i * 3);
+}
+lanGeo.setAttribute('aColor', new THREE.InstancedBufferAttribute(lanCol, 3));
+lanGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(L.seed, 1));
+const lanMat = new THREE.ShaderMaterial({
+  uniforms: { uTime, uFog: { value: fogV }, uDens: { value: FOG_DENS } },
+  vertexShader: `attribute vec3 aColor; attribute float aSeed; uniform float uTime;
+    varying vec2 vUv; varying vec3 vC; varying float vFl, vNy, vD;
+    void main(){
+      vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+      vUv = uv; vC = aColor; vNy = normal.y; vD = -mv.z;
+      vFl = 0.86 + 0.09 * sin(uTime * 7.0 + aSeed * 20.0) + 0.05 * sin(uTime * 13.1 + aSeed * 7.0);
+    }`,
+  fragmentShader: `uniform vec3 uFog; uniform float uDens; varying vec2 vUv; varying vec3 vC; varying float vFl, vNy, vD;
+    void main(){
+      vec3 col;
+      if (abs(vNy) > 0.5) {
+        col = vC * (vNy > 0.0 ? 0.35 : 0.9);
+      } else {
+        float f = fract(vUv.x * 4.0); float e = min(f, 1.0 - f);
+        float frame = 1.0 - smoothstep(0.015, 0.045, e);
+        float band = smoothstep(0.0, 0.1, vUv.y) * smoothstep(1.0, 0.88, vUv.y);
+        float inner = mix(1.5, 0.75, vUv.y);
+        col = vC * inner * mix(0.35, 1.0, band) * (1.0 - frame * 0.65);
+        col += vec3(1.0, 0.9, 0.7) * 0.55 * (1.0 - vUv.y) * (1.0 - frame) * band * smoothstep(0.0, 0.5, e * 2.0);
+      }
+      col *= vFl;
+      col = mix(col, uFog, 1.0 - exp(-vD * vD * uDens * uDens * 0.7));
+      gl_FragColor = vec4(col, 1.0);
+    }`
+});
+const lanterns = new THREE.InstancedMesh(lanGeo, lanMat, N);
+lanterns.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+lanterns.frustumCulled = false;
+scene.add(lanterns);
+
+const gPos = new Float32Array(N * 3), rPos = new Float32Array(N * 3);
+const gSize = new Float32Array(N).fill(2.6), rSize = new Float32Array(N).fill(8.0);
+const glowPts = makePoints(gPos, lanCol, gSize, L.seed, glowMat);
+const reflPts = makePoints(rPos, lanCol, rSize, L.seed, reflMat);
+scene.add(glowPts, reflPts);
+
+// a few real lights that follow the nearest lanterns (lights the bridge underside and banks)
+const NL = 6, pLights = [];
+for (let i = 0; i < NL; i++) {
+  const pl = new THREE.PointLight(0xff9a48, 45, 40, 1.6);
+  pl.position.set(0, 0.6, -i * 6);
+  scene.add(pl); pLights.push(pl);
+}
+
+// ---------- animation ----------
+const CAM_SPEED = 2.05, BRIDGE_PERIOD = 210;
+const dummy = new THREE.Object3D();
+const clock = new THREE.Clock();
+const idx = Array.from({ length: N }, (_, i) => i);
+let t = 0, camZ = 0;
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  t += dt; uTime.value = t;
+  camZ -= CAM_SPEED * dt;
+
+  // camera floats with the lanterns
+  const cx = 3.2 * Math.sin(t * 0.045) + 1.1 * Math.sin(t * 0.13 + 1.0);
+  const cy = 1.45 + 0.12 * Math.sin(t * 0.7) + 0.06 * Math.sin(t * 1.9);
+  camera.position.set(cx, cy, camZ);
+  const bridgeDist = camZ - bridge.position.z;               // >0 while bridge is ahead
+  const under = Math.exp(-Math.pow(bridgeDist / 14, 2));     // look up as we pass beneath
+  camera.lookAt(cx * 0.5 + 2.0 * Math.sin(t * 0.06), 2.0 + 0.6 * Math.sin(t * 0.05) + under * 5.5, camZ - 22);
+  camera.rotateZ(0.012 * Math.sin(t * 0.4));
+
+  skyGroup.position.copy(camera.position);
+  water.position.set(cx, 0, camZ);
+
+  for (const s of segments) if (s.position.z - camZ > SEG * 0.75) s.position.z -= SEG * segments.length;
+  if (bridge.position.z - camZ > 30) bridge.position.z -= BRIDGE_PERIOD;
+
+  for (let i = 0; i < N; i++) {
+    const s = L.seed[i];
+    L.z[i] -= L.sp[i] * dt;
+    L.x[i] += (Math.sin(t * 0.12 + s * 40) * 0.12 - L.x[i] * 0.004) * dt;
+    const dz = L.z[i] - camZ;
+    if (dz > BEHIND) { L.z[i] -= AHEAD + BEHIND; L.x[i] = rand(-17.5, 17.5); }
+    else if (dz < -AHEAD) { L.z[i] += AHEAD + BEHIND - 1; L.x[i] = rand(-17.5, 17.5); }
+    const x = L.x[i], z = L.z[i];
+    const y = 0.035 * Math.sin(t * 1.3 + s * 30) + 0.04;
+    dummy.position.set(x, y, z);
+    dummy.rotation.set(0.07 * Math.sin(t * 0.9 + s * 11), s * 6.28 + t * 0.15 * (s - 0.5), 0.07 * Math.sin(t * 1.1 + s * 17));
+    const sc = 0.9 + s * 0.25;
+    dummy.scale.set(sc, sc, sc);
+    dummy.updateMatrix();
+    lanterns.setMatrixAt(i, dummy.matrix);
+    gPos[i * 3] = x; gPos[i * 3 + 1] = y + 0.3 * sc; gPos[i * 3 + 2] = z;
+    rPos[i * 3] = x; rPos[i * 3 + 1] = 0.02; rPos[i * 3 + 2] = z;
+  }
+  lanterns.instanceMatrix.needsUpdate = true;
+  glowPts.geometry.attributes.position.needsUpdate = true;
+  reflPts.geometry.attributes.position.needsUpdate = true;
+
+  // move point lights toward the lanterns nearest a spot just ahead of the camera
+  const fx = cx, fz = camZ - 9;
+  idx.sort((a, b) => ((L.x[a] - fx) ** 2 + (L.z[a] - fz) ** 2) - ((L.x[b] - fx) ** 2 + (L.z[b] - fz) ** 2));
+  const k = 1 - Math.exp(-dt * 3);
+  for (let j = 0; j < NL; j++) {
+    const i = idx[j * 3];
+    const p = pLights[j].position;
+    p.x += (L.x[i] - p.x) * k; p.z += (L.z[i] - p.z) * k; p.y = 0.55;
+    if (Math.abs(p.z - L.z[i]) > 20) p.set(L.x[i], 0.55, L.z[i]);
+  }
+
+  renderer.render(scene, camera);
+}
+
+renderer.setAnimationLoop(frame);
+requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById('fade').classList.add('off')));
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); updateScale();
+});
+</script>
+</body>
+</html>

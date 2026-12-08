@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paper Lantern River</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #040712;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse at 50% 52%,
+        rgba(4, 7, 18, 0) 48%,
+        rgba(3, 5, 14, 0.35) 80%,
+        rgba(2, 4, 11, 0.72) 100%
+      );
+      z-index: 2;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="vignette"></div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+    // =========================================================================
+    // 1. CORE RENDERER, SCENE, CAMERA & POST-PROCESSING
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      stencil: false
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x040712);
+    scene.fog = new THREE.FogExp2(0x070d1c, 0.0085);
+
+    const camera = new THREE.PerspectiveCamera(
+      50,
+      window.innerWidth / window.innerHeight,
+      0.15,
+      550
+    );
+
+    const composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.72,  // strength
+      0.62,  // radius
+      0.64   // threshold
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+
+    // =========================================================================
+    // 2. RIVER PATH & WORLD CONSTANTS
+    // =========================================================================
+    const SEGMENT_LEN = 220;       // Modular world repeat length along -Z
+    const RIVER_HALF_WIDTH = 17.5; // Half-width of open river water
+
+    // Smooth periodic river S-curve so segments tile seamlessly along Z
+    function riverCenterX(z) {
+      const k = (Math.PI * 2) / SEGMENT_LEN;
+      return Math.sin(z * k) * 9.5 + Math.sin(z * k * 2.0 + 0.6) * 2.4;
+    }
+
+    function riverTangentAngle(z) {
+      const eps = 0.25;
+      const dx = riverCenterX(z - eps) - riverCenterX(z + eps);
+      return -Math.atan2(dx, 2 * eps);
+    }
+
+    // Deterministic pseudo-random helper for consistent beauty on every load
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    // =========================================================================
+    // 3. LIGHTING (MOONLIGHT + WARM AMBIENT BOUNCE)
+    // =========================================================================
+    const hemiLight = new THREE.HemisphereLight(0x3a588c, 0x2a1608, 0.55);
+    scene.add(hemiLight);
+
+    const moonDir = new THREE.Vector3(0.46, 0.42, -0.78).normalize();
+    const moonLight = new THREE.DirectionalLight(0x8eb8ff, 1.35);
+    moonLight.position.copy(moonDir).multiplyScalar(140);
+    scene.add(moonLight);
+
+    // Subtle cool rim fill from opposite side
+    const rimLight = new THREE.DirectionalLight(0x2d4878, 0.35);
+    rimLight.position.set(-70, 35, 60);
+    scene.add(rimLight);
+
+    // Warm under-bridge bounce lights that travel with the bridges
+    const bridgeGlowLights = [];
+
+    // =========================================================================
+    // 4. NIGHT SKY DOME, STARFIELD & MOON
+    // =========================================================================
+    const skyGroup = new THREE.Group();
+    scene.add(skyGroup);
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uMoonDir: { value: moonDir },
+        uTime: { value: 0 }
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        uniform vec3 uMoonDir;
+        uniform float uTime;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash(i);
+          float b = hash(i + vec2(1.0, 0.0));
+          float c = hash(i + vec2(0.0, 1.0));
+          float d = hash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, 0.0, 1.0);
+
+          vec3 zenith = vec3(0.012, 0.022, 0.062);
+          vec3 midSky = vec3(0.032, 0.062, 0.135);
+          vec3 horizon = vec3(0.068, 0.105, 0.175);
+
+          vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
+          col = mix(col, zenith, smoothstep(0.22, 0.85, h));
+
+          // Warm distant lantern haze along the river horizon
+          float warmBand = exp(-abs(dir.y - 0.015) * 14.0) * smoothstep(-0.2, -0.95, dir.z);
+          col += vec3(0.22, 0.10, 0.03) * warmBand * 0.55;
+
+          // Moon atmospheric halo & subtle nocturnal clouds
+          float moonDot = max(dot(dir, normalize(uMoonDir)), 0.0);
+          col += vec3(0.16, 0.24, 0.40) * pow(moonDot, 12.0) * 0.55;
+          col += vec3(0.45, 0.58, 0.78) * pow(moonDot, 90.0) * 0.65;
+
+          // Subtle wispy night clouds
+          if (dir.y > 0.02) {
+            vec2 cloudUv = dir.xz / (dir.y + 0.22) * 1.6 + vec2(uTime * 0.004, -uTime * 0.002);
+            float c1 = noise(cloudUv * 2.2);
+            float c2 = noise(cloudUv * 4.8 + 3.1);
+            float cloud = smoothstep(0.52, 0.85, c1 * 0.65 + c2 * 0.35);
+            float cloudMask = smoothstep(0.02, 0.22, dir.y) * smoothstep(0.95, 0.28, dir.y);
+            vec3 cloudCol = mix(vec3(0.04, 0.065, 0.12), vec3(0.18, 0.26, 0.42), pow(moonDot, 4.0));
+            col = mix(col, cloudCol, cloud * cloudMask * 0.32);
+          }
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(420, 32, 20), skyMat);
+    skyGroup.add(skyDome);
+
+    // Moon disc & soft halo
+    const moonPos = moonDir.clone().multiplyScalar(360);
+    const moonMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(12.5, 24, 24),
+      new THREE.MeshBasicMaterial({ color: 0xfff5dc, fog: false })
+    );
+    moonMesh.position.copy(moonPos);
+    skyGroup.add(moonMesh);
+
+    // Twinkling Starfield
+    const starRng = mulberry32(4219);
+    const STAR_COUNT = 1400;
+    const starPositions = new Float32Array(STAR_COUNT * 3);
+    const starSizes = new Float32Array(STAR_COUNT);
+    const starPhases = new Float32Array(STAR_COUNT);
+    const starColors = new Float32Array(STAR_COUNT * 3);
+
+    for (let i = 0; i < STAR_COUNT; i++) {
+      const theta = starRng() * Math.PI * 2;
+      const phi = Math.acos(0.08 + starRng() * 0.92); // above horizon
+      const r = 385;
+      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPositions[i * 3 + 1] = r * Math.cos(phi);
+      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+
+      starSizes[i] = 1.0 + Math.pow(starRng(), 3.0) * 3.2;
+      starPhases[i] = starRng() * Math.PI * 2;
+
+      const tint = starRng();
+      if (tint < 0.25) {
+        starColors[i * 3] = 0.82; starColors[i * 3 + 1] = 0.90; starColors[i * 3 + 2] = 1.0;
+      } else if (tint < 0.45) {
+        starColors[i * 3] = 1.0; starColors[i * 3 + 1] = 0.94; starColors[i * 3 + 2] = 0.82;
+      } else {
+        starColors[i * 3] = 0.95; starColors[i * 3 + 1] = 0.97; starColors[i * 3 + 2] = 1.0;
+      }
+    }
+
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSizes, 1));
+    starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(starColors, 3));
+
+    const starMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+      },
+      vertexShader: /* glsl */ `
+        attribute float aSize;
+        attribute float aPhase;
+        attribute vec3 aColor;
+        varying vec3 vColor;
+        varying float vAlpha;
+        uniform float uTime;
+        uniform float uPixelRatio;
+
+        void main() {
+          vColor = aColor;
+          float twinkle = 0.62 + 0.38 * sin(uTime * (1.2 + mod(aPhase, 1.8)) + aPhase * 3.0);
+          float horizonFade = smoothstep(25.0, 95.0, position.y);
+          vAlpha = twinkle * horizonFade;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * uPixelRatio * (320.0 / -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vColor;
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - 0.5);
+          if (d > 0.5) discard;
+          float core = smoothstep(0.5, 0.04, d);
+          gl_FragColor = vec4(vColor, core * core * vAlpha * 0.95);
+        }
+      `
+    });
+    skyGroup.add(new THREE.Points(starGeo, starMat));
+
+    // Distant mountain silhouettes ring
+    const mtnGeo = new THREE.CylinderGeometry(350, 350, 95, 96, 1, true);
+    const mtnPos = mtnGeo.attributes.position;
+    for (let i = 0; i < mtnPos.count; i++) {
+      const y = mtnPos.getY(i);
+      if (y > 0) {
+        const ang = Math.atan2(mtnPos.getZ(i), mtnPos.getX(i));
+        const h =
+          18 +
+          Math.sin(ang * 3.0 + 0.4) * 14 +
+          Math.sin(ang * 7.0 - 1.2) * 9 +
+          Math.sin(ang * 13.0 + 2.1) * 5 +
+          Math.cos(ang * 23.0) * 2.5;
+        mtnPos.setY(i, h);
+      } else {
+        mtnPos.setY(i, -12);
+      }
+    }
+    mtnGeo.computeVertexNormals();
+    const mtnMesh = new THREE.Mesh(
+      mtnGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x060b17,
+        side: THREE.BackSide,
+        fog: false
+      })
+    );
+    skyGroup.add(mtnMesh);
+
+    // =========================================================================
+    // 5. PROCEDURAL STONE MASONRY & BARK TEXTURES
+    // =========================================================================
+    function createStoneTextures() {
+      const w = 512, h = 512;
+      const diffCanvas = document.createElement('canvas');
+      diffCanvas.width = w; diffCanvas.height = h;
+      const ctx = diffCanvas.getContext('2d');
+
+      const bumpCanvas = document.createElement('canvas');
+      bumpCanvas.width = w; bumpCanvas.height = h;
+      const bctx = bumpCanvas.getContext('2d');
+
+      // Base mortar
+      ctx.fillStyle = '#181e28';
+      ctx.fillRect(0, 0, w, h);
+      bctx.fillStyle = '#1a1a1a';
+      bctx.fillRect(0, 0, w, h);
+
+      const rng = mulberry32(8831);
+      const rows = 10;
+      const rowH = h / rows;
+
+      for (let r = 0; r < rows; r++) {
+        const cols = 4 + Math.floor(rng() * 3);
+        const offset = (r % 2) * (w / cols) * 0.5;
+        let x = -offset;
+        while (x < w + 40) {
+          const bw = (w / cols) * (0.75 + rng() * 0.5);
+          const pad = 3.5;
+          const shade = 48 + Math.floor(rng() * 38);
+          const warm = Math.floor(rng() * 10) - 3;
+          const moss = rng() < 0.22 ? Math.floor(rng() * 14) : 0;
+
+          ctx.fillStyle = `rgb(${shade + warm}, ${shade + 4 + moss}, ${shade + 12})`;
+          ctx.fillRect(x + pad, r * rowH + pad, bw - pad * 2, rowH - pad * 2);
+
+          // Subtle bevel highlight on stone top edge
+          ctx.fillStyle = `rgba(180, 200, 230, ${0.06 + rng() * 0.08})`;
+          ctx.fillRect(x + pad, r * rowH + pad, bw - pad * 2, 4);
+
+          // Bump height
+          const bh = 145 + Math.floor(rng() * 75);
+          bctx.fillStyle = `rgb(${bh},${bh},${bh})`;
+          bctx.fillRect(x + pad, r * rowH + pad, bw - pad * 2, rowH - pad * 2);
+
+          // Stone grain speckles
+          for (let s = 0; s < 18; s++) {
+            const sx = x + pad + rng() * Math.max(2, bw - pad * 2);
+            const sy = r * rowH + pad + rng() * (rowH - pad * 2);
+            const sz = 2 + rng() * 5;
+            ctx.fillStyle = rng() > 0.5 ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.06)';
+            ctx.fillRect(sx, sy, sz, sz);
+            bctx.fillStyle = rng() > 0.5 ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.15)';
+            bctx.fillRect(sx, sy, sz, sz);
+          }
+
+          x += bw;
+        }
+      }
+
+      const map = new THREE.CanvasTexture(diffCanvas);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      map.colorSpace = THREE.SRGBColorSpace;
+
+      const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+      bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+
+      return { map, bumpMap };
+    }
+
+    const stoneTex = createStoneTextures();
+    stoneTex.map.repeat.set(0.14, 0.14);
+    stoneTex.bumpMap.repeat.set(0.14, 0.14);
+
+    const bridgeStoneMat = new THREE.MeshStandardMaterial({
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.35,
+      color: 0x8a95a8,
+      roughness: 0.88,
+      metalness: 0.05
+    });
+
+    const bridgeDarkStoneMat = new THREE.MeshStandardMaterial({
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.4,
+      color: 0x525c6e,
+      roughness: 0.92,
+      metalness: 0.04
+    });
+
+    const bridgeVaultMat = new THREE.MeshStandardMaterial({
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.32,
+      color: 0x9aa3b2,
+      roughness: 0.86,
+      metalness: 0.04,
+      side: THREE.DoubleSide
+    });
+
+    const bridgeLampMat = new THREE.MeshBasicMaterial({
+      color: 0xffc978
+    });
+
+    // =========================================================================
+    // 6. GRAND ARCHED STONE BRIDGE BUILDER
+    // =========================================================================
+    function createStoneBridge() {
+      const bridge = new THREE.Group();
+      const spanHalf = 34;      // Total half-span across river + banks
+      const depth = 7.4;        // Bridge thickness along Z
+      const mainR = 11.4;       // Central arch radius (wide & tall overhead!)
+      const mainSpringY = 0.2;  // Arch springing height above water
+      const sideR = 5.4;        // Flanking side arch radius
+      const sideX = 20.6;       // Flanking arch center X
+      const deckBaseY = 14.2;   // Roadway deck reference height
+      const deckEdgeY = deckBaseY - 2.4;
+      const deckCtrlY = deckBaseY + 1.4;
+      const deckMidY = 0.5 * (deckEdgeY + deckCtrlY);
+      const deckDrop = deckMidY - deckEdgeY;
+
+      // Extruded spandrel face with 3 carved arches
+      const shape = new THREE.Shape();
+      // Gently arched top profile of the bridge roadway
+      shape.moveTo(-spanHalf, -2.5);
+      shape.lineTo(-spanHalf, deckEdgeY);
+      shape.quadraticCurveTo(0, deckCtrlY, spanHalf, deckEdgeY);
+      shape.lineTo(spanHalf, -2.5);
+
+      // Right side arch cutout
+      shape.lineTo(sideX + sideR, -2.5);
+      shape.lineTo(sideX + sideR, mainSpringY);
+      shape.absarc(sideX, mainSpringY, sideR, 0, Math.PI, false);
+      shape.lineTo(sideX - sideR, -2.5);
+
+      // Central grand arch cutout
+      shape.lineTo(mainR, -2.5);
+      shape.lineTo(mainR, mainSpringY);
+      shape.absarc(0, mainSpringY, mainR, 0, Math.PI, false);
+      shape.lineTo(-mainR, -2.5);
+
+      // Left side arch cutout
+      shape.lineTo(-sideX + sideR, -2.5);
+      shape.lineTo(-sideX + sideR, mainSpringY);
+      shape.absarc(-sideX, mainSpringY, sideR, 0, Math.PI, false);
+      shape.lineTo(-sideX - sideR, -2.5);
+      shape.closePath();
+
+      const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+        depth: depth,
+        bevelEnabled: true,
+        bevelThickness: 0.14,
+        bevelSize: 0.12,
+        bevelSegments: 2,
+        curveSegments: 36
+      });
+      extrudeGeo.translate(0, 0, -depth * 0.5);
+      const spandrelMesh = new THREE.Mesh(extrudeGeo, bridgeStoneMat);
+      bridge.add(spandrelMesh);
+
+      // Stone barrel vault underside for the central arch (catches lantern glow!)
+      const vaultGeo = new THREE.CylinderGeometry(
+        mainR - 0.04,
+        mainR - 0.04,
+        depth + 0.04,
+        36,
+        1,
+        true,
+        0,
+        Math.PI
+      );
+      vaultGeo.rotateX(Math.PI / 2);
+      vaultGeo.rotateZ(Math.PI / 2);
+      const vaultMesh = new THREE.Mesh(vaultGeo, bridgeVaultMat);
+      vaultMesh.position.y = mainSpringY;
+      bridge.add(vaultMesh);
+
+      // Radial arch voussoir stones & prominent keystone on both bridge faces
+      const voussoirCount = 21;
+      const voussoirGeo = new THREE.BoxGeometry(1.15, 1.38, 0.42);
+      const keystoneGeo = new THREE.BoxGeometry(1.38, 1.78, 0.56);
+
+      for (const sideZ of [-depth * 0.5 - 0.12, depth * 0.5 + 0.12]) {
+        for (let i = 0; i < voussoirCount; i++) {
+          const t = (i + 0.5) / voussoirCount;
+          const angle = t * Math.PI;
+          const isKeystone = i === Math.floor(voussoirCount / 2);
+          const r = mainR + (isKeystone ? 0.65 : 0.55);
+          const v = new THREE.Mesh(
+            isKeystone ? keystoneGeo : voussoirGeo,
+            i % 2 === 0 ? bridgeDarkStoneMat : bridgeStoneMat
+          );
+          v.position.set(
+            Math.cos(angle) * r,
+            mainSpringY + Math.sin(angle) * r,
+            sideZ
+          );
+          v.rotation.z = angle - Math.PI * 0.5;
+          bridge.add(v);
+        }
+      }
+
+      // Stone piers with triangular cutwaters meeting the river
+      const pierPositions = [-mainR - 1.9, mainR + 1.9];
+      for (const px of pierPositions) {
+        const pier = new THREE.Mesh(
+          new THREE.BoxGeometry(3.8, 9.2, depth + 1.8),
+          bridgeDarkStoneMat
+        );
+        pier.position.set(px, 1.8, 0);
+        bridge.add(pier);
+
+        // Cutwater noses upstream & downstream
+        const noseGeo = new THREE.CylinderGeometry(0.15, 2.0, 6.2, 4);
+        noseGeo.rotateY(Math.PI / 4);
+        for (const nz of [-(depth * 0.5 + 1.15), depth * 0.5 + 1.15]) {
+          const nose = new THREE.Mesh(noseGeo, bridgeDarkStoneMat);
+          nose.position.set(px, 0.7, nz);
+          bridge.add(nose);
+        }
+      }
+
+      // Parapet walls, coping stones, stone posts & warm bridge lanterns
+      const deckYAt = (x) => {
+        const u = x / spanHalf;
+        return deckMidY - u * u * deckDrop;
+      };
+
+      const parapetSegs = 28;
+      const segW = (spanHalf * 2) / parapetSegs;
+      const parapetGeo = new THREE.BoxGeometry(segW + 0.08, 1.35, 0.55);
+      const copingGeo = new THREE.BoxGeometry(segW + 0.12, 0.24, 0.78);
+
+      for (const sideZ of [-depth * 0.5 + 0.25, depth * 0.5 - 0.25]) {
+        for (let i = 0; i < parapetSegs; i++) {
+          const x = -spanHalf + (i + 0.5) * segW;
+          const y = deckYAt(x);
+          const slope = -(2 * x / (spanHalf * spanHalf)) * deckDrop;
+
+          const wall = new THREE.Mesh(parapetGeo, bridgeStoneMat);
+          wall.position.set(x, y + 0.65, sideZ);
+          wall.rotation.z = Math.atan(slope);
+          bridge.add(wall);
+
+          const cap = new THREE.Mesh(copingGeo, bridgeDarkStoneMat);
+          cap.position.set(x, y + 1.38, sideZ);
+          cap.rotation.z = Math.atan(slope);
+          bridge.add(cap);
+        }
+
+        // Stone pillars & glowing stone lanterns along the parapet
+        const postXs = [-24, -13.2, 0, 13.2, 24];
+        for (const px of postXs) {
+          const py = deckYAt(px);
+          const post = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, 2.0, 0.9),
+            bridgeDarkStoneMat
+          );
+          post.position.set(px, py + 0.95, sideZ);
+          bridge.add(post);
+
+          if (Math.abs(px) <= 14) {
+            // Stone lantern housing on key bridge posts
+            const lampGlow = new THREE.Mesh(
+              new THREE.BoxGeometry(0.52, 0.72, 0.52),
+              bridgeLampMat
+            );
+            lampGlow.position.set(px, py + 2.35, sideZ);
+            bridge.add(lampGlow);
+
+            const roof = new THREE.Mesh(
+              new THREE.ConeGeometry(0.68, 0.42, 4),
+              bridgeDarkStoneMat
+            );
+            roof.rotation.y = Math.PI / 4;
+            roof.position.set(px, py + 2.9, sideZ);
+            bridge.add(roof);
+          }
+        }
+      }
+
+      // Warm under-arch uplight simulating hundreds of lanterns illuminating the vault
+      const archGlow = new THREE.PointLight(0xff8c2b, 55, 34, 1.55);
+      archGlow.position.set(0, 3.8, 0);
+      bridge.add(archGlow);
+      bridgeGlowLights.push(archGlow);
+
+      // Subtle warm glow on the bridge deck from the parapet lamps
+      const deckGlow = new THREE.PointLight(0xffaa44, 14, 24, 1.7);
+      deckGlow.position.set(0, deckBaseY + 3.2, 0);
+      bridge.add(deckGlow);
+
+      return bridge;
+    }
+
+    // =========================================================================
+    // 7. MODULAR RIVERBANKS, TREES & BRIDGE SEGMENTS
+    // =========================================================================
+    const bankMat = new THREE.MeshStandardMaterial({
+      color: 0x0d1520,
+      roughness: 0.96,
+      metalness: 0.02,
+      flatShading: true
+    });
+
+    const treeFoliageMat = new THREE.MeshStandardMaterial({
+      color: 0x09131c,
+      roughness: 0.95,
+      metalness: 0.0
+    });
+
+    const trunkMat = new THREE.MeshStandardMaterial({
+      color: 0x131114,
+      roughness: 0.98
+    });
+
+    const shoreLampMat = new THREE.MeshBasicMaterial({ color: 0xffb85c });
+
+    function createRiverBankSide(sideSign, seed) {
+      const rng = mulberry32(seed);
+      const lengthSegs = 48;
+      const widthSegs = 8;
+      const bankWidth = 46;
+
+      const geo = new THREE.PlaneGeometry(bankWidth, SEGMENT_LEN, widthSegs, lengthSegs);
+      geo.rotateX(-Math.PI / 2);
+
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const localX = pos.getX(i); // -bankWidth/2 .. +bankWidth/2
+        const localZ = pos.getZ(i); // -SEGMENT_LEN/2 .. +SEGMENT_LEN/2
+
+        // Normalize across width: 0 at river edge, 1 far inland
+        const u = (localX + bankWidth * 0.5) / bankWidth;
+        const distFromEdge = sideSign > 0 ? u : 1.0 - u;
+
+        const cx = riverCenterX(localZ);
+        const edgeX = cx + sideSign * (RIVER_HALF_WIDTH + Math.sin(localZ * 0.13 + sideSign) * 1.4);
+        const worldX = edgeX + sideSign * distFromEdge * bankWidth;
+
+        // Smooth organic embankment rise
+        const noiseH =
+          Math.sin(localZ * 0.085 + distFromEdge * 5.2 + seed) * 1.3 +
+          Math.cos(localZ * 0.19 - distFromEdge * 3.1) * 0.65;
+        let y = -1.2 + Math.pow(distFromEdge, 0.72) * 13.5 + noiseH * distFromEdge;
+        if (distFromEdge < 0.06) y = -1.1 + distFromEdge * 22.0;
+
+        pos.setXYZ(i, worldX, y, localZ);
+      }
+      geo.computeVertexNormals();
+      return new THREE.Mesh(geo, bankMat);
+    }
+
+    function createWillowTree(scale, rng) {
+      const tree = new THREE.Group();
+      const trunkH = (3.8 + rng() * 2.2) * scale;
+      const trunk = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18 * scale, 0.42 * scale, trunkH, 6),
+        trunkMat
+      );
+      trunk.position.y = trunkH * 0.48;
+      trunk.rotation.z = (rng() - 0.5) * 0.25;
+      tree.add(trunk);
+
+      // Drooping willow canopy clusters
+      const clusters = 5 + Math.floor(rng() * 4);
+      for (let c = 0; c < clusters; c++) {
+        const r = (1.6 + rng() * 1.4) * scale;
+        const crown = new THREE.Mesh(
+          new THREE.DodecahedronGeometry(r, 1),
+          treeFoliageMat
+        );
+        const ang = (c / clusters) * Math.PI * 2 + rng() * 0.5;
+        const rad = (0.8 + rng() * 1.5) * scale;
+        crown.position.set(
+          Math.cos(ang) * rad,
+          trunkH * (0.75 + rng() * 0.35),
+          Math.sin(ang) * rad
+        );
+        crown.scale.set(1.0, 1.35 + rng() * 0.45, 1.0);
+        tree.add(crown);
+      }
+      return tree;
+    }
+
+    function createWorldSegment(segIndex) {
+      const seg = new THREE.Group();
+      const rng = mulberry32(1000 + segIndex * 37);
+
+      // Left & right riverbanks
+      seg.add(createRiverBankSide(-1, 200 + segIndex * 11));
+      seg.add(createRiverBankSide(1, 300 + segIndex * 13));
+
+      // Grand stone bridge positioned so at z=0, Bridge #0 is right overhead at z=-58
+      const bridgeLocalZ = -58;
+      const bridge = createStoneBridge();
+      bridge.position.set(riverCenterX(bridgeLocalZ), 0, bridgeLocalZ);
+      bridge.rotation.y = riverTangentAngle(bridgeLocalZ);
+      seg.add(bridge);
+
+      // Trees & occasional warm shoreline shrine lanterns along both banks
+      const treeCount = 26;
+      for (let i = 0; i < treeCount; i++) {
+        const tz = (rng() - 0.5) * SEGMENT_LEN;
+        // Keep a small clearing right next to the bridge abutments
+        if (Math.abs(tz - bridgeLocalZ) < 12) continue;
+
+        const side = i % 2 === 0 ? -1 : 1;
+        const inset = 2.8 + rng() * 11.0;
+        const tx = riverCenterX(tz) + side * (RIVER_HALF_WIDTH + inset);
+        const ty = 0.6 + Math.pow(inset / 46, 0.72) * 11.0;
+
+        const tree = createWillowTree(0.85 + rng() * 0.9, rng);
+        tree.position.set(tx, ty, tz);
+        seg.add(tree);
+
+        // Occasional warm distant shore lamp
+        if (rng() < 0.16 && inset < 6.5) {
+          const post = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.08, 0.11, 2.2, 5),
+            trunkMat
+          );
+          post.position.set(tx - side * 1.4, ty + 1.0, tz);
+          seg.add(post);
+
+          const lamp = new THREE.Mesh(
+            new THREE.BoxGeometry(0.32, 0.42, 0.32),
+            shoreLampMat
+          );
+          lamp.position.set(tx - side * 1.4, ty + 2.25, tz);
+          seg.add(lamp);
+        }
+      }
+
+      return seg;
+    }
+
+    // 3 tiled segments along Z: one behind, current, one ahead (seamless infinite river)
+    const worldSegments = [];
+    for (let i = 0; i < 3; i++) {
+      const seg = createWorldSegment(i);
+      seg.position.z = (1 - i) * SEGMENT_LEN; // +220, 0, -220
+      scene.add(seg);
+      worldSegments.push(seg);
+    }
+    // =========================================================================
+    // 8. CALM NIGHT RIVER WATER (CUSTOM GLSL WITH RIPPLING LANTERN LIGHT)
+    // =========================================================================
+    const HERO_LIGHT_COUNT = 28;
+    const heroLanternPos = Array.from({ length: HERO_LIGHT_COUNT }, () => new THREE.Vector4(0, -100, 0, 0));
+    const heroLanternCol = Array.from({ length: HERO_LIGHT_COUNT }, () => new THREE.Vector3(1.0, 0.65, 0.25));
+
+    const waterMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uMoonDir: { value: moonDir },
+        uFogColor: { value: new THREE.Color(0x070d1c) },
+        uFogDensity: { value: 0.0085 },
+        uLanternPos: { value: heroLanternPos },
+        uLanternCol: { value: heroLanternCol }
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        uniform float uTime;
+        uniform vec3 uMoonDir;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec4 uLanternPos[${HERO_LIGHT_COUNT}];
+        uniform vec3 uLanternCol[${HERO_LIGHT_COUNT}];
+
+        // Multi-directional calm river ripples flowing slowly downstream (+Z)
+        float waveHeight(vec2 p, float t) {
+          float h = 0.0;
+          h += sin(p.x * 0.85 + p.y * 0.55 - t * 1.15) * 0.022;
+          h += sin(p.x * -1.45 + p.y * 0.95 - t * 1.65) * 0.015;
+          h += sin(p.x * 2.35 + p.y * 2.15 - t * 2.25) * 0.009;
+          h += cos(p.x * 3.80 - p.y * 2.90 + t * 2.70) * 0.0055;
+          h += sin(p.x * 0.42 + p.y * 1.65 - t * 0.90) * 0.018;
+          return h;
+        }
+
+        vec3 calcNormal(vec2 p, float t) {
+          float e = 0.06;
+          float hL = waveHeight(p - vec2(e, 0.0), t);
+          float hR = waveHeight(p + vec2(e, 0.0), t);
+          float hD = waveHeight(p - vec2(0.0, e), t);
+          float hU = waveHeight(p + vec2(0.0, e), t);
+          return normalize(vec3(hL - hR, 2.0 * e, hD - hU));
+        }
+
+        void main() {
+          vec2 wp = vWorldPos.xz;
+          vec3 N = calcNormal(wp, uTime);
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          float dist = length(cameraPosition - vWorldPos);
+
+          // Fresnel sky reflection
+          float NdotV = max(dot(N, V), 0.001);
+          float fresnel = pow(1.0 - NdotV, 4.0);
+          fresnel = clamp(0.06 + 0.94 * fresnel, 0.0, 1.0);
+
+          vec3 deepWater = vec3(0.010, 0.020, 0.042);
+          vec3 skyRefl = vec3(0.055, 0.095, 0.175);
+          vec3 col = mix(deepWater, skyRefl, fresnel * 0.72);
+
+          // Moonlight glinting on calm wave crests
+          vec3 Lmoon = normalize(uMoonDir);
+          vec3 Hmoon = normalize(Lmoon + V);
+          float moonSpec = pow(max(dot(N, Hmoon), 0.0), 160.0);
+          float moonBroad = pow(max(dot(N, Hmoon), 0.0), 22.0);
+          col += vec3(0.55, 0.72, 1.0) * moonSpec * 0.85;
+          col += vec3(0.14, 0.22, 0.36) * moonBroad * 0.22;
+
+          // Rippling warm reflections from the closest hero lanterns
+          vec3 R = reflect(-V, N);
+          for (int i = 0; i < ${HERO_LIGHT_COUNT}; i++) {
+            vec4 lp = uLanternPos[i];
+            if (lp.w <= 0.01) continue;
+            vec3 toL = lp.xyz - vWorldPos;
+            float d2 = dot(toL, toL);
+            if (d2 > 380.0) continue;
+
+            float d = sqrt(d2);
+            vec3 L = toL / max(d, 0.001);
+
+            // Soft warm pool right around the floating lantern base
+            float pool = exp(-d * 0.42) * 0.55;
+
+            // Elongated shimmering ripple specular reflection toward camera
+            vec3 H = normalize(L + V);
+            float specTight = pow(max(dot(N, H), 0.0), 64.0) * (3.6 / (1.0 + d2 * 0.12));
+            float specBroad = pow(max(dot(N, H), 0.0), 14.0) * (0.95 / (1.0 + d2 * 0.07));
+
+            // Directional ripple glint boosted when reflection ray aligns with lantern
+            float rAlign = pow(max(dot(normalize(R), L), 0.0), 26.0) * (1.5 / (1.0 + d * 0.22));
+
+            col += uLanternCol[i] * lp.w * (pool + specTight + specBroad + rAlign) * 0.62;
+          }
+
+          // Subtle ambient warm river glow along the main lantern channel
+          col += vec3(0.055, 0.025, 0.006) * (0.4 + 0.6 * fresnel);
+
+          // Exponential distance fog matching scene.fog
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const waterGeo = new THREE.PlaneGeometry(160, 440, 1, 1);
+    waterGeo.rotateX(-Math.PI / 2);
+    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+    waterMesh.position.y = 0.0;
+    waterMesh.renderOrder = 0;
+    scene.add(waterMesh);
+
+    // =========================================================================
+    // 9. HUNDREDS OF GLOWING PAPER LANTERNS (INSTANCED + WATER REFLECTIONS)
+    // =========================================================================
+    const LANTERN_COUNT = 420;
+    const LANTERN_SPAN_Z = 215; // Spread ahead and behind camera
+    const lRng = mulberry32(7723);
+
+    // Curated warm paper-lantern palette (amber, honey, ivory, peach, vermilion)
+    const palette = [
+      new THREE.Color(0xffb84d), // warm amber gold
+      new THREE.Color(0xffcc6e), // honey gold
+      new THREE.Color(0xffe4a8), // warm ivory washi
+      new THREE.Color(0xff943d), // deep lantern orange
+      new THREE.Color(0xffa654), // apricot glow
+      new THREE.Color(0xff7838)  // subtle vermilion accent
+    ];
+
+    const lanterns = [];
+    const lanternColorsAttr = new Float32Array(LANTERN_COUNT * 3);
+    const lanternPhasesAttr = new Float32Array(LANTERN_COUNT);
+
+    for (let i = 0; i < LANTERN_COUNT; i++) {
+      // Distribute naturally across the river width (denser near center current)
+      const u = (lRng() + lRng() - 1.0); // bell-ish -1..1
+      const lateralOffset = u * (RIVER_HALF_WIDTH - 3.6);
+      const z = -190 + lRng() * LANTERN_SPAN_Z;
+
+      // Faster current in center of river, gentler near banks
+      const centerFactor = 1.0 - Math.min(1.0, Math.abs(lateralOffset) / (RIVER_HALF_WIDTH - 2.0));
+      const speed = 1.35 + centerFactor * 1.15 + (lRng() - 0.5) * 0.35;
+
+      const scale = 0.72 + lRng() * 0.52;
+      const heightRatio = 0.88 + lRng() * 0.36;
+      const phase = lRng() * Math.PI * 2;
+      const yaw = lRng() * Math.PI * 2;
+      const yawSpeed = (lRng() - 0.5) * 0.16;
+
+      // Pick warm color with slight organic variation
+      const baseCol = palette[Math.floor(lRng() * palette.length)].clone();
+      baseCol.offsetHSL((lRng() - 0.5) * 0.025, (lRng() - 0.5) * 0.08, (lRng() - 0.5) * 0.05);
+
+      lanternColorsAttr[i * 3] = baseCol.r;
+      lanternColorsAttr[i * 3 + 1] = baseCol.g;
+      lanternColorsAttr[i * 3 + 2] = baseCol.b;
+      lanternPhasesAttr[i] = phase;
+
+      lanterns.push({
+        z,
+        lateralOffset,
+        speed,
+        scale,
+        heightRatio,
+        phase,
+        yaw,
+        yawSpeed,
+        swayAmp: 0.25 + lRng() * 0.55,
+        swayFreq: 0.22 + lRng() * 0.35,
+        color: baseCol,
+        worldX: 0,
+        worldY: 0,
+        flicker: 1.0
+      });
+    }
+
+    // 9a. Wooden floating raft bases
+    const baseGeo = new THREE.BoxGeometry(0.68, 0.08, 0.68);
+    const baseMat = new THREE.MeshStandardMaterial({
+      color: 0x2a1a10,
+      roughness: 0.9,
+      metalness: 0.05
+    });
+    const baseInstanced = new THREE.InstancedMesh(baseGeo, baseMat, LANTERN_COUNT);
+    baseInstanced.frustumCulled = false;
+    scene.add(baseInstanced);
+
+    // 9b. Translucent washi paper lantern shades with inner candle glow & wooden struts
+    const paperGeo = new THREE.BoxGeometry(0.46, 0.64, 0.46);
+    paperGeo.setAttribute('aColor', new THREE.InstancedBufferAttribute(lanternColorsAttr, 3));
+    paperGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(lanternPhasesAttr, 1));
+
+    const paperMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uFogColor: { value: new THREE.Color(0x070d1c) },
+        uFogDensity: { value: 0.0085 }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute float aPhase;
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying float vDist;
+        varying vec3 vLocalNormal;
+
+        void main() {
+          vUv = uv;
+          vColor = aColor;
+          vPhase = aPhase;
+          vLocalNormal = normal;
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          vec4 mv = viewMatrix * wp;
+          vDist = -mv.z;
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying float vDist;
+        varying vec3 vLocalNormal;
+        uniform float uTime;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5453);
+        }
+
+        void main() {
+          // Organic candle flicker per lantern
+          float flick =
+            0.88 +
+            0.08 * sin(uTime * 5.2 + vPhase * 7.0) +
+            0.05 * sin(uTime * 11.7 + vPhase * 13.0);
+
+          // Top face is open or dimly lit rim; side faces glow warmly
+          bool isTop = vLocalNormal.y > 0.5;
+          vec3 col;
+
+          if (isTop) {
+            float dCenter = length(vUv - 0.5);
+            float innerGlow = smoothstep(0.46, 0.08, dCenter);
+            col = mix(vec3(0.10, 0.06, 0.03), vColor * 1.45, innerGlow) * flick;
+          } else {
+            // Wooden corner struts & top/bottom frame borders
+            float edgeX = min(vUv.x, 1.0 - vUv.x);
+            float edgeY = min(vUv.y, 1.0 - vUv.y);
+            float frame = 1.0 - smoothstep(0.035, 0.058, min(edgeX, edgeY));
+
+            // Inner candle hotspot positioned near bottom-center of each paper face
+            vec2 flamePos = vec2(0.5, 0.32 + 0.025 * sin(uTime * 6.5 + vPhase * 5.0));
+            float dFlame = length((vUv - flamePos) * vec2(1.15, 0.92));
+            float core = exp(-dFlame * 2.55);
+            float softGlow = exp(-dFlame * 0.95);
+
+            // Subtle handmade washi paper fiber texture
+            float fiber = 0.95 + 0.08 * hash(floor(vUv * 42.0) + vPhase);
+
+            // Bright incandescent cream-gold center fading into rich lantern color
+            vec3 paperCol = mix(vColor * 0.72, vColor * 1.38, softGlow);
+            paperCol += vec3(1.0, 0.95, 0.78) * core * 1.05;
+            paperCol *= fiber * flick;
+
+            // Blend dark wooden corner frame
+            col = mix(paperCol, vec3(0.09, 0.05, 0.025), frame * 0.92);
+          }
+
+          // Fog blend (lanterns remain warmly visible through night mist)
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vDist * vDist);
+          col = mix(col, uFogColor, clamp(fogFactor * 0.78, 0.0, 0.94));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const paperInstanced = new THREE.InstancedMesh(paperGeo, paperMat, LANTERN_COUNT);
+    paperInstanced.frustumCulled = false;
+    paperInstanced.renderOrder = 3;
+    scene.add(paperInstanced);
+
+    // 9c. Soft volumetric atmospheric glow halos around each lantern
+    const haloGeo = new THREE.PlaneGeometry(2.6, 2.6);
+    haloGeo.setAttribute('aColor', new THREE.InstancedBufferAttribute(lanternColorsAttr, 3));
+    haloGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(lanternPhasesAttr, 1));
+
+    const haloMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uFogDensity: { value: 0.0085 }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute float aPhase;
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying float vDist;
+
+        void main() {
+          vUv = uv;
+          vColor = aColor;
+          vPhase = aPhase;
+
+          // Extract world center & uniform scale from instanceMatrix for true camera-facing billboard
+          vec3 center = (instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          float sx = length(instanceMatrix[0].xyz);
+
+          vec4 mvCenter = viewMatrix * vec4(center, 1.0);
+          mvCenter.xy += position.xy * sx;
+          vDist = -mvCenter.z;
+          gl_Position = projectionMatrix * mvCenter;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying float vDist;
+        uniform float uTime;
+        uniform float uFogDensity;
+
+        void main() {
+          float d = length(vUv - 0.5) * 2.0;
+          if (d > 1.0) discard;
+          float falloff = pow(1.0 - d, 2.8);
+          float flick = 0.88 + 0.12 * sin(uTime * 5.2 + vPhase * 7.0);
+          float fogFade = exp(-uFogDensity * uFogDensity * vDist * vDist * 0.65);
+          gl_FragColor = vec4(vColor * falloff * flick * fogFade * 0.34, 1.0);
+        }
+      `
+    });
+    const haloInstanced = new THREE.InstancedMesh(haloGeo, haloMat, LANTERN_COUNT);
+    haloInstanced.frustumCulled = false;
+    haloInstanced.renderOrder = 4;
+    scene.add(haloInstanced);
+
+    // 9d. Shimmering rippled water reflection columns for ALL 420 lanterns
+    const reflGeo = new THREE.PlaneGeometry(1.15, 4.2);
+    reflGeo.rotateX(-Math.PI / 2);
+    reflGeo.setAttribute('aColor', new THREE.InstancedBufferAttribute(lanternColorsAttr, 3));
+    reflGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(lanternPhasesAttr, 1));
+
+    const reflMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uFogDensity: { value: 0.0085 }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute float aPhase;
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying vec3 vWorldPos;
+        varying float vDist;
+
+        void main() {
+          vUv = uv;
+          vColor = aColor;
+          vPhase = aPhase;
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vec4 mv = viewMatrix * wp;
+          vDist = -mv.z;
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vPhase;
+        varying vec3 vWorldPos;
+        varying float vDist;
+        uniform float uTime;
+        uniform float uFogDensity;
+
+        void main() {
+          // Horizontal ripple wobble & broken wave bands
+          float w1 = sin(vWorldPos.z * 3.1 - uTime * 2.6 + vPhase * 5.0);
+          float w2 = sin(vWorldPos.z * 6.8 + vWorldPos.x * 1.4 - uTime * 3.9);
+          float xOff = (w1 * 0.11 + w2 * 0.06) * (1.0 - vUv.y * 0.4);
+
+          float dx = abs((vUv.x - 0.5) + xOff) * 2.0;
+          float horizMask = exp(-dx * dx * 5.5);
+
+          // Stronger near the lantern base, tapering smoothly along the water
+          float dy = abs(vUv.y - 0.5) * 2.0;
+          float vertMask = exp(-dy * dy * 2.2);
+
+          // Broken shimmering ripple crests
+          float rippleBands = 0.45 + 0.55 * smoothstep(-0.35, 0.65, w1 * 0.65 + w2 * 0.45);
+          float flick = 0.88 + 0.12 * sin(uTime * 5.2 + vPhase * 7.0);
+          float fogFade = exp(-uFogDensity * uFogDensity * vDist * vDist * 0.72);
+
+          float intensity = horizMask * vertMask * rippleBands * flick * fogFade * 0.42;
+          gl_FragColor = vec4(vColor * intensity, 1.0);
+        }
+      `
+    });
+    const reflInstanced = new THREE.InstancedMesh(reflGeo, reflMat, LANTERN_COUNT);
+    reflInstanced.frustumCulled = false;
+    reflInstanced.renderOrder = 2;
+    scene.add(reflInstanced);
+
+    // =========================================================================
+    // 10. DRIFTING WARM EMBERS / FIREFLIES OVER THE RIVER
+    // =========================================================================
+    const EMBER_COUNT = 150;
+    const eRng = mulberry32(9917);
+    const emberPos = new Float32Array(EMBER_COUNT * 3);
+    const emberSeeds = new Float32Array(EMBER_COUNT * 3); // phase, speed, size
+    for (let i = 0; i < EMBER_COUNT; i++) {
+      const ez = -140 + eRng() * 170;
+      const ex = riverCenterX(ez) + (eRng() - 0.5) * (RIVER_HALF_WIDTH * 2.1);
+      const ey = 0.5 + eRng() * 9.5;
+      emberPos[i * 3] = ex;
+      emberPos[i * 3 + 1] = ey;
+      emberPos[i * 3 + 2] = ez;
+      emberSeeds[i * 3] = eRng() * Math.PI * 2;
+      emberSeeds[i * 3 + 1] = 0.4 + eRng() * 0.9;
+      emberSeeds[i * 3 + 2] = 1.6 + eRng() * 2.8;
+    }
+
+    const emberGeo = new THREE.BufferGeometry();
+    emberGeo.setAttribute('position', new THREE.BufferAttribute(emberPos, 3));
+    emberGeo.setAttribute('aSeed', new THREE.BufferAttribute(emberSeeds, 3));
+
+    const emberMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aSeed;
+        varying float vAlpha;
+        uniform float uTime;
+        uniform float uPixelRatio;
+
+        void main() {
+          vec3 p = position;
+          float t = uTime * aSeed.y + aSeed.x;
+          p.x += sin(t * 0.9) * 0.85;
+          p.y = mod(p.y + uTime * 0.25 * aSeed.y, 10.5) + 0.35;
+          p.z += cos(t * 0.7) * 0.65;
+
+          float pulse = 0.45 + 0.55 * sin(t * 2.8 + aSeed.x * 3.0);
+          float hFade = smoothstep(0.35, 1.4, p.y) * smoothstep(10.8, 7.2, p.y);
+          vAlpha = pulse * hFade * 0.75;
+
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_PointSize = aSeed.z * uPixelRatio * (52.0 / max(-mv.z, 1.0));
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - 0.5);
+          if (d > 0.5) discard;
+          float glow = smoothstep(0.5, 0.0, d);
+          gl_FragColor = vec4(vec3(1.0, 0.76, 0.38) * glow * glow * vAlpha, 1.0);
+        }
+      `
+    });
+    const emberPoints = new THREE.Points(emberGeo, emberMat);
+    emberPoints.frustumCulled = false;
+    emberPoints.renderOrder = 5;
+    scene.add(emberPoints);
+    // =========================================================================
+    // 11. AUTONOMOUS FLOATING CAMERA, BRIDGE AVOIDANCE & ANIMATION LOOP
+    // =========================================================================
+    let camZ = -12.0; // Starts with Bridge #0 framing the river ~46 units ahead
+    const CAM_SPEED = 2.05;
+
+    // Gentle optional pointer parallax (never required — plays fully autonomously)
+    const pointer = { x: 0, y: 0, targetX: 0, targetY: 0 };
+    window.addEventListener('pointermove', (e) => {
+      pointer.targetX = (e.clientX / window.innerWidth - 0.5) * 2.0;
+      pointer.targetY = (e.clientY / window.innerHeight - 0.5) * 2.0;
+    }, { passive: true });
+    window.addEventListener('pointerleave', () => {
+      pointer.targetX = 0;
+      pointer.targetY = 0;
+    }, { passive: true });
+
+    // Reusable transforms for zero-GC-pressure animation loop
+    const dummy = new THREE.Object3D();
+    const dummyRefl = new THREE.Object3D();
+    const closestCandidates = new Array(LANTERN_COUNT);
+
+    function mod(n, m) {
+      return ((n % m) + m) % m;
+    }
+
+    // Smooth pier-deflection offset so lanterns glide cleanly through bridge arches
+    function pierDeflection(z, lateral) {
+      const localZ = mod(z + SEGMENT_LEN * 0.5, SEGMENT_LEN) - SEGMENT_LEN * 0.5;
+      const dz = Math.abs(localZ - (-58));
+      if (dz > 18.0) return 0;
+      const proximity = Math.cos((dz / 18.0) * Math.PI * 0.5);
+      const p2 = proximity * proximity;
+      const absLat = Math.abs(lateral);
+      // Piers occupy roughly [10.4 .. 15.8] from river center
+      if (absLat > 9.4 && absLat < 16.5) {
+        const sign = lateral >= 0 ? 1 : -1;
+        const target = absLat < 13.0 ? 8.8 : 17.0;
+        return (sign * target - lateral) * p2;
+      }
+      return 0;
+    }
+
+    // Distance to nearest bridge along Z for subtle upward look when passing under arch
+    function nearestBridgeDist(z) {
+      const localZ = mod(z + SEGMENT_LEN * 0.5, SEGMENT_LEN) - SEGMENT_LEN * 0.5;
+      return localZ - (-58); // positive when approaching, 0 right under arch
+    }
+
+    function updateScene(elapsed, dt) {
+      // Advance camera smoothly downstream with the lantern current
+      camZ -= CAM_SPEED * dt;
+
+      // Smooth pointer parallax easing
+      pointer.x += (pointer.targetX - pointer.x) * Math.min(1, dt * 2.5);
+      pointer.y += (pointer.targetY - pointer.y) * Math.min(1, dt * 2.5);
+
+      // Camera floats gently along the river channel
+      const camX = riverCenterX(camZ) + Math.sin(elapsed * 0.21) * 1.45;
+      const camY = 2.35 + Math.sin(elapsed * 0.72) * 0.13 + Math.cos(elapsed * 0.43) * 0.07;
+      camera.position.set(camX, camY, camZ);
+
+      // Subtle tilt up as we glide underneath the illuminated stone bridge arch
+      const bDist = nearestBridgeDist(camZ);
+      const underArchBoost = Math.exp(-Math.pow((bDist - 6.0) / 14.0, 2.0)) * 2.1;
+
+      const lookZ = camZ - 26.0;
+      const lookX = riverCenterX(lookZ) + pointer.x * 4.2 + Math.sin(elapsed * 0.17) * 0.8;
+      const lookY = 2.85 + underArchBoost - pointer.y * 2.0 + Math.sin(elapsed * 0.38) * 0.22;
+      camera.lookAt(lookX, lookY, lookZ);
+      camera.rotation.z += Math.sin(elapsed * 0.51) * 0.008;
+
+      // Keep sky dome, moon & water plane anchored seamlessly to camera
+      skyGroup.position.set(camX, 0, camZ);
+      waterMesh.position.set(camX, 0, camZ - 75);
+
+      // Wrap modular river segments seamlessly ahead of the camera
+      for (let i = 0; i < worldSegments.length; i++) {
+        const seg = worldSegments[i];
+        if (seg.position.z - camZ > SEGMENT_LEN * 1.15) {
+          seg.position.z -= SEGMENT_LEN * worldSegments.length;
+        }
+      }
+
+      // Wrap embers volume along Z so fireflies stay around the viewer
+      const emberArr = emberGeo.attributes.position.array;
+      let embersDirty = false;
+      for (let i = 0; i < EMBER_COUNT; i++) {
+        const idx = i * 3 + 2;
+        if (emberArr[idx] > camZ + 30) {
+          emberArr[idx] -= 170;
+          emberArr[i * 3] = riverCenterX(emberArr[idx]) + (Math.sin(i * 12.9898) * 0.5) * (RIVER_HALF_WIDTH * 1.9);
+          embersDirty = true;
+        }
+      }
+      if (embersDirty) emberGeo.attributes.position.needsUpdate = true;
+
+      // Subtle warm flicker on bridge under-arch lights
+      for (let i = 0; i < bridgeGlowLights.length; i++) {
+        bridgeGlowLights[i].intensity =
+          52 +
+          Math.sin(elapsed * 3.1 + i * 2.1) * 5.0 +
+          Math.sin(elapsed * 7.3 + i * 4.7) * 2.5;
+      }
+
+      // Update all 420 lanterns + bases + halos + rippled water reflections
+      const heroFocusZ = camZ - 16.0;
+      const heroFocusX = riverCenterX(heroFocusZ);
+
+      for (let i = 0; i < LANTERN_COUNT; i++) {
+        const l = lanterns[i];
+        l.z -= l.speed * dt;
+
+        // Seamless wrapping around camera window
+        if (l.z > camZ + 40) l.z -= LANTERN_SPAN_Z;
+        if (l.z < camZ - 175) l.z += LANTERN_SPAN_Z;
+
+        const sway = Math.sin(elapsed * l.swayFreq + l.phase) * l.swayAmp;
+        const defl = pierDeflection(l.z, l.lateralOffset + sway);
+        const wx = riverCenterX(l.z) + l.lateralOffset + sway + defl;
+        const bob = Math.sin(elapsed * 1.55 + l.phase * 2.0) * 0.032;
+        const wy = 0.04 + bob;
+        const pitch = Math.sin(elapsed * 1.35 + l.phase) * 0.055;
+        const roll = Math.cos(elapsed * 1.18 + l.phase * 1.4) * 0.055;
+        l.yaw += l.yawSpeed * dt;
+
+        l.worldX = wx;
+        l.worldY = wy + 0.34 * l.scale * l.heightRatio;
+        l.flicker = 0.88 + 0.12 * Math.sin(elapsed * 5.2 + l.phase * 7.0);
+
+        // Wooden raft base
+        dummy.position.set(wx, wy, l.z);
+        dummy.rotation.set(pitch, l.yaw, roll);
+        dummy.scale.set(l.scale, l.scale, l.scale);
+        dummy.updateMatrix();
+        baseInstanced.setMatrixAt(i, dummy.matrix);
+
+        // Paper lantern body
+        const bodyH = l.scale * l.heightRatio;
+        dummy.position.set(wx, wy + 0.34 * bodyH, l.z);
+        dummy.scale.set(l.scale, bodyH, l.scale);
+        dummy.updateMatrix();
+        paperInstanced.setMatrixAt(i, dummy.matrix);
+
+        // Soft volumetric glow halo
+        dummy.position.set(wx, wy + 0.36 * bodyH, l.z);
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(l.scale, l.scale, l.scale);
+        dummy.updateMatrix();
+        haloInstanced.setMatrixAt(i, dummy.matrix);
+
+        // Rippled water reflection column aligned slightly toward viewer
+        const toCamX = camX - wx;
+        const toCamZ = camZ - l.z;
+        const reflAng = Math.atan2(toCamX, toCamZ);
+        const reflStretch = 0.85 + Math.min(1.6, Math.hypot(toCamX, toCamZ) * 0.018);
+        dummyRefl.position.set(wx + Math.sin(reflAng) * 0.65, 0.018, l.z + Math.cos(reflAng) * 0.65);
+        dummyRefl.rotation.set(0, reflAng, 0);
+        dummyRefl.scale.set(l.scale * 1.05, 1.0, l.scale * reflStretch);
+        dummyRefl.updateMatrix();
+        reflInstanced.setMatrixAt(i, dummyRefl.matrix);
+
+        // Score distance to camera foreground for hero water-shader reflections
+        const dx = wx - heroFocusX;
+        const dz = l.z - heroFocusZ;
+        closestCandidates[i] = { idx: i, d2: dx * dx + dz * dz };
+      }
+
+      baseInstanced.instanceMatrix.needsUpdate = true;
+      paperInstanced.instanceMatrix.needsUpdate = true;
+      haloInstanced.instanceMatrix.needsUpdate = true;
+      reflInstanced.instanceMatrix.needsUpdate = true;
+
+      // Feed the 28 nearest lanterns into the water shader for crisp wave-normal ripples
+      closestCandidates.sort((a, b) => a.d2 - b.d2);
+      for (let k = 0; k < HERO_LIGHT_COUNT; k++) {
+        const l = lanterns[closestCandidates[k].idx];
+        heroLanternPos[k].set(l.worldX, l.worldY, l.z, l.flicker * l.scale);
+        heroLanternCol[k].set(l.color.r, l.color.g, l.color.b);
+      }
+
+      // Update shader time uniforms
+      skyMat.uniforms.uTime.value = elapsed;
+      starMat.uniforms.uTime.value = elapsed;
+      waterMat.uniforms.uTime.value = elapsed;
+      paperMat.uniforms.uTime.value = elapsed;
+      haloMat.uniforms.uTime.value = elapsed;
+      reflMat.uniforms.uTime.value = elapsed;
+      emberMat.uniforms.uTime.value = elapsed;
+    }
+
+    // Handle responsive resize
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const pr = Math.min(window.devicePixelRatio || 1, 2);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(pr);
+      renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.resolution.set(w, h);
+      starMat.uniforms.uPixelRatio.value = pr;
+      emberMat.uniforms.uPixelRatio.value = pr;
+    });
+
+    // Render initial frame immediately so it looks finished within < 1 second
+    updateScene(0, 0);
+    composer.render();
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.elapsedTime;
+      updateScene(elapsed, dt);
+      composer.render();
+    }
+    animate();
+  </script>
+</body>
+</html>

@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Through the Rings of Saturn</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+  #vig{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(0,0,0,.55) 100%)}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="vig"></div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- shared GLSL ----------
+const RING_GLSL = /* glsl */`
+float h1(float n){ return fract(sin(n*127.1)*43758.5453); }
+float vn1(float x){ float i=floor(x), f=fract(x); f=f*f*(3.-2.*f); return mix(h1(i),h1(i+1.),f); }
+float ringBase(float r){
+  float d = 0.22*smoothstep(120.,124.,r)*(1.-smoothstep(148.,152.,r));
+  d += 0.95*smoothstep(150.,154.,r)*(1.-smoothstep(188.,191.,r));
+  d += 0.70*smoothstep(196.,199.,r)*(1.-smoothstep(230.,233.,r));
+  d *= 1.-0.92*smoothstep(224.,224.6,r)*(1.-smoothstep(225.6,226.2,r));
+  d += 0.55*exp(-pow((r-238.)/0.7,2.));
+  return d;
+}
+float ringDensity(float r, float fw){
+  float d = ringBase(r);
+  float fine = 0.55 + 0.30*vn1(r*1.7) + 0.25*vn1(r*6.3) - 0.1*vn1(r*19.);
+  fine = mix(fine, 0.82, smoothstep(0.05, 0.6, fw));
+  return clamp(d*fine, 0., 1.);
+}
+`;
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 6000);
+const SUN = new THREE.Vector3(0.55, 0.30, -0.78).normalize();
+const PR = 100; // planet radius
+
+// ---------- stars ----------
+{
+  const n = 5000, pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2, s = Math.sqrt(1 - u * u);
+    pos.set([4000 * s * Math.cos(t), 4000 * u, 4000 * s * Math.sin(t)], i * 3);
+    const b = 0.3 + Math.pow(Math.random(), 4) * 1.4, w = Math.random();
+    col.set([b * (0.8 + 0.2 * w), b * 0.9, b * (1.1 - 0.2 * w)], i * 3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ size: 1.6, sizeAttenuation: false, vertexColors: true, depthWrite: false })));
+}
+
+// ---------- sun glow sprite ----------
+{
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const x = c.getContext('2d'), gr = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+  gr.addColorStop(0, 'rgba(255,255,250,1)'); gr.addColorStop(0.06, 'rgba(255,245,220,0.9)');
+  gr.addColorStop(0.25, 'rgba(255,220,170,0.18)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = gr; x.fillRect(0, 0, 256, 256);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), blending: THREE.AdditiveBlending, depthWrite: false }));
+  sp.position.copy(SUN).multiplyScalar(3500); sp.scale.setScalar(700);
+  scene.add(sp);
+}
+
+// ---------- Saturn ----------
+const planetMat = new THREE.ShaderMaterial({
+  uniforms: { uSun: { value: SUN }, uTime: { value: 0 } },
+  vertexShader: `varying vec3 vP; void main(){ vP=(modelMatrix*vec4(position,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.); }`,
+  fragmentShader: RING_GLSL + `
+    uniform vec3 uSun; uniform float uTime; varying vec3 vP;
+    float h2(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    float n2(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+      return mix(mix(h2(i),h2(i+vec2(1,0)),f.x),mix(h2(i+vec2(0,1)),h2(i+vec2(1,1)),f.x),f.y); }
+    void main(){
+      vec3 n = normalize(vP);
+      vec3 v = normalize(cameraPosition - vP);
+      float lon = atan(n.z, n.x) + uTime*0.012;
+      float lat = n.y;
+      float warp = 0.06*n2(vec2(lon*3., lat*18.)) + 0.03*n2(vec2(lon*9., lat*50.));
+      float b = lat + warp;
+      float bands = 0.5 + 0.5*sin(b*38.) * 0.6 + 0.25*sin(b*91.+1.3) + 0.15*n2(vec2(lon*1.5, b*120.));
+      vec3 cA = vec3(0.86,0.74,0.52), cB = vec3(0.70,0.55,0.36), cP = vec3(0.55,0.62,0.66);
+      vec3 col = mix(cB, cA, clamp(bands,0.,1.));
+      col = mix(col, cP, smoothstep(0.75, 0.95, abs(lat)));
+      col *= 0.9 + 0.2*smoothstep(0.1,0.0,abs(lat));
+      float ndl = dot(n, uSun);
+      float diff = smoothstep(-0.12, 0.6, ndl);
+      // ring shadow on the planet
+      float sh = 1.0;
+      if (uSun.y*vP.y < 0.0) {
+        float t = -vP.y / uSun.y;
+        vec3 hp = vP + uSun*t;
+        sh = 1.0 - 0.85*ringDensity(length(hp.xz), 0.4);
+      }
+      vec3 c = col * diff * sh * 1.35;
+      // ringshine on the night side
+      c += col * 0.035 * (1.0 - diff);
+      float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+      c += vec3(1.0,0.85,0.6) * rim * 0.45 * smoothstep(-0.3, 0.5, ndl);
+      gl_FragColor = vec4(c, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const planet = new THREE.Mesh(new THREE.SphereGeometry(PR, 128, 96), planetMat);
+planet.scale.y = 0.91;
+scene.add(planet);
+
+const haloMat = new THREE.ShaderMaterial({
+  uniforms: { uSun: { value: SUN } },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.BackSide,
+  vertexShader: `varying vec3 vP; void main(){ vP=(modelMatrix*vec4(position,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.); }`,
+  fragmentShader: `uniform vec3 uSun; varying vec3 vP;
+    void main(){
+      vec3 n = normalize(vP), v = normalize(cameraPosition - vP);
+      float f = pow(clamp(1.0 - abs(dot(n, v)) , 0., 1.), 0.5);
+      float edge = smoothstep(0.0, 0.35, abs(dot(n, v)));
+      float a = f * edge * 0.9 * smoothstep(-0.35, 0.6, dot(n, uSun));
+      gl_FragColor = vec4(vec3(1.0,0.78,0.5)*a*0.55, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const halo = new THREE.Mesh(new THREE.SphereGeometry(PR * 1.07, 64, 48), haloMat);
+halo.scale.y = 0.91;
+scene.add(halo);
+
+// ---------- rings ----------
+const ringMat = new THREE.ShaderMaterial({
+  uniforms: { uSun: { value: SUN }, uPR: { value: PR } },
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `varying vec3 vP; void main(){ vP=(modelMatrix*vec4(position,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.); }`,
+  fragmentShader: RING_GLSL + `
+    uniform vec3 uSun; uniform float uPR; varying vec3 vP;
+    void main(){
+      float r = length(vP.xz);
+      float fw = fwidth(r);
+      float d = ringDensity(r, fw);
+      vec3 cIn = vec3(0.55,0.50,0.44), cB = vec3(0.92,0.82,0.66), cA = vec3(0.80,0.74,0.66);
+      vec3 col = mix(cIn, cB, smoothstep(140.,160.,r));
+      col = mix(col, cA, smoothstep(192.,200.,r));
+      col *= 0.85 + 0.3*vn1(r*0.9);
+      // planet shadow
+      float b = dot(vP, uSun);
+      float d2 = dot(vP, vP) - b*b;
+      float sh = b < 0.0 ? smoothstep(uPR*uPR*0.82, uPR*uPR*1.0, d2) : 1.0;
+      sh = max(sh, 0.04);
+      // lit vs unlit face
+      bool litSide = (cameraPosition.y * uSun.y) > 0.0;
+      float face = litSide ? 1.0 : 0.35 + 0.5*(1.0-d);
+      vec3 v = normalize(cameraPosition - vP);
+      float fwd = pow(max(dot(-v, uSun), 0.0), 6.0);
+      vec3 c = col * face * sh * 1.25 + vec3(1.0,0.9,0.75)*fwd*0.6*sh*(1.0-d);
+      float camDist = length(cameraPosition - vP);
+      float a = d * smoothstep(4.0, 45.0, camDist);
+      a = clamp(a * (1.0 + 2.0*(1.0-abs(v.y))), 0.0, 0.97);
+      gl_FragColor = vec4(c, a);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const ringGeo = new THREE.RingGeometry(118, 242, 512, 8);
+ringGeo.rotateX(-Math.PI / 2);
+const rings = new THREE.Mesh(ringGeo, ringMat);
+rings.renderOrder = 2;
+scene.add(rings);
+
+// ---------- lights ----------
+const sunLight = new THREE.DirectionalLight(0xfff4e0, 3.2);
+sunLight.position.copy(SUN);
+scene.add(sunLight);
+const planetShine = new THREE.DirectionalLight(0xffc98a, 0.35);
+scene.add(planetShine);
+scene.add(new THREE.AmbientLight(0x404858, 0.25));
+
+// ---------- camera path ----------
+const OMEGA = 0.07;
+const camTheta = t => OMEGA * t;
+const camR = t => 180 + 16 * Math.sin(t * 0.045);
+const camY = t => 2.2 + 4.8 * Math.sin(t * 0.11 + 0.6);
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) * 1.15;
+
+// ---------- rock geometry ----------
+function rockGeo(detail) {
+  const g = new THREE.IcosahedronGeometry(1, detail);
+  const p = g.attributes.position, v = new THREE.Vector3();
+  const s1 = Math.random() * 10, s2 = Math.random() * 10;
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const k = 1 + 0.22 * Math.sin(v.x * 2.7 + s1) * Math.sin(v.y * 3.1 + s2) * Math.sin(v.z * 2.3 + 1.7)
+                + 0.10 * Math.sin(v.x * 7.1 + v.y * 5.3 + s2) + 0.06 * Math.sin(v.z * 11.0 + v.x * 6.0);
+    v.multiplyScalar(k);
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const rockMat = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0.0, flatShading: true });
+
+// ---------- tumbling chunk fields ----------
+const fields = [];
+function makeField(o) {
+  const mesh = new THREE.InstancedMesh(o.geo, rockMat, o.count);
+  mesh.frustumCulled = false;
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const N = o.count, a = new Float32Array(N), r = new Float32Array(N), y = new Float32Array(N),
+        sc = new Float32Array(N * 3), ax = new Float32Array(N * 3), w = new Float32Array(N),
+        ph = new Float32Array(N), dr = new Float32Array(N);
+  const col = new THREE.Color(), total = o.span + o.back;
+  function place(i) {
+    const tAt = a[i] / OMEGA, cr = camR(tAt), cy = camY(tAt);
+    const size = o.sMin + (o.sMax - o.sMin) * Math.pow(Math.random(), o.pow);
+    r[i] = cr + gauss() * o.rSpread; y[i] = gauss() * o.ySpread;
+    const dx = r[i] - cr, dy = y[i] - cy, dist = Math.hypot(dx, dy), clear = size * 1.8 + 2.2;
+    if (dist < clear) {
+      const nx = dist > 1e-3 ? dx / dist : 1, ny = dist > 1e-3 ? dy / dist : 0;
+      r[i] = cr + nx * clear; y[i] = cy + ny * clear;
+    }
+    const st = 0.6 + Math.random() * 0.8;
+    sc[i*3] = size * st; sc[i*3+1] = size * (0.5 + Math.random() * 0.6); sc[i*3+2] = size / st;
+    const v = new THREE.Vector3(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize();
+    ax[i*3] = v.x; ax[i*3+1] = v.y; ax[i*3+2] = v.z;
+    w[i] = (0.15 + Math.random() * 0.9) * (Math.random() < .5 ? -1 : 1) / Math.sqrt(size);
+    ph[i] = Math.random() * 6.28;
+    dr[i] = (Math.random() - 0.5) * 0.004;
+    const ice = Math.random();
+    if (ice < 0.65) col.setHSL(0.58 + Math.random() * 0.05, 0.08 + Math.random() * 0.1, 0.62 + Math.random() * 0.25);
+    else col.setHSL(0.07 + Math.random() * 0.04, 0.18 + Math.random() * 0.15, 0.30 + Math.random() * 0.25);
+    mesh.setColorAt(i, col);
+  }
+  for (let i = 0; i < N; i++) { a[i] = -o.back + total * Math.random(); place(i); }
+  mesh.instanceColor.needsUpdate = true;
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), pos = new THREE.Vector3(),
+        s = new THREE.Vector3(), axis = new THREE.Vector3();
+  function update(t, dt, theta) {
+    let recolor = false;
+    for (let i = 0; i < N; i++) {
+      a[i] += dr[i] * dt;
+      if (a[i] < theta - o.back) { a[i] += total; place(i); recolor = true; }
+      const ai = a[i], far = theta + o.span;
+      const fade = Math.min(1, Math.max(0, (far - ai) / (o.span * 0.15)));
+      pos.set(r[i] * Math.cos(ai), y[i], r[i] * Math.sin(ai));
+      axis.set(ax[i*3], ax[i*3+1], ax[i*3+2]);
+      q.setFromAxisAngle(axis, w[i] * t + ph[i]);
+      s.set(sc[i*3] * fade, sc[i*3+1] * fade, sc[i*3+2] * fade);
+      m.compose(pos, q, s);
+      mesh.setMatrixAt(i, m);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (recolor) mesh.instanceColor.needsUpdate = true;
+  }
+  scene.add(mesh);
+  fields.push(update);
+}
+makeField({ geo: rockGeo(2), count: 900,  span: 0.95, back: 0.05, rSpread: 28, ySpread: 6,  sMin: 0.6, sMax: 9,   pow: 3.2 });
+makeField({ geo: rockGeo(1), count: 2200, span: 0.45, back: 0.03, rSpread: 18, ySpread: 4,  sMin: 0.12, sMax: 0.7, pow: 1.5 });
+makeField({ geo: rockGeo(0), count: 2600, span: 0.18, back: 0.02, rSpread: 10, ySpread: 3,  sMin: 0.04, sMax: 0.2, pow: 1.0 });
+
+// ---------- local dust (wraps around the camera) ----------
+const dustMat = new THREE.ShaderMaterial({
+  uniforms: { uCam: { value: new THREE.Vector3() }, uLit: { value: 1 }, uPx: { value: renderer.getPixelRatio() * innerHeight / 900 } },
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `
+    uniform vec3 uCam; uniform float uPx; attribute float aR; varying float vA;
+    void main(){
+      vec2 S = vec2(150.0);
+      vec2 base = uCam.xz - S*0.5;
+      vec3 p;
+      p.xz = base + mod(position.xz*S - base, S);
+      p.y = (position.y - 0.5) * 16.0 + 2.0*sin(position.x*40.0);
+      vec4 mv = viewMatrix * vec4(p, 1.0);
+      float d = -mv.z;
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = clamp((0.6 + aR) * 260.0 * uPx / max(d, 0.1), 0.8, 7.0);
+      float edge = length(p.xz - uCam.xz) / (S.x*0.5);
+      vA = (1.0 - smoothstep(0.55, 1.0, edge)) * smoothstep(0.8, 4.0, d) * (0.35 + 0.65*aR);
+    }`,
+  fragmentShader: `
+    uniform float uLit; varying float vA;
+    void main(){
+      float r = length(gl_PointCoord - 0.5);
+      float a = smoothstep(0.5, 0.1, r) * vA;
+      gl_FragColor = vec4(vec3(0.95,0.92,0.85) * a * (0.12 + 0.88*uLit), 1.0);
+    }`
+});
+{
+  const n = 22000, p = new Float32Array(n * 3), ar = new Float32Array(n);
+  for (let i = 0; i < n * 3; i++) p[i] = Math.random();
+  for (let i = 0; i < n; i++) ar[i] = Math.random();
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  g.setAttribute('aR', new THREE.BufferAttribute(ar, 1));
+  const pts = new THREE.Points(g, dustMat);
+  pts.frustumCulled = false; pts.renderOrder = 3;
+  scene.add(pts);
+}
+
+// ---------- animation ----------
+const look = new THREE.Vector3(), fwd = new THREE.Vector3(), toP = new THREE.Vector3(), up = new THREE.Vector3();
+function shadowAt(p) {
+  const b = p.dot(SUN);
+  if (b >= 0) return 1;
+  const d2 = p.lengthSq() - b * b;
+  return THREE.MathUtils.smoothstep(d2, PR * PR * 0.82, PR * PR);
+}
+function frameCamera(t) {
+  const th = camTheta(t), r = camR(t), y = camY(t);
+  camera.position.set(r * Math.cos(th), y, r * Math.sin(th));
+  fwd.set(-Math.sin(th), 0, Math.cos(th));
+  // slight lean in direction of radial motion
+  const dr = 16 * 0.045 * Math.cos(t * 0.045);
+  fwd.addScaledVector(toP.set(Math.cos(th), 0, Math.sin(th)), dr / (OMEGA * r)).normalize();
+  toP.copy(camera.position).negate().normalize();
+  const blend = 0.62 + 0.28 * Math.sin(t * 0.06);
+  look.copy(fwd).addScaledVector(toP, blend);
+  look.y += 0.08 + 0.06 * Math.sin(t * 0.09) - y * 0.004;
+  look.normalize().multiplyScalar(100).add(camera.position);
+  const roll = 0.07 * Math.sin(t * 0.07) + 0.03 * Math.sin(t * 0.23);
+  up.set(0, 1, 0).addScaledVector(toP, roll).normalize();
+  camera.up.copy(up);
+  camera.lookAt(look);
+  return th;
+}
+
+const clock = new THREE.Clock();
+let t = 0;
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  t += dt;
+  const th = frameCamera(t);
+  for (const f of fields) f(t, dt, th);
+  const lit = shadowAt(camera.position);
+  sunLight.intensity = 0.15 + 3.05 * lit;
+  planetShine.position.copy(toP);
+  planetShine.intensity = 0.25 + 0.35 * Math.max(0, camera.position.clone().normalize().dot(SUN));
+  dustMat.uniforms.uCam.value.copy(camera.position);
+  dustMat.uniforms.uLit.value = lit;
+  planetMat.uniforms.uTime.value = t;
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  dustMat.uniforms.uPx.value = renderer.getPixelRatio() * innerHeight / 900;
+});
+// pre-warm so the first visible frame is complete
+for (const f of fields) f(t, 0, frameCamera(t));
+renderer.compile(scene, camera);
+tick();
+</script>
+</body>
+</html>

@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strawberry Meltdown</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden;
+    background: linear-gradient(#5fb4f0, #bfe3f7 55%, #ffe6c0);
+    font-family: "Trebuchet MS", "Avenir Next", system-ui, sans-serif; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 22px; top: 20px; padding: 14px 20px 16px;
+    color: #6a2b22; background: rgba(255, 248, 236, 0.72); border-radius: 18px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    box-shadow: 0 8px 30px rgba(120, 60, 20, 0.18); user-select: none; }
+  #hud .lbl { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; opacity: .8; }
+  #timer { font-size: 46px; font-weight: 700; line-height: 1.05; margin: 4px 0 2px;
+    font-variant-numeric: tabular-nums; color: #c2354f; }
+  #hud .sub { font-size: 12px; opacity: .7; margin-bottom: 10px; }
+  .bar { width: 210px; height: 8px; border-radius: 5px; background: #f6d4ca; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: linear-gradient(90deg, #ffb3c3, #e0466b); }
+  #pct { font-size: 12px; margin-top: 6px; opacity: .8; font-variant-numeric: tabular-nums; }
+  #fade { position: fixed; inset: 0; background: #fff6e6; opacity: 0; pointer-events: none;
+    transition: opacity .9s ease; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="lbl">&#9728; Summer sun &middot; <span id="temp">31</span>&deg;C</div>
+  <div id="timer">00:00</div>
+  <div class="sub">minutes in the sun</div>
+  <div class="bar"><div id="fill"></div></div>
+  <div id="pct">Melted 0%</div>
+</div>
+<div id="fade"></div>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(36, innerWidth / innerHeight, 0.1, 100);
+scene.add(camera);
+
+function canvasTex(w, h, draw, srgb = true) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// ---------- sky, sun, lights ----------
+scene.background = canvasTex(4, 512, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, '#4fa8ee'); gr.addColorStop(0.5, '#a9dcf6');
+  gr.addColorStop(0.78, '#fde9c8'); gr.addColorStop(1, '#ffe2b8');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+scene.fog = new THREE.Fog(0xffe2b8, 16, 34);
+
+const sunTex = canvasTex(256, 256, (g, w) => {
+  const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  gr.addColorStop(0, 'rgba(255,255,245,1)'); gr.addColorStop(0.12, 'rgba(255,250,215,1)');
+  gr.addColorStop(0.22, 'rgba(255,226,150,0.55)'); gr.addColorStop(0.5, 'rgba(255,200,120,0.15)');
+  gr.addColorStop(1, 'rgba(255,190,110,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+});
+const sun = new THREE.Sprite(new THREE.SpriteMaterial({ map: sunTex, fog: false, depthWrite: false,
+  blending: THREE.AdditiveBlending, transparent: true }));
+sun.position.set(-5.2, 3.6, -14); sun.scale.setScalar(7);
+camera.add(sun);
+
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0xf0b97a, 0.85));
+const sunLight = new THREE.DirectionalLight(0xfff0d0, 2.7);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+Object.assign(sunLight.shadow.camera, { left: -5, right: 5, top: 5, bottom: -5, near: 1, far: 30 });
+sunLight.shadow.bias = -0.0004; sunLight.shadow.normalBias = 0.02;
+scene.add(sunLight, sunLight.target);
+const fill = new THREE.DirectionalLight(0xffd6e0, 0.45); fill.position.set(4, 2, 6); scene.add(fill);
+
+// ---------- picnic table ----------
+const TABLE_Y = -3.6;
+const cloth = canvasTex(256, 256, (g, w) => {
+  g.fillStyle = '#fff8f0'; g.fillRect(0, 0, w, w);
+  g.fillStyle = 'rgba(214,58,70,0.55)';
+  for (let i = 0; i < 4; i++) { g.fillRect(i * 64, 0, 32, w); g.fillRect(0, i * 64, w, 32); }
+  for (let i = 0; i < 2500; i++) { g.fillStyle = `rgba(120,60,40,${Math.random() * 0.05})`; g.fillRect(Math.random() * w, Math.random() * w, 1, 1); }
+});
+cloth.wrapS = cloth.wrapT = THREE.RepeatWrapping; cloth.repeat.set(14, 14);
+cloth.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const table = new THREE.Mesh(new THREE.PlaneGeometry(60, 60),
+  new THREE.MeshStandardMaterial({ map: cloth, roughness: 0.92 }));
+table.rotation.x = -Math.PI / 2; table.position.y = TABLE_Y; table.receiveShadow = true;
+scene.add(table);
+
+// ---------- waffle cone ----------
+const waffle = canvasTex(512, 512, (g, w) => {
+  g.fillStyle = '#dca45e'; g.fillRect(0, 0, w, w);
+  for (let i = 0; i < 4000; i++) { g.fillStyle = `rgba(${150 + Math.random() * 80},${90 + Math.random() * 50},30,0.18)`; g.fillRect(Math.random() * w, Math.random() * w, 2, 2); }
+  g.lineCap = 'round';
+  for (const [col, lw, off] of [['#a8692a', 14, 0], ['rgba(255,225,160,0.55)', 4, -6]]) {
+    g.strokeStyle = col; g.lineWidth = lw;
+    for (let k = -w; k < 2 * w; k += 64) {
+      g.beginPath(); g.moveTo(k + off, 0); g.lineTo(k + w + off, w); g.stroke();
+      g.beginPath(); g.moveTo(k + off, w); g.lineTo(k + w + off, 0); g.stroke();
+    }
+  }
+});
+waffle.wrapS = waffle.wrapT = THREE.RepeatWrapping; waffle.repeat.set(5, 2.4);
+const coneMat = new THREE.MeshStandardMaterial({ map: waffle, bumpMap: waffle, bumpScale: 2.5, roughness: 0.82, side: THREE.DoubleSide });
+const CONE_H = 3, CONE_R = 1;
+const coneGeo = new THREE.ConeGeometry(CONE_R, CONE_H, 72, 8, true);
+coneGeo.rotateX(Math.PI); coneGeo.translate(0, -CONE_H / 2, 0);
+const cone = new THREE.Mesh(coneGeo, coneMat);
+cone.castShadow = cone.receiveShadow = true; scene.add(cone);
+const rim = new THREE.Mesh(new THREE.TorusGeometry(CONE_R + 0.01, 0.065, 12, 80), coneMat);
+rim.rotation.x = Math.PI / 2; rim.castShadow = true; scene.add(rim);
+const coneR = y => Math.max(0, (y + CONE_H) / CONE_H) * CONE_R;
+
+// ---------- wire stand ----------
+const metal = new THREE.MeshStandardMaterial({ color: 0xd8dde2, metalness: 1, roughness: 0.28 });
+const RING_Y = -1.55;
+const ring = new THREE.Mesh(new THREE.TorusGeometry(coneR(RING_Y) + 0.03, 0.028, 10, 60), metal);
+ring.rotation.x = Math.PI / 2; ring.position.y = RING_Y; ring.castShadow = true; scene.add(ring);
+const footR = 1.05;
+const foot = new THREE.Mesh(new THREE.TorusGeometry(footR, 0.03, 10, 80), metal);
+foot.rotation.x = Math.PI / 2; foot.position.y = TABLE_Y + 0.03; foot.castShadow = true; scene.add(foot);
+for (let i = 0; i < 3; i++) {
+  const a = i * Math.PI * 2 / 3 + 0.5, r0 = coneR(RING_Y) + 0.03;
+  const p0 = new THREE.Vector3(Math.cos(a) * r0, RING_Y, Math.sin(a) * r0);
+  const p1 = new THREE.Vector3(Math.cos(a) * footR, TABLE_Y + 0.03, Math.sin(a) * footR);
+  const len = p0.distanceTo(p1);
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, len, 8), metal);
+  leg.position.copy(p0).add(p1).multiplyScalar(0.5);
+  leg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), p0.clone().sub(p1).normalize());
+  leg.castShadow = true; scene.add(leg);
+}
+
+// ---------- the scoop ----------
+const SC_Y = 0.5, R = 1.12;
+const sGeo = new THREE.SphereGeometry(R, 128, 96);
+const pos = sGeo.attributes.position;
+const base = Float32Array.from(pos.array);
+const NV = pos.count;
+const vTh = new Float32Array(NV), vLump = new Float32Array(NV), vOuter = new Uint8Array(NV);
+const colors = new Float32Array(NV * 3);
+const cA = new THREE.Color('#f9a8bb'), cB = new THREE.Color('#ffd0da'), cS = new THREE.Color('#e2577a');
+for (let i = 0; i < NV; i++) {
+  const x = base[i * 3], y = base[i * 3 + 1], z = base[i * 3 + 2];
+  const th = Math.atan2(z, x), yn = y / R;
+  vTh[i] = th;
+  // scooper ridges and creamy bumps
+  vLump[i] = 0.035 * Math.sin(5 * th + 3.1 * yn) * Math.sin(6 * yn + 1.7)
+           + 0.018 * Math.sin(11 * th - 7 * yn + 0.4) + 0.012 * Math.sin(17 * th + 13 * yn);
+  vOuter[i] = yn > -0.49 ? 1 : 0;
+  const swirl = smooth(0.55, 0.95, Math.sin(3 * th + 4 * yn + Math.sin(5 * th)));
+  const c = cA.clone().lerp(cB, 0.5 + 0.5 * Math.sin(7 * th - 5 * yn) * 0.6).lerp(cS, swirl * 0.75);
+  colors.set([c.r, c.g, c.b], i * 3);
+}
+sGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+const scoopMat = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.6, clearcoat: 0.2,
+  clearcoatRoughness: 0.35, sheen: 0.4, sheenColor: new THREE.Color('#ffd5df'), sheenRoughness: 0.6 });
+const scoop = new THREE.Mesh(sGeo, scoopMat);
+scoop.position.y = SC_Y; scoop.castShadow = scoop.receiveShadow = true;
+scene.add(scoop);
+
+const lobe = th => Math.pow(0.5 + 0.5 * Math.sin(7 * th + 1.3 + Math.sin(3 * th) * 1.2), 3);
+const skirtDepth = (th, m) => m * (0.12 + 0.6 * lobe(th));
+
+function deformScoop(m, t) {
+  const a = pos.array;
+  const shrink = 1 - 0.2 * m;
+  for (let i = 0; i < NV; i++) {
+    const i3 = i * 3, x0 = base[i3], y0 = base[i3 + 1], z0 = base[i3 + 2];
+    const th = vTh[i], yn = y0 / R;
+    const L = (1 + vLump[i] * (1 - 0.8 * m) + 0.014 * m * Math.sin(3 * th + t * 0.7 + yn * 5)) * shrink;
+    let x = x0 * L, y = y0 * L, z = z0 * L;
+    y = y * (1 - (yn > 0 ? 0.45 : 0.2) * m) - 0.25 * m;
+    const spread = 1 + m * 0.38 * smooth(0.75, -0.35, yn);
+    x *= spread; z *= spread;
+    let wy = y + SC_Y;
+    let r = Math.hypot(x, z) || 1e-6;
+    if (vOuter[i]) {
+      if (wy < 0.32) {
+        const k = smooth(0.32, -0.15, wy);
+        wy -= skirtDepth(th, m) * k;
+        const need = coneR(Math.min(wy, 0)) + 0.06 + 0.04 * m;
+        const nr = Math.max(r, need * (0.6 + 0.4 * smooth(0.32, 0.0, wy)) );
+        x *= nr / r; z *= nr / r; r = nr;
+      }
+    } else if (wy < 0) {
+      const lim = coneR(wy) * 0.94;
+      if (r > lim) { x *= lim / r; z *= lim / r; }
+    }
+    a[i3] = x; a[i3 + 1] = wy - SC_Y; a[i3 + 2] = z;
+  }
+  pos.needsUpdate = true;
+  sGeo.computeVertexNormals();
+  scoopMat.roughness = 0.6 - 0.42 * m;
+  scoopMat.clearcoat = 0.2 + 0.75 * m;
+}
+
+// strawberry chunks riding on the surface
+const chunkMat = new THREE.MeshStandardMaterial({ color: 0xb0142f, roughness: 0.35 });
+const chunks = [];
+for (let n = 0; n < 34; n++) {
+  let idx;
+  do { idx = Math.floor(Math.random() * NV); } while (base[idx * 3 + 1] / R < -0.15);
+  const mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(0.055 + Math.random() * 0.05, 0), chunkMat);
+  mesh.scale.set(1, 0.6 + Math.random() * 0.5, 1);
+  mesh.rotation.set(Math.random() * 6, Math.random() * 6, 0);
+  mesh.castShadow = true;
+  scoop.add(mesh);
+  chunks.push({ mesh, idx, depth: 0.96 + Math.random() * 0.03 });
+}
+function updateChunks(m) {
+  const a = pos.array;
+  for (const c of chunks) {
+    const d = c.depth - 0.04 * m;
+    c.mesh.position.set(a[c.idx * 3] * d, a[c.idx * 3 + 1] * d, a[c.idx * 3 + 2] * d);
+  }
+}
+
+// ---------- drips running down the cone ----------
+const dripMat = new THREE.MeshPhysicalMaterial({ color: 0xf690a9, roughness: 0.18, clearcoat: 1,
+  clearcoatRoughness: 0.1, sheen: 0.3, sheenColor: new THREE.Color('#ffd5df') });
+const cylGeo = new THREE.CylinderGeometry(1, 0.85, 1, 14, 1, true); cylGeo.translate(0, -0.5, 0);
+const beadGeo = new THREE.SphereGeometry(1, 18, 14);
+const SLANT = Math.hypot(CONE_R, CONE_H);
+const DOWN = new THREE.Vector3(0, -1, 0);
+const drips = [];
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpN = new THREE.Vector3(), tmpD = new THREE.Vector3();
+
+function conePoint(th, s, out, lift) {
+  const f = Math.min(s / SLANT, 0.995);
+  const y = -CONE_H * f, r = coneR(y);
+  tmpN.set(Math.cos(th), -CONE_R / CONE_H, Math.sin(th)).normalize();
+  return out.set(Math.cos(th) * r, y, Math.sin(th) * r).addScaledVector(tmpN, lift);
+}
+
+function spawnDrip(m, initialS, forceTip) {
+  if (drips.length >= 18) return;
+  let th = 0, best = -1;
+  for (let k = 0; k < 6; k++) { const c = Math.random() * Math.PI * 2; const l = lobe(c); if (l > best) { best = l; th = c; } }
+  if (drips.some(d => Math.abs(Math.atan2(Math.sin(d.th - th), Math.cos(d.th - th))) < 0.16)) return;
+  const toTip = forceTip || Math.random() < 0.4;
+  const startS = (0.1 + skirtDepth(th, m)) * SLANT / CONE_H;
+  const d = {
+    th, s: initialS ?? startS, startS,
+    maxS: toTip ? SLANT : startS + 0.4 + Math.random() * 1.8,
+    speed: 0.18 + Math.random() * 0.16, w: 0.035 + Math.random() * 0.025, age: 0, dropT: 0.8 + Math.random(),
+    cyl: new THREE.Mesh(cylGeo, dripMat), bead: new THREE.Mesh(beadGeo, dripMat), phase: Math.random() * 6
+  };
+  d.cyl.castShadow = d.bead.castShadow = true;
+  scene.add(d.cyl, d.bead);
+  drips.push(d);
+}
+
+function updateDrips(dt, m, t) {
+  for (const d of drips) {
+    d.age += dt;
+    const left = Math.max(0, d.maxS - d.s);
+    d.s = Math.min(d.maxS, d.s + d.speed * (0.7 + 0.8 * m) * dt * (0.15 + Math.min(1, left * 1.5)));
+    const w = d.w * (1 + Math.min(0.7, d.age * 0.02));
+    const lift = w * 0.55;
+    conePoint(d.th, 0.02, tmpA, lift);
+    conePoint(d.th, d.s, tmpB, lift);
+    tmpD.copy(tmpB).sub(tmpA); const len = tmpD.length(); tmpD.normalize();
+    d.cyl.position.copy(tmpA);
+    d.cyl.quaternion.setFromUnitVectors(DOWN, tmpD);
+    d.cyl.scale.set(w, len, w);
+    const wob = 1 + 0.12 * Math.sin(t * 3 + d.phase);
+    d.bead.position.copy(tmpB).addScaledVector(tmpD, w * 0.4);
+    d.bead.quaternion.copy(d.cyl.quaternion);
+    d.bead.scale.set(w * 1.45 / Math.sqrt(wob), w * 1.9 * wob, w * 1.45 / Math.sqrt(wob));
+    if (d.s >= SLANT - 0.02) {
+      d.dropT -= dt * (0.6 + m);
+      if (d.dropT <= 0) { d.dropT = 0.7 + Math.random() * 1.2; spawnDrop(w); }
+    }
+  }
+}
+
+// ---------- falling drops ----------
+const drops = [];
+function spawnDrop(w) {
+  const mesh = new THREE.Mesh(beadGeo, dripMat);
+  mesh.castShadow = true;
+  mesh.position.set((Math.random() - 0.5) * 0.03, -CONE_H - 0.05, (Math.random() - 0.5) * 0.03);
+  scene.add(mesh);
+  drops.push({ mesh, v: 0, r: w * 1.3 });
+}
+function updateDrops(dt) {
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i];
+    d.v += 9.8 * dt; d.mesh.position.y -= d.v * dt;
+    const st = 1 + Math.min(1.2, d.v * 0.25);
+    d.mesh.scale.set(d.r / Math.sqrt(st), d.r * st, d.r / Math.sqrt(st));
+    if (d.mesh.position.y <= TABLE_Y + 0.02) {
+      puddle.area += d.r * d.r * 1.3; puddle.target = Math.min(1.15, Math.sqrt(puddle.area));
+      splash(d.mesh.position.x, d.mesh.position.z);
+      scene.remove(d.mesh); drops.splice(i, 1);
+    }
+  }
+}
+
+// ---------- puddle and splashes ----------
+const PSEG = 96;
+const pGeo = new THREE.CircleGeometry(1, PSEG);
+const pBase = Float32Array.from(pGeo.attributes.position.array);
+const puddleMesh = new THREE.Mesh(pGeo, new THREE.MeshPhysicalMaterial({ color: 0xf07c98, roughness: 0.1,
+  clearcoat: 1, clearcoatRoughness: 0.05, transparent: true, opacity: 0.95 }));
+puddleMesh.rotation.x = -Math.PI / 2; puddleMesh.position.set(0.02, TABLE_Y + 0.006, 0.02);
+puddleMesh.receiveShadow = true; puddleMesh.visible = false;
+scene.add(puddleMesh);
+const puddle = { r: 0, target: 0, area: 0 };
+function updatePuddle(dt, t) {
+  puddle.r += (puddle.target - puddle.r) * Math.min(1, dt * 1.5);
+  puddleMesh.visible = puddle.r > 0.01;
+  if (!puddleMesh.visible) return;
+  const a = pGeo.attributes.position.array;
+  for (let i = 1; i <= PSEG + 1; i++) {
+    const ang = Math.atan2(pBase[i * 3 + 1], pBase[i * 3]);
+    const k = puddle.r * (1 + 0.12 * Math.sin(3 * ang + 0.7) + 0.07 * Math.sin(5 * ang + t * 0.15) + 0.04 * Math.sin(9 * ang - t * 0.2));
+    a[i * 3] = pBase[i * 3] * k; a[i * 3 + 1] = pBase[i * 3 + 1] * k;
+  }
+  pGeo.attributes.position.needsUpdate = true;
+}
+const splashes = [];
+const splashGeo = new THREE.SphereGeometry(1, 8, 6);
+function splash(x, z) {
+  for (let k = 0; k < 5; k++) {
+    const mesh = new THREE.Mesh(splashGeo, dripMat);
+    const a = Math.random() * Math.PI * 2, sp = 0.5 + Math.random() * 0.8;
+    mesh.position.set(x, TABLE_Y + 0.03, z); mesh.scale.setScalar(0.018 + Math.random() * 0.015);
+    scene.add(mesh);
+    splashes.push({ mesh, vx: Math.cos(a) * sp, vz: Math.sin(a) * sp, vy: 1 + Math.random() * 1.2 });
+  }
+}
+function updateSplashes(dt) {
+  for (let i = splashes.length - 1; i >= 0; i--) {
+    const s = splashes[i];
+    s.vy -= 9.8 * dt;
+    s.mesh.position.x += s.vx * dt; s.mesh.position.z += s.vz * dt; s.mesh.position.y += s.vy * dt;
+    if (s.mesh.position.y < TABLE_Y) { scene.remove(s.mesh); splashes.splice(i, 1); }
+  }
+}
+
+// ---------- main loop ----------
+const SIM_SPEED = 20;           // simulated seconds per real second
+const CYCLE = 25 * 60;          // 25 simulated minutes until fully melted
+const hudTimer = document.getElementById('timer'), hudFill = document.getElementById('fill');
+const hudPct = document.getElementById('pct'), hudTemp = document.getElementById('temp'), fadeEl = document.getElementById('fade');
+let simT = 0, resetting = 0, spawnAcc = 0, lastHud = '';
+const clock = new THREE.Clock();
+const camTmp = new THREE.Vector3();
+
+function resetCycle() {
+  simT = 0; spawnAcc = 0;
+  for (const d of drips) scene.remove(d.cyl, d.bead);
+  drips.length = 0;
+  for (const d of drops) scene.remove(d.mesh);
+  drops.length = 0;
+  puddle.r = puddle.target = puddle.area = 0;
+  spawnDrip(0.05, 2.2, true); spawnDrip(0.05, 0.9); spawnDrip(0.05, 0.5);
+}
+resetCycle();
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+
+  if (resetting > 0) {
+    resetting -= dt;
+    if (resetting < 0.9 && fadeEl.style.opacity === '1') { resetCycle(); fadeEl.style.opacity = '0'; }
+  } else if (simT >= CYCLE + 4 * SIM_SPEED) {
+    resetting = 1.9; fadeEl.style.opacity = '1';
+  }
+  simT += dt * SIM_SPEED;
+  const p = Math.min(1, simT / CYCLE);
+  const m = Math.pow(p, 0.85);
+
+  spawnAcc += dt * (0.18 + 0.9 * m);
+  while (spawnAcc > 1) { spawnAcc -= 1; spawnDrip(m); }
+
+  deformScoop(m, t);
+  updateChunks(m);
+  updateDrips(dt, m, t);
+  updateDrops(dt);
+  updatePuddle(dt, t);
+  updateSplashes(dt);
+
+  // gently orbiting camera
+  const aspect = innerWidth / innerHeight;
+  const dist = 10.2 * Math.max(1, 1.15 / aspect);
+  const ang = t * 0.11 + 0.4;
+  camera.position.set(Math.sin(ang) * dist, 0.9 + 0.5 * Math.sin(t * 0.17), Math.cos(ang) * dist);
+  camera.lookAt(0, -1.25, 0);
+  camera.updateMatrixWorld();
+  camTmp.set(-6, 9, 3); camera.localToWorld(camTmp);
+  sunLight.position.copy(camTmp); sunLight.target.position.set(0, -1.5, 0);
+  sun.scale.setScalar(7 + 0.35 * Math.sin(t * 1.3));
+  sun.material.rotation = t * 0.03;
+
+  const secs = Math.floor(Math.min(simT, CYCLE + 4 * SIM_SPEED));
+  const label = String(Math.floor(secs / 60)).padStart(2, '0') + ':' + String(secs % 60).padStart(2, '0');
+  if (label !== lastHud) {
+    lastHud = label;
+    hudTimer.textContent = label;
+    hudFill.style.width = (p * 100).toFixed(1) + '%';
+    hudPct.textContent = p >= 1 ? 'Fully melted \u2014 grabbing a fresh scoop\u2026' : 'Melted ' + Math.round(p * 100) + '%';
+    hudTemp.textContent = (31 + 2 * p + 0.4 * Math.sin(t * 0.5)).toFixed(0);
+  }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

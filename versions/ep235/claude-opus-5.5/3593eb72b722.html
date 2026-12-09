@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simple Circuit: Battery, Switch and Bulb</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070b14; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #title {
+    position: fixed; top: 18px; left: 0; right: 0; text-align: center;
+    font: 600 22px/1.2 "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: #e8eefc; letter-spacing: .04em; pointer-events: none;
+  }
+  #status {
+    position: fixed; bottom: 22px; left: 0; right: 0; text-align: center;
+    font: 500 17px/1.3 "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: #9fb3d9; pointer-events: none; transition: color .4s;
+  }
+  #status b { color: #ffd36b; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="title">A Simple Electric Circuit</div>
+<canvas id="c"></canvas>
+<div id="status">Switch open: no current flows</div>
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+let W = 0, H = 0, DPR = 1, S = 1, OX = 0, OY = 0;
+
+// Design space is 1000 x 650; circuit loop corners:
+const L = 200, R = 800, T = 160, B = 500;
+const BAT_TOP = 285, BAT_BOT = 365;          // battery on left side
+const SW_A = 440, SW_B = 560;                // switch gap on top side
+const BULB_Y = 330, BULB_R = 42;             // bulb on right side
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  S = Math.min(W / 1000, H / 650) * 0.95;
+  OX = (W - 1000 * S) / 2; OY = (H - 650 * S) / 2 + 10 * S;
+}
+addEventListener('resize', resize);
+resize();
+
+// Path the charges follow (conventional current, out of + terminal)
+const PATH = [[L, BAT_TOP], [L, T], [R, T], [R, B], [L, B], [L, BAT_BOT]];
+const segs = []; let PATH_LEN = 0;
+for (let i = 0; i < PATH.length - 1; i++) {
+  const [x1, y1] = PATH[i], [x2, y2] = PATH[i + 1];
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  segs.push({ x1, y1, x2, y2, len, start: PATH_LEN });
+  PATH_LEN += len;
+}
+function pointAt(d) {
+  d = ((d % PATH_LEN) + PATH_LEN) % PATH_LEN;
+  for (const s of segs) {
+    if (d <= s.start + s.len) {
+      const f = (d - s.start) / s.len;
+      return [s.x1 + (s.x2 - s.x1) * f, s.y1 + (s.y2 - s.y1) * f];
+    }
+  }
+  return PATH[PATH.length - 1];
+}
+
+// Pre-rendered glow sprite (cheap compared to shadowBlur)
+function makeGlow(size, stops) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  stops.forEach(([o, col]) => gr.addColorStop(o, col));
+  g.fillStyle = gr; g.fillRect(0, 0, size, size);
+  return c;
+}
+const dotSprite = makeGlow(64, [[0, 'rgba(255,255,255,1)'], [0.15, 'rgba(160,230,255,1)'],
+  [0.4, 'rgba(60,170,255,0.45)'], [1, 'rgba(30,120,255,0)']]);
+const bulbSprite = makeGlow(256, [[0, 'rgba(255,250,220,1)'], [0.2, 'rgba(255,225,130,0.9)'],
+  [0.5, 'rgba(255,170,50,0.35)'], [1, 'rgba(255,140,20,0)']]);
+
+// Faint background motes so the scene always moves
+const motes = Array.from({ length: 70 }, () => ({
+  x: Math.random() * 1000, y: Math.random() * 650,
+  r: 0.6 + Math.random() * 1.6, v: 4 + Math.random() * 10, p: Math.random() * 6.28
+}));
+
+const X = x => OX + x * S, Y = y => OY + y * S;
+
+function wire(x1, y1, x2, y2, glow) {
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#2a3550'; ctx.lineWidth = 12 * S;
+  ctx.beginPath(); ctx.moveTo(X(x1), Y(y1)); ctx.lineTo(X(x2), Y(y2)); ctx.stroke();
+  ctx.strokeStyle = `rgb(${200 + 40 * glow | 0},${120 + 60 * glow | 0},${60 + 40 * glow | 0})`;
+  ctx.lineWidth = 6 * S;
+  ctx.beginPath(); ctx.moveTo(X(x1), Y(y1)); ctx.lineTo(X(x2), Y(y2)); ctx.stroke();
+}
+
+function drawWires(glow) {
+  wire(L, BAT_TOP, L, T, glow); wire(L, T, SW_A, T, glow);
+  wire(SW_B, T, R, T, glow); wire(R, T, R, BULB_Y - BULB_R - 22, glow);
+  wire(R, BULB_Y + BULB_R + 10, R, B, glow);
+  wire(R, B, L, B, glow); wire(L, B, L, BAT_BOT, glow);
+}
+
+function drawBattery(t) {
+  const x = X(L), w = 70 * S, top = Y(BAT_TOP), bot = Y(BAT_BOT);
+  // body
+  const g = ctx.createLinearGradient(x - w / 2, 0, x + w / 2, 0);
+  g.addColorStop(0, '#1d2b45'); g.addColorStop(0.5, '#3a4f78'); g.addColorStop(1, '#1d2b45');
+  ctx.fillStyle = g; roundRect(x - w / 2, top, w, bot - top, 8 * S); ctx.fill();
+  // copper top band (+ end)
+  ctx.fillStyle = '#d98a3a'; roundRect(x - w / 2, top, w, 22 * S, 8 * S); ctx.fill();
+  ctx.fillStyle = '#c0c8d8'; ctx.fillRect(x - 12 * S, top - 8 * S, 24 * S, 9 * S);
+  // charge meter pulse
+  const pulse = 0.5 + 0.5 * Math.sin(t * 3);
+  ctx.fillStyle = `rgba(120,255,160,${0.35 + 0.4 * pulse})`;
+  for (let i = 0; i < 3; i++) ctx.fillRect(x - 18 * S, bot - (16 + i * 14) * S, 36 * S, 9 * S);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `700 ${18 * S}px system-ui, sans-serif`;
+  ctx.fillText('+', x, top + 11 * S);
+  ctx.fillStyle = '#9fb3d9'; ctx.fillText('−', x, bot + 14 * S);
+}
+
+function drawSwitch(closed) {
+  // closed: 0 = open, 1 = closed
+  const ax = X(SW_A), bx = X(SW_B), y = Y(T);
+  ctx.fillStyle = '#c8d2e6';
+  [ax, bx].forEach(px => { ctx.beginPath(); ctx.arc(px, y, 8 * S, 0, 6.283); ctx.fill(); });
+  const ang = -(1 - closed) * 0.6;
+  const len = (SW_B - SW_A) * S;
+  ctx.save(); ctx.translate(ax, y); ctx.rotate(ang);
+  ctx.strokeStyle = closed > 0.98 ? '#ffd36b' : '#dfe6f5';
+  ctx.lineWidth = 7 * S; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(len, 0); ctx.stroke();
+  ctx.fillStyle = '#e45a5a';
+  roundRect(len * 0.55 - 9 * S, -13 * S, 18 * S, 13 * S, 4 * S); ctx.fill();
+  ctx.restore();
+  if (closed > 0.98) { // contact spark
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(dotSprite, bx - 18 * S, y - 18 * S, 36 * S, 36 * S);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+}
+
+function drawBulb(light, t) {
+  const cx = X(R), cy = Y(BULB_Y), r = BULB_R * S;
+  if (light > 0.01) {
+    const flick = 1 + 0.03 * Math.sin(t * 23) + 0.02 * Math.sin(t * 37);
+    const gs = r * 9 * light * flick;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.min(1, light);
+    ctx.drawImage(bulbSprite, cx - gs / 2, cy - gs / 2, gs, gs);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  }
+  // glass
+  const g = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.3, r * 0.1, cx, cy, r);
+  g.addColorStop(0, `rgba(${255},${255},${220 + 35 * (1 - light) | 0},${0.25 + 0.7 * light})`);
+  g.addColorStop(1, `rgba(${150 + 105 * light | 0},${170 + 60 * light | 0},${200 - 120 * light | 0},${0.18 + 0.5 * light})`);
+  ctx.fillStyle = g; ctx.strokeStyle = 'rgba(220,235,255,0.7)'; ctx.lineWidth = 2 * S;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.fill(); ctx.stroke();
+  // base (screw)
+  ctx.fillStyle = '#8f99ab';
+  for (let i = 0; i < 3; i++) roundRect(cx - 16 * S, cy + r - 4 * S + i * 6 * S, 32 * S, 5 * S, 2 * S), ctx.fill();
+  ctx.fillStyle = '#4a5468'; ctx.fillRect(cx - 7 * S, cy + r + 14 * S, 14 * S, 6 * S);
+  // filament
+  ctx.strokeStyle = light > 0.05 ? `rgb(255,${200 + 55 * light | 0},${120 + 120 * light | 0})` : '#7a6a58';
+  ctx.lineWidth = (2 + 1.5 * light) * S;
+  ctx.beginPath();
+  ctx.moveTo(cx - 10 * S, cy + r * 0.8); ctx.lineTo(cx - 10 * S, cy);
+  for (let i = 0; i <= 8; i++) ctx.lineTo(cx - 10 * S + i * 2.5 * S, cy + (i % 2 ? -7 : 0) * S);
+  ctx.lineTo(cx + 10 * S, cy + r * 0.8); ctx.stroke();
+  // wire into bulb top
+  ctx.strokeStyle = '#2a3550'; ctx.lineWidth = 4 * S;
+  ctx.beginPath(); ctx.moveTo(cx, Y(BULB_Y - BULB_R - 22)); ctx.lineTo(cx, cy - r); ctx.stroke();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function label(text, sub, px, py, lx, ly, color) {
+  ctx.strokeStyle = 'rgba(160,180,220,0.55)'; ctx.lineWidth = 1.5 * S;
+  ctx.beginPath(); ctx.moveTo(X(px), Y(py)); ctx.lineTo(X(lx), Y(ly)); ctx.stroke();
+  ctx.fillStyle = 'rgba(160,180,220,0.8)';
+  ctx.beginPath(); ctx.arc(X(px), Y(py), 3 * S, 0, 6.283); ctx.fill();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `600 ${20 * S}px "Segoe UI", system-ui, sans-serif`;
+  const tw = ctx.measureText(text).width;
+  ctx.font = `400 ${13 * S}px "Segoe UI", system-ui, sans-serif`;
+  const sw = sub ? ctx.measureText(sub).width : 0;
+  const bw = Math.max(tw, sw) + 26 * S, bh = (sub ? 50 : 32) * S;
+  ctx.fillStyle = 'rgba(14,22,40,0.92)'; ctx.strokeStyle = color;
+  roundRect(X(lx) - bw / 2, Y(ly) - bh / 2, bw, bh, 8 * S); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = color; ctx.font = `600 ${20 * S}px "Segoe UI", system-ui, sans-serif`;
+  ctx.fillText(text, X(lx), Y(ly) - (sub ? 9 : 0) * S);
+  if (sub) {
+    ctx.fillStyle = '#9fb3d9'; ctx.font = `400 ${13 * S}px "Segoe UI", system-ui, sans-serif`;
+    ctx.fillText(sub, X(lx), Y(ly) + 13 * S);
+  }
+}
+// ---- Timeline (loops forever, no input needed) ----
+const CYCLE = 11, CLOSE_AT = 1.0, CLOSE_DUR = 0.45, OPEN_AT = 8.6, OPEN_DUR = 0.45;
+const START_OFFSET = 0.5;              // switch begins closing ~0.5 s after load
+const N_DOTS = Math.round(PATH_LEN / 26);
+let flow = 0, current = 0, last = performance.now(), t0 = last;
+
+function switchState(c) {
+  const ease = x => x * x * (3 - 2 * x);
+  if (c < CLOSE_AT) return 0;
+  if (c < CLOSE_AT + CLOSE_DUR) return ease((c - CLOSE_AT) / CLOSE_DUR);
+  if (c < OPEN_AT) return 1;
+  if (c < OPEN_AT + OPEN_DUR) return 1 - ease((c - OPEN_AT) / OPEN_DUR);
+  return 0;
+}
+
+let lastStatus = '';
+function setStatus(html) { if (html !== lastStatus) { statusEl.innerHTML = html; lastStatus = html; } }
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = (now - t0) / 1000;
+  const c = (t + START_OFFSET) % CYCLE;
+  const sw = switchState(c);
+  const closed = sw > 0.98;
+  current += ((closed ? 1 : 0) - current) * Math.min(1, dt * (closed ? 3.5 : 6));
+  flow += current * 150 * dt;
+  const light = Math.max(0, Math.min(1, (current - 0.15) / 0.75));
+
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  // background
+  const bg = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.7);
+  bg.addColorStop(0, `rgb(${16 + 14 * light | 0},${22 + 10 * light | 0},${38 + 2 * light | 0})`);
+  bg.addColorStop(1, '#05080f');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  // drifting motes
+  ctx.fillStyle = 'rgba(140,170,230,0.35)';
+  for (const m of motes) {
+    m.y -= m.v * dt; if (m.y < -5) { m.y = 655; m.x = Math.random() * 1000; }
+    const x = m.x + Math.sin(t * 0.6 + m.p) * 8;
+    ctx.globalAlpha = 0.3 + 0.3 * Math.sin(t * 1.3 + m.p);
+    ctx.beginPath(); ctx.arc(X(x), Y(m.y), m.r * S, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  drawWires(current);
+  drawBattery(t);
+  drawSwitch(sw);
+
+  // flowing charges
+  ctx.globalCompositeOperation = 'lighter';
+  const ds = 22 * S * (0.75 + 0.35 * current);
+  for (let i = 0; i < N_DOTS; i++) {
+    const d = i * PATH_LEN / N_DOTS + flow;
+    let [x, y] = pointAt(d);
+    if (x > SW_A - 4 && x < SW_B + 4 && Math.abs(y - T) < 1 && !closed) continue; // no charge across an open gap
+    let a = 0.25 + 0.75 * current;
+    if (Math.abs(x - R) < 1 && y > BULB_Y - BULB_R - 22 && y < BULB_Y + BULB_R + 10) a *= 0.25;
+    if (current < 0.05) { x += Math.sin(t * 4 + i) * 1.2; y += Math.cos(t * 3.3 + i * 1.7) * 1.2; }
+    ctx.globalAlpha = a;
+    ctx.drawImage(dotSprite, X(x) - ds / 2, Y(y) - ds / 2, ds, ds);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+
+  drawBulb(light, t);
+
+  // labels
+  label('Battery', 'pushes the charges', L, 325, 85, 325, '#7dffa8');
+  label('Switch', closed ? 'closed: circuit complete' : 'open: circuit broken',
+        500, T - 30, 500, 78, closed ? '#ffd36b' : '#ff8a8a');
+  label('Bulb', light > 0.5 ? 'lit' : 'off', R + BULB_R, BULB_Y, 915, BULB_Y, light > 0.5 ? '#ffd36b' : '#c8d2e6');
+  label('Wire', 'carries the current', 500, B, 500, 578, '#ffb877');
+
+  if (sw > 0 && sw < 1) setStatus(c < OPEN_AT ? 'The switch is <b>closing</b>…' : 'The switch is <b>opening</b>…');
+  else if (closed) setStatus('Switch closed: charges flow through the wires and the <b>bulb lights up</b>');
+  else setStatus('Switch open: the circuit is broken, so no current flows');
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

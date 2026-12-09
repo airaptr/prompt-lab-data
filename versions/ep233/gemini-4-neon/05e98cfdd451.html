@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>First Light — Alpine Sunrise</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d1326;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #canvas-container {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse 85% 80% at 50% 48%,
+        rgba(0, 0, 0, 0) 55%,
+        rgba(8, 10, 22, 0.38) 100%
+      );
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div class="vignette"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE & CAMERA
+    // =========================================================================
+    const container = document.getElementById('canvas-container');
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f172e);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      1200
+    );
+    camera.position.set(0, 34, 155);
+
+    // =========================================================================
+    // 2. DETERMINISTIC PROCEDURAL NOISE FOR ALPINE TERRAIN
+    // =========================================================================
+    function hash2(x, y) {
+      const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return s - Math.floor(s);
+    }
+
+    function valueNoise(x, y) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const fx = x - ix;
+      const fy = y - iy;
+      const ux = fx * fx * (3.0 - 2.0 * fx);
+      const uy = fy * fy * (3.0 - 2.0 * fy);
+
+      const a = hash2(ix, iy);
+      const b = hash2(ix + 1, iy);
+      const c = hash2(ix, iy + 1);
+      const d = hash2(ix + 1, iy + 1);
+
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function fbm(x, y, octaves = 5) {
+      let val = 0.0;
+      let amp = 0.5;
+      let freq = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        val += amp * valueNoise(x * freq, y * freq);
+        // Subtle domain rotation between octaves to avoid axis artifacts
+        const nx = x * 0.8 - y * 0.6;
+        const ny = x * 0.6 + y * 0.8;
+        x = nx;
+        y = ny;
+        freq *= 2.04;
+        amp *= 0.48;
+      }
+      return val;
+    }
+
+    function ridgedFbm(x, y, octaves = 6) {
+      let sum = 0.0;
+      let amp = 0.52;
+      let freq = 1.0;
+      let weight = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        let n = valueNoise(x * freq, y * freq);
+        n = 1.0 - Math.abs(n * 2.0 - 1.0);
+        n = n * n * weight;
+        weight = Math.min(1.0, Math.max(0.0, n * 1.85));
+        sum += n * amp;
+        const nx = x * 0.82 - y * 0.57;
+        const ny = x * 0.57 + y * 0.82;
+        x = nx;
+        y = ny;
+        freq *= 2.08;
+        amp *= 0.5;
+      }
+      return sum;
+    }
+
+    // Sculpt a dramatic alpine amphitheater with a carved mist-filled valley
+    // leading toward towering jagged cathedral peaks.
+    function getTerrainHeight(x, z) {
+      const sx = x * 0.0085;
+      const sz = z * 0.0085;
+
+      // Primary sharp alpine ridges
+      const ridges = ridgedFbm(sx + 1.3, sz - 0.7, 6);
+      const broad = fbm(sx * 0.55 - 2.1, sz * 0.55 + 1.4, 4);
+
+      // Winding central glacial valley curving from foreground toward the peaks
+      const valleyCenter = Math.sin(z * 0.014) * 32.0 + Math.cos(z * 0.007) * 14.0;
+      const distFromValley = Math.abs(x - valleyCenter);
+      const valleyFloor = Math.min(1.0, Math.pow(distFromValley / 82.0, 1.45));
+
+      // Keep foreground open & low so the camera looks cleanly down into the misty valley
+      const zNorm = (z + 220.0) / 440.0; // 0 = far back (-220), 1 = near (+220)
+      const backRangeBoost = Math.pow(Math.max(0.0, 1.0 - zNorm * 0.92), 1.35);
+
+      // Hero massif peaks arranged in a dramatic skyline
+      const heroPeak1 = Math.exp(-((x + 12) * (x + 12) / 3600 + (z + 115) * (z + 115) / 2800)) * 84.0;
+      const heroPeak2 = Math.exp(-((x - 86) * (x - 86) / 4600 + (z + 75) * (z + 75) / 3600)) * 72.0;
+      const heroPeak3 = Math.exp(-((x + 112) * (x + 112) / 5200 + (z + 55) * (z + 55) / 3800)) * 68.0;
+      const farSpire = Math.exp(-((x - 32) * (x - 32) / 4200 + (z + 168) * (z + 168) / 3000)) * 78.0;
+
+      // Side flanking ridges framing the valley
+      const leftFlank = Math.exp(-((x + 128) * (x + 128) / 4800 + (z - 45) * (z - 45) / 6800)) * 42.0;
+      const rightFlank = Math.exp(-((x - 132) * (x - 132) / 5000 + (z - 35) * (z - 35) / 6500)) * 45.0;
+
+      let h = (ridges * 64.0 + broad * 18.0) * (0.28 + 0.72 * valleyFloor) * (0.42 + 0.85 * backRangeBoost);
+      h += (heroPeak1 + heroPeak2 + heroPeak3 + farSpire) * (0.55 + 0.65 * ridges);
+      h += (leftFlank + rightFlank) * (0.5 + 0.6 * ridges);
+
+      // Carve the deepest valley trough so fog pools naturally
+      const trough = (1.0 - valleyFloor) * Math.max(0.0, 1.0 - Math.abs(z - 15.0) / 145.0) * 14.0;
+      h -= trough;
+
+      // Gentle edge roll-off at extreme borders
+      const edgeX = Math.max(0.0, (Math.abs(x) - 210.0) / 60.0);
+      const edgeZ = Math.max(0.0, (Math.abs(z) - 210.0) / 60.0);
+      const edgeFade = Math.max(0.0, 1.0 - Math.min(1.0, edgeX * edgeX + edgeZ * edgeZ));
+
+      return h * edgeFade - 10.0;
+    }
+
+    const TERRAIN_SIZE = 520;
+    const TERRAIN_SEGMENTS = 280;
+    const terrainGeo = new THREE.PlaneGeometry(
+      TERRAIN_SIZE,
+      TERRAIN_SIZE,
+      TERRAIN_SEGMENTS,
+      TERRAIN_SEGMENTS
+    );
+    terrainGeo.rotateX(-Math.PI / 2);
+
+    const posAttr = terrainGeo.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const vx = posAttr.getX(i);
+      const vz = posAttr.getZ(i);
+      posAttr.setY(i, getTerrainHeight(vx, vz));
+    }
+    terrainGeo.computeVertexNormals();
+
+    // =========================================================================
+    // 3. SHARED DAWN UNIFORMS
+    // =========================================================================
+    const sharedUniforms = {
+      uTime: { value: 0.0 },
+      uSunDir: { value: new THREE.Vector3(0.55, 0.08, -0.83).normalize() },
+      uDawnProgress: { value: 0.28 }, // 0 = first rose-pink touch, 1 = golden morning
+      uFogHeight: { value: 26.0 },
+      uFogDensity: { value: 0.85 },
+      uSunColor: { value: new THREE.Color(0xff9b7a) },
+      uAlpenglowColor: { value: new THREE.Color(0xff6b8f) },
+      uSkyZenith: { value: new THREE.Color(0x111a3b) },
+      uSkyHorizon: { value: new THREE.Color(0xf29679) },
+      uShadowColor: { value: new THREE.Color(0x253963) }
+    };
+
+    // =========================================================================
+    // 4. ATMOSPHERIC DAWN SKY DOME (SCATTERING + SUN + CIRRUS CLOUDS + STARS)
+    // =========================================================================
+    const skyGeo = new THREE.SphereGeometry(750, 48, 32);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: sharedUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 worldPos = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(worldPos.xyz);
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform float uDawnProgress;
+        uniform vec3 uSunColor;
+        uniform vec3 uAlpenglowColor;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSkyHorizon;
+
+        varying vec3 vWorldDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(234.34, 435.345));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+
+        float noise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm2(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 5; i++) {
+            v += a * noise2(p);
+            p = rot * p * 2.03;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, -0.1, 1.0);
+          float hPos = max(h, 0.0);
+
+          // Rich multi-stop dawn sky gradient
+          vec3 midViolet = mix(vec3(0.32, 0.22, 0.42), vec3(0.45, 0.42, 0.62), uDawnProgress);
+          vec3 roseBand = mix(vec3(0.86, 0.42, 0.52), vec3(0.98, 0.66, 0.50), uDawnProgress);
+
+          vec3 col = mix(uSkyHorizon, roseBand, smoothstep(0.0, 0.14, hPos));
+          col = mix(col, midViolet, smoothstep(0.11, 0.36, hPos));
+          col = mix(col, uSkyZenith, smoothstep(0.30, 0.85, hPos));
+
+          // Solar scattering & warm horizon glow
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+          float mieHalo = pow(sunDot, 5.0) * 0.48 + pow(sunDot, 24.0) * 0.65;
+          float horizonBand = exp(-abs(h) * 7.5);
+          col += mix(uAlpenglowColor, uSunColor, 0.65) * mieHalo * (0.55 + 0.75 * horizonBand);
+
+          // Crisp solar disc & soft corona
+          float sunDisc = smoothstep(0.9986, 0.9995, sunDot);
+          float sunCorona = pow(sunDot, 160.0) * 1.4;
+          vec3 discCol = mix(vec3(1.0, 0.78, 0.58), vec3(1.0, 0.96, 0.84), uDawnProgress);
+          col += discCol * (sunCorona + sunDisc * 2.4) * smoothstep(-0.04, 0.04, dir.y + 0.03);
+
+          // Subtle crepuscular light fan radiating near the sun
+          float angle = atan(dir.y - uSunDir.y, dir.x - uSunDir.x);
+          float rays = sin(angle * 11.0 + uTime * 0.08) * 0.5 + 0.5;
+          rays *= sin(angle * 7.0 - uTime * 0.05) * 0.5 + 0.5;
+          col += uSunColor * rays * pow(sunDot, 10.0) * 0.18 * smoothstep(-0.02, 0.22, hPos);
+
+          // High-altitude drifting cirrus & lenticular clouds lit from underneath
+          if (dir.y > 0.02) {
+            vec2 cloudUV = dir.xz / (dir.y + 0.18) * 1.35;
+            vec2 drift = vec2(uTime * 0.012, uTime * 0.005);
+            float warp = fbm2(cloudUV * 0.9 + drift * 0.6);
+            float c1 = fbm2(cloudUV * 1.6 + vec2(warp * 0.65) + drift);
+            float c2 = fbm2(cloudUV * 3.4 - drift * 1.3);
+            float cloudMask = smoothstep(0.46, 0.78, c1 * 0.75 + c2 * 0.35);
+            cloudMask *= smoothstep(0.02, 0.16, dir.y) * smoothstep(0.88, 0.28, dir.y);
+
+            // Cloud underside catches vivid rose-pink and gold from the low sun
+            vec3 cloudDark = mix(vec3(0.24, 0.22, 0.38), vec3(0.44, 0.42, 0.56), uDawnProgress);
+            vec3 cloudLit = mix(vec3(1.0, 0.52, 0.62), vec3(1.0, 0.84, 0.60), uDawnProgress);
+            float sunSide = 0.35 + 0.65 * pow(sunDot, 1.8);
+            vec3 cloudCol = mix(cloudDark, cloudLit, clamp(sunSide * (0.55 + 0.65 * c2), 0.0, 1.0));
+            cloudCol += uSunColor * pow(sunDot, 8.0) * 0.45;
+
+            col = mix(col, cloudCol, cloudMask * 0.72);
+          }
+
+          // Faint pre-dawn stars near zenith as crisp pinpoint dots
+          float starFade = (1.0 - smoothstep(0.18, 0.78, uDawnProgress)) * smoothstep(0.24, 0.72, hPos);
+          if (starFade > 0.01) {
+            vec2 starUv = dir.xz / (dir.y + 0.45) * 110.0;
+            vec2 starCell = floor(starUv);
+            vec2 starLocal = fract(starUv) - 0.5;
+            float s = hash21(starCell);
+            if (s > 0.985) {
+              vec2 jitter = vec2(hash21(starCell + 13.7), hash21(starCell + 29.3)) - 0.5;
+              float d = length(starLocal - jitter * 0.6);
+              float starPoint = smoothstep(0.11, 0.0, d);
+              float twinkle = 0.65 + 0.35 * sin(uTime * 2.4 + s * 628.0);
+              col += vec3(0.90, 0.94, 1.0) * starPoint * twinkle * starFade * 0.85;
+            }
+          }
+
+          // Ground bounce below horizon
+          if (dir.y < 0.0) {
+            vec3 belowCol = mix(vec3(0.10, 0.14, 0.26), vec3(0.28, 0.26, 0.38), uDawnProgress);
+            col = mix(uSkyHorizon * 0.75, belowCol, smoothstep(0.0, -0.18, dir.y));
+          }
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    scene.add(skyMesh);
+
+    // =========================================================================
+    // 5. ALPINE TERRAIN SHADER (SNOW/ROCK + PINK-GOLD ALPENGLOW + VALLEY FOG)
+    // =========================================================================
+    const terrainMat = new THREE.ShaderMaterial({
+      uniforms: sharedUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+
+        void main() {
+          vec4 worldPos = modelMatrix * vec4(position, 1.0);
+          vWorldPos = worldPos.xyz;
+          vNormal = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform float uDawnProgress;
+        uniform float uFogHeight;
+        uniform float uFogDensity;
+        uniform vec3 uSunColor;
+        uniform vec3 uAlpenglowColor;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uShadowColor;
+
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+
+        float noise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm2(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 r = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise2(p);
+            p = r * p * 2.05;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 N = normalize(vNormal);
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 L = normalize(uSunDir);
+
+          // Procedural rock micro-detail & wind-sculpted snow texture (no artificial horizontal banding)
+          float rockDetail = fbm2(vWorldPos.xz * 0.12 + vec2(vWorldPos.y * 0.04, -vWorldPos.y * 0.03));
+          float fineDetail = fbm2(vWorldPos.xz * 0.55 + vec2(3.1, 1.7));
+          float cragNoise = fbm2(vWorldPos.xz * 0.28 + vec2(vWorldPos.y * 0.12, 0.0));
+
+          // Subtle normal perturbation for crisp alpine ridges & wind-carved snow facets
+          vec3 detailN = normalize(N + vec3(
+            (rockDetail - 0.5) * 0.22 + (fineDetail - 0.5) * 0.08,
+            (fineDetail - 0.5) * 0.06,
+            (cragNoise - 0.5) * 0.22 + (fineDetail - 0.5) * 0.08
+          ));
+
+          // Generous alpine snowpack on peaks, ridges, and ledges; dark slate granite only on sheer cliff faces
+          float snowLine = 12.0 + (rockDetail - 0.5) * 14.0;
+          float heightFactor = smoothstep(snowLine, snowLine + 24.0, vWorldPos.y);
+          float slopeFactor = smoothstep(0.22, 0.62, detailN.y + (rockDetail - 0.45) * 0.28);
+          float summitCap = smoothstep(34.0, 56.0, vWorldPos.y) * smoothstep(0.12, 0.42, detailN.y);
+          float snowMask = clamp(max(heightFactor * slopeFactor, summitCap), 0.0, 1.0);
+
+          // Subtle dark alpine spruce/pine forest tint in the lowest valley walls
+          float treeLine = smoothstep(16.0, 0.0, vWorldPos.y + rockDetail * 6.0) * smoothstep(0.45, 0.80, N.y);
+
+          vec3 graniteCol = mix(vec3(0.15, 0.18, 0.25), vec3(0.32, 0.35, 0.42), cragNoise * 0.6 + fineDetail * 0.4);
+          vec3 pineCol = vec3(0.08, 0.14, 0.17);
+          vec3 baseRock = mix(graniteCol, pineCol, treeLine * 0.65);
+          vec3 snowAlbedo = mix(vec3(0.90, 0.94, 1.0), vec3(1.0, 0.99, 0.98), fineDetail * 0.35 + 0.65);
+          vec3 albedo = mix(baseRock, snowAlbedo, snowMask);
+
+          // ===================================================================
+          // ALPENGLOW & FIRST-LIGHT ELEVATION CURTAIN
+          // Cool glacier-blue shadowed snow vs. luminous pink & gold sunlit peaks
+          // ===================================================================
+          float NdotL = dot(detailN, L);
+          float diffuse = max(NdotL, 0.0);
+          float wrapLight = max((NdotL + 0.22) / 1.22, 0.0);
+
+          // Dynamic shadow-line altitude: kisses only the highest snowy summits at early dawn,
+          // then steadily sweeps down the mountain faces as the sun rises
+          float lightLineY = mix(42.0, 10.0, smoothstep(0.0, 0.95, uDawnProgress));
+          float directionalBias = dot(normalize(vec2(N.x, N.z) + 0.001), normalize(L.xz)) * 11.0;
+          float peakLightMask = smoothstep(lightLineY - 12.0, lightLineY + 12.0, vWorldPos.y + directionalBias);
+
+          // Vivid rose-pink on the highest first-touched snow, warming to rich molten gold
+          float summitAltitude = smoothstep(22.0, 66.0, vWorldPos.y);
+          vec3 pinkKiss = vec3(1.0, 0.44, 0.62);
+          vec3 goldGlow = vec3(1.0, 0.74, 0.34);
+          vec3 peakTint = mix(pinkKiss, goldGlow, smoothstep(0.16, 0.82, uDawnProgress));
+          // Blend both pink (on grazing high crests) and gold (on direct sun-facing snow)
+          vec3 directLightCol = mix(peakTint, goldGlow, diffuse * 0.52 + uDawnProgress * 0.30);
+          vec3 sunRadiance = directLightCol * mix(1.30, 1.75, uDawnProgress);
+
+          // Cool crisp alpine blue-violet skylight in shadowed snow so snow reads as snowy white-blue
+          float skyHemi = detailN.y * 0.5 + 0.5;
+          vec3 shadowDeep = mix(vec3(0.14, 0.21, 0.38), vec3(0.24, 0.34, 0.52), uDawnProgress);
+          vec3 shadowSky = mix(vec3(0.32, 0.42, 0.65), vec3(0.48, 0.58, 0.78), uDawnProgress);
+          vec3 ambient = mix(shadowDeep, shadowSky, skyHemi) * mix(0.75, 1.0, snowMask);
+          // Delicate rose-pink alpenglow grazing across the highest sunlit summits
+          ambient += pinkKiss * 0.22 * summitAltitude * snowMask * (0.30 + 0.70 * wrapLight);
+
+          // Soft wrap-lit alpenglow on upper peaks so central & flanking summits glow pink & gold
+          float alpenDiffuse = mix(diffuse, wrapLight * 0.78, summitAltitude * 0.55);
+
+          // Snow specular sheen & delicate frost sparkle
+          vec3 H = normalize(L + V);
+          float spec = pow(max(dot(detailN, H), 0.0), 40.0) * snowMask * peakLightMask;
+          float sparkleHash = hash21(floor(vWorldPos.xz * 4.2));
+          float sparkle = smoothstep(0.988, 1.0, sparkleHash) * pow(max(dot(detailN, H), 0.0), 12.0) * snowMask * peakLightMask * 1.1;
+
+          // Warm subsurface rim on snow ridges catching the sunrise
+          float rim = pow(1.0 - max(dot(detailN, V), 0.0), 2.8) * max(dot(V, -L), 0.0);
+          vec3 sss = mix(pinkKiss, goldGlow, 0.5) * rim * snowMask * peakLightMask * 0.45;
+
+          vec3 col = albedo * (ambient + sunRadiance * alpenDiffuse * peakLightMask)
+                   + sunRadiance * (spec * 0.24 + sparkle)
+                   + sss;
+
+          // ===================================================================
+          // INTEGRATED LIFTING VALLEY FOG (MULTI-OCTAVE BILLOWING SEA OF MIST)
+          // ===================================================================
+          float dist = length(cameraPosition - vWorldPos);
+
+          // Domain-warped drifting fog bank nestled in the valleys
+          vec2 fogUV = vWorldPos.xz * 0.010 + vec2(uTime * 0.016, -uTime * 0.011);
+          float fogWarp = fbm2(fogUV * 0.85 - vec2(uTime * 0.008, uTime * 0.006));
+          float fogNoise = fbm2(fogUV * 1.35 + vec2(fogWarp * 0.85));
+          float localFogTop = uFogHeight + (fogNoise - 0.45) * 16.0;
+
+          // Smooth analytical height-fog density that pools deeply in valleys and rises gracefully
+          float heightFog = smoothstep(localFogTop + 16.0, localFogTop - 20.0, vWorldPos.y);
+          heightFog = pow(heightFog, 1.25) * uFogDensity * (0.55 + 0.45 * smoothstep(20.0, 120.0, dist));
+          heightFog = clamp(heightFog, 0.0, 0.94);
+
+          // Cool pearlescent blue-lavender mist in the deep valley, catching rose-gold on its sunlit upper surface
+          float fogSunTouch = smoothstep(localFogTop - 12.0, localFogTop + 10.0, vWorldPos.y) * (0.35 + 0.65 * uDawnProgress);
+          float sunAlign = pow(max(dot(normalize(vWorldPos - cameraPosition), L), 0.0), 2.8);
+          vec3 valleyMistDark = mix(vec3(0.36, 0.43, 0.62), vec3(0.56, 0.62, 0.76), uDawnProgress);
+          vec3 valleyMistLit = mix(vec3(0.98, 0.72, 0.76), vec3(1.0, 0.90, 0.76), uDawnProgress);
+          vec3 valleyFogCol = mix(valleyMistDark, valleyMistLit, clamp(fogSunTouch * 0.8 + sunAlign * 0.55, 0.0, 1.0));
+
+          col = mix(col, valleyFogCol, heightFog);
+
+          // Aerial perspective haze toward the distant horizon
+          float aerial = 1.0 - exp(-pow(dist * 0.0023, 1.6));
+          vec3 horizonMix = mix(uSkyHorizon * 0.92, mix(pinkKiss, goldGlow, 0.55), sunAlign * 0.50);
+          col = mix(col, horizonMix, clamp(aerial * 0.72, 0.0, 0.78));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    scene.add(terrainMesh);
+
+    // =========================================================================
+    // 6. MULTI-LAYERED LIFTING VALLEY FOG (VOLUMETRIC-STYLE BILLOWING MIST)
+    // =========================================================================
+    const fogLayers = [];
+    const FOG_LAYER_COUNT = 5;
+
+    const fogLayerVert = /* glsl */ `
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `;
+
+    const fogLayerFrag = /* glsl */ `
+      precision highp float;
+
+      uniform float uTime;
+      uniform vec3 uSunDir;
+      uniform float uDawnProgress;
+      uniform vec3 uSunColor;
+      uniform vec3 uAlpenglowColor;
+      uniform float uLayerIndex;
+      uniform float uLayerAlpha;
+      uniform float uSeed;
+
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      float fbm2(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        mat2 r = mat2(0.8, 0.6, -0.6, 0.8);
+        for (int i = 0; i < 5; i++) {
+          v += a * noise2(p);
+          p = r * p * 2.02;
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        // Organic domain-warped billowing mist flowing slowly up & along the valley
+        vec2 p = vWorldPos.xz * 0.0085 + vec2(uSeed * 3.7, uSeed * 1.9);
+        vec2 drift1 = vec2(uTime * (0.014 + uLayerIndex * 0.003), -uTime * (0.011 + uLayerIndex * 0.002));
+        vec2 drift2 = vec2(-uTime * 0.009, uTime * 0.013);
+
+        float q = fbm2(p + drift1);
+        float w = fbm2(p * 1.45 + vec2(q * 1.25) + drift2);
+        float billow = smoothstep(0.32, 0.78, w);
+
+        // Concentrate mist along the central winding valley corridor & fade edges softly
+        // so wisps never create hard contour lines against the valley walls
+        float valleyCenter = sin(vWorldPos.z * 0.014) * 32.0 + cos(vWorldPos.z * 0.007) * 14.0;
+        float valleyMask = exp(-pow((vWorldPos.x - valleyCenter) / 68.0, 2.0));
+        float radialFade = smoothstep(0.48, 0.16, length(vUv - 0.5));
+        float nearCamFade = smoothstep(28.0, 88.0, length(cameraPosition - vWorldPos));
+
+        float alpha = billow * billow * valleyMask * radialFade * nearCamFade * uLayerAlpha;
+        if (alpha < 0.003) discard;
+
+        // Forward scattering & golden-pink top-lighting on upper mist wisps
+        vec3 viewDir = normalize(vWorldPos - cameraPosition);
+        float sunAlign = pow(max(dot(viewDir, normalize(uSunDir)), 0.0), 2.8);
+
+        vec3 coolMist = mix(vec3(0.44, 0.50, 0.70), vec3(0.64, 0.68, 0.80), uDawnProgress);
+        vec3 warmMist = mix(vec3(0.98, 0.72, 0.78), vec3(1.0, 0.90, 0.72), 0.35 + 0.55 * uDawnProgress);
+
+        float litWeight = clamp(uLayerIndex * 0.12 + sunAlign * 0.65 + w * 0.30 * uDawnProgress, 0.0, 1.0);
+        vec3 col = mix(coolMist, warmMist, litWeight);
+
+        // Subtle bright golden silver-lining along thin mist edges toward the sun
+        col += uSunColor * sunAlign * (1.0 - billow) * 0.38 * (0.35 + 0.65 * uDawnProgress);
+
+        gl_FragColor = vec4(col, alpha);
+      }
+    `;
+
+    const fogPlaneGeo = new THREE.PlaneGeometry(460, 440, 1, 1);
+    fogPlaneGeo.rotateX(-Math.PI / 2);
+
+    for (let i = 0; i < FOG_LAYER_COUNT; i++) {
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.NormalBlending,
+        uniforms: {
+          uTime: sharedUniforms.uTime,
+          uSunDir: sharedUniforms.uSunDir,
+          uDawnProgress: sharedUniforms.uDawnProgress,
+          uSunColor: sharedUniforms.uSunColor,
+          uAlpenglowColor: sharedUniforms.uAlpenglowColor,
+          uLayerIndex: { value: i },
+          uLayerAlpha: { value: 0.26 },
+          uSeed: { value: i * 1.37 + 0.5 }
+        },
+        vertexShader: fogLayerVert,
+        fragmentShader: fogLayerFrag
+      });
+      const mesh = new THREE.Mesh(fogPlaneGeo, mat);
+      const baseY = 12.0 + i * 4.2;
+      mesh.position.set(0, baseY, -18);
+      mesh.userData = { baseY, index: i };
+      scene.add(mesh);
+      fogLayers.push(mesh);
+    }
+
+    // =========================================================================
+    // 7. FLOATING SUNLIT ALPINE MIST & ICE-CRYSTAL MOTES
+    // =========================================================================
+    const MOTE_COUNT = 340;
+    const motePos = new Float32Array(MOTE_COUNT * 3);
+    const moteSeed = new Float32Array(MOTE_COUNT * 3);
+
+    for (let i = 0; i < MOTE_COUNT; i++) {
+      motePos[i * 3 + 0] = (Math.random() - 0.5) * 260;
+      motePos[i * 3 + 1] = 8 + Math.random() * 68;
+      motePos[i * 3 + 2] = -120 + Math.random() * 250;
+
+      moteSeed[i * 3 + 0] = Math.random() * Math.PI * 2;
+      moteSeed[i * 3 + 1] = 0.5 + Math.random() * 1.4;
+      moteSeed[i * 3 + 2] = 0.4 + Math.random() * 1.0;
+    }
+
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeed, 3));
+
+    const moteMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uDawnProgress: sharedUniforms.uDawnProgress,
+        uSunColor: sharedUniforms.uSunColor,
+        uAlpenglowColor: sharedUniforms.uAlpenglowColor,
+        uPixelRatio: { value: renderer.getPixelRatio() }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aSeed;
+        uniform float uTime;
+        uniform float uPixelRatio;
+        varying float vAlpha;
+        varying float vWarmth;
+
+        void main() {
+          vec3 p = position;
+          // Gentle upward thermal drift as the valley warms
+          float rise = mod(uTime * 1.35 * aSeed.y + aSeed.x * 12.0, 68.0);
+          p.y = 6.0 + rise;
+          p.x += sin(uTime * 0.25 * aSeed.y + aSeed.x) * 8.0;
+          p.z += cos(uTime * 0.20 * aSeed.y + aSeed.x * 1.3) * 6.0;
+
+          vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mvPos;
+
+          float dist = max(-mvPos.z, 1.0);
+          gl_PointSize = clamp((190.0 * aSeed.z * uPixelRatio) / dist, 1.5, 9.0);
+
+          float fadeY = smoothstep(6.0, 18.0, p.y) * smoothstep(74.0, 56.0, p.y);
+          float shimmer = 0.55 + 0.45 * sin(uTime * 1.6 + aSeed.x * 5.0);
+          vAlpha = fadeY * shimmer * smoothstep(260.0, 40.0, dist);
+          vWarmth = smoothstep(18.0, 58.0, p.y);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform float uDawnProgress;
+        uniform vec3 uSunColor;
+        uniform vec3 uAlpenglowColor;
+        varying float vAlpha;
+        varying float vWarmth;
+
+        void main() {
+          float d = length(gl_PointCoord - 0.5);
+          if (d > 0.5) discard;
+          float soft = pow(1.0 - d * 2.0, 2.2);
+          vec3 col = mix(uAlpenglowColor, uSunColor, clamp(vWarmth * 0.7 + uDawnProgress * 0.5, 0.0, 1.0));
+          gl_FragColor = vec4(col, soft * vAlpha * (0.28 + 0.34 * uDawnProgress));
+        }
+      `
+    });
+
+    const motes = new THREE.Points(moteGeo, moteMat);
+    scene.add(motes);
+
+    // =========================================================================
+    // 8. DAWN COLOR PALETTE & CONTINUOUS CINEMATIC ANIMATION LOOP
+    // =========================================================================
+    const cSunEarly = new THREE.Color(0xff7888);      // Rose-pink first light
+    const cSunMid = new THREE.Color(0xffb06b);        // Warm peach-gold
+    const cSunLate = new THREE.Color(0xffe19c);       // Radiant morning gold
+
+    const cAlpenEarly = new THREE.Color(0xff5282);    // Vivid alpine pink
+    const cAlpenLate = new THREE.Color(0xffb866);     // Golden crest glow
+
+    const cZenithEarly = new THREE.Color(0x0d1536);   // Deep twilight indigo
+    const cZenithLate = new THREE.Color(0x28487d);    // Crisp dawn azure
+
+    const cHorizonEarly = new THREE.Color(0xd96b7c);  // Rose dawn horizon
+    const cHorizonMid = new THREE.Color(0xf69a6f);    // Apricot glow
+    const cHorizonLate = new THREE.Color(0xfcd59a);   // Pale golden mist
+
+    const cShadowEarly = new THREE.Color(0x1f2f58);
+    const cShadowLate = new THREE.Color(0x3a527c);
+
+    const tmpColor = new THREE.Color();
+
+    function lerpThreeStop(out, c0, c1, c2, t) {
+      if (t < 0.5) {
+        out.copy(c0).lerp(c1, t * 2.0);
+      } else {
+        out.copy(c1).lerp(c2, (t - 0.5) * 2.0);
+      }
+      return out;
+    }
+
+    const clock = new THREE.Clock();
+
+    function updateScene(elapsed) {
+      sharedUniforms.uTime.value = elapsed;
+
+      // Start already in rich alpenglow (~0.18) so the first frame looks finished,
+      // then smoothly rise toward golden morning (~0.92) over ~42s and gently
+      // breathe across the golden-pink sunrise window so it never goes static.
+      const cycle = (Math.sin(elapsed * 0.075 - Math.PI * 0.32) * 0.5 + 0.5);
+      const dawn = 0.14 + cycle * 0.80;
+      sharedUniforms.uDawnProgress.value = dawn;
+
+      // Rising sun arc from behind the eastern alpine ridge, raking across the snowy peaks
+      const sunElev = THREE.MathUtils.lerp(0.045, 0.25, dawn);
+      const sunAzim = THREE.MathUtils.lerp(0.76, 0.56, dawn);
+      sharedUniforms.uSunDir.value.set(
+        Math.sin(sunAzim) * Math.cos(sunElev),
+        Math.sin(sunElev),
+        -Math.cos(sunAzim) * Math.cos(sunElev)
+      ).normalize();
+
+      // Update sky, alpenglow, and shadow palettes
+      lerpThreeStop(sharedUniforms.uSunColor.value, cSunEarly, cSunMid, cSunLate, dawn);
+      sharedUniforms.uAlpenglowColor.value.copy(cAlpenEarly).lerp(cAlpenLate, dawn);
+      sharedUniforms.uSkyZenith.value.copy(cZenithEarly).lerp(cZenithLate, dawn);
+      lerpThreeStop(sharedUniforms.uSkyHorizon.value, cHorizonEarly, cHorizonMid, cHorizonLate, dawn);
+      sharedUniforms.uShadowColor.value.copy(cShadowEarly).lerp(cShadowLate, dawn);
+
+      // Lifting valley fog: rises gently out of the trough and thins into wispy golden mist
+      const liftFactor = THREE.MathUtils.smoothstep(dawn, 0.12, 0.95);
+      sharedUniforms.uFogHeight.value = THREE.MathUtils.lerp(24.0, 38.0, liftFactor);
+      sharedUniforms.uFogDensity.value = THREE.MathUtils.lerp(0.92, 0.44, liftFactor);
+
+      for (let i = 0; i < fogLayers.length; i++) {
+        const layer = fogLayers[i];
+        const { baseY, index } = layer.userData;
+        // Upper wisps lift faster than the dense valley floor mist
+        const liftOffset = liftFactor * (8.0 + index * 3.8);
+        const gentleBob = Math.sin(elapsed * 0.22 + index * 0.9) * 0.7;
+        layer.position.y = baseY + liftOffset + gentleBob;
+
+        // Subtle thinning as the fog lifts and warms
+        const baseAlpha = 0.25 - index * 0.018;
+        const thinFactor = THREE.MathUtils.lerp(1.0, 0.48, liftFactor);
+        layer.material.uniforms.uLayerAlpha.value = baseAlpha * thinFactor;
+      }
+
+      // Smooth, contemplative aerial camera glide over the valley toward the peaks
+      const camX = Math.sin(elapsed * 0.065) * 26.0;
+      const camY = 39.0 + Math.sin(elapsed * 0.095) * 4.5 + liftFactor * 5.0;
+      const camZ = 148.0 - Math.sin(elapsed * 0.05) * 18.0;
+      camera.position.set(camX, camY, camZ);
+
+      const lookX = Math.sin(elapsed * 0.045) * 14.0 - 4.0;
+      const lookY = 30.0 + dawn * 4.0;
+      const lookZ = -95.0;
+      camera.lookAt(lookX, lookY, lookZ);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const elapsed = clock.getElapsedTime();
+      updateScene(elapsed);
+      renderer.render(scene, camera);
+    }
+
+    // Render frame 0 immediately so there is zero blank flash
+    updateScene(0);
+    renderer.render(scene, camera);
+    animate();
+
+    // =========================================================================
+    // 9. RESPONSIVE RESIZE
+    // =========================================================================
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(w, h);
+      moteMat.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+    });
+  </script>
+</body>
+</html>

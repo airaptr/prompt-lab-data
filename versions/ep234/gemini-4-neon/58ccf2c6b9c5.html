@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sunlit Farmers' Market</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #d8c8ae;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  #canvas-wrap {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(255,248,235,0) 58%, rgba(56,36,20,0.22) 100%);
+  }
+</style>
+</head>
+<body>
+<div id="canvas-wrap"></div>
+<div class="vignette"></div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ============================================================================
+// Deterministic PRNG for consistent, rich layout
+// ============================================================================
+let seed = 42197;
+function rand() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+function randRange(a, b) { return a + (b - a) * rand(); }
+function pick(arr) { return arr[Math.floor(rand() * arr.length)]; }
+
+// ============================================================================
+// Scene, Renderer, Camera
+// ============================================================================
+const wrap = document.getElementById('canvas-wrap');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+wrap.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe8dec9);
+scene.fog = new THREE.FogExp2(0xeae0cc, 0.0085);
+
+const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.5, 160);
+camera.position.set(22, 27, 25);
+camera.lookAt(0, 0.5, 0);
+
+// ============================================================================
+// Warm Morning Lighting
+// ============================================================================
+const hemiLight = new THREE.HemisphereLight(0xfff6e5, 0xb89672, 0.85);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xfff1d6, 2.15);
+sunLight.position.set(20, 32, 16);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.width = 2048;
+sunLight.shadow.mapSize.height = 2048;
+sunLight.shadow.camera.near = 5;
+sunLight.shadow.camera.far = 85;
+const d = 24;
+sunLight.shadow.camera.left = -d;
+sunLight.shadow.camera.right = d;
+sunLight.shadow.camera.top = d;
+sunLight.shadow.camera.bottom = -d;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.025;
+scene.add(sunLight);
+
+const fillLight = new THREE.DirectionalLight(0xaad0f5, 0.42);
+fillLight.position.set(-18, 14, -15);
+scene.add(fillLight);
+
+// ============================================================================
+// Procedural Canvas Textures (zero network latency)
+// ============================================================================
+function makeCobbleTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#c8b89d';
+  ctx.fillRect(0, 0, 512, 512);
+
+  const rows = 16;
+  const rowH = 512 / rows;
+  const palette = ['#ddd0b8', '#d4c4a8', '#cbb89a', '#e2d7c3', '#c7b293', '#d8cab0'];
+
+  for (let r = 0; r < rows; r++) {
+    const cols = 8;
+    const colW = 512 / cols;
+    const offset = (r % 2) * (colW * 0.5);
+    for (let col = -1; col <= cols; col++) {
+      const x = col * colW + offset;
+      const y = r * rowH;
+      const pad = 2.5;
+      ctx.fillStyle = palette[(r * 7 + col * 13 + 32) % palette.length];
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(x + pad, y + pad, colW - pad * 2, rowH - pad * 2, 5);
+      } else {
+        ctx.rect(x + pad, y + pad, colW - pad * 2, rowH - pad * 2);
+      }
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(110, 92, 70, 0.25)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(9, 9);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeStripeTexture(colorA, colorB, stripes = 10) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  const w = 256 / stripes;
+  for (let i = 0; i < stripes; i++) {
+    ctx.fillStyle = i % 2 === 0 ? colorA : colorB;
+    ctx.fillRect(i * w, 0, w + 1, 256);
+  }
+  // Subtle woven fabric grain
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  for (let y = 0; y < 256; y += 4) ctx.fillRect(0, y, 256, 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.04)';
+  for (let x = 0; x < 256; x += 6) ctx.fillRect(x, 0, 1, 256);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeWoodTexture(baseHex = '#a87849', grainHex = '#8c5e35') {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.fillStyle = grainHex;
+  for (let i = 0; i < 42; i++) {
+    const y = (i * 6.3) % 256;
+    ctx.globalAlpha = 0.14 + (i % 3) * 0.05;
+    ctx.fillRect(0, y, 256, 2);
+  }
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = '#5c3b1e';
+  for (let y = 64; y < 256; y += 64) ctx.fillRect(0, y, 256, 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const cobbleTex = makeCobbleTexture();
+const woodTex = makeWoodTexture('#b38152', '#8c5d34');
+const darkWoodTex = makeWoodTexture('#7c5333', '#5c3a1f');
+
+const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.85 });
+const darkWoodMat = new THREE.MeshStandardMaterial({ map: darkWoodTex, roughness: 0.88 });
+const stoneMat = new THREE.MeshStandardMaterial({ color: 0xd9ceba, roughness: 0.9 });
+const stoneTrimMat = new THREE.MeshStandardMaterial({ color: 0xcabaa0, roughness: 0.85 });
+const terracottaMat = new THREE.MeshStandardMaterial({ color: 0xc96c48, roughness: 0.82 });
+
+// ============================================================================
+// Plaza Ground, Center Courtyard Ring & Fountain
+// ============================================================================
+const plaza = new THREE.Mesh(
+  new THREE.PlaneGeometry(76, 76),
+  new THREE.MeshStandardMaterial({ map: cobbleTex, roughness: 0.92 })
+);
+plaza.rotation.x = -Math.PI / 2;
+plaza.receiveShadow = true;
+scene.add(plaza);
+
+// Decorative circular stone inlay around center fountain
+const ringGeo = new THREE.RingGeometry(3.2, 4.6, 48);
+const ringMat = new THREE.MeshStandardMaterial({ color: 0xe3d6be, roughness: 0.9, side: THREE.DoubleSide });
+const centerRing = new THREE.Mesh(ringGeo, ringMat);
+centerRing.rotation.x = -Math.PI / 2;
+centerRing.position.y = 0.015;
+centerRing.receiveShadow = true;
+scene.add(centerRing);
+
+// Cross-aisle subtle warm paving strips
+const aisleStripMat = new THREE.MeshStandardMaterial({ color: 0xd8c8ac, roughness: 0.92 });
+for (const [w, l] of [[3.2, 34], [34, 3.2]]) {
+  const strip = new THREE.Mesh(new THREE.PlaneGeometry(w, l), aisleStripMat);
+  strip.rotation.x = -Math.PI / 2;
+  strip.position.y = 0.008;
+  strip.receiveShadow = true;
+  scene.add(strip);
+}
+
+// Central Stone Fountain
+const fountainGroup = new THREE.Group();
+scene.add(fountainGroup);
+
+const basinOuter = new THREE.Mesh(new THREE.CylinderGeometry(2.55, 2.7, 0.58, 24), stoneMat);
+basinOuter.position.y = 0.29;
+basinOuter.castShadow = true;
+basinOuter.receiveShadow = true;
+fountainGroup.add(basinOuter);
+
+const basinRim = new THREE.Mesh(new THREE.TorusGeometry(2.45, 0.16, 10, 28), stoneTrimMat);
+basinRim.rotation.x = Math.PI / 2;
+basinRim.position.y = 0.58;
+basinRim.castShadow = true;
+basinRim.receiveShadow = true;
+fountainGroup.add(basinRim);
+
+const waterMat = new THREE.MeshStandardMaterial({
+  color: 0x52b6c9,
+  roughness: 0.18,
+  metalness: 0.15,
+  transparent: true,
+  opacity: 0.88
+});
+const waterDisc = new THREE.Mesh(new THREE.CircleGeometry(2.35, 28), waterMat);
+waterDisc.rotation.x = -Math.PI / 2;
+waterDisc.position.y = 0.48;
+fountainGroup.add(waterDisc);
+
+const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.65, 1.35, 16), stoneMat);
+pedestal.position.y = 0.72;
+pedestal.castShadow = true;
+pedestal.receiveShadow = true;
+fountainGroup.add(pedestal);
+
+const upperBowl = new THREE.Mesh(new THREE.CylinderGeometry(1.05, 0.35, 0.32, 18), stoneTrimMat);
+upperBowl.position.y = 1.38;
+upperBowl.castShadow = true;
+fountainGroup.add(upperBowl);
+
+const finial = new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 10), stoneMat);
+finial.position.y = 1.66;
+finial.castShadow = true;
+fountainGroup.add(finial);
+
+// Animated fountain water droplets
+const dropletCount = 48;
+const dropletGeo = new THREE.SphereGeometry(0.055, 6, 6);
+const dropletMat = new THREE.MeshStandardMaterial({
+  color: 0xdff8ff,
+  roughness: 0.1,
+  transparent: true,
+  opacity: 0.85
+});
+const droplets = [];
+for (let i = 0; i < dropletCount; i++) {
+  const m = new THREE.Mesh(dropletGeo, dropletMat);
+  const angle = (i / dropletCount) * Math.PI * 2 + (i % 3) * 0.2;
+  const phase = rand();
+  const radius = i % 2 === 0 ? 1.55 : 0.82;
+  const peak = i % 2 === 0 ? 2.45 : 1.98;
+  fountainGroup.add(m);
+  droplets.push({ mesh: m, angle, phase, radius, peak, speed: 0.85 + rand() * 0.3 });
+}
+
+// Fountain surface ripple rings
+const ripples = [];
+for (let i = 0; i < 3; i++) {
+  const rMesh = new THREE.Mesh(
+    new THREE.RingGeometry(0.3, 0.36, 24),
+    new THREE.MeshBasicMaterial({ color: 0xe6fbff, transparent: true, opacity: 0.5, side: THREE.DoubleSide })
+  );
+  rMesh.rotation.x = -Math.PI / 2;
+  rMesh.position.y = 0.5;
+  fountainGroup.add(rMesh);
+  ripples.push({ mesh: rMesh, phase: i / 3 });
+}
+
+// ============================================================================
+// Perimeter Trees & Planters (swaying canopies)
+// ============================================================================
+const swayingTrees = [];
+const foliageColors = [0x5d8f44, 0x6ca34f, 0x4f7f3c, 0x7aad53];
+const citrusMat = new THREE.MeshStandardMaterial({ color: 0xf49422, roughness: 0.45 });
+
+function addTree(x, z, scale = 1, hasCitrus = false) {
+  const g = new THREE.Group();
+  g.position.set(x, 0, z);
+
+  // Terracotta planter box
+  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.75 * scale, 0.58 * scale, 0.72 * scale, 12), terracottaMat);
+  pot.position.y = 0.36 * scale;
+  pot.castShadow = true;
+  pot.receiveShadow = true;
+  g.add(pot);
+
+  const soil = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.68 * scale, 0.68 * scale, 0.08, 12),
+    new THREE.MeshStandardMaterial({ color: 0x5c422c, roughness: 0.95 })
+  );
+  soil.position.y = 0.71 * scale;
+  g.add(soil);
+
+  // Trunk
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14 * scale, 0.2 * scale, 1.9 * scale, 8), darkWoodMat);
+  trunk.position.y = 1.55 * scale;
+  trunk.castShadow = true;
+  g.add(trunk);
+
+  // Leafy crown
+  const crown = new THREE.Group();
+  crown.position.y = 2.6 * scale;
+  const blobs = [
+    [0, 0.25, 0, 1.15],
+    [0.65, -0.05, 0.3, 0.85],
+    [-0.6, 0.0, 0.4, 0.88],
+    [0.2, -0.1, -0.68, 0.86],
+    [-0.45, 0.15, -0.5, 0.78]
+  ];
+  blobs.forEach(([bx, by, bz, br], idx) => {
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: foliageColors[(idx + Math.floor(Math.abs(x + z))) % foliageColors.length],
+      roughness: 0.82
+    });
+    const sphere = new THREE.Mesh(new THREE.DodecahedronGeometry(br * scale, 1), leafMat);
+    sphere.position.set(bx * scale, by * scale, bz * scale);
+    sphere.castShadow = true;
+    sphere.receiveShadow = true;
+    crown.add(sphere);
+  });
+
+  if (hasCitrus) {
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + rand() * 0.5;
+      const r = (0.75 + rand() * 0.45) * scale;
+      const fruit = new THREE.Mesh(new THREE.SphereGeometry(0.11 * scale, 7, 6), citrusMat);
+      fruit.position.set(Math.cos(a) * r, randRange(-0.25, 0.45) * scale, Math.sin(a) * r);
+      crown.add(fruit);
+    }
+  }
+
+  g.add(crown);
+  scene.add(g);
+  swayingTrees.push({ crown, phase: rand() * Math.PI * 2, amp: 0.035 + rand() * 0.02 });
+}
+
+// Place trees framing the market corners and edges
+const treeSpots = [
+  [-15.5, -14.5, 1.15, true], [15.5, -14.5, 1.1, false],
+  [-15.5, 14.5, 1.1, false], [15.5, 14.5, 1.18, true],
+  [-17.2, 0, 1.05, true], [17.2, 0, 1.08, false],
+  [0, -16.8, 1.1, true], [0, 16.8, 1.05, false],
+  [-12.5, -16.5, 0.88, false], [12.5, 16.5, 0.9, true]
+];
+treeSpots.forEach(([x, z, s, c]) => addTree(x, z, s, c));
+
+// ============================================================================
+// Market Stalls, Produce, Flowers, Flapping Awnings & Bunting
+// ============================================================================
+const awningThemes = [
+  ['#d94e3b', '#fbf5e6'], // terracotta red & cream
+  ['#2f6fb0', '#f9f6ef'], // cobalt blue & white
+  ['#e39b27', '#fff8e8'], // marigold & cream
+  ['#3f8c5c', '#f8f4e8'], // sage emerald & cream
+  ['#c9426b', '#fdf0f3'], // raspberry & blush
+  ['#7b58a6', '#f7f3fc'], // lavender & cream
+  ['#1f8a8a', '#f2faf9'], // mediterranean teal & white
+  ['#d96c2b', '#fff5e4']  // tangerine & cream
+];
+
+const animatedAwnings = [];
+const buntingLines = [];
+const stallBrowsePoints = []; // { x, z, lookX, lookZ, stallId }
+const vendorSpots = [];       // { x, z, rotY, stallId }
+
+// Shared small geometries for produce & flowers (fast & crisp)
+const sphereSmGeo = new THREE.SphereGeometry(0.11, 8, 6);
+const sphereMdGeo = new THREE.SphereGeometry(0.16, 9, 7);
+const melonGeo = new THREE.SphereGeometry(0.22, 10, 8);
+melonGeo.scale(1.3, 0.92, 0.92);
+const crateBoxGeo = new THREE.BoxGeometry(0.86, 0.24, 0.68);
+const bucketGeo = new THREE.CylinderGeometry(0.22, 0.16, 0.44, 10);
+const stemGeo = new THREE.CylinderGeometry(0.018, 0.022, 0.36, 5);
+const petalDiscGeo = new THREE.CylinderGeometry(0.11, 0.06, 0.06, 7);
+const baguetteGeo = new THREE.CapsuleGeometry(0.07, 0.42, 4, 7);
+
+const leafGreenMat = new THREE.MeshStandardMaterial({ color: 0x3f7d3a, roughness: 0.8 });
+const bucketMetalMat = new THREE.MeshStandardMaterial({ color: 0x8d9aa3, roughness: 0.45, metalness: 0.35 });
+const wickerMat = new THREE.MeshStandardMaterial({ color: 0xc99c5b, roughness: 0.9 });
+const breadMat = new THREE.MeshStandardMaterial({ color: 0xd99b43, roughness: 0.78 });
+const honeyMat = new THREE.MeshStandardMaterial({ color: 0xe8a317, roughness: 0.2, metalness: 0.1 });
+
+function makeFruitPile(group, cx, cy, cz, colorHex, count = 11, scale = 1, isMelon = false) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: colorHex,
+    roughness: isMelon ? 0.55 : 0.42,
+    metalness: 0.04
+  });
+  const geo = isMelon ? melonGeo : (scale > 1.15 ? sphereMdGeo : sphereSmGeo);
+  for (let i = 0; i < count; i++) {
+    const m = new THREE.Mesh(geo, mat);
+    const layer = i < Math.ceil(count * 0.65) ? 0 : 1;
+    const spreadX = layer === 0 ? 0.3 : 0.18;
+    const spreadZ = layer === 0 ? 0.22 : 0.13;
+    m.position.set(
+      cx + randRange(-spreadX, spreadX),
+      cy + 0.13 + layer * 0.12 * scale,
+      cz + randRange(-spreadZ, spreadZ)
+    );
+    if (!isMelon) m.scale.setScalar(scale * randRange(0.88, 1.12));
+    else m.rotation.y = randRange(0, Math.PI);
+    m.castShadow = true;
+    group.add(m);
+  }
+}
+
+function makeFlowerBucket(group, cx, cy, cz, bloomColor, centerColor = null, tall = false) {
+  const bucket = new THREE.Mesh(bucketGeo, rand() > 0.45 ? bucketMetalMat : terracottaMat);
+  bucket.position.set(cx, cy + 0.22, cz);
+  bucket.castShadow = true;
+  group.add(bucket);
+
+  const bloomMat = new THREE.MeshStandardMaterial({ color: bloomColor, roughness: 0.65 });
+  const centerMat = centerColor ? new THREE.MeshStandardMaterial({ color: centerColor, roughness: 0.8 }) : null;
+  const n = 7;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + randRange(-0.2, 0.2);
+    const r = i === 0 ? 0.02 : randRange(0.08, 0.16);
+    const h = (tall ? 0.46 : 0.34) + randRange(-0.06, 0.08);
+    const fx = cx + Math.cos(a) * r;
+    const fz = cz + Math.sin(a) * r;
+
+    const stem = new THREE.Mesh(stemGeo, leafGreenMat);
+    stem.position.set(fx, cy + 0.36, fz);
+    stem.rotation.z = -Math.cos(a) * 0.22;
+    stem.rotation.x = Math.sin(a) * 0.22;
+    group.add(stem);
+
+    const head = new THREE.Mesh(petalDiscGeo, bloomMat);
+    head.position.set(fx + Math.cos(a) * 0.06, cy + 0.24 + h, fz + Math.sin(a) * 0.06);
+    head.rotation.z = -Math.cos(a) * 0.35;
+    head.rotation.x = Math.sin(a) * 0.35;
+    head.castShadow = true;
+    group.add(head);
+
+    if (centerMat) {
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(0.055, 6, 5), centerMat);
+      dot.position.copy(head.position);
+      dot.position.y += 0.025;
+      group.add(dot);
+    }
+  }
+}
+
+function createFlappingAwning(width, depth, colorA, colorB, stallGroup) {
+  const segX = 16;
+  const segZ = 9;
+  const geo = new THREE.PlaneGeometry(width, depth, segX, segZ);
+  geo.rotateX(-Math.PI / 2);
+
+  // Shape into pitched canopy roof + hanging front valance flap
+  const pos = geo.attributes.position;
+  const basePos = new Float32Array(pos.count * 3);
+  const weight = new Float32Array(pos.count);
+
+  const halfW = width * 0.5;
+  const halfD = depth * 0.5;
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i); // -halfD (back) to +halfD (front)
+    const nz = (z + halfD) / depth; // 0 at back, 1 at front edge
+
+    let y, finalZ, w;
+    if (nz <= 0.8) {
+      // Main sloped roof
+      const roofT = nz / 0.8;
+      y = 2.86 - roofT * 0.56;
+      finalZ = -halfD + roofT * (depth * 0.94);
+      // Slight natural catenary sag between side poles
+      const nx = Math.abs(x) / halfW;
+      const edgePin = Math.min(1, roofT * 2.2) * (1 - Math.pow(nx, 3) * 0.65);
+      y -= Math.sin(roofT * Math.PI) * 0.05 * (1 - nx * 0.5);
+      w = edgePin * 0.55;
+    } else {
+      // Hanging front valance flap with scalloped bottom
+      const flapT = (nz - 0.8) / 0.2;
+      const scallop = Math.abs(Math.sin((x + halfW) * 3.4)) * 0.08 * flapT;
+      y = 2.30 - flapT * 0.36 - scallop;
+      finalZ = -halfD + depth * 0.94 + flapT * 0.06;
+      w = 0.65 + flapT * 0.75; // flaps freely in the breeze!
+    }
+
+    pos.setXYZ(i, x, y, finalZ);
+    basePos[i * 3] = x;
+    basePos[i * 3 + 1] = y;
+    basePos[i * 3 + 2] = finalZ;
+    weight[i] = w;
+  }
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: makeStripeTexture(colorA, colorB, 10),
+    roughness: 0.78,
+    metalness: 0.02,
+    side: THREE.DoubleSide
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  stallGroup.add(mesh);
+
+  animatedAwnings.push({
+    mesh,
+    geo,
+    basePos,
+    weight,
+    phase: rand() * Math.PI * 2,
+    worldX: 0,
+    worldZ: 0
+  });
+  return animatedAwnings[animatedAwnings.length - 1];
+}
+
+const stallPostTops = []; // world positions for stringing overhead bunting
+
+function createMarketStall(cfg, idx) {
+  const { x, z, rotY, kind, themeIdx } = cfg;
+  const g = new THREE.Group();
+  g.position.set(x, 0, z);
+  g.rotation.y = rotY;
+  scene.add(g);
+
+  const W = 3.35;
+  const D = 2.05;
+  const [colA, colB] = awningThemes[themeIdx % awningThemes.length];
+
+  // Four timber corner posts
+  const postCoords = [
+    [-W * 0.47, 1.38, -D * 0.44, 2.76],
+    [ W * 0.47, 1.38, -D * 0.44, 2.76],
+    [-W * 0.47, 1.15,  D * 0.44, 2.30],
+    [ W * 0.47, 1.15,  D * 0.44, 2.30]
+  ];
+  postCoords.forEach(([px, py, pz, ph]) => {
+    const p = new THREE.Mesh(new THREE.BoxGeometry(0.11, ph, 0.11), darkWoodMat);
+    p.position.set(px, ph * 0.5, pz);
+    p.castShadow = true;
+    p.receiveShadow = true;
+    g.add(p);
+  });
+
+  // Record front-left and front-right post tops in world space for bunting
+  const vL = new THREE.Vector3(-W * 0.47, 2.28, D * 0.44).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY).add(new THREE.Vector3(x, 0, z));
+  const vR = new THREE.Vector3( W * 0.47, 2.28, D * 0.44).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY).add(new THREE.Vector3(x, 0, z));
+  stallPostTops.push({ id: idx, left: vL, right: vR, center: new THREE.Vector3(x, 2.28, z) });
+
+  // Main display counter table
+  const tableTop = new THREE.Mesh(new THREE.BoxGeometry(W - 0.16, 0.1, D * 0.64), woodMat);
+  tableTop.position.set(0, 0.88, 0.22);
+  tableTop.castShadow = true;
+  tableTop.receiveShadow = true;
+  g.add(tableTop);
+
+  // Table skirt / wooden front apron
+  const apron = new THREE.Mesh(new THREE.BoxGeometry(W - 0.22, 0.78, D * 0.56), woodMat);
+  apron.position.set(0, 0.44, 0.22);
+  apron.castShadow = true;
+  apron.receiveShadow = true;
+  g.add(apron);
+
+  // Colored fabric table runner draped on front
+  const runner = new THREE.Mesh(
+    new THREE.BoxGeometry(W - 0.12, 0.26, 0.05),
+    new THREE.MeshStandardMaterial({ color: colA, roughness: 0.85 })
+  );
+  runner.position.set(0, 0.76, 0.22 + D * 0.32);
+  g.add(runner);
+
+  // Slanted wooden display crates on top of table
+  const cratePositions = [-1.02, 0, 1.02];
+  if (kind === 'fruit') {
+    const fruitSets = [
+      [0xf58216, 0xf2d027, 0xd63229], // oranges, lemons, red apples
+      [0x6cb83b, 0xd63229, 0x803794], // green apples, strawberries, grapes
+      [0xf28c28, 0xe85a71, 0xf5d442], // peaches, plums/berries, bananas
+      [0x2e7d32, 0xe64539, 0xf2a922]  // watermelons, tomatoes, citrus
+    ];
+    const colors = fruitSets[idx % fruitSets.length];
+    cratePositions.forEach((cx, ci) => {
+      const crate = new THREE.Mesh(crateBoxGeo, darkWoodMat);
+      crate.position.set(cx, 1.04, 0.22);
+      crate.rotation.x = 0.16;
+      crate.castShadow = true;
+      crate.receiveShadow = true;
+      g.add(crate);
+
+      const isMelon = (idx % fruitSets.length === 3 && ci === 0);
+      makeFruitPile(g, cx, 1.05, 0.22, colors[ci], isMelon ? 5 : 12, isMelon ? 1.1 : 1.0, isMelon);
+    });
+
+    // Extra side baskets on the cobblestone in front of stall
+    const b1 = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.24, 0.38, 10), wickerMat);
+    b1.position.set(-1.25, 0.19, 1.05);
+    b1.castShadow = true;
+    g.add(b1);
+    makeFruitPile(g, -1.25, 0.3, 1.05, colors[0], 7, 1.05, false);
+
+    const b2 = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.24, 0.38, 10), wickerMat);
+    b2.position.set(1.25, 0.19, 1.05);
+    b2.castShadow = true;
+    g.add(b2);
+    makeFruitPile(g, 1.25, 0.3, 1.05, colors[2], 7, 1.05, false);
+
+  } else if (kind === 'flowers') {
+    const flowerPalettes = [
+      [[0xf7c927, 0x5c3614, true], [0xe63956, null, false], [0xff8c42, 0x703010, false]], // sunflowers, tulips, marigolds
+      [[0x9c6ade, null, true], [0xf26b98, null, false], [0xffffff, 0xf5d033, false]],     // lavender, roses, daisies
+      [[0x63a4ff, null, false], [0xffb7c5, null, false], [0xffe066, 0xb87333, true]],     // hydrangeas, peonies, sunflowers
+      [[0xf55849, 0x3b1e0a, false], [0xffd166, null, true], [0xb86bff, null, false]]      // poppies, yellow tulips, lilacs
+    ];
+    const pal = flowerPalettes[idx % flowerPalettes.length];
+    // Buckets on the table
+    [-1.1, -0.38, 0.38, 1.1].forEach((bx, bi) => {
+      const [bc, cc, tall] = pal[bi % pal.length];
+      makeFlowerBucket(g, bx, 0.93, 0.18, bc, cc, tall);
+    });
+    // Floor buckets lining the front of the flower stall
+    [-1.18, -0.58, 0.58, 1.18].forEach((bx, bi) => {
+      const [bc, cc, tall] = pal[(bi + 1) % pal.length];
+      makeFlowerBucket(g, bx, 0.0, 1.06, bc, cc, tall);
+    });
+
+  } else {
+    // Artisan bakery, honey & fresh herbs stall
+    cratePositions.forEach((cx, ci) => {
+      const crate = new THREE.Mesh(crateBoxGeo, wickerMat);
+      crate.position.set(cx, 1.02, 0.22);
+      crate.rotation.x = 0.12;
+      crate.castShadow = true;
+      g.add(crate);
+
+      if (ci === 0) {
+        for (let b = 0; b < 4; b++) {
+          const loaf = new THREE.Mesh(baguetteGeo, breadMat);
+          loaf.position.set(cx - 0.24 + b * 0.16, 1.18, 0.22);
+          loaf.rotation.x = Math.PI * 0.44;
+          loaf.rotation.z = randRange(-0.1, 0.1);
+          loaf.castShadow = true;
+          g.add(loaf);
+        }
+      } else if (ci === 1) {
+        for (let h = 0; h < 6; h++) {
+          const jar = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.22, 8), honeyMat);
+          jar.position.set(cx - 0.22 + (h % 3) * 0.22, 1.21, 0.1 + Math.floor(h / 3) * 0.22);
+          jar.castShadow = true;
+          g.add(jar);
+        }
+      } else {
+        // Potted green herbs & bright pumpkins
+        makeFruitPile(g, cx, 1.05, 0.22, 0xe87320, 6, 1.15, false);
+      }
+    });
+    makeFlowerBucket(g, -1.25, 0, 1.05, 0x52a846, null, false);
+    makeFlowerBucket(g, 1.25, 0, 1.05, 0xf2b705, 0x5c3614, true);
+  }
+
+  // Flapping striped awning
+  const awningRec = createFlappingAwning(W + 0.36, D + 0.56, colA, colB, g);
+  awningRec.worldX = x;
+  awningRec.worldZ = z;
+
+  // Register browse point in front of stall for shoppers
+  const frontVec = new THREE.Vector3(0, 0, 1.95).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY);
+  stallBrowsePoints.push({
+    x: x + frontVec.x,
+    z: z + frontVec.z,
+    lookX: x,
+    lookZ: z,
+    stallId: idx
+  });
+
+  // Register vendor standing behind counter
+  const backVec = new THREE.Vector3(0, 0, -0.58).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY);
+  vendorSpots.push({
+    x: x + backVec.x,
+    z: z + backVec.z,
+    rotY: rotY,
+    stallId: idx
+  });
+}
+
+// 16 colorful market stalls arranged in 4 bustling quadrants
+const stallConfigs = [
+  // NW Quadrant
+  { x: -6.4,  z: -5.4,  rotY: 0,           kind: 'fruit',   themeIdx: 0 },
+  { x: -10.8, z: -5.4,  rotY: 0,           kind: 'flowers', themeIdx: 1 },
+  { x: -5.4,  z: -10.8, rotY: Math.PI / 2, kind: 'fruit',   themeIdx: 2 },
+  { x: -10.6, z: -10.8, rotY: 0,           kind: 'flowers', themeIdx: 4 },
+
+  // NE Quadrant
+  { x: 6.4,   z: -5.4,  rotY: 0,            kind: 'flowers', themeIdx: 5 },
+  { x: 10.8,  z: -5.4,  rotY: 0,            kind: 'fruit',   themeIdx: 3 },
+  { x: 5.4,   z: -10.8, rotY: -Math.PI / 2, kind: 'bakery',  themeIdx: 7 },
+  { x: 10.6,  z: -10.8, rotY: 0,            kind: 'fruit',   themeIdx: 0 },
+
+  // SW Quadrant
+  { x: -6.4,  z: 5.4,   rotY: Math.PI,     kind: 'flowers', themeIdx: 6 },
+  { x: -10.8, z: 5.4,   rotY: Math.PI,     kind: 'fruit',   themeIdx: 2 },
+  { x: -5.4,  z: 10.8,  rotY: Math.PI / 2, kind: 'bakery',  themeIdx: 0 },
+  { x: -10.6, z: 10.8,  rotY: Math.PI,     kind: 'flowers', themeIdx: 5 },
+
+  // SE Quadrant
+  { x: 6.4,   z: 5.4,   rotY: Math.PI,      kind: 'fruit',   themeIdx: 1 },
+  { x: 10.8,  z: 5.4,   rotY: Math.PI,      kind: 'flowers', themeIdx: 4 },
+  { x: 5.4,   z: 10.8,  rotY: -Math.PI / 2, kind: 'fruit',   themeIdx: 3 },
+  { x: 10.6,  z: 10.8,  rotY: Math.PI,      kind: 'flowers', themeIdx: 7 }
+];
+
+stallConfigs.forEach((cfg, idx) => createMarketStall(cfg, idx));
+
+// ============================================================================
+// Overhead Colorful Bunting Flags Strung Across Aisles
+// ============================================================================
+const buntingPalette = [0xe84a3c, 0xf5b727, 0x3b82c4, 0x4ca662, 0xe86b99, 0x9b6bd6, 0xff8a3d];
+const flagShape = new THREE.Shape();
+flagShape.moveTo(-0.16, 0);
+flagShape.lineTo(0.16, 0);
+flagShape.lineTo(0, -0.34);
+flagShape.closePath();
+const flagGeo = new THREE.ShapeGeometry(flagShape);
+const flagMats = buntingPalette.map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.75, side: THREE.DoubleSide }));
+const ropeMat = new THREE.LineBasicMaterial({ color: 0x6e5a44 });
+
+function addBuntingString(pA, pB) {
+  const dist = pA.distanceTo(pB);
+  const sag = Math.min(0.85, dist * 0.085);
+  const count = Math.max(7, Math.floor(dist * 1.65));
+  const flags = [];
+  const curvePts = [];
+
+  for (let i = 0; i <= 16; i++) {
+    const t = i / 16;
+    const pt = new THREE.Vector3().lerpVectors(pA, pB, t);
+    pt.y -= Math.sin(t * Math.PI) * sag;
+    curvePts.push(pt);
+  }
+  const lineGeo = new THREE.BufferGeometry().setFromPoints(curvePts);
+  const rope = new THREE.Line(lineGeo, ropeMat);
+  scene.add(rope);
+
+  const dir = new THREE.Vector3().subVectors(pB, pA);
+  const angleY = Math.atan2(dir.x, dir.z) + Math.PI / 2;
+
+  for (let i = 1; i < count; i++) {
+    const t = i / count;
+    const pt = new THREE.Vector3().lerpVectors(pA, pB, t);
+    pt.y -= Math.sin(t * Math.PI) * sag;
+    const flag = new THREE.Mesh(flagGeo, flagMats[(i + Math.floor(dist)) % flagMats.length]);
+    flag.position.copy(pt);
+    flag.rotation.y = angleY;
+    flag.castShadow = false;
+    scene.add(flag);
+    flags.push({ mesh: flag, baseRotY: angleY, phase: t * 6.0 + rand() * 1.5 });
+  }
+  buntingLines.push({ flags });
+}
+
+// Connect stalls across the main sunlit avenues
+const buntingPairs = [
+  [0, 4],   // NW to NE across North avenue
+  [8, 12],  // SW to SE across South avenue
+  [0, 8],   // NW to SW across West avenue
+  [4, 12],  // NE to SE across East avenue
+  [1, 9],   // Outer West avenue
+  [5, 13],  // Outer East avenue
+  [2, 6],   // Far North avenue
+  [10, 14]  // Far South avenue
+];
+buntingPairs.forEach(([a, b]) => {
+  const pa = stallPostTops[a].center.clone().setY(2.65);
+  const pb = stallPostTops[b].center.clone().setY(2.65);
+  addBuntingString(pa, pb);
+});
+
+// ============================================================================
+// Little People: Stylized Shoppers & Vendors
+// ============================================================================
+const skinTones = [0xf6d3b3, 0xe8b891, 0xd49b72, 0xae7550, 0x7c4e33];
+const outfitColors = [
+  0xd94b3d, 0x2f74b5, 0xe6a129, 0x3b9464, 0xd95f87,
+  0x6d57a8, 0x269494, 0xe37632, 0x4b6378, 0xc75c5c,
+  0x578c3a, 0xb87a3d, 0x3d5a80, 0xe07a5f
+];
+const hairColors = [0x2b1d14, 0x593a22, 0x8f5b31, 0xc99642, 0x3d3b3c, 0xa84b28];
+const hatColors = [0xe8d09e, 0xd9b97e, 0xf2e4c4, 0x3f5d7d, 0xc94a4a];
+
+const torsoGeo = new THREE.CylinderGeometry(0.16, 0.21, 0.54, 8);
+const dressGeo = new THREE.ConeGeometry(0.24, 0.62, 9);
+const headGeo = new THREE.SphereGeometry(0.15, 9, 8);
+const limbGeo = new THREE.CapsuleGeometry(0.048, 0.24, 4, 6);
+const hatBrimGeo = new THREE.CylinderGeometry(0.29, 0.31, 0.035, 12);
+const hatCrownGeo = new THREE.CylinderGeometry(0.14, 0.17, 0.11, 10);
+
+function createPerson({ isVendor = false, hasProp = true } = {}) {
+  const root = new THREE.Group();
+
+  const skinMat = new THREE.MeshStandardMaterial({ color: pick(skinTones), roughness: 0.72 });
+  const topColor = isVendor ? 0xf5f0e6 : pick(outfitColors);
+  const topMat = new THREE.MeshStandardMaterial({ color: topColor, roughness: 0.82 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: pick([0x3b4856, 0x4f4339, 0x2d3a4b, 0x6b5b4b]), roughness: 0.88 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: pick(hairColors), roughness: 0.85 });
+
+  // Legs
+  const leftLeg = new THREE.Mesh(limbGeo, pantsMat);
+  leftLeg.position.set(-0.08, 0.22, 0);
+  leftLeg.castShadow = true;
+  root.add(leftLeg);
+
+  const rightLeg = new THREE.Mesh(limbGeo, pantsMat);
+  rightLeg.position.set(0.08, 0.22, 0);
+  rightLeg.castShadow = true;
+  root.add(rightLeg);
+
+  // Body (coat/shirt or sundress)
+  const isDress = !isVendor && rand() > 0.55;
+  const body = new THREE.Mesh(isDress ? dressGeo : torsoGeo, topMat);
+  body.position.y = isDress ? 0.62 : 0.68;
+  body.castShadow = true;
+  root.add(body);
+
+  // Vendor apron
+  if (isVendor) {
+    const apron = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.42, 0.06),
+      new THREE.MeshStandardMaterial({ color: pick([0x3b7a57, 0xb84637, 0x2e5c8a, 0xd48b28]), roughness: 0.85 })
+    );
+    apron.position.set(0, 0.58, 0.16);
+    root.add(apron);
+  }
+
+  // Head
+  const head = new THREE.Mesh(headGeo, skinMat);
+  head.position.y = 1.09;
+  head.castShadow = true;
+  root.add(head);
+
+  // Hair cap or Sunhat (very readable from above!)
+  if (rand() > 0.48) {
+    const hatMat = new THREE.MeshStandardMaterial({ color: pick(hatColors), roughness: 0.88 });
+    const brim = new THREE.Mesh(hatBrimGeo, hatMat);
+    brim.position.y = 1.19;
+    brim.castShadow = true;
+    root.add(brim);
+    const crown = new THREE.Mesh(hatCrownGeo, hatMat);
+    crown.position.y = 1.24;
+    crown.castShadow = true;
+    root.add(crown);
+  } else {
+    const hair = new THREE.Mesh(new THREE.SphereGeometry(0.155, 8, 7, 0, Math.PI * 2, 0, Math.PI * 0.62), hairMat);
+    hair.position.y = 1.11;
+    root.add(hair);
+  }
+
+  // Arms (pivoted at shoulder)
+  const leftArmPivot = new THREE.Group();
+  leftArmPivot.position.set(-0.22, 0.86, 0);
+  const leftArm = new THREE.Mesh(limbGeo, topMat);
+  leftArm.position.y = -0.14;
+  leftArm.castShadow = true;
+  leftArmPivot.add(leftArm);
+  root.add(leftArmPivot);
+
+  const rightArmPivot = new THREE.Group();
+  rightArmPivot.position.set(0.22, 0.86, 0);
+  const rightArm = new THREE.Mesh(limbGeo, topMat);
+  rightArm.position.y = -0.14;
+  rightArm.castShadow = true;
+  rightArmPivot.add(rightArm);
+  root.add(rightArmPivot);
+
+  // Shopper props: wicker basket, flower bouquet, or grocery bag
+  if (hasProp && !isVendor && rand() > 0.35) {
+    const propType = rand();
+    if (propType < 0.4) {
+      // Woven basket on right arm
+      const basket = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.18, 0.3), wickerMat);
+      basket.position.set(0.06, -0.32, 0.06);
+      basket.castShadow = true;
+      rightArmPivot.add(basket);
+      const pop = new THREE.Mesh(sphereSmGeo, new THREE.MeshStandardMaterial({ color: pick([0xf58216, 0xd63229, 0x6cb83b]), roughness: 0.5 }));
+      pop.position.set(0.06, -0.21, 0.06);
+      rightArmPivot.add(pop);
+    } else if (propType < 0.72) {
+      // Bright flower bouquet held in front
+      const wrapCone = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.24, 7), new THREE.MeshStandardMaterial({ color: 0xe6d2b5, roughness: 0.9 }));
+      wrapCone.rotation.x = Math.PI + 0.4;
+      wrapCone.position.set(0, -0.24, 0.14);
+      leftArmPivot.add(wrapCone);
+      const bColor = pick([0xf7c927, 0xe63956, 0x9c6ade, 0xff8c42]);
+      const bMat = new THREE.MeshStandardMaterial({ color: bColor, roughness: 0.6 });
+      for (let k = 0; k < 3; k++) {
+        const fl = new THREE.Mesh(new THREE.SphereGeometry(0.075, 6, 5), bMat);
+        fl.position.set((k - 1) * 0.06, -0.16, 0.2 + (k === 1 ? 0.04 : 0));
+        leftArmPivot.add(fl);
+      }
+      leftArmPivot.rotation.x = -0.5;
+    } else {
+      // Tote bag
+      const tote = new THREE.Mesh(
+        new THREE.BoxGeometry(0.12, 0.26, 0.24),
+        new THREE.MeshStandardMaterial({ color: pick([0xe8dcc4, 0x4a7c59, 0xc95a49]), roughness: 0.88 })
+      );
+      tote.position.set(0.04, -0.34, 0.02);
+      tote.castShadow = true;
+      rightArmPivot.add(tote);
+    }
+  }
+
+  return { root, leftLeg, rightLeg, leftArmPivot, rightArmPivot, body };
+}
+
+// Spawn 16 vendors behind their stalls
+const vendors = [];
+vendorSpots.forEach((spot) => {
+  const p = createPerson({ isVendor: true, hasProp: false });
+  p.root.position.set(spot.x, 0, spot.z);
+  p.root.rotation.y = spot.rotY;
+  scene.add(p.root);
+  vendors.push({ ...p, phase: rand() * Math.PI * 2, baseRotY: spot.rotY });
+});
+
+// Waypoint Graph along open cobblestone avenues & around the fountain
+const waypoints = [
+  // 0..7: Octagonal ring around central fountain (r = 3.85)
+  { x:  0.0,  z: -3.85 }, // 0: N
+  { x:  2.72, z: -2.72 }, // 1: NE
+  { x:  3.85, z:  0.0  }, // 2: E
+  { x:  2.72, z:  2.72 }, // 3: SE
+  { x:  0.0,  z:  3.85 }, // 4: S
+  { x: -2.72, z:  2.72 }, // 5: SW
+  { x: -3.85, z:  0.0  }, // 6: W
+  { x: -2.72, z: -2.72 }, // 7: NW
+
+  // 8..11: Inner North-South & East-West avenue spokes
+  { x:  0.0,  z: -8.2  }, // 8: North mid
+  { x:  0.0,  z:  8.2  }, // 9: South mid
+  { x: -8.5,  z:  0.0  }, // 10: West mid
+  { x:  8.5,  z:  0.0  }, // 11: East mid
+
+  // 12..15: Outer Cross Ends
+  { x:  0.0,  z: -13.6 }, // 12: Far North
+  { x:  0.0,  z:  13.6 }, // 13: Far South
+  { x: -13.6, z:  0.0  }, // 14: Far West
+  { x:  13.6, z:  0.0  }, // 15: Far East
+
+  // 16..19: Side-avenue intersections (between front & back stall rows, z = +-8.2)
+  { x: -8.5,  z: -8.2  }, // 16: NW alley
+  { x:  8.5,  z: -8.2  }, // 17: NE alley
+  { x: -8.5,  z:  8.2  }, // 18: SW alley
+  { x:  8.5,  z:  8.2  }, // 19: SE alley
+
+  // 20..23: Outer perimeter mid-edges
+  { x: -13.6, z: -8.2  }, // 20: Outer NW
+  { x:  13.6, z: -8.2  }, // 21: Outer NE
+  { x: -13.6, z:  8.2  }, // 22: Outer SW
+  { x:  13.6, z:  8.2  }, // 23: Outer SE
+
+  // 24..27: Promenade in front of main stalls (z = +-2.55)
+  { x: -8.5,  z: -2.55 }, // 24: NW front walk
+  { x:  8.5,  z: -2.55 }, // 25: NE front walk
+  { x: -8.5,  z:  2.55 }, // 26: SW front walk
+  { x:  8.5,  z:  2.55 }, // 27: SE front walk
+
+  // 28..31: Outer plaza corners (clear of all back-row stalls)
+  { x: -13.6, z: -13.6 }, // 28: NW corner
+  { x:  13.6, z: -13.6 }, // 29: NE corner
+  { x: -13.6, z:  13.6 }, // 30: SW corner
+  { x:  13.6, z:  13.6 }  // 31: SE corner
+];
+
+const edges = [
+  // Fountain ring
+  [0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,0],
+  // Cross avenues
+  [0,8],[8,12], [4,9],[9,13],
+  [6,10],[10,14], [2,11],[11,15],
+  // Front-of-stall promenades connected to fountain ring & cross avenues
+  [7,24],[24,10],[24,14],
+  [1,25],[25,11],[25,15],
+  [5,26],[26,10],[26,14],
+  [3,27],[27,11],[27,15],
+  // Inner horizontal alleys (z = +-8.2)
+  [8,16],[16,20],[20,14],
+  [8,17],[17,21],[21,15],
+  [9,18],[18,22],[22,14],
+  [9,19],[19,23],[23,15],
+  // Outer perimeter ring around back-row stalls
+  [12,28],[28,20], [12,29],[29,21],
+  [13,30],[30,22], [13,31],[31,23]
+];
+
+const adj = waypoints.map(() => []);
+edges.forEach(([a, b]) => { adj[a].push(b); adj[b].push(a); });
+
+// Map waypoints near stall fronts so shoppers occasionally pause and look at stalls
+const browseAtWaypoint = {
+  24: { lookX: -8.6, lookZ: -5.4 },
+  25: { lookX:  8.6, lookZ: -5.4 },
+  26: { lookX: -8.6, lookZ:  5.4 },
+  27: { lookX:  8.6, lookZ:  5.4 },
+  16: { lookX: -10.6, lookZ: -10.8 },
+  17: { lookX:  10.6, lookZ: -10.8 },
+  18: { lookX: -10.6, lookZ:  10.8 },
+  19: { lookX:  10.6, lookZ:  10.8 },
+  8:  { lookX: -5.4, lookZ: -10.8 },
+  9:  { lookX:  5.4, lookZ:  10.8 }
+};
+
+const shoppers = [];
+const SHOPPER_COUNT = 34;
+
+for (let i = 0; i < SHOPPER_COUNT; i++) {
+  const p = createPerson({ isVendor: false, hasProp: true });
+  const startNode = Math.floor(rand() * waypoints.length);
+  const nextNode = pick(adj[startNode]);
+  const tStart = rand();
+  const sx = THREE.MathUtils.lerp(waypoints[startNode].x, waypoints[nextNode].x, tStart) + randRange(-0.4, 0.4);
+  const sz = THREE.MathUtils.lerp(waypoints[startNode].z, waypoints[nextNode].z, tStart) + randRange(-0.4, 0.4);
+
+  p.root.position.set(sx, 0, sz);
+  scene.add(p.root);
+
+  shoppers.push({
+    ...p,
+    prevNode: startNode,
+    targetNode: nextNode,
+    laneOffsetX: randRange(-0.55, 0.55),
+    laneOffsetZ: randRange(-0.55, 0.55),
+    speed: randRange(1.35, 2.05),
+    walkCycle: rand() * Math.PI * 2,
+    pauseTimer: rand() < 0.25 ? randRange(0.8, 2.8) : 0,
+    lookTarget: null
+  });
+}
+
+// ============================================================================
+// Ambient Life: Butterflies, Pigeons & Drifting Sunlit Petals
+// ============================================================================
+const butterflies = [];
+const wingGeo = new THREE.PlaneGeometry(0.16, 0.12);
+const bflyColors = [0xfff3b0, 0xffffff, 0xffb3c6, 0xffe066, 0xbde0fe];
+
+for (let i = 0; i < 12; i++) {
+  const bg = new THREE.Group();
+  const mat = new THREE.MeshBasicMaterial({ color: pick(bflyColors), side: THREE.DoubleSide });
+  const wL = new THREE.Mesh(wingGeo, mat);
+  wL.position.x = -0.08;
+  const wR = new THREE.Mesh(wingGeo, mat);
+  wR.position.x = 0.08;
+  bg.add(wL, wR);
+
+  // Anchor near flower stalls or fountain
+  const anchor = pick(stallConfigs.filter(s => s.kind === 'flowers'));
+  bg.position.set(anchor.x + randRange(-2, 2), randRange(1.6, 3.2), anchor.z + randRange(-2, 2));
+  scene.add(bg);
+  butterflies.push({
+    group: bg, wL, wR,
+    cx: anchor.x, cz: anchor.z,
+    radius: randRange(1.2, 2.8),
+    baseY: randRange(1.7, 3.1),
+    speed: randRange(0.7, 1.3),
+    phase: rand() * Math.PI * 2
+  });
+}
+
+// Little pigeons waddling near the central fountain
+const pigeons = [];
+const pigeonMat = new THREE.MeshStandardMaterial({ color: 0x8f9aa3, roughness: 0.85 });
+const pigeonHeadMat = new THREE.MeshStandardMaterial({ color: 0x5c6b73, roughness: 0.8 });
+for (let i = 0; i < 5; i++) {
+  const pg = new THREE.Group();
+  const pBody = new THREE.Mesh(new THREE.SphereGeometry(0.11, 7, 6), pigeonMat);
+  pBody.scale.set(0.85, 0.85, 1.35);
+  pBody.position.y = 0.12;
+  pBody.castShadow = true;
+  const pHead = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 5), pigeonHeadMat);
+  pHead.position.set(0, 0.21, 0.11);
+  pg.add(pBody, pHead);
+
+  const ang = (i / 5) * Math.PI * 2 + randRange(-0.3, 0.3);
+  const rad = randRange(3.0, 3.55);
+  pg.position.set(Math.cos(ang) * rad, 0, Math.sin(ang) * rad);
+  scene.add(pg);
+  pigeons.push({ group: pg, head: pHead, ang, rad, speed: randRange(0.12, 0.25) * (rand() > 0.5 ? 1 : -1), phase: rand() * 6 });
+}
+
+// Floating flower petals drifting on the breeze
+const PETAL_COUNT = 65;
+const petalGeo = new THREE.PlaneGeometry(0.11, 0.08);
+const petalColors = [0xffc8dd, 0xfff1a8, 0xffffff, 0xffafcc, 0xffd6a5, 0xd8b4fe];
+const petals = [];
+for (let i = 0; i < PETAL_COUNT; i++) {
+  const m = new THREE.Mesh(
+    petalGeo,
+    new THREE.MeshBasicMaterial({ color: pick(petalColors), side: THREE.DoubleSide, transparent: true, opacity: 0.82 })
+  );
+  m.position.set(randRange(-17, 17), randRange(0.6, 6.5), randRange(-17, 17));
+  m.rotation.set(randRange(0, 6), randRange(0, 6), randRange(0, 6));
+  scene.add(m);
+  petals.push({
+    mesh: m,
+    vx: randRange(0.7, 1.35),
+    vz: randRange(0.35, 0.75),
+    vy: -randRange(0.18, 0.38),
+    spin: randRange(1.2, 3.0),
+    phase: rand() * Math.PI * 2
+  });
+}
+
+// ============================================================================
+// Animation Loop (Self-Playing, Smooth, Always Moving)
+// ============================================================================
+const clock = new THREE.Clock();
+let elapsed = 0;
+
+function updateAwnings(t) {
+  // Coherent breezy gusts sweeping across the market plaza
+  const gust = 0.78 + 0.38 * Math.sin(t * 0.65) + 0.18 * Math.sin(t * 1.9);
+
+  for (let a = 0; a < animatedAwnings.length; a++) {
+    const aw = animatedAwnings[a];
+    const pos = aw.geo.attributes.position;
+    const base = aw.basePos;
+    const wt = aw.weight;
+    const ph = aw.phase;
+    const wx = aw.worldX * 0.28 + aw.worldZ * 0.22;
+
+    for (let i = 0; i < pos.count; i++) {
+      const w = wt[i];
+      if (w <= 0.001) continue;
+      const bx = base[i * 3];
+      const by = base[i * 3 + 1];
+      const bz = base[i * 3 + 2];
+
+      const wave1 = Math.sin(bx * 1.9 + bz * 1.4 - t * 4.4 + ph + wx);
+      const wave2 = Math.sin(bx * 3.8 - t * 7.6 + ph * 1.7) * 0.38;
+      const flutter = (wave1 + wave2) * gust;
+
+      // Roof billows vertically; front valance also kicks forward/back
+      const dy = flutter * 0.11 * w;
+      const dz = (w > 0.65 ? flutter * 0.14 * (w - 0.55) : 0);
+      pos.setXYZ(i, bx, by + dy, bz + dz);
+    }
+    pos.needsUpdate = true;
+    aw.geo.computeVertexNormals();
+  }
+}
+
+function updateBunting(t) {
+  const gust = 0.8 + 0.4 * Math.sin(t * 0.65 + 0.4);
+  for (let i = 0; i < buntingLines.length; i++) {
+    const flags = buntingLines[i].flags;
+    for (let j = 0; j < flags.length; j++) {
+      const f = flags[j];
+      f.mesh.rotation.x = Math.sin(t * 5.2 + f.phase) * 0.36 * gust + 0.16 * gust;
+      f.mesh.rotation.z = Math.cos(t * 3.8 + f.phase * 0.8) * 0.12 * gust;
+    }
+  }
+}
+
+function updateFountain(t) {
+  for (let i = 0; i < droplets.length; i++) {
+    const d = droplets[i];
+    const p = (t * d.speed + d.phase) % 1;
+    const r = p * d.radius;
+    const y = 1.65 + Math.sin(p * Math.PI) * (d.peak - 1.65) - p * p * 1.15;
+    d.mesh.position.set(Math.cos(d.angle) * r, Math.max(0.48, y), Math.sin(d.angle) * r);
+    const s = Math.sin(p * Math.PI) * 1.15 + 0.25;
+    d.mesh.scale.setScalar(s);
+  }
+  for (let i = 0; i < ripples.length; i++) {
+    const r = ripples[i];
+    const p = (t * 0.48 + r.phase) % 1;
+    r.mesh.scale.setScalar(1 + p * 5.2);
+    r.mesh.material.opacity = (1 - p) * 0.45;
+  }
+}
+
+function updatePeople(dt, t) {
+  // Vendors gently tending their stalls
+  for (let i = 0; i < vendors.length; i++) {
+    const v = vendors[i];
+    v.root.rotation.y = v.baseRotY + Math.sin(t * 0.9 + v.phase) * 0.22;
+    v.leftArmPivot.rotation.x = -0.25 + Math.sin(t * 2.2 + v.phase) * 0.18;
+    v.rightArmPivot.rotation.x = -0.25 + Math.cos(t * 1.9 + v.phase) * 0.2;
+    v.root.position.y = Math.abs(Math.sin(t * 1.8 + v.phase)) * 0.02;
+  }
+
+  // Shoppers strolling between stalls and pausing to browse
+  for (let i = 0; i < shoppers.length; i++) {
+    const s = shoppers[i];
+    if (s.pauseTimer > 0) {
+      s.pauseTimer -= dt;
+      // Gently turn toward the stall being browsed
+      if (s.lookTarget) {
+        const desiredAngle = Math.atan2(s.lookTarget.lookX - s.root.position.x, s.lookTarget.lookZ - s.root.position.z);
+        let diff = desiredAngle - s.root.rotation.y;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        s.root.rotation.y += diff * Math.min(1, dt * 5);
+      }
+      // Relax limbs to idle
+      s.leftLeg.rotation.x *= 0.85;
+      s.rightLeg.rotation.x *= 0.85;
+      s.rightArmPivot.rotation.x *= 0.85;
+      s.root.position.y = Math.abs(Math.sin(t * 2.4 + i)) * 0.015;
+      continue;
+    }
+
+    const wp = waypoints[s.targetNode];
+    const tx = wp.x + s.laneOffsetX;
+    const tz = wp.z + s.laneOffsetZ;
+    const dx = tx - s.root.position.x;
+    const dz = tz - s.root.position.z;
+    const dist = Math.hypot(dx, dz);
+
+    if (dist < 0.35) {
+      // Reached waypoint: possibly pause to browse a nearby stall
+      const browse = browseAtWaypoint[s.targetNode];
+      if (browse && rand() < 0.42) {
+        s.pauseTimer = randRange(1.4, 3.4);
+        s.lookTarget = browse;
+      } else {
+        s.lookTarget = null;
+      }
+
+      // Pick next connected waypoint (prefer not immediately doubling back)
+      const neighbors = adj[s.targetNode];
+      const candidates = neighbors.length > 1 ? neighbors.filter(n => n !== s.prevNode) : neighbors;
+      s.prevNode = s.targetNode;
+      s.targetNode = pick(candidates);
+      s.laneOffsetX = randRange(-0.5, 0.5);
+      s.laneOffsetZ = randRange(-0.5, 0.5);
+    } else {
+      const step = Math.min(dist, s.speed * dt);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      s.root.position.x += nx * step;
+      s.root.position.z += nz * step;
+
+      // Smooth facing angle
+      const desiredAngle = Math.atan2(nx, nz);
+      let diff = desiredAngle - s.root.rotation.y;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      s.root.rotation.y += diff * Math.min(1, dt * 8);
+
+      // Lively walking gait & bounce
+      s.walkCycle += dt * s.speed * 5.6;
+      const swing = Math.sin(s.walkCycle);
+      s.leftLeg.rotation.x = swing * 0.55;
+      s.rightLeg.rotation.x = -swing * 0.55;
+      s.rightArmPivot.rotation.x = swing * 0.38;
+      s.root.position.y = Math.abs(Math.cos(s.walkCycle)) * 0.055;
+    }
+  }
+}
+
+function updateAmbient(dt, t) {
+  // Swaying trees
+  for (let i = 0; i < swayingTrees.length; i++) {
+    const tr = swayingTrees[i];
+    tr.crown.rotation.z = Math.sin(t * 1.45 + tr.phase) * tr.amp;
+    tr.crown.rotation.x = Math.cos(t * 1.15 + tr.phase) * tr.amp * 0.7;
+  }
+
+  // Butterflies
+  for (let i = 0; i < butterflies.length; i++) {
+    const b = butterflies[i];
+    const a = t * b.speed + b.phase;
+    const nx = b.cx + Math.cos(a) * b.radius + Math.sin(a * 2.1) * 0.45;
+    const nz = b.cz + Math.sin(a * 0.85) * b.radius;
+    const ny = b.baseY + Math.sin(t * 2.6 + b.phase) * 0.35;
+    b.group.rotation.y = Math.atan2(nx - b.group.position.x, nz - b.group.position.z);
+    b.group.position.set(nx, ny, nz);
+    const flap = Math.sin(t * 18 + b.phase) * 0.85;
+    b.wL.rotation.y = flap;
+    b.wR.rotation.y = -flap;
+  }
+
+  // Pigeons near fountain
+  for (let i = 0; i < pigeons.length; i++) {
+    const p = pigeons[i];
+    p.ang += p.speed * dt;
+    const nx = Math.cos(p.ang) * p.rad;
+    const nz = Math.sin(p.ang) * p.rad;
+    p.group.rotation.y = Math.atan2(nx - p.group.position.x, nz - p.group.position.z);
+    p.group.position.set(nx, Math.abs(Math.sin(t * 7 + p.phase)) * 0.03, nz);
+    p.head.position.z = 0.11 + Math.sin(t * 7 + p.phase) * 0.025;
+  }
+
+  // Drifting sunlit petals
+  for (let i = 0; i < petals.length; i++) {
+    const pt = petals[i];
+    pt.mesh.position.x += (pt.vx + Math.sin(t * 1.5 + pt.phase) * 0.3) * dt;
+    pt.mesh.position.z += (pt.vz + Math.cos(t * 1.2 + pt.phase) * 0.25) * dt;
+    pt.mesh.position.y += pt.vy * dt;
+    pt.mesh.rotation.x += pt.spin * dt;
+    pt.mesh.rotation.y += pt.spin * 0.8 * dt;
+
+    if (pt.mesh.position.y < 0.12 || pt.mesh.position.x > 18 || pt.mesh.position.z > 18) {
+      pt.mesh.position.set(randRange(-18, 12), randRange(4.8, 7.8), randRange(-18, 12));
+    }
+  }
+}
+
+function updateCamera(t) {
+  // Continuous, serene aerial orbit looking down over the colorful market
+  const angle = 0.68 + t * 0.068;
+  const radius = 26.5 + Math.sin(t * 0.19) * 2.8;
+  const height = 24.5 + Math.cos(t * 0.15) * 2.4;
+
+  camera.position.set(
+    Math.cos(angle) * radius,
+    height,
+    Math.sin(angle) * radius
+  );
+
+  const lookX = Math.sin(t * 0.13) * 1.6;
+  const lookZ = Math.cos(t * 0.11) * 1.6;
+  camera.lookAt(lookX, 0.8, lookZ);
+}
+
+// Render initial frame immediately so page looks finished right away
+updateAwnings(0);
+updateBunting(0);
+updateFountain(0);
+updateCamera(0);
+renderer.render(scene, camera);
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+
+  updateAwnings(elapsed);
+  updateBunting(elapsed);
+  updateFountain(elapsed);
+  updatePeople(dt, elapsed);
+  updateAmbient(dt, elapsed);
+  updateCamera(elapsed);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

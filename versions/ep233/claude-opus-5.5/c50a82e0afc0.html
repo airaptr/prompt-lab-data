@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>First Light</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1024; }
+  body {
+    background: linear-gradient(180deg, #121a3d 0%, #3b3a63 45%, #b4708a 72%, #e8a77f 100%);
+    font-family: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  #veil {
+    position: fixed; inset: 0; pointer-events: none;
+    background: #0b0e22; opacity: 1; transition: opacity 0.9s ease-out;
+  }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 45%, rgba(0,0,0,0) 55%, rgba(5,6,20,0.45) 100%);
+  }
+  #grain {
+    position: fixed; inset: -50%; pointer-events: none; opacity: 0.06;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+    animation: grain 1.2s steps(6) infinite;
+  }
+  @keyframes grain {
+    0% { transform: translate(0,0); } 20% { transform: translate(-3%,2%); }
+    40% { transform: translate(2%,-3%); } 60% { transform: translate(-2%,-1%); }
+    80% { transform: translate(3%,3%); } 100% { transform: translate(0,0); }
+  }
+  #caption {
+    position: fixed; left: 4vw; bottom: 5vh; color: rgba(255,240,232,0.85);
+    letter-spacing: 0.32em; text-transform: uppercase; font-size: clamp(11px, 1.05vw, 15px);
+    pointer-events: none; text-shadow: 0 1px 12px rgba(40,20,60,0.6);
+    opacity: 0; animation: cap 9s ease-in-out 1.2s forwards;
+  }
+  #caption b { display: block; font-weight: 400; font-size: 2.3em; letter-spacing: 0.18em; margin-bottom: 0.35em; }
+  @keyframes cap { 0% { opacity: 0; transform: translateY(8px); } 25%, 70% { opacity: 1; transform: none; } 100% { opacity: 0.0; } }
+</style>
+</head>
+<body>
+<div id="vignette"></div>
+<div id="grain"></div>
+<div id="veil"></div>
+<div id="caption"><b>First Light</b>Alpine dawn &middot; the valleys exhale</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- procedural terrain ----------
+const hash = (x, y) => { const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); };
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+function fbm(x, y, oct = 5) {
+  let s = 0, a = 0.5, f = 1, n = 0;
+  for (let i = 0; i < oct; i++) { s += vnoise(x * f, y * f) * a; n += a; a *= 0.5; f *= 2.03; }
+  return s / n;
+}
+function ridged(x, y) {
+  let s = 0, a = 0.55, f = 1, prev = 1, n = 0;
+  for (let i = 0; i < 7; i++) {
+    let v = 1 - Math.abs(vnoise(x * f + i * 17.3, y * f - i * 9.1) * 2 - 1);
+    v *= v;
+    s += v * a * prev; n += a;
+    prev = Math.min(1, v * 1.6);
+    a *= 0.5; f *= 2.07;
+  }
+  return s / n * 1.6;
+}
+const smooth = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+
+function heightAt(x, z) {
+  const m = smooth(140, -460, z);                         // mountains rise with distance
+  const r = ridged(x * 0.0032 + 3.1, z * 0.0032 + 7.7);
+  const mountains = m * (r * r * 300 + fbm(x * 0.002, z * 0.002, 3) * 90);
+  const hills = fbm(x * 0.0075 + 20, z * 0.0075 - 4, 5) * 62 * (1 - m * 0.55);
+  const vx = x - 70 * Math.sin(z * 0.0065) - 20;
+  const valley = Math.exp(-(vx / 120) ** 2) * 38 * (1 - m * 0.8);
+  return mountains + hills - valley - 12;
+}
+
+const T_SIZE = 1700, T_SEG = 320, T_CZ = -180;
+const terrainGeo = new THREE.PlaneGeometry(T_SIZE, T_SIZE, T_SEG, T_SEG);
+terrainGeo.rotateX(-Math.PI / 2);
+terrainGeo.translate(0, 0, T_CZ);
+let maxH = -1e9;
+const fgHeights = [];
+{
+  const pos = terrainGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const h = heightAt(x, z);
+    pos.setY(i, h);
+    if (h > maxH) maxH = h;
+    if (z > -150 && z < 250 && Math.abs(x) < 400) fgHeights.push(h);
+  }
+  terrainGeo.computeVertexNormals();
+}
+fgHeights.sort((a, b) => a - b);
+const fogBase = fgHeights[Math.floor(fgHeights.length * 0.22)];
+const fogTopBase = fgHeights[Math.floor(fgHeights.length * 0.7)];
+
+// ---------- shaders ----------
+const NOISE = /* glsl */`
+float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.-2.*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),u.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x), u.y); }
+float fbm(vec2 p){ float s=0., a=.5; mat2 r=mat2(.8,-.6,.6,.8);
+  for(int i=0;i<5;i++){ s+=a*vn(p); p=r*p*2.02+3.1; a*=.5; } return s; }
+`;
+
+const COMMON_U = /* glsl */`
+uniform vec3 uSunDir; uniform vec3 uSunCol; uniform float uSunLine; uniform float uP;
+uniform vec3 uAmb; uniform vec3 uHorizon; uniform float uTime;
+uniform float uFogDensity; uniform float uFogTop; uniform float uFogBase;
+`;
+
+const terrainVert = /* glsl */`
+varying vec3 vPos; varying vec3 vN;
+void main(){ vec4 w = modelMatrix*vec4(position,1.); vPos=w.xyz; vN=normalize(mat3(modelMatrix)*normal);
+  gl_Position = projectionMatrix*viewMatrix*w; }`;
+
+const terrainFrag = /* glsl */`
+${COMMON_U}
+varying vec3 vPos; varying vec3 vN;
+${NOISE}
+void main(){
+  vec3 fN = normalize(cross(dFdx(vPos), dFdy(vPos)));
+  vec3 N = normalize(mix(vN, fN, 0.45));
+  float y = vPos.y;
+  float n1 = fbm(vPos.xz*0.02), n2 = fbm(vPos.xz*0.11);
+
+  // materials
+  vec3 rock = mix(vec3(0.20,0.19,0.21), vec3(0.33,0.30,0.29), n2);
+  vec3 forest = mix(vec3(0.035,0.06,0.045), vec3(0.07,0.09,0.06), n1);
+  float treeMask = (1.-smoothstep(${(fogTopBase + 40).toFixed(1)}, ${(fogTopBase + 95).toFixed(1)}, y + n1*40.)) * smoothstep(0.55,0.8,N.y);
+  vec3 alb = mix(rock, forest, treeMask);
+  float snowLine = ${(maxH * 0.34).toFixed(1)} + n1*${(maxH * 0.2).toFixed(1)};
+  float snow = smoothstep(snowLine-12., snowLine+18., y) * smoothstep(0.28,0.55, N.y + n2*0.25);
+  snow = max(snow, smoothstep(${(maxH * 0.72).toFixed(1)}, ${(maxH * 0.86).toFixed(1)}, y) * smoothstep(0.12,0.3,N.y+n2*0.2));
+  alb = mix(alb, vec3(0.92,0.94,1.0), snow);
+
+  // lighting: the dawn line slides down the mountains
+  float diff = max(dot(N, uSunDir), 0.);
+  float lit = smoothstep(uSunLine-14., uSunLine+10., y + (n1-0.5)*22.);
+  float skyL = 0.55 + 0.45*N.y;
+  vec3 col = alb * uAmb * skyL;
+  col += alb * uSunCol * diff * lit * (1.0 + snow*0.6);
+  // alpenglow: rosy band just above the light line
+  float band = lit * (1.-smoothstep(uSunLine+8., uSunLine+70., y));
+  col += snow * band * vec3(1.0,0.35,0.45) * 0.35 * (1.-uP*0.8) * (0.4+diff);
+
+  // valley fog / aerial haze
+  float d = length(vPos - cameraPosition);
+  float vf = (1.-smoothstep(uFogBase, uFogTop, y)) * uFogDensity;
+  vec3 fogC = uAmb*1.6 + uSunCol*0.25*smoothstep(uSunLine-30., uSunLine, uFogTop);
+  col = mix(col, fogC, clamp(vf*0.85,0.,1.));
+  float haze = 1.-exp(-d*0.0007);
+  col = mix(col, uHorizon*0.85, haze*0.6);
+  gl_FragColor = vec4(col,1.);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+const skyVert = /* glsl */`
+varying vec3 vDir;
+void main(){ vDir = normalize(position); vec4 p = projectionMatrix*modelViewMatrix*vec4(position,1.); gl_Position = p.xyww; }`;
+
+const skyFrag = /* glsl */`
+${COMMON_U}
+varying vec3 vDir;
+${NOISE}
+void main(){
+  vec3 d = normalize(vDir);
+  float h = d.y;
+  vec3 zen = mix(vec3(0.03,0.04,0.13), vec3(0.16,0.30,0.62), smoothstep(0.,0.8,uP));
+  vec3 col = mix(uHorizon, zen, pow(smoothstep(-0.02,0.55,h),0.55));
+  float side = dot(normalize(d.xz + vec2(1e-4)), normalize(uSunDir.xz))*0.5+0.5;
+  float s = max(dot(d, uSunDir), 0.);
+  col += uSunCol * (pow(side,3.)*0.35 + pow(s,8.)*0.5 + pow(s,90.)*1.5) * exp(-max(h,0.)*5.);
+  // Belt of Venus opposite the sun
+  float anti = pow(1.-side, 2.);
+  col += vec3(0.55,0.25,0.38) * anti * smoothstep(0.0,0.08,h) * (1.-smoothstep(0.08,0.3,h)) * (1.-uP) * 0.6;
+  // earth shadow
+  col = mix(col, vec3(0.12,0.12,0.25), anti*(1.-smoothstep(0.0,0.07,h))*(1.-uP)*0.5);
+  // stars
+  vec2 sp = d.xz/(d.y+1.)*260.; vec2 cell = floor(sp);
+  float st = step(0.985, h21(cell)) * smoothstep(0.35,0.,length(fract(sp)-0.5)) ;
+  st *= 0.6+0.4*sin(uTime*2.+h21(cell+7.)*40.);
+  col += vec3(st) * smoothstep(0.1,0.5,h) * (1.-smoothstep(0.0,0.25,uP)) * 0.9;
+  // high cirrus catching first light
+  if (h > 0.0) {
+    vec2 uv = d.xz/(h+0.12)*1.3 + vec2(uTime*0.004, uTime*0.0015);
+    float c = fbm(uv*vec2(1.,3.2));
+    float m = smoothstep(0.5,0.82,c) * smoothstep(0.02,0.25,h) * (1.-smoothstep(0.6,0.95,h));
+    vec3 cc = mix(vec3(0.95,0.45,0.55), uSunCol*1.1, smoothstep(0.1,0.6,uP)) * (0.55 + 0.6*side);
+    col = mix(col, cc, m*0.55);
+  }
+  gl_FragColor = vec4(col,1.);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+const fogVert = /* glsl */`
+varying vec3 vPos;
+void main(){ vec4 w = modelMatrix*vec4(position,1.); vPos=w.xyz; gl_Position=projectionMatrix*viewMatrix*w; }`;
+
+const fogFrag = /* glsl */`
+${COMMON_U}
+uniform float uLayer; uniform float uAlpha;
+varying vec3 vPos;
+${NOISE}
+void main(){
+  vec2 p = vPos.xz*0.0042 + vec2(uTime*0.010*(0.6+uLayer), uTime*0.004) + uLayer*3.7;
+  float n = fbm(p + 0.8*vec2(vn(p*1.7 - uTime*0.012), vn(p*1.7 + 9.)));
+  float dens = mix(0.9, 0.25, uLayer);
+  float a = smoothstep(0.52 - dens*0.35, 0.82, n) * uAlpha * uFogDensity;
+  float d = length(vPos - cameraPosition);
+  a *= smoothstep(30., 160., d) * (1.-smoothstep(900., 1400., d));
+  float lit = smoothstep(uSunLine-25., uSunLine+5., vPos.y);
+  vec3 c = uAmb*1.9 + vec3(0.05,0.05,0.08) + uSunCol*(0.18 + 0.75*lit)*(0.4+0.6*n);
+  c = mix(c, uHorizon, 0.25);
+  gl_FragColor = vec4(c, a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 1, 6000);
+
+const U = {
+  uSunDir: { value: new THREE.Vector3() }, uSunCol: { value: new THREE.Color() },
+  uSunLine: { value: maxH }, uP: { value: 0 }, uAmb: { value: new THREE.Color() },
+  uHorizon: { value: new THREE.Color() }, uTime: { value: 0 },
+  uFogDensity: { value: 1 }, uFogTop: { value: fogTopBase }, uFogBase: { value: fogBase },
+};
+
+const terrain = new THREE.Mesh(terrainGeo, new THREE.ShaderMaterial({ uniforms: U, vertexShader: terrainVert, fragmentShader: terrainFrag }));
+scene.add(terrain);
+
+const sky = new THREE.Mesh(new THREE.SphereGeometry(4000, 48, 24),
+  new THREE.ShaderMaterial({ uniforms: U, vertexShader: skyVert, fragmentShader: skyFrag, side: THREE.BackSide, depthWrite: false }));
+sky.renderOrder = -1;
+scene.add(sky);
+
+const FOG_LAYERS = 9;
+const fogGeo = new THREE.PlaneGeometry(2200, 1800, 1, 1);
+fogGeo.rotateX(-Math.PI / 2);
+const fogLayers = [];
+for (let i = 0; i < FOG_LAYERS; i++) {
+  const k = i / (FOG_LAYERS - 1);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { ...U, uLayer: { value: k }, uAlpha: { value: 0.26 * (1 - k * 0.5) } },
+    vertexShader: fogVert, fragmentShader: fogFrag,
+    transparent: true, depthWrite: false,
+  });
+  const m = new THREE.Mesh(fogGeo, mat);
+  m.position.set(0, 0, T_CZ + 100);
+  m.renderOrder = 1 + i;
+  m.userData.k = k;
+  scene.add(m);
+  fogLayers.push(m);
+}
+
+// ---------- timeline ----------
+const CYCLE = 84;            // seconds per sunrise
+const START = 0.07;          // begin with peaks already blushing
+const c3 = (r, g, b) => new THREE.Color(r, g, b);
+const PINK = c3(1.0, 0.36, 0.46), GOLD = c3(1.0, 0.66, 0.32), WHITE = c3(1.0, 0.9, 0.78);
+const AMB0 = c3(0.10, 0.11, 0.22), AMB1 = c3(0.28, 0.33, 0.46);
+const HOR0 = c3(0.42, 0.30, 0.46), HOR1 = c3(0.86, 0.74, 0.66);
+const tmp = new THREE.Color();
+const veil = document.getElementById('veil');
+const ease = t => t * t * (3 - 2 * t);
+
+function setPhase(p, t) {
+  U.uP.value = p; U.uTime.value = t;
+  const el = THREE.MathUtils.lerp(-0.02, 0.24, p);
+  const az = 1.95 - p * 0.15;  // radians from forward (-z): sun sits behind-right
+  U.uSunDir.value.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).normalize();
+  if (p < 0.38) tmp.copy(PINK).lerp(GOLD, ease(p / 0.38));
+  else tmp.copy(GOLD).lerp(WHITE, ease((p - 0.38) / 0.62));
+  U.uSunCol.value.copy(tmp).multiplyScalar(THREE.MathUtils.lerp(1.7, 2.6, p));
+  U.uAmb.value.copy(AMB0).lerp(AMB1, ease(p));
+  U.uHorizon.value.copy(HOR0).lerp(HOR1, ease(Math.min(1, p * 1.3)));
+  U.uSunLine.value = THREE.MathUtils.lerp(maxH * 0.93, fogBase - 30, Math.pow(p, 0.85));
+  const lift = ease(Math.min(1, p * 1.1)) * 70;
+  U.uFogDensity.value = THREE.MathUtils.lerp(1.0, 0.14, ease(THREE.MathUtils.clamp((p - 0.12) / 0.8, 0, 1)));
+  U.uFogBase.value = fogBase + lift * 0.6;
+  U.uFogTop.value = fogTopBase + lift;
+  for (const m of fogLayers) {
+    const k = m.userData.k;
+    m.position.y = fogBase - 4 + k * (fogTopBase - fogBase + 22) + lift * (0.5 + k * 0.8);
+  }
+}
+
+// ---------- loop ----------
+const camTarget = new THREE.Vector3();
+const t0 = performance.now();
+function frame(now) {
+  const t = (now - t0) / 1000;
+  const p = (t / CYCLE + START) % 1;
+  setPhase(p, t);
+
+  // slow, looping camera drift
+  const cx = Math.sin(t * 0.021) * 70;
+  const cz = 300 + Math.sin(t * 0.013 + 1.0) * 40;
+  const ground = heightAt(cx, cz);
+  const cy = Math.max(ground + 38, 78) + Math.sin(t * 0.03) * 6;
+  camera.position.set(cx, cy, cz);
+  camTarget.set(cx * 0.35 + Math.sin(t * 0.017) * 40, 95 + Math.sin(t * 0.011) * 10, -420);
+  camera.lookAt(camTarget);
+  sky.position.copy(camera.position);
+
+  // crossfade at the loop seam
+  let v = 0;
+  if (p > 0.965) v = (p - 0.965) / 0.035;
+  else if (p < 0.035) v = 1 - p / 0.035;
+  if (t > 1) veil.style.opacity = (ease(v) * 0.95).toFixed(3);
+
+  renderer.render(scene, camera);
+  adapt(now);
+  requestAnimationFrame(frame);
+}
+// drop resolution if the machine struggles, so motion stays smooth
+let pr = renderer.getPixelRatio(), fpsT = 0, fpsN = 0;
+function adapt(now) {
+  if (!fpsT) { fpsT = now; return; }
+  fpsN++;
+  if (now - fpsT > 2000) {
+    const fps = fpsN * 1000 / (now - fpsT);
+    if (fps < 45 && pr > 0.6) { pr = Math.max(0.6, pr * 0.8); renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight); }
+    fpsT = now; fpsN = 0;
+  }
+}
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+requestAnimationFrame(frame);
+requestAnimationFrame(() => { veil.style.opacity = '0'; });
+setTimeout(() => { veil.style.transition = 'none'; }, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Raindrops on a Still Pond</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0c1c1e;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .stage {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 50% 42%, #193438 0%, #0d2023 65%, #071214 100%);
+  }
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #pond-gl {
+    z-index: 1;
+  }
+  #scene-2d {
+    z-index: 2;
+    pointer-events: auto;
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <canvas id="pond-gl"></canvas>
+  <canvas id="scene-2d"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const glCanvas = document.getElementById('pond-gl');
+  const fgCanvas = document.getElementById('scene-2d');
+  const ctx = fgCanvas.getContext('2d', { alpha: true });
+
+  const MAX_RIPPLES = 36;
+  const MAX_PADS_SHADOW = 24;
+
+  // Deterministic PRNG for balanced, organic layout across resizes
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const state = {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: Math.min(window.devicePixelRatio || 1, 2),
+    glDpr: Math.min(window.devicePixelRatio || 1, 1.5),
+    time: 0,
+    lastTs: 0,
+    ripples: [],
+    rippleCursor: 0,
+    drops: [],
+    splashes: [],
+    lilyPads: [],
+    reeds: [],
+    mistMotes: [],
+    rainTimer: 0,
+    windPhase: 0,
+    windStrength: 0.45,
+    glReady: false,
+    glUniforms: null,
+    gl: null
+  };
+
+  for (let i = 0; i < MAX_RIPPLES; i++) {
+    state.ripples.push({
+      x: 0.5,
+      y: 0.5,
+      birth: -100,
+      strength: 0,
+      speed: 0.13,
+      freq: 46,
+      life: 6.5
+    });
+  }
+
+  function spawnRipple(nx, ny, strength, birthOverride) {
+    const r = state.ripples[state.rippleCursor];
+    state.rippleCursor = (state.rippleCursor + 1) % MAX_RIPPLES;
+    r.x = nx;
+    r.y = ny;
+    r.birth = birthOverride !== undefined ? birthOverride : state.time;
+    r.strength = strength;
+    r.speed = 0.095 + Math.random() * 0.032;
+    r.freq = 190 + Math.random() * 65;
+    r.life = 5.6 + strength * 2.2;
+  }
+
+  function spawnSplash(nx, ny, strength) {
+    const count = 4 + Math.floor(strength * 4);
+    const particles = [];
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.55;
+      const spd = 24 + Math.random() * 44 * strength;
+      particles.push({
+        vx: Math.cos(ang) * spd,
+        vy: -55 - Math.random() * 80 * strength,
+        size: 1.0 + Math.random() * 1.4
+      });
+    }
+    state.splashes.push({
+      x: nx,
+      y: ny,
+      age: 0,
+      maxAge: 0.36 + strength * 0.14,
+      strength,
+      particles
+    });
+  }
+
+  function spawnRaindrop(targetNx, targetNy, strengthOverride) {
+    const nx = targetNx !== undefined ? targetNx : 0.08 + Math.random() * 0.84;
+    const ny = targetNy !== undefined ? targetNy : 0.08 + Math.random() * 0.84;
+    const strength = strengthOverride !== undefined ? strengthOverride : 0.55 + Math.random() * 0.65;
+    const travel = 0.28 + Math.random() * 0.18;
+    state.drops.push({
+      tx: nx,
+      ty: ny,
+      strength,
+      age: 0,
+      duration: travel,
+      slant: 0.032 + Math.random() * 0.016,
+      length: 34 + Math.random() * 30
+    });
+  }
+
+  function isPointOnPad(nx, ny) {
+    const aspect = state.width / Math.max(1, state.height);
+    for (let i = 0; i < state.lilyPads.length; i++) {
+      const p = state.lilyPads[i];
+      const dx = (nx - p.x) * aspect;
+      const dy = ny - p.y;
+      if (dx * dx + dy * dy < p.r * p.r * 0.88) return p;
+    }
+    return null;
+  }
+
+  function buildSceneLayout() {
+    const rand = mulberry32(42197);
+    const aspect = state.width / Math.max(1, state.height);
+
+    // Organic clusters of lily pads tucked along pond edges & corners,
+    // leaving the center wide open for crossing ripple rings.
+    const clusters = [
+      { cx: 0.12, cy: 0.78, count: 5, spread: 0.13, baseR: 0.068 },
+      { cx: 0.87, cy: 0.74, count: 5, spread: 0.13, baseR: 0.066 },
+      { cx: 0.15, cy: 0.19, count: 4, spread: 0.11, baseR: 0.056 },
+      { cx: 0.86, cy: 0.22, count: 4, spread: 0.12, baseR: 0.058 },
+      { cx: 0.34, cy: 0.90, count: 2, spread: 0.08, baseR: 0.052 },
+      { cx: 0.68, cy: 0.11, count: 2, spread: 0.07, baseR: 0.048 }
+    ];
+
+    const pads = [];
+    for (const c of clusters) {
+      let placed = 0;
+      let attempts = 0;
+      while (placed < c.count && attempts < 80) {
+        attempts++;
+        const ang = rand() * Math.PI * 2;
+        const dist = Math.pow(rand(), 0.7) * c.spread;
+        const x = c.cx + Math.cos(ang) * dist;
+        const y = c.cy + Math.sin(ang) * dist;
+        const r = c.baseR * (0.62 + rand() * 0.65);
+
+        // Keep center pond open
+        const dcx = (x - 0.5) * 1.15;
+        const dcy = (y - 0.5) * 1.25;
+        if (Math.hypot(dcx, dcy) < 0.29) continue;
+        if (x < 0.02 || x > 0.98 || y < 0.02 || y > 0.98) continue;
+
+        let overlaps = false;
+        for (const other of pads) {
+          const dx = (x - other.x) * aspect;
+          const dy = y - other.y;
+          const minDist = (r + other.r) * 0.92;
+          if (dx * dx + dy * dy < minDist * minDist) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (overlaps) continue;
+
+        const dewCount = 2 + Math.floor(rand() * 4);
+        const dewdrops = [];
+        for (let d = 0; d < dewCount; d++) {
+          const da = rand() * Math.PI * 2;
+          const dr = (0.2 + rand() * 0.55) * r;
+          dewdrops.push({ a: da, d: dr, s: 1.5 + rand() * 2.2 });
+        }
+
+        pads.push({
+          x,
+          y,
+          r,
+          angle: rand() * Math.PI * 2,
+          notchWidth: 0.24 + rand() * 0.14,
+          hueShift: (rand() - 0.5) * 14,
+          lightShift: (rand() - 0.5) * 8,
+          veins: 11 + Math.floor(rand() * 5),
+          hasFlower: false,
+          flowerColor: rand() > 0.45 ? 'blush' : 'ivory',
+          flowerAngle: rand() * Math.PI * 2,
+          bobPhase: rand() * Math.PI * 2,
+          dewdrops,
+          dispX: 0,
+          dispY: 0,
+          tilt: 0,
+          heave: 0
+        });
+        placed++;
+      }
+    }
+
+    // Add 4 blooming water lilies on selected larger pads
+    const sorted = [...pads].sort((a, b) => b.r - a.r);
+    for (let i = 0; i < Math.min(4, sorted.length); i++) {
+      sorted[i].hasFlower = true;
+    }
+    state.lilyPads = pads;
+
+    // Reeds, sedges, and cattails framing the left, right, and bottom edges
+    const reeds = [];
+    const addReedGroup = (side, count) => {
+      for (let i = 0; i < count; i++) {
+        const depth = rand(); // 0 = far/dark, 1 = near/sharp
+        let baseX, baseY, lean, height;
+        if (side === 'left') {
+          baseX = -0.02 + rand() * 0.10;
+          baseY = 0.22 + rand() * 0.85;
+          lean = 0.03 + rand() * 0.085;
+          height = 0.26 + rand() * 0.34;
+        } else if (side === 'right') {
+          baseX = 0.92 + rand() * 0.10;
+          baseY = 0.20 + rand() * 0.86;
+          lean = -(0.03 + rand() * 0.085);
+          height = 0.26 + rand() * 0.35;
+        } else if (side === 'bottom-left') {
+          baseX = 0.04 + rand() * 0.26;
+          baseY = 1.02 + rand() * 0.04;
+          lean = (rand() - 0.35) * 0.09;
+          height = 0.18 + rand() * 0.25;
+        } else {
+          baseX = 0.70 + rand() * 0.26;
+          baseY = 1.02 + rand() * 0.04;
+          lean = (rand() - 0.65) * 0.09;
+          height = 0.18 + rand() * 0.25;
+        }
+
+        reeds.push({
+          baseX,
+          baseY,
+          lean,
+          height,
+          thickness: 2.0 + depth * 3.8,
+          depth,
+          phase: rand() * Math.PI * 2,
+          freq: 0.7 + rand() * 0.6,
+          hasCattail: rand() < 0.22 && height > 0.26,
+          cattailPos: 0.68 + rand() * 0.14,
+          hue: 108 + rand() * 28,
+          light: 12 + depth * 16,
+          curveBias: (rand() - 0.5) * 0.04
+        });
+      }
+    };
+
+    addReedGroup('left', 26);
+    addReedGroup('right', 26);
+    addReedGroup('bottom-left', 18);
+    addReedGroup('bottom-right', 18);
+    reeds.sort((a, b) => a.depth - b.depth);
+    state.reeds = reeds;
+
+    // Soft atmospheric mist motes drifting slowly over the pond
+    state.mistMotes = [];
+    for (let i = 0; i < 14; i++) {
+      state.mistMotes.push({
+        x: rand(),
+        y: rand(),
+        r: 0.14 + rand() * 0.22,
+        vx: 0.004 + rand() * 0.007,
+        vy: (rand() - 0.5) * 0.003,
+        alpha: 0.018 + rand() * 0.025,
+        phase: rand() * Math.PI * 2
+      });
+    }
+  }
+
+  function preseedRipples() {
+    // Seed overlapping ripples immediately so frame 0 looks rich and alive
+    const seedPoints = [
+      [0.44, 0.46, 0.95, -0.55],
+      [0.57, 0.52, 0.90, -1.25],
+      [0.36, 0.58, 0.85, -2.05],
+      [0.64, 0.39, 0.88, -2.80],
+      [0.50, 0.31, 0.80, -3.55],
+      [0.48, 0.66, 0.78, -0.95],
+      [0.29, 0.42, 0.72, -1.85],
+      [0.72, 0.58, 0.82, -2.35],
+      [0.53, 0.48, 0.95, -0.22],
+      [0.39, 0.36, 0.76, -3.10],
+      [0.61, 0.67, 0.75, -1.60],
+      [0.43, 0.54, 0.86, -4.05]
+    ];
+    for (const [x, y, s, b] of seedPoints) {
+      spawnRipple(x, y, s, b);
+    }
+    // Also spawn a few mid-air raindrops right away
+    for (let i = 0; i < 5; i++) {
+      spawnRaindrop();
+      state.drops[state.drops.length - 1].age = Math.random() * 0.22;
+    }
+  }
+
+  function resize() {
+    state.width = window.innerWidth;
+    state.height = window.innerHeight;
+    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    state.glDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+
+    glCanvas.width = Math.max(1, Math.floor(state.width * state.glDpr));
+    glCanvas.height = Math.max(1, Math.floor(state.height * state.glDpr));
+
+    fgCanvas.width = Math.max(1, Math.floor(state.width * state.dpr));
+    fgCanvas.height = Math.max(1, Math.floor(state.height * state.dpr));
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+
+    if (state.gl) {
+      state.gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    }
+    buildSceneLayout();
+  }
+
+  const padUniformData = new Float32Array(MAX_PADS_SHADOW * 4);
+  const rippleUniformA = new Float32Array(MAX_RIPPLES * 4);
+  const rippleUniformB = new Float32Array(MAX_RIPPLES * 4);
+
+  function initWebGL() {
+    const gl = glCanvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance'
+    });
+    if (!gl) {
+      state.glReady = false;
+      return;
+    }
+
+    const vsSource = `#version 300 es
+      precision highp float;
+      const vec2 verts[3] = vec2[3](
+        vec2(-1.0, -1.0),
+        vec2( 3.0, -1.0),
+        vec2(-1.0,  3.0)
+      );
+      void main() {
+        gl_Position = vec4(verts[gl_VertexID], 0.0, 1.0);
+      }
+    `;
+
+    const fsSource = `#version 300 es
+      precision highp float;
+
+      uniform vec2 u_resolution;
+      uniform float u_time;
+      uniform int u_padCount;
+      uniform vec4 u_pads[${MAX_PADS_SHADOW}];
+      uniform vec4 u_rippleA[${MAX_RIPPLES}];
+      uniform vec4 u_rippleB[${MAX_RIPPLES}];
+
+      out vec4 outColor;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+        for (int i = 0; i < 4; i++) {
+          v += a * vnoise(p);
+          p = rot * p * 2.04 + vec2(7.1, 3.7);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec2 uv = gl_FragCoord.xy / u_resolution;
+        uv.y = 1.0 - uv.y;
+        float aspect = u_resolution.x / max(1.0, u_resolution.y);
+
+        vec2 grad = vec2(0.0);
+        float height = 0.0;
+        float crestEnergy = 0.0;
+
+        // Analytical superposition of all active expanding raindrop ripple packets
+        for (int i = 0; i < ${MAX_RIPPLES}; i++) {
+          vec4 rA = u_rippleA[i];
+          float strength = rA.w;
+          if (strength <= 0.001) continue;
+
+          float age = u_time - rA.z;
+          vec4 rB = u_rippleB[i];
+          float life = rB.z;
+          if (age <= 0.0 || age >= life) continue;
+
+          float speed = rB.x;
+          float freq = rB.y;
+
+          vec2 d = vec2((uv.x - rA.x) * aspect, uv.y - rA.y);
+          float dist = length(d);
+          float front = age * speed;
+
+          // Bounding cull for laptop GPU efficiency
+          float width = 0.026 + age * 0.014;
+          float trailing = (dist - front) + (0.022 + age * 0.012);
+          if (abs(trailing) > width * 3.4) continue;
+
+          float env = exp(-(trailing * trailing) / (2.0 * width * width));
+          float fadeIn = smoothstep(0.0, 0.12, age);
+          float fadeOut = pow(max(0.0, 1.0 - age / life), 1.35);
+          float atten = strength * fadeIn * fadeOut / (1.0 + dist * 3.6);
+
+          float phase = (dist - front) * freq;
+          float s = sin(phase);
+          float c = cos(phase);
+
+          float w = s * env * atten;
+          float dw = (c * freq - s * (trailing / (width * width))) * env * atten;
+
+          height += w;
+          grad += (d / (dist + 0.0006)) * dw;
+          crestEnergy += max(0.0, s) * env * atten;
+        }
+
+        // Gentle ambient pond breeze micro-undulation
+        vec2 breezeP = vec2(uv.x * aspect, uv.y) * 5.5 + vec2(u_time * 0.12, -u_time * 0.08);
+        float bn1 = fbm(breezeP);
+        float bn2 = fbm(breezeP + vec2(0.06, 0.04));
+        grad += vec2(bn2 - bn1, bn1 - 0.5) * 2.2;
+
+        // Surface normal from summed wave gradient
+        vec3 N = normalize(vec3(-grad.x * 0.0055, -grad.y * 0.0055, 1.0));
+        vec3 V = normalize(vec3((uv.x - 0.5) * 0.22, (uv.y - 0.5) * 0.22, 1.0));
+
+        // Refracted pond bed (deep jade-teal center, mossy dark margins)
+        vec2 bedUV = vec2(uv.x * aspect, uv.y) + N.xy * 0.065;
+        float radial = length((uv - vec2(0.5, 0.46)) * vec2(1.05, 1.2));
+        float bedTex = fbm(bedUV * 4.2 + vec2(1.7, 2.3));
+        float pebbles = fbm(bedUV * 16.0);
+        vec3 deepWater = mix(vec3(0.055, 0.165, 0.175), vec3(0.022, 0.068, 0.082), smoothstep(0.08, 0.78, radial));
+        deepWater += vec3(0.018, 0.042, 0.036) * bedTex;
+        deepWater += vec3(0.012, 0.020, 0.018) * smoothstep(0.55, 0.85, pebbles) * (1.0 - radial * 0.6);
+
+        // Subtle underwater caustic shimmer from overlapping ripples
+        float caustic = pow(clamp(length(grad) * 0.0085 + crestEnergy * 0.35, 0.0, 1.0), 1.6);
+        deepWater += vec3(0.045, 0.105, 0.105) * caustic * (1.0 - smoothstep(0.35, 0.9, radial));
+
+        // Reflected rainy sky + drifting clouds + overhanging dark canopy silhouette
+        vec2 reflUV = uv + N.xy * 0.15;
+        float skyGrad = smoothstep(1.05, -0.1, reflUV.y);
+        float clouds = fbm(vec2(reflUV.x * aspect * 2.4 + u_time * 0.018, reflUV.y * 2.6 + u_time * 0.008));
+        float cloudHighlight = smoothstep(0.38, 0.78, clouds);
+
+        vec3 skyLow = vec3(0.11, 0.21, 0.25);
+        vec3 skyMid = vec3(0.24, 0.38, 0.43);
+        vec3 skyBright = vec3(0.52, 0.64, 0.69);
+        vec3 skyColor = mix(skyLow, skyMid, skyGrad);
+        skyColor = mix(skyColor, skyBright, cloudHighlight * (0.45 + 0.45 * skyGrad));
+
+        // Overhanging trees/reeds reflected along outer edges of the pond
+        float canopyMask = smoothstep(0.34, 0.78, length((reflUV - vec2(0.5, 0.48)) * vec2(1.0, 1.15)));
+        float foliage = fbm(vec2(reflUV.x * aspect * 6.5, reflUV.y * 6.5) + vec2(0.0, u_time * 0.02));
+        float treeShadow = smoothstep(0.32, 0.72, canopyMask * (0.65 + 0.75 * foliage));
+        skyColor = mix(skyColor, vec3(0.035, 0.085, 0.075), treeShadow * 0.76);
+
+        // Fresnel reflection blend
+        float fresnel = 0.24 + 0.66 * pow(1.0 - max(dot(N, V), 0.0), 2.8);
+        vec3 col = mix(deepWater, skyColor, fresnel);
+
+        // Dual soft overcast specular highlights to make every crossing ripple ring pop
+        vec3 L1 = normalize(vec3(-0.32, -0.45, 0.84));
+        vec3 H1 = normalize(L1 + V);
+        float spec1 = pow(max(dot(N, H1), 0.0), 42.0);
+        float broad1 = pow(max(dot(N, H1), 0.0), 10.0);
+
+        vec3 L2 = normalize(vec3(0.42, -0.28, 0.86));
+        vec3 H2 = normalize(L2 + V);
+        float spec2 = pow(max(dot(N, H2), 0.0), 28.0);
+
+        // Ring rim catchlight driven by wave slope & constructive crest overlap
+        float slopeMag = clamp(length(grad) * 0.0072, 0.0, 1.4);
+        col += vec3(0.62, 0.78, 0.82) * spec1 * 0.55;
+        col += vec3(0.30, 0.46, 0.50) * broad1 * 0.14;
+        col += vec3(0.50, 0.66, 0.72) * spec2 * 0.28;
+        col += vec3(0.58, 0.76, 0.80) * smoothstep(0.18, 1.1, slopeMag) * 0.24;
+        col += vec3(0.75, 0.89, 0.92) * smoothstep(0.55, 1.35, crestEnergy) * 0.18;
+
+        // Soft underwater contact shadows beneath floating lily pads
+        float padShadow = 1.0;
+        for (int i = 0; i < ${MAX_PADS_SHADOW}; i++) {
+          if (i >= u_padCount) break;
+          vec4 p = u_pads[i];
+          vec2 pd = vec2((uv.x - p.x) * aspect, uv.y - p.y) - vec2(0.008, 0.012);
+          float dist = length(pd);
+          float sh = smoothstep(p.z * 0.72, p.z * 1.22, dist);
+          padShadow *= mix(0.44, 1.0, sh);
+        }
+        col *= padShadow;
+
+        // Gentle atmospheric edge vignette
+        float vig = smoothstep(1.08, 0.32, length((uv - 0.5) * vec2(1.15, 1.25)));
+        col *= mix(0.56, 1.0, vig);
+
+        // Soft filmic tone curve
+        col = col / (col + vec3(0.75));
+        col = pow(max(col, 0.0), vec3(0.92));
+
+        outColor = vec4(col, 1.0);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.warn('Shader compile error:', gl.getShaderInfoLog(s));
+        gl.deleteShader(s);
+        return null;
+      }
+      return s;
+    }
+
+    const vs = compile(gl.VERTEX_SHADER, vsSource);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSource);
+    if (!vs || !fs) return;
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.warn('Program link error:', gl.getProgramInfoLog(prog));
+      return;
+    }
+
+    gl.useProgram(prog);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    state.gl = gl;
+    state.glUniforms = {
+      resolution: gl.getUniformLocation(prog, 'u_resolution'),
+      time: gl.getUniformLocation(prog, 'u_time'),
+      padCount: gl.getUniformLocation(prog, 'u_padCount'),
+      pads: gl.getUniformLocation(prog, 'u_pads[0]'),
+      rippleA: gl.getUniformLocation(prog, 'u_rippleA[0]'),
+      rippleB: gl.getUniformLocation(prog, 'u_rippleB[0]')
+    };
+    state.glReady = true;
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  }
+
+  function renderPondWebGL() {
+    if (!state.glReady || !state.gl) return;
+    const gl = state.gl;
+    const u = state.glUniforms;
+
+    for (let i = 0; i < MAX_RIPPLES; i++) {
+      const r = state.ripples[i];
+      const o = i * 4;
+      rippleUniformA[o] = r.x;
+      rippleUniformA[o + 1] = r.y;
+      rippleUniformA[o + 2] = r.birth;
+      rippleUniformA[o + 3] = r.strength;
+      rippleUniformB[o] = r.speed;
+      rippleUniformB[o + 1] = r.freq;
+      rippleUniformB[o + 2] = r.life;
+      rippleUniformB[o + 3] = 0;
+    }
+
+    const padCount = Math.min(MAX_PADS_SHADOW, state.lilyPads.length);
+    for (let i = 0; i < padCount; i++) {
+      const p = state.lilyPads[i];
+      const o = i * 4;
+      padUniformData[o] = p.x + p.dispX / Math.max(1, state.width);
+      padUniformData[o + 1] = p.y + p.dispY / Math.max(1, state.height);
+      padUniformData[o + 2] = p.r;
+      padUniformData[o + 3] = 0;
+    }
+
+    gl.uniform2f(u.resolution, glCanvas.width, glCanvas.height);
+    gl.uniform1f(u.time, state.time);
+    gl.uniform1i(u.padCount, padCount);
+    gl.uniform4fv(u.pads, padUniformData);
+    gl.uniform4fv(u.rippleA, rippleUniformA);
+    gl.uniform4fv(u.rippleB, rippleUniformB);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function drawFallbackPond(w, h) {
+    const grad = ctx.createRadialGradient(w * 0.5, h * 0.44, w * 0.04, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+    grad.addColorStop(0, '#1c4046');
+    grad.addColorStop(0.55, '#0f272c');
+    grad.addColorStop(1, '#071418');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Draw overlapping concentric ripple rings in Canvas2D fallback
+    const minDim = Math.min(w, h);
+    for (let i = 0; i < MAX_RIPPLES; i++) {
+      const r = state.ripples[i];
+      const age = state.time - r.birth;
+      if (age <= 0 || age >= r.life || r.strength <= 0) continue;
+      const cx = r.x * w;
+      const cy = r.y * h;
+      const fade = Math.pow(1 - age / r.life, 1.35) * Math.min(1, age / 0.12);
+      const baseR = age * r.speed * h;
+      const spacing = (Math.PI * 2 / r.freq) * h;
+
+      for (let ring = 0; ring < 4; ring++) {
+        const rr = baseR - ring * spacing;
+        if (rr <= 2) continue;
+        const alpha = fade * r.strength * (0.42 - ring * 0.09) / (1 + rr / (minDim * 0.55));
+        if (alpha <= 0.01) continue;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(185, 224, 232, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.8, 2.2 - ring * 0.45);
+        ctx.stroke();
+      }
+    }
+  }
+
+  function drawRippleGlints(w, h) {
+    // Subtle crisp surface glints aligned to exact WebGL ripple wavelengths
+    const minDim = Math.min(w, h);
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    for (let i = 0; i < MAX_RIPPLES; i++) {
+      const r = state.ripples[i];
+      const age = state.time - r.birth;
+      if (age <= 0 || age >= r.life || r.strength <= 0) continue;
+
+      const cx = r.x * w;
+      const cy = r.y * h;
+      const fade = Math.pow(1 - age / r.life, 1.5) * Math.min(1, age / 0.10);
+      const frontR = age * r.speed * h;
+      const spacing = (Math.PI * 2 / r.freq) * h;
+
+      for (let ring = 0; ring < 4; ring++) {
+        const rr = frontR - ring * spacing;
+        if (rr <= 2) continue;
+        const alpha = fade * r.strength * (0.14 - ring * 0.03) / (1 + rr / (minDim * 0.65));
+        if (alpha <= 0.008) continue;
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, -Math.PI * 0.88, -Math.PI * 0.12);
+        ctx.strokeStyle = `rgba(210, 238, 245, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.6, 1.4 - ring * 0.25);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, Math.PI * 0.15, Math.PI * 0.82);
+        ctx.strokeStyle = `rgba(140, 195, 208, ${(alpha * 0.55).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.5, 1.0 - ring * 0.2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawWaterLily(radius, colorType, angle, t) {
+    ctx.save();
+    ctx.rotate(angle + Math.sin(t * 0.6) * 0.03);
+
+    const layers = [
+      { count: 9, len: radius * 0.50, wid: radius * 0.16, offset: 0, outer: true },
+      { count: 8, len: radius * 0.40, wid: radius * 0.14, offset: 0.38, outer: false },
+      { count: 7, len: radius * 0.28, wid: radius * 0.11, offset: 0.72, outer: false }
+    ];
+
+    for (let l = 0; l < layers.length; l++) {
+      const layer = layers[l];
+      for (let i = 0; i < layer.count; i++) {
+        const a = (Math.PI * 2 * i) / layer.count + layer.offset;
+        ctx.save();
+        ctx.rotate(a);
+
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.bezierCurveTo(
+          layer.len * 0.35, -layer.wid,
+          layer.len * 0.82, -layer.wid * 0.55,
+          layer.len, 0
+        );
+        ctx.bezierCurveTo(
+          layer.len * 0.82, layer.wid * 0.55,
+          layer.len * 0.35, layer.wid,
+          0, 0
+        );
+
+        const g = ctx.createLinearGradient(0, 0, layer.len, 0);
+        if (colorType === 'blush') {
+          g.addColorStop(0, l === 2 ? '#fff4ea' : '#f4cad6');
+          g.addColorStop(0.65, l === 0 ? '#e39eb4' : '#f8dae3');
+          g.addColorStop(1, '#fff8fa');
+        } else {
+          g.addColorStop(0, l === 2 ? '#fff6dc' : '#dce4d4');
+          g.addColorStop(0.65, l === 0 ? '#cfd9c8' : '#f2f5eb');
+          g.addColorStop(1, '#ffffff');
+        }
+
+        ctx.fillStyle = g;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = 0.6;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Golden stamen core
+    const coreR = radius * 0.13;
+    const coreGrad = ctx.createRadialGradient(0, 0, coreR * 0.1, 0, 0, coreR);
+    coreGrad.addColorStop(0, '#ffd452');
+    coreGrad.addColorStop(0.6, '#e59a24');
+    coreGrad.addColorStop(1, 'rgba(180, 102, 18, 0.2)');
+    ctx.beginPath();
+    ctx.arc(0, 0, coreR, 0, Math.PI * 2);
+    ctx.fillStyle = coreGrad;
+    ctx.fill();
+
+    // Tiny pollen tips
+    ctx.fillStyle = '#fff1a6';
+    for (let i = 0; i < 12; i++) {
+      const a = (Math.PI * 2 * i) / 12;
+      const rr = coreR * (0.45 + (i % 2) * 0.35);
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * rr, Math.sin(a) * rr, Math.max(0.8, radius * 0.018), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawLilyPads(w, h) {
+    const t = state.time;
+
+    for (let i = 0; i < state.lilyPads.length; i++) {
+      const p = state.lilyPads[i];
+      const cx = p.x * w + p.dispX;
+      const cy = p.y * h + p.dispY;
+      const rad = p.r * h;
+      const bobScale = 1 + Math.sin(t * 1.1 + p.bobPhase) * 0.01 + p.tilt * 0.25;
+      const rot = p.angle + Math.sin(t * 0.45 + p.bobPhase) * 0.04 + p.tilt * 0.6;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(bobScale, bobScale * (1 - Math.abs(p.tilt) * 0.18));
+      ctx.rotate(rot);
+
+      const startA = p.notchWidth * 0.5;
+      const endA = Math.PI * 2 - p.notchWidth * 0.5;
+
+      // Soft contact shadow directly under pad rim
+      ctx.save();
+      ctx.translate(4, 6);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, rad * 1.01, startA, endA);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(4, 14, 15, 0.36)';
+      ctx.fill();
+      ctx.restore();
+
+      // Main pad leaf silhouette with subtle organic undulation
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      const steps = 42;
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const a = startA + (endA - startA) * u;
+        const edgeWave = 1 + 0.022 * Math.sin(a * 7 + p.bobPhase) + 0.012 * Math.cos(a * 13);
+        const px = Math.cos(a) * rad * edgeWave;
+        const py = Math.sin(a) * rad * edgeWave;
+        ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+
+      // Botanical radial gradient
+      const hue = 132 + p.hueShift;
+      const lBase = 24 + p.lightShift;
+      const grad = ctx.createRadialGradient(-rad * 0.18, -rad * 0.18, rad * 0.06, 0, 0, rad * 1.05);
+      grad.addColorStop(0, `hsl(${hue - 8}, 42%, ${lBase + 13}%)`);
+      grad.addColorStop(0.55, `hsl(${hue}, 40%, ${lBase + 3}%)`);
+      grad.addColorStop(0.90, `hsl(${hue + 6}, 36%, ${lBase - 4}%)`);
+      grad.addColorStop(1, `hsl(${hue - 38}, 34%, ${lBase - 7}%)`);
+
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Subtle sunlit rim & bronze-red outer edge
+      ctx.strokeStyle = `hsla(${hue - 28}, 38%, ${lBase + 16}%, 0.45)`;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // Radial veins
+      ctx.save();
+      ctx.clip();
+      for (let v = 0; v < p.veins; v++) {
+        const va = startA + ((endA - startA) * (v + 0.5)) / p.veins;
+        const vx = Math.cos(va) * rad * 0.92;
+        const vy = Math.sin(va) * rad * 0.92;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(vx * 0.52 - vy * 0.04, vy * 0.52 + vx * 0.04, vx, vy);
+        ctx.strokeStyle = `hsla(${hue - 18}, 45%, ${lBase + 22}%, 0.24)`;
+        ctx.lineWidth = Math.max(0.6, rad * 0.016);
+        ctx.stroke();
+      }
+
+      // Soft sheen across upper-left quadrant
+      const sheen = ctx.createRadialGradient(-rad * 0.3, -rad * 0.3, 0, -rad * 0.2, -rad * 0.2, rad * 0.85);
+      sheen.addColorStop(0, 'rgba(220, 245, 225, 0.13)');
+      sheen.addColorStop(1, 'rgba(220, 245, 225, 0)');
+      ctx.fillStyle = sheen;
+      ctx.fillRect(-rad, -rad, rad * 2, rad * 2);
+
+      // Glistening dewdrops sitting on the pad
+      for (const d of p.dewdrops) {
+        const da = startA + (endA - startA) * ((d.a / (Math.PI * 2)) % 1);
+        const dx = Math.cos(da) * d.d * h;
+        const dy = Math.sin(da) * d.d * h;
+        const ds = d.s * (0.85 + Math.min(0.4, p.heave * 0.25));
+
+        ctx.beginPath();
+        ctx.arc(dx + 0.8, dy + 1.0, ds, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(5, 22, 16, 0.35)';
+        ctx.fill();
+
+        const dg = ctx.createRadialGradient(dx - ds * 0.3, dy - ds * 0.3, 0.2, dx, dy, ds);
+        dg.addColorStop(0, 'rgba(245, 255, 255, 0.92)');
+        dg.addColorStop(0.55, 'rgba(170, 215, 210, 0.45)');
+        dg.addColorStop(1, 'rgba(120, 175, 168, 0.15)');
+        ctx.beginPath();
+        ctx.arc(dx, dy, ds, 0, Math.PI * 2);
+        ctx.fillStyle = dg;
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Center stem dimple
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(1.5, rad * 0.045), 0, Math.PI * 2);
+      ctx.fillStyle = `hsl(${hue - 10}, 35%, ${lBase - 8}%)`;
+      ctx.fill();
+
+      // Optional blooming water lily
+      if (p.hasFlower) {
+        ctx.save();
+        ctx.translate(-rad * 0.18, -rad * 0.12);
+        drawWaterLily(rad, p.flowerColor, p.flowerAngle, t);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  function drawRainAndSplashes(w, h) {
+    // Splash crowns & rebound droplets
+    for (let i = 0; i < state.splashes.length; i++) {
+      const s = state.splashes[i];
+      const u = s.age / s.maxAge;
+      const sx = s.x * w;
+      const sy = s.y * h;
+      const alpha = (1 - u) * (1 - u);
+
+      // Brief impact flash ring
+      if (u < 0.55) {
+        const ringR = 2 + u * 26 * s.strength;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy, ringR, ringR * 0.82, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(220, 245, 250, ${(0.55 * (1 - u / 0.55)).toFixed(3)})`;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      // Tiny rebound water column / bead
+      if (u < 0.72) {
+        const jetU = u / 0.72;
+        const jetH = Math.sin(jetU * Math.PI) * 14 * s.strength;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx, sy - jetH);
+        ctx.strokeStyle = `rgba(215, 242, 248, ${(0.55 * (1 - jetU)).toFixed(3)})`;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(sx, sy - jetH, 1.5 * s.strength, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(238, 252, 255, ${(0.75 * (1 - jetU)).toFixed(3)})`;
+        ctx.fill();
+      }
+
+      // Microscopic spray droplets
+      for (const p of s.particles) {
+        const px = sx + p.vx * s.age;
+        const py = sy + p.vy * s.age + 240 * s.age * s.age;
+        if (py > sy + 4) continue;
+        ctx.beginPath();
+        ctx.arc(px, py, p.size * (1 - u * 0.4), 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(225, 246, 252, ${(alpha * 0.75).toFixed(3)})`;
+        ctx.fill();
+      }
+    }
+
+    // Falling rain streaks descending toward their exact landing points
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 0; i < state.drops.length; i++) {
+      const d = state.drops[i];
+      const u = d.age / d.duration;
+      const tx = d.tx * w;
+      const ty = d.ty * h;
+      const startY = ty - h * 0.52;
+      const startX = tx - h * 0.52 * d.slant;
+      const curX = startX + (tx - startX) * u;
+      const curY = startY + (ty - startY) * u;
+      const tailX = curX - d.length * d.slant;
+      const tailY = curY - d.length;
+
+      const grad = ctx.createLinearGradient(tailX, tailY, curX, curY);
+      grad.addColorStop(0, 'rgba(195, 228, 238, 0)');
+      grad.addColorStop(0.65, `rgba(205, 236, 245, ${(0.22 * d.strength).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(235, 250, 255, ${(0.52 * d.strength).toFixed(3)})`);
+
+      ctx.beginPath();
+      ctx.moveTo(tailX, tailY);
+      ctx.lineTo(curX, curY);
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 0.9 + d.strength * 0.45;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawReeds(w, h) {
+    const t = state.time;
+
+    for (let i = 0; i < state.reeds.length; i++) {
+      const r = state.reeds[i];
+      const bx = r.baseX * w;
+      const by = r.baseY * h;
+      const len = r.height * h;
+
+      const sway =
+        Math.sin(t * r.freq + r.phase) * 0.022 * state.windStrength +
+        Math.sin(t * r.freq * 2.1 + r.phase * 1.3) * 0.006;
+
+      const tipX = bx + (r.lean + sway) * w;
+      const tipY = by - len;
+      const cpX = bx + (r.lean * 0.45 + r.curveBias + sway * 0.45) * w;
+      const cpY = by - len * 0.55;
+
+      // Tapered blade using two slightly offset quadratic curves
+      const halfW = r.thickness * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(bx - halfW, by);
+      ctx.quadraticCurveTo(cpX - halfW * 0.45, cpY, tipX, tipY);
+      ctx.quadraticCurveTo(cpX + halfW * 0.45, cpY, bx + halfW, by);
+      ctx.closePath();
+
+      const bladeGrad = ctx.createLinearGradient(bx, by, tipX, tipY);
+      bladeGrad.addColorStop(0, `hsl(${r.hue + 6}, 30%, ${Math.max(5, r.light - 9)}%)`);
+      bladeGrad.addColorStop(0.55, `hsl(${r.hue}, 34%, ${r.light}%)`);
+      bladeGrad.addColorStop(1, `hsl(${r.hue - 10}, 38%, ${r.light + 9}%)`);
+      ctx.fillStyle = bladeGrad;
+      ctx.fill();
+
+      // Subtle misty rim light on foreground reeds
+      if (r.depth > 0.55) {
+        ctx.beginPath();
+        ctx.moveTo(bx - halfW * 0.35, by);
+        ctx.quadraticCurveTo(cpX - halfW * 0.2, cpY, tipX, tipY);
+        ctx.strokeStyle = `hsla(${r.hue - 15}, 42%, ${r.light + 24}%, ${(0.22 * r.depth).toFixed(3)})`;
+        ctx.lineWidth = 0.85;
+        ctx.stroke();
+      }
+
+      // Velvety cattail head on selected tall stems
+      if (r.hasCattail) {
+        const u = r.cattailPos;
+        const inv = 1 - u;
+        const cx = inv * inv * bx + 2 * inv * u * cpX + u * u * tipX;
+        const cy = inv * inv * by + 2 * inv * u * cpY + u * u * tipY;
+        const dx = 2 * inv * (cpX - bx) + 2 * u * (tipX - cpX);
+        const dy = 2 * inv * (cpY - by) + 2 * u * (tipY - cpY);
+        const ang = Math.atan2(dy, dx);
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(ang);
+
+        const cLen = 18 + r.depth * 14;
+        const cRad = 3.2 + r.depth * 2.4;
+
+        const halfCap = Math.max(0, cLen * 0.5 - cRad);
+        ctx.beginPath();
+        ctx.arc(-halfCap, 0, cRad, Math.PI * 0.5, Math.PI * 1.5);
+        ctx.arc(halfCap, 0, cRad, -Math.PI * 0.5, Math.PI * 0.5);
+        ctx.closePath();
+        const cGrad = ctx.createLinearGradient(0, -cRad, 0, cRad);
+        cGrad.addColorStop(0, `hsl(24, 38%, ${16 + r.depth * 11}%)`);
+        cGrad.addColorStop(0.45, `hsl(20, 44%, ${11 + r.depth * 8}%)`);
+        cGrad.addColorStop(1, `hsl(18, 35%, ${6 + r.depth * 5}%)`);
+        ctx.fillStyle = cGrad;
+        ctx.fill();
+
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawMist(w, h) {
+    for (const m of state.mistMotes) {
+      const mx = m.x * w;
+      const my = m.y * h;
+      const mr = m.r * Math.max(w, h);
+      const pulse = 0.75 + 0.25 * Math.sin(state.time * 0.35 + m.phase);
+      const g = ctx.createRadialGradient(mx, my, 0, mx, my, mr);
+      g.addColorStop(0, `rgba(180, 214, 220, ${(m.alpha * pulse).toFixed(4)})`);
+      g.addColorStop(1, 'rgba(180, 214, 220, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(mx - mr, my - mr, mr * 2, mr * 2);
+    }
+  }
+
+  function renderForeground2D() {
+    const w = state.width;
+    const h = state.height;
+    ctx.clearRect(0, 0, w, h);
+
+    if (!state.glReady) {
+      drawFallbackPond(w, h);
+    } else {
+      drawRippleGlints(w, h);
+    }
+
+    drawLilyPads(w, h);
+    drawRainAndSplashes(w, h);
+    drawReeds(w, h);
+    drawMist(w, h);
+  }
+
+  function update(dt) {
+    state.time += dt;
+    state.windPhase += dt * 0.65;
+    state.windStrength = 0.42 + 0.28 * Math.sin(state.windPhase * 0.7) + 0.14 * Math.sin(state.windPhase * 1.9);
+
+    // Steady gentle rainfall cadence
+    state.rainTimer -= dt;
+    if (state.rainTimer <= 0) {
+      // Occasional double-drop burst for rich crossing interference
+      const burst = Math.random() < 0.28 ? 2 : 1;
+      for (let b = 0; b < burst; b++) {
+        spawnRaindrop();
+      }
+      state.rainTimer = 0.22 + Math.random() * 0.34;
+    }
+
+    // Advance falling raindrops
+    for (let i = state.drops.length - 1; i >= 0; i--) {
+      const d = state.drops[i];
+      d.age += dt;
+      if (d.age >= d.duration) {
+        const hitPad = isPointOnPad(d.tx, d.ty);
+        if (hitPad) {
+          hitPad.heave = Math.min(hitPad.heave + d.strength * 0.9, 1.8);
+          spawnSplash(d.tx, d.ty, d.strength * 0.6);
+        } else {
+          spawnRipple(d.tx, d.ty, d.strength);
+          spawnSplash(d.tx, d.ty, d.strength);
+        }
+        state.drops.splice(i, 1);
+      }
+    }
+
+    // Advance splash crowns
+    for (let i = state.splashes.length - 1; i >= 0; i--) {
+      state.splashes[i].age += dt;
+      if (state.splashes[i].age >= state.splashes[i].maxAge) {
+        state.splashes.splice(i, 1);
+      }
+    }
+
+    // Couple lily pads physically to passing ripple waves
+    const aspect = state.width / Math.max(1, state.height);
+    for (let i = 0; i < state.lilyPads.length; i++) {
+      const p = state.lilyPads[i];
+      let gx = 0;
+      let gy = 0;
+      let hSum = 0;
+      for (let j = 0; j < MAX_RIPPLES; j++) {
+        const r = state.ripples[j];
+        const age = state.time - r.birth;
+        if (age <= 0 || age >= r.life || r.strength <= 0) continue;
+        const dx = (p.x - r.x) * aspect;
+        const dy = p.y - r.y;
+        const dist = Math.hypot(dx, dy) + 1e-4;
+        const front = age * r.speed;
+        const delta = dist - front;
+        const env = Math.exp(-delta * delta * 36.0) * Math.exp(-age * 0.55) / (1.0 + dist * 4.5);
+        const wave = Math.sin(delta * r.freq) * env * r.strength;
+        hSum += wave;
+        gx += (dx / dist) * wave;
+        gy += (dy / dist) * wave;
+      }
+      p.heave *= Math.exp(-dt * 4.2);
+      p.dispX += (gx * 6.5 - p.dispX) * Math.min(1, dt * 7);
+      p.dispY += (gy * 6.5 - p.dispY) * Math.min(1, dt * 7);
+      p.tilt += ((hSum * 0.08 + p.heave * 0.03) - p.tilt) * Math.min(1, dt * 8);
+    }
+
+    // Drift mist motes
+    for (const m of state.mistMotes) {
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      if (m.x > 1.25) m.x = -0.25;
+      if (m.y < -0.25) m.y = 1.25;
+      if (m.y > 1.25) m.y = -0.25;
+    }
+  }
+
+  function frame(ts) {
+    if (!state.lastTs) state.lastTs = ts;
+    const dt = Math.min(0.05, Math.max(0.001, (ts - state.lastTs) / 1000));
+    state.lastTs = ts;
+
+    update(dt);
+    if (typeof renderPondWebGL === 'function') renderPondWebGL();
+    if (typeof renderForeground2D === 'function') renderForeground2D();
+
+    requestAnimationFrame(frame);
+  }
+
+  // Optional gentle pointer interaction (scene plays fully on its own)
+  fgCanvas.addEventListener('pointerdown', (e) => {
+    const rect = fgCanvas.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
+    spawnRipple(nx, ny, 1.05);
+    spawnSplash(nx, ny, 0.9);
+  });
+
+  window.addEventListener('resize', resize);
+
+  resize();
+  if (typeof initWebGL === 'function') initWebGL();
+  preseedRipples();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

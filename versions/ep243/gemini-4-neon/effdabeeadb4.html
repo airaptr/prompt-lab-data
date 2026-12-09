@@ -1,0 +1,1313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sunrise Balloon Fiesta</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1a1026;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      user-select: none;
+    }
+    #scene-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #hud {
+      position: fixed;
+      left: 24px;
+      bottom: 22px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(24, 15, 34, 0.34);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 214, 165, 0.2);
+      color: rgba(255, 244, 230, 0.92);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      pointer-events: auto;
+      opacity: 0;
+      animation: fadeInHud 1.2s ease 0.4s forwards;
+      z-index: 10;
+    }
+    @keyframes fadeInHud {
+      to { opacity: 1; }
+    }
+    #hud .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #ffaa4c;
+      box-shadow: 0 0 10px #ff9632;
+      animation: pulseDot 2.4s ease-in-out infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% { transform: scale(1); opacity: 0.85; }
+      50% { transform: scale(1.35); opacity: 1; }
+    }
+    #hud .title {
+      font-weight: 600;
+      color: #fff3e0;
+    }
+    #hud .sep {
+      width: 1px;
+      height: 12px;
+      background: rgba(255, 220, 180, 0.25);
+    }
+    #hud .meta {
+      color: rgba(255, 224, 188, 0.78);
+      font-variant-numeric: tabular-nums;
+    }
+    #hud button {
+      background: rgba(255, 200, 140, 0.14);
+      border: 1px solid rgba(255, 210, 160, 0.25);
+      color: #ffebd2;
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.2s ease, border-color 0.2s ease;
+    }
+    #hud button:hover {
+      background: rgba(255, 190, 120, 0.28);
+      border-color: rgba(255, 220, 175, 0.5);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="scene-canvas"></canvas>
+  <div id="hud">
+    <span class="dot"></span>
+    <span class="title">Sunrise Fiesta</span>
+    <span class="sep"></span>
+    <span class="meta" id="hud-info">44 Balloons · Dawn Drift</span>
+    <button id="btn-cam" title="Switch camera vantage">Next View</button>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+    // =========================================================
+    // 1. RENDERER, SCENE, CAMERA & SUNRISE LIGHTING
+    // =========================================================
+    const canvas = document.getElementById('scene-canvas');
+    const renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0xe8a47c, 0.00145);
+
+    const camera = new THREE.PerspectiveCamera(
+      48,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      2400
+    );
+
+    // Deterministic seeded PRNG for consistent, lush procedural layout
+    function createRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+    const rng = createRng(20260704);
+
+    // Sun direction: low golden sunrise over the distant eastern hills
+    const sunDir = new THREE.Vector3(0.46, 0.145, -0.875).normalize();
+
+    const sunLight = new THREE.DirectionalLight(0xffb86c, 2.7);
+    sunLight.position.copy(sunDir).multiplyScalar(600);
+    scene.add(sunLight);
+
+    const hemiLight = new THREE.HemisphereLight(0xf6b092, 0x3b4d3e, 1.15);
+    scene.add(hemiLight);
+
+    // Subtle cool twilight fill from opposite the sunrise
+    const fillLight = new THREE.DirectionalLight(0x8aa2d8, 0.55);
+    fillLight.position.set(-200, 120, 260);
+    scene.add(fillLight);
+
+    // =========================================================
+    // 2. SUNRISE SKY DOME & DRIFTING MORNING CLOUDS
+    // =========================================================
+    const skyUniforms = {
+      uSunDir: { value: sunDir.clone() },
+      uTime: { value: 0 }
+    };
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uSunDir;
+        uniform float uTime;
+        varying vec3 vWorldDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = rot * p * 2.05;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = clamp(dir.y, -0.1, 1.0);
+
+          // Layered sunrise gradient
+          vec3 zenithCol  = vec3(0.14, 0.18, 0.38);
+          vec3 midSkyCol  = vec3(0.45, 0.34, 0.52);
+          vec3 roseCol    = vec3(0.86, 0.47, 0.45);
+          vec3 horizonCol = vec3(1.00, 0.74, 0.48);
+
+          vec3 col = mix(horizonCol, roseCol, smoothstep(0.0, 0.17, h));
+          col = mix(col, midSkyCol, smoothstep(0.14, 0.42, h));
+          col = mix(col, zenithCol, smoothstep(0.36, 0.85, h));
+
+          // Sun scattering glow & crisp solar disc
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+          float wideGlow = pow(sunDot, 4.0) * 0.48;
+          float tightGlow = pow(sunDot, 36.0) * 0.85;
+          float sunDisc = smoothstep(0.9986, 0.99945, sunDot);
+
+          col += vec3(1.0, 0.66, 0.36) * wideGlow;
+          col += vec3(1.0, 0.85, 0.58) * tightGlow;
+          col = mix(col, vec3(1.0, 0.97, 0.88) * 1.9, sunDisc);
+
+          // High wispy dawn clouds
+          if (dir.y > 0.025) {
+            vec2 cloudUV = dir.xz / (dir.y + 0.16) * 0.95;
+            cloudUV.x += uTime * 0.008;
+            cloudUV.y -= uTime * 0.003;
+            float n = fbm(cloudUV * 2.2);
+            float n2 = fbm(cloudUV * 4.5 + vec2(3.1, -1.7));
+            float cloudMask = smoothstep(0.47, 0.76, n * 0.75 + n2 * 0.32);
+            cloudMask *= smoothstep(0.025, 0.16, dir.y) * smoothstep(0.88, 0.25, dir.y);
+
+            vec3 cloudDark = vec3(0.46, 0.33, 0.46);
+            vec3 cloudLit  = vec3(1.00, 0.76, 0.52);
+            vec3 cloudRim  = vec3(1.00, 0.92, 0.72);
+            vec3 cloudCol  = mix(cloudDark, cloudLit, smoothstep(0.15, 0.85, sunDot * 0.8 + (1.0 - n2) * 0.4));
+            cloudCol = mix(cloudCol, cloudRim, pow(sunDot, 6.0) * 0.75);
+
+            col = mix(col, cloudCol, cloudMask * 0.62);
+          }
+
+          // Warm golden horizon haze band
+          float haze = exp(-abs(dir.y) * 9.5);
+          col = mix(col, vec3(0.96, 0.68, 0.48), haze * 0.35);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(1400, 48, 32), skyMat);
+    scene.add(skyDome);
+
+    // =========================================================
+    // 3. PROCEDURAL TERRAIN, LAUNCH MEADOW & WINDING RIVER
+    // =========================================================
+    function hash2(ix, iz) {
+      let n = Math.sin(ix * 127.1 + iz * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    }
+
+    function valueNoise(x, z) {
+      const ix = Math.floor(x);
+      const iz = Math.floor(z);
+      const fx = x - ix;
+      const fz = z - iz;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uz = fz * fz * (3 - 2 * fz);
+      const a = hash2(ix, iz);
+      const b = hash2(ix + 1, iz);
+      const c = hash2(ix, iz + 1);
+      const d = hash2(ix + 1, iz + 1);
+      return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+    }
+
+    function fbm(x, z, octaves = 4) {
+      let val = 0;
+      let amp = 0.5;
+      let freq = 1;
+      for (let i = 0; i < octaves; i++) {
+        val += amp * valueNoise(x * freq, z * freq);
+        freq *= 2.04;
+        amp *= 0.5;
+      }
+      return val;
+    }
+
+    // Winding river center X as a function of Z
+    function getRiverCenterX(z) {
+      return 38 + Math.sin(z * 0.0105 + 0.4) * 58 + Math.cos(z * 0.0048) * 32;
+    }
+
+    function getRiverHalfWidth(z) {
+      return 18 + Math.sin(z * 0.017) * 4.5 + Math.max(0, -z * 0.018);
+    }
+
+    // Launch meadow center
+    const MEADOW_X = -52;
+    const MEADOW_Z = 48;
+
+    function getTerrainHeight(x, z) {
+      // Base rolling hills
+      const nLarge = fbm(x * 0.0042 + 11.3, z * 0.0042 - 7.1, 4);
+      const nMed   = fbm(x * 0.013 - 3.7, z * 0.013 + 5.2, 3);
+      let h = (nLarge - 0.36) * 62 + (nMed - 0.5) * 14 + 6.5;
+
+      // Distant mountains framing the sunrise horizon and outer rim
+      const dist = Math.hypot(x, z);
+      const rim = Math.max(0, (dist - 230) / 340);
+      h += rim * rim * 115 * (0.55 + nLarge * 0.9);
+
+      // Gentle ridge in the far east (sunrise backdrop)
+      if (z < -190) {
+        const back = Math.min(1, (-z - 190) / 320);
+        h += back * back * 68 * (0.4 + nLarge * 0.85);
+      }
+
+      // Flatten a lush grassy launch meadow
+      const dMeadow = Math.hypot((x - MEADOW_X) * 0.88, (z - MEADOW_Z) * 1.05);
+      const meadowBlend = Math.max(0, Math.min(1, 1 - (dMeadow - 36) / 48));
+      const smoothMeadow = meadowBlend * meadowBlend * (3 - 2 * meadowBlend);
+      const meadowHeight = 4.2 + (nMed - 0.5) * 1.6;
+      h = h * (1 - smoothMeadow) + meadowHeight * smoothMeadow;
+
+      // Carve winding river channel
+      const rCenter = getRiverCenterX(z);
+      const rHalfW = getRiverHalfWidth(z);
+      const dRiver = Math.abs(x - rCenter);
+      if (dRiver < rHalfW + 46) {
+        const t = Math.max(0, Math.min(1, (dRiver - rHalfW * 0.72) / (rHalfW * 0.45 + 36)));
+        const bank = t * t * (3 - 2 * t);
+        const bedDepth = -3.8;
+        h = bedDepth * (1 - bank) + Math.max(h, 2.2) * bank;
+      }
+
+      return h;
+    }
+
+    // Build terrain geometry with rich sunrise vertex colors
+    const TERRAIN_SIZE = 1280;
+    const TERRAIN_SEG = 192;
+    const terrainGeo = new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEG, TERRAIN_SEG);
+    terrainGeo.rotateX(-Math.PI / 2);
+
+    const posAttr = terrainGeo.attributes.position;
+    const colors = new Float32Array(posAttr.count * 3);
+    const colSand   = new THREE.Color(0xb89a72);
+    const colMeadow = new THREE.Color(0x5a7c43);
+    const colLush   = new THREE.Color(0x3e6238);
+    const colHill   = new THREE.Color(0x4f683a);
+    const colPeak   = new THREE.Color(0x6d615c);
+    const tmpCol    = new THREE.Color();
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const y = getTerrainHeight(x, z);
+      posAttr.setY(i, y);
+
+      const nVar = valueNoise(x * 0.045, z * 0.045);
+      const dMeadow = Math.hypot(x - MEADOW_X, z - MEADOW_Z);
+
+      if (y < 1.6) {
+        tmpCol.copy(colSand).lerp(colLush, Math.max(0, (y + 0.6) / 2.2));
+      } else if (y < 24) {
+        tmpCol.copy(colLush).lerp(colHill, (y - 1.6) / 22.4);
+      } else if (y < 78) {
+        tmpCol.copy(colHill).lerp(colPeak, (y - 24) / 54);
+      } else {
+        tmpCol.copy(colPeak);
+      }
+
+      // Brighter golden-green grass on the launch meadow
+      if (dMeadow < 64) {
+        const mf = Math.max(0, 1 - dMeadow / 64);
+        tmpCol.lerp(colMeadow, mf * 0.72);
+      }
+
+      // Subtle organic patch variation
+      tmpCol.offsetHSL((nVar - 0.5) * 0.03, (nVar - 0.5) * 0.06, (nVar - 0.5) * 0.05);
+
+      colors[i * 3]     = tmpCol.r;
+      colors[i * 3 + 1] = tmpCol.g;
+      colors[i * 3 + 2] = tmpCol.b;
+    }
+
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    terrainGeo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.02,
+      flatShading: false
+    });
+    const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    scene.add(terrainMesh);
+
+    // =========================================================
+    // 4. ANIMATED WINDING RIVER SHADER
+    // =========================================================
+    const waterUniforms = {
+      uTime: { value: 0 },
+      uSunDir: { value: sunDir.clone() },
+      uFogColor: { value: scene.fog.color.clone() },
+      uFogDensity: { value: scene.fog.density }
+    };
+
+    const waterMat = new THREE.ShaderMaterial({
+      uniforms: waterUniforms,
+      transparent: true,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        varying vec3 vWorldPos;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        void main() {
+          vec2 uv = vWorldPos.xz * 0.085;
+          float flow1 = noise(uv * 2.2 + vec2(uTime * 0.25, -uTime * 0.65));
+          float flow2 = noise(uv * 4.7 + vec2(-uTime * 0.18, -uTime * 0.95));
+          float ripple = (flow1 * 0.6 + flow2 * 0.4) - 0.5;
+
+          vec3 N = normalize(vec3(ripple * 0.24, 1.0, (flow2 - 0.5) * 0.24));
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 L = normalize(uSunDir);
+          vec3 H = normalize(L + V);
+
+          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+          vec3 deepWater = vec3(0.14, 0.24, 0.34);
+          vec3 skyReflect = vec3(0.95, 0.64, 0.48);
+          vec3 col = mix(deepWater, skyReflect, clamp(fresnel * 0.85 + 0.18, 0.0, 1.0));
+
+          // Golden sunrise specular shimmer along the river
+          float specBroad = pow(max(dot(N, H), 0.0), 28.0) * 0.65;
+          float specSparkle = pow(max(dot(N, H), 0.0), 210.0) * 2.4;
+          col += vec3(1.0, 0.78, 0.46) * (specBroad + specSparkle);
+
+          // Exponential fog to match scene.fog
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 0.92);
+        }
+      `
+    });
+
+    const waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, 1, 1), waterMat);
+    waterMesh.rotation.x = -Math.PI / 2;
+    waterMesh.position.y = 0.0;
+    scene.add(waterMesh);
+
+    // =========================================================
+    // 5. INSTANCED TREES, LAUNCH MEADOW PROPS & VALLEY MIST
+    // =========================================================
+    function buildForest() {
+      const trunkGeo = new THREE.CylinderGeometry(0.28, 0.48, 3.2, 6);
+      trunkGeo.translate(0, 1.6, 0);
+      const foliageGeo = new THREE.ConeGeometry(2.3, 6.8, 7);
+      foliageGeo.translate(0, 5.4, 0);
+
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3629, roughness: 0.95 });
+      const foliageMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 });
+
+      const placements = [];
+      for (let i = 0; i < 650; i++) {
+        const x = (rng() - 0.5) * 620;
+        const z = (rng() - 0.5) * 620;
+
+        // Keep launch meadow clear
+        const dMeadow = Math.hypot(x - MEADOW_X, z - MEADOW_Z);
+        if (dMeadow < 46) continue;
+
+        // Keep river channel clear
+        const rDist = Math.abs(x - getRiverCenterX(z));
+        if (rDist < getRiverHalfWidth(z) + 5.5) continue;
+
+        const y = getTerrainHeight(x, z);
+        if (y < 1.8 || y > 48) continue;
+
+        // Natural clustering via noise
+        if (valueNoise(x * 0.035 + 4.2, z * 0.035 - 2.1) < 0.36) continue;
+
+        const scale = 0.72 + rng() * 0.85;
+        placements.push({ x, y: y - 0.35, z, scale, rot: rng() * Math.PI * 2 });
+      }
+
+      const count = placements.length;
+      const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
+      const foliageInst = new THREE.InstancedMesh(foliageGeo, foliageMat, count);
+      const dummy = new THREE.Object3D();
+      const tint = new THREE.Color();
+
+      for (let i = 0; i < count; i++) {
+        const p = placements[i];
+        dummy.position.set(p.x, p.y, p.z);
+        dummy.rotation.set(0, p.rot, 0);
+        dummy.scale.set(p.scale, p.scale * (0.9 + rng() * 0.35), p.scale);
+        dummy.updateMatrix();
+        trunkInst.setMatrixAt(i, dummy.matrix);
+        foliageInst.setMatrixAt(i, dummy.matrix);
+
+        // Rich dawn pine greens with slight warm sunlit variation
+        tint.setHSL(0.28 + (rng() - 0.5) * 0.06, 0.36 + rng() * 0.14, 0.20 + rng() * 0.11);
+        foliageInst.setColorAt(i, tint);
+      }
+
+      trunkInst.instanceMatrix.needsUpdate = true;
+      foliageInst.instanceMatrix.needsUpdate = true;
+      foliageInst.instanceColor.needsUpdate = true;
+      scene.add(trunkInst, foliageInst);
+    }
+    buildForest();
+
+    // Launch meadow props: colorful festival tents, wind flags & warm dawn lanterns
+    const meadowFlags = [];
+    function buildLaunchMeadowProps() {
+      const tentColors = [0xe85d4a, 0xf2b138, 0x3b8ea5, 0xf4f1de, 0xd94e67];
+      const tentRoofGeo = new THREE.ConeGeometry(2.4, 1.8, 4);
+      const tentBaseGeo = new THREE.BoxGeometry(3.2, 1.4, 3.2);
+
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 1.45 + 0.9;
+        const rad = 33 + rng() * 11;
+        const tx = MEADOW_X + Math.cos(angle) * rad;
+        const tz = MEADOW_Z + Math.sin(angle) * rad;
+        const ty = getTerrainHeight(tx, tz);
+
+        const group = new THREE.Group();
+        group.position.set(tx, ty, tz);
+        group.rotation.y = angle + Math.PI * 0.25;
+
+        const base = new THREE.Mesh(
+          tentBaseGeo,
+          new THREE.MeshStandardMaterial({ color: 0xf0e8dc, roughness: 0.85 })
+        );
+        base.position.y = 0.7;
+        const roof = new THREE.Mesh(
+          tentRoofGeo,
+          new THREE.MeshStandardMaterial({ color: tentColors[i % tentColors.length], roughness: 0.75 })
+        );
+        roof.position.y = 2.2;
+        roof.rotation.y = Math.PI / 4;
+        group.add(base, roof);
+        scene.add(group);
+      }
+
+      // Fluttering launch-field flags
+      const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 4.6, 5);
+      const poleMat = new THREE.MeshStandardMaterial({ color: 0xd8cfc4, roughness: 0.7 });
+      const flagGeo = new THREE.PlaneGeometry(1.7, 0.7, 4, 1);
+      flagGeo.translate(0.85, 0, 0);
+
+      for (let i = 0; i < 10; i++) {
+        const angle = (i / 10) * Math.PI * 2;
+        const rad = 30 + (i % 2) * 7;
+        const fx = MEADOW_X + Math.cos(angle) * rad;
+        const fz = MEADOW_Z + Math.sin(angle) * rad;
+        const fy = getTerrainHeight(fx, fz);
+
+        const pole = new THREE.Mesh(poleGeo, poleMat);
+        pole.position.set(fx, fy + 2.3, fz);
+        scene.add(pole);
+
+        const flagMat = new THREE.MeshStandardMaterial({
+          color: tentColors[i % tentColors.length],
+          side: THREE.DoubleSide,
+          roughness: 0.65
+        });
+        const flag = new THREE.Mesh(flagGeo, flagMat);
+        flag.position.set(fx, fy + 4.1, fz);
+        flag.rotation.y = -0.35;
+        scene.add(flag);
+        meadowFlags.push({ mesh: flag, phase: rng() * Math.PI * 2 });
+      }
+    }
+    buildLaunchMeadowProps();
+
+    // Soft glowing morning mist sprites drifting over the river and meadow
+    function createSoftGlowTexture(innerRgba, outerRgba) {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 64);
+      g.addColorStop(0, innerRgba);
+      g.addColorStop(0.55, outerRgba);
+      g.addColorStop(1, 'rgba(255, 220, 185, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 128, 128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const mistTex = createSoftGlowTexture('rgba(255, 224, 192, 0.28)', 'rgba(255, 200, 165, 0.10)');
+    const mistSprites = [];
+    for (let i = 0; i < 28; i++) {
+      const z = -220 + rng() * 440;
+      const x = getRiverCenterX(z) + (rng() - 0.5) * 95;
+      const mat = new THREE.SpriteMaterial({
+        map: mistTex,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.32 + rng() * 0.25
+      });
+      const sp = new THREE.Sprite(mat);
+      const w = 55 + rng() * 65;
+      const h = 14 + rng() * 14;
+      sp.scale.set(w, h, 1);
+      sp.position.set(x, Math.max(2.5, getTerrainHeight(x, z) + 3.5 + rng() * 6), z);
+      scene.add(sp);
+      mistSprites.push({ sprite: sp, baseX: x, speed: 1.4 + rng() * 1.6, phase: rng() * 6.28 });
+    }
+
+    // =========================================================
+    // 6. HOT AIR BALLOON FACTORY & PROCEDURAL FABRIC PATTERNS
+    // =========================================================
+    function createEnvelopeGeometry() {
+      const radialSegs = 28;
+      const heightSegs = 22;
+      const gores = 14;
+      const positions = [];
+      const uvs = [];
+      const indices = [];
+
+      // Classic teardrop balloon profile: returns radius for t in [0 (throat), 1 (crown)]
+      function profileRadius(t) {
+        if (t < 0.08) {
+          // Open throat skirt
+          return 1.05 + (t / 0.08) * 0.45;
+        }
+        const u = (t - 0.08) / 0.92;
+        // Full rounded upper bulb tapering gracefully to the throat
+        const bulb = Math.sin(Math.pow(u, 0.72) * Math.PI);
+        const fullness = Math.pow(Math.max(0, bulb), 0.78);
+        return 1.35 * (1 - u) + fullness * 5.35;
+      }
+
+      const totalHeight = 13.6;
+      for (let iy = 0; iy <= heightSegs; iy++) {
+        const v = iy / heightSegs;
+        const y = v * totalHeight;
+        const baseR = profileRadius(v);
+        // Gore scallop strongest in middle belly, smooth at crown & throat
+        const goreAmp = Math.sin(v * Math.PI) * 0.042;
+
+        for (let ix = 0; ix <= radialSegs; ix++) {
+          const u = ix / radialSegs;
+          const theta = u * Math.PI * 2;
+          const scallop = 1.0 + goreAmp * Math.abs(Math.sin(theta * (gores * 0.5)));
+          const r = baseR * scallop;
+          positions.push(Math.cos(theta) * r, y, Math.sin(theta) * r);
+          uvs.push(u, v);
+        }
+      }
+
+      for (let iy = 0; iy < heightSegs; iy++) {
+        for (let ix = 0; ix < radialSegs; ix++) {
+          const a = iy * (radialSegs + 1) + ix;
+          const b = a + 1;
+          const c = a + (radialSegs + 1);
+          const d = c + 1;
+          indices.push(a, c, b);
+          indices.push(b, c, d);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+      return geo;
+    }
+
+    // Shared internal burner-glow emissive map (brightest at lower throat, fading up the bulb)
+    function createBurnerEmissiveMap() {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      const g = ctx.createLinearGradient(0, 128, 0, 0); // canvas y=128 is UV v=0 (throat)
+      g.addColorStop(0.00, '#fff2b0');
+      g.addColorStop(0.18, '#ff9d3b');
+      g.addColorStop(0.45, '#d9531e');
+      g.addColorStop(0.75, '#300b02');
+      g.addColorStop(1.00, '#000000');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // Generate 16 vibrant, festival-authentic balloon fabric textures
+    const BALLOON_PALETTES = [
+      ['#e63946', '#ffb703', '#fff8e7', '#1d3557'],
+      ['#f77f00', '#fcbf49', '#d62828', '#eae2b7'],
+      ['#2a9d8f', '#e9c46a', '#f4a261', '#e76f51'],
+      ['#3a86ff', '#ff006e', '#ffbe0b', '#ffffff'],
+      ['#8338ec', '#ff006e', '#fb5607', '#ffbe0b'],
+      ['#00b4d8', '#0077b6', '#ffd166', '#ef476f'],
+      ['#ff595e', '#ffca3a', '#8ac926', '#1982c4'],
+      ['#d90429', '#edf2f4', '#2b2d42', '#ff9f1c'],
+      ['#06d6a0', '#118ab2', '#ffd166', '#ef476f'],
+      ['#f72585', '#7209b7', '#4cc9f0', '#ffe66d'],
+      ['#e07a5f', '#f2cc8f', '#81b29a', '#3d405b'],
+      ['#ff6b6b', '#4ecdc4', '#ffe66d', '#ffffff'],
+      ['#fb8500', '#ffb703', '#023047', '#8ecae6'],
+      ['#9b5de5', '#f15bb5', '#fee440', '#00bbf9'],
+      ['#c1121f', '#fdf0d5', '#003049', '#669bbc'],
+      ['#f94144', '#f8961e', '#f9c74f', '#43aa8b']
+    ];
+
+    function createBalloonTexture(palette, styleIndex) {
+      const w = 512;
+      const h = 256;
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+
+      const [c0, c1, c2, c3] = palette;
+      const style = styleIndex % 6;
+
+      if (style === 0) {
+        // Classic bold vertical gores with equatorial accent band
+        const stripes = 14;
+        for (let i = 0; i < stripes; i++) {
+          ctx.fillStyle = palette[i % palette.length];
+          ctx.fillRect((i * w) / stripes, 0, w / stripes + 1, h);
+        }
+        ctx.fillStyle = c2;
+        ctx.fillRect(0, h * 0.44, w, h * 0.12);
+        ctx.fillStyle = c3;
+        ctx.fillRect(0, h * 0.43, w, h * 0.02);
+        ctx.fillRect(0, h * 0.55, w, h * 0.02);
+      } else if (style === 1) {
+        // Chevron / zigzag festival bands
+        ctx.fillStyle = c0;
+        ctx.fillRect(0, 0, w, h);
+        const bands = [c1, c2, c3, c1, c0, c2];
+        const teeth = 14;
+        const stepX = w / teeth;
+        for (let b = 0; b < bands.length; b++) {
+          const baseY = (b + 0.5) * (h / bands.length);
+          ctx.fillStyle = bands[b];
+          ctx.beginPath();
+          ctx.moveTo(0, baseY);
+          for (let i = 0; i <= teeth; i++) {
+            const x = i * stepX;
+            const y = baseY + (i % 2 === 0 ? -18 : 18);
+            ctx.lineTo(x, y);
+          }
+          ctx.lineTo(w, h);
+          ctx.lineTo(0, h);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (style === 2) {
+        // Harlequin diamond checkerboard
+        const cols = 14;
+        const rows = 8;
+        const cw = w / cols;
+        const ch = h / rows;
+        for (let r = 0; r < rows; r++) {
+          for (let col = 0; col < cols; col++) {
+            ctx.fillStyle = palette[(r + col) % palette.length];
+            ctx.fillRect(col * cw, r * ch, cw + 1, ch + 1);
+          }
+        }
+      } else if (style === 3) {
+        // Horizontal sunset bands with festive dots
+        const bands = 8;
+        for (let b = 0; b < bands; b++) {
+          ctx.fillStyle = palette[b % palette.length];
+          ctx.fillRect(0, (b * h) / bands, w, h / bands + 1);
+        }
+        ctx.fillStyle = '#fff8eb';
+        for (let i = 0; i < 14; i++) {
+          ctx.beginPath();
+          ctx.arc((i + 0.5) * (w / 14), h * 0.44, 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (style === 4) {
+        // Diagonal spiral ribbons
+        ctx.fillStyle = c3;
+        ctx.fillRect(0, 0, w, h);
+        const ribbons = 14;
+        const rw = w / ribbons;
+        for (let i = -ribbons; i < ribbons * 2; i++) {
+          ctx.fillStyle = palette[((i % palette.length) + palette.length) % palette.length];
+          ctx.beginPath();
+          ctx.moveTo(i * rw, 0);
+          ctx.lineTo((i + 1) * rw, 0);
+          ctx.lineTo((i + 4) * rw, h);
+          ctx.lineTo((i + 3) * rw, h);
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else {
+        // Scalloped arches & crown sunburst
+        ctx.fillStyle = c0;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = c1;
+        ctx.fillRect(0, h * 0.52, w, h * 0.48);
+        const arches = 14;
+        const aw = w / arches;
+        for (let i = 0; i < arches; i++) {
+          ctx.fillStyle = i % 2 === 0 ? c2 : c3;
+          ctx.beginPath();
+          ctx.arc((i + 0.5) * aw, h * 0.52, aw * 0.52, Math.PI, 0);
+          ctx.fill();
+        }
+        ctx.fillStyle = c2;
+        ctx.fillRect(0, 0, w, h * 0.16);
+      }
+
+      // Subtle vertical gore stitching lines for fabric realism
+      ctx.strokeStyle = 'rgba(20, 12, 18, 0.18)';
+      ctx.lineWidth = 1.5;
+      for (let i = 0; i < 14; i++) {
+        const x = (i * w) / 14;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // Shared balloon geometries & assets
+    const envelopeGeo = createEnvelopeGeometry();
+    const emissiveMap = createBurnerEmissiveMap();
+    const balloonTextures = BALLOON_PALETTES.map((pal, idx) => createBalloonTexture(pal, idx));
+
+    const basketGeo = new THREE.BoxGeometry(1.55, 1.35, 1.55);
+    const basketMat = new THREE.MeshStandardMaterial({ color: 0x8d5b34, roughness: 0.92 });
+    const burnerFrameGeo = new THREE.CylinderGeometry(0.42, 0.55, 0.4, 8);
+    const burnerFrameMat = new THREE.MeshStandardMaterial({ color: 0x2a2524, roughness: 0.6, metalness: 0.5 });
+
+    // 4 suspension cables connecting basket corners to balloon throat
+    const cableGeo = new THREE.BufferGeometry();
+    const cableVerts = [
+      -0.72, -1.6, -0.72,  -1.0, 0.3, -1.0,
+       0.72, -1.6, -0.72,   1.0, 0.3, -1.0,
+       0.72, -1.6,  0.72,   1.0, 0.3,  1.0,
+      -0.72, -1.6,  0.72,  -1.0, 0.3,  1.0
+    ];
+    cableGeo.setAttribute('position', new THREE.Float32BufferAttribute(cableVerts, 3));
+    const cableMat = new THREE.LineBasicMaterial({ color: 0x3b2c26 });
+
+    // Burner flame mesh + additive glow halo
+    const flameGeo = new THREE.ConeGeometry(0.52, 2.35, 8);
+    flameGeo.translate(0, 1.15, 0);
+    const flameGlowTex = createSoftGlowTexture('rgba(255, 240, 170, 0.95)', 'rgba(255, 128, 24, 0.45)');
+
+    // =========================================================
+    // 7. SPAWN 44 HOT AIR BALLOONS WITH LIFTOFF & DRIFT LOGIC
+    // =========================================================
+    const BALLOON_COUNT = 44;
+    const balloons = [];
+    const WIND_DIR = new THREE.Vector2(0.76, -0.65).normalize();
+    const WIND_PERP = new THREE.Vector2(-WIND_DIR.y, WIND_DIR.x);
+
+    function createBalloon(index) {
+      const root = new THREE.Group();
+      const tex = balloonTextures[index % balloonTextures.length];
+
+      const envMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        emissive: new THREE.Color(0xff7b24),
+        emissiveMap: emissiveMap,
+        emissiveIntensity: 0.08,
+        roughness: 0.62,
+        metalness: 0.04,
+        side: THREE.DoubleSide
+      });
+
+      const envelope = new THREE.Mesh(envelopeGeo, envMat);
+      root.add(envelope);
+
+      const basket = new THREE.Mesh(basketGeo, basketMat);
+      basket.position.y = -2.25;
+      root.add(basket);
+
+      const frame = new THREE.Mesh(burnerFrameGeo, burnerFrameMat);
+      frame.position.y = -0.85;
+      root.add(frame);
+
+      const cables = new THREE.LineSegments(cableGeo, cableMat);
+      root.add(cables);
+
+      const flameMat = new THREE.MeshBasicMaterial({
+        color: 0xffd26a,
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const flame = new THREE.Mesh(flameGeo, flameMat);
+      flame.position.y = -0.7;
+      root.add(flame);
+
+      const glowMat = new THREE.SpriteMaterial({
+        map: flameGlowTex,
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const flameGlow = new THREE.Sprite(glowMat);
+      flameGlow.position.y = 0.65;
+      flameGlow.scale.set(5.6, 5.6, 1);
+      root.add(flameGlow);
+
+      const scale = 0.78 + rng() * 0.44;
+      root.scale.setScalar(scale);
+      scene.add(root);
+
+      // Assign staggered initial progress so all stages (launch, ascent, river drift) are visible at t=0
+      const progress = (index / BALLOON_COUNT) * 0.96 + rng() * 0.02;
+      const launchOffsetR = Math.sqrt(rng()) * 32;
+      const launchOffsetA = rng() * Math.PI * 2;
+
+      return {
+        root,
+        envMat,
+        flame,
+        flameMat,
+        flameGlow,
+        glowMat,
+        scale,
+        progress,
+        speed: 0.0052 + rng() * 0.0036,
+        launchX: MEADOW_X + Math.cos(launchOffsetA) * launchOffsetR,
+        launchZ: MEADOW_Z + Math.sin(launchOffsetA) * launchOffsetR,
+        cruiseAlt: 36 + rng() * 82,
+        lateralDrift: (rng() - 0.5) * 230,
+        swayPhase: rng() * Math.PI * 2,
+        swaySpeed: 0.45 + rng() * 0.45,
+        spinSpeed: (rng() - 0.5) * 0.16,
+        burnerTimer: rng() * 5.0,
+        burnerDuration: 1.4 + rng() * 1.4,
+        burnerCooldown: 2.2 + rng() * 5.5,
+        flare: 0
+      };
+    }
+
+    for (let i = 0; i < BALLOON_COUNT; i++) {
+      balloons.push(createBalloon(i));
+    }
+
+    function updateBalloons(dt, elapsed) {
+      for (let i = 0; i < balloons.length; i++) {
+        const b = balloons[i];
+        b.progress += b.speed * dt;
+        if (b.progress >= 1.0) {
+          b.progress -= 1.0;
+          // Fresh launch spot on the meadow
+          const r = Math.sqrt(rng()) * 31;
+          const a = rng() * Math.PI * 2;
+          b.launchX = MEADOW_X + Math.cos(a) * r;
+          b.launchZ = MEADOW_Z + Math.sin(a) * r;
+        }
+
+        const p = b.progress;
+        // Horizontal travel accelerates smoothly once clear of the launch meadow
+        const travelFactor = Math.pow(Math.max(0, (p - 0.035) / 0.965), 1.18);
+        const travelDist = travelFactor * 485;
+        const curve = Math.sin(p * Math.PI * 1.35) * 28 + travelFactor * b.lateralDrift;
+
+        const x = b.launchX + WIND_DIR.x * travelDist + WIND_PERP.x * curve;
+        const z = b.launchZ + WIND_DIR.y * travelDist + WIND_PERP.y * curve;
+
+        // Ground height right beneath the balloon
+        const groundY = Math.max(0.5, getTerrainHeight(x, z));
+
+        // Vertical profile: sit on meadow -> smooth liftoff -> buoyant cruising altitude
+        let liftT = 0;
+        if (p < 0.05) {
+          liftT = 0;
+        } else if (p < 0.34) {
+          const u = (p - 0.05) / 0.29;
+          liftT = u * u * (3 - 2 * u);
+        } else {
+          liftT = 1.0;
+        }
+
+        const bob = Math.sin(elapsed * b.swaySpeed + b.swayPhase) * (0.45 + liftT * 2.4);
+        const basketClearance = 3.05 * b.scale;
+        const targetY = groundY + basketClearance + liftT * b.cruiseAlt + bob;
+
+        // Smooth scale-in at very start of recycle & gentle scale-out far downwind
+        let visScale = b.scale;
+        if (p < 0.025) {
+          visScale *= Math.max(0.01, p / 0.025);
+        } else if (p > 0.95) {
+          visScale *= Math.max(0.01, (1.0 - p) / 0.05);
+        }
+        b.root.scale.setScalar(visScale);
+        b.root.position.set(x, targetY, z);
+
+        // Gentle pendulum sway & slow rotation
+        b.root.rotation.y = elapsed * b.spinSpeed + b.swayPhase;
+        b.root.rotation.z = Math.sin(elapsed * b.swaySpeed * 0.9 + b.swayPhase) * 0.038;
+        b.root.rotation.x = Math.cos(elapsed * b.swaySpeed * 0.75 + b.swayPhase) * 0.03;
+
+        // Burner firing logic: fires frequently during liftoff & ascent, periodically in cruise
+        b.burnerTimer -= dt;
+        const isClimbing = p < 0.34;
+        if (b.burnerTimer <= -b.burnerDuration) {
+          b.burnerDuration = isClimbing ? (1.5 + rng() * 1.4) : (1.1 + rng() * 1.1);
+          b.burnerCooldown = isClimbing ? (0.8 + rng() * 2.2) : (3.0 + rng() * 6.5);
+          b.burnerTimer = b.burnerCooldown;
+        }
+
+        const firing = b.burnerTimer <= 0;
+        const targetFlare = firing ? 1.0 : 0.0;
+        b.flare += (targetFlare - b.flare) * Math.min(1, dt * (firing ? 11 : 6.5));
+
+        const flicker = 0.84 + 0.16 * Math.sin(elapsed * 34 + b.swayPhase * 7) * Math.cos(elapsed * 21 + i);
+        const activeFlare = b.flare * flicker;
+
+        // Illuminate the balloon envelope from within + drive the burner flame & glow halo
+        b.envMat.emissiveIntensity = 0.06 + activeFlare * 1.75;
+        b.flameMat.opacity = activeFlare * 0.95;
+        b.flame.scale.set(
+          0.7 + activeFlare * 0.45,
+          0.35 + activeFlare * 1.15,
+          0.7 + activeFlare * 0.45
+        );
+        b.glowMat.opacity = activeFlare * 0.88;
+        const glowSize = 3.2 + activeFlare * 4.4;
+        b.flameGlow.scale.set(glowSize, glowSize, 1);
+      }
+    }
+
+    // =========================================================
+    // 8. GOLDEN DAWN MOTES & GLIDING VALLEY BIRDS
+    // =========================================================
+    const moteCount = 320;
+    const motePos = new Float32Array(moteCount * 3);
+    for (let i = 0; i < moteCount; i++) {
+      motePos[i * 3]     = (rng() - 0.5) * 420;
+      motePos[i * 3 + 1] = 8 + rng() * 115;
+      motePos[i * 3 + 2] = (rng() - 0.5) * 420;
+    }
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    const moteMat = new THREE.PointsMaterial({
+      map: flameGlowTex,
+      size: 1.85,
+      color: 0xffd79b,
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const motes = new THREE.Points(moteGeo, moteMat);
+    scene.add(motes);
+
+    // Small flock of silhouetted birds gliding above the river
+    const birds = [];
+    const birdMat = new THREE.MeshBasicMaterial({ color: 0x261a24, side: THREE.DoubleSide });
+    const wingGeo = new THREE.PlaneGeometry(1.1, 0.36);
+    wingGeo.translate(0.55, 0, 0);
+
+    for (let i = 0; i < 12; i++) {
+      const bird = new THREE.Group();
+      const leftWing = new THREE.Mesh(wingGeo, birdMat);
+      const rightWing = new THREE.Mesh(wingGeo, birdMat);
+      rightWing.scale.x = -1;
+      bird.add(leftWing, rightWing);
+      scene.add(bird);
+      birds.push({
+        group: bird,
+        leftWing,
+        rightWing,
+        angle: (i / 12) * Math.PI * 0.4 + rng() * 0.25,
+        radius: 95 + (rng() - 0.5) * 28,
+        height: 44 + rng() * 22,
+        speed: 0.14 + rng() * 0.03,
+        flapPhase: rng() * Math.PI * 2,
+        flapSpeed: 6.5 + rng() * 2.5
+      });
+    }
+
+    // =========================================================
+    // 9. AUTONOMOUS CINEMATIC CAMERA CHOREOGRAPHY
+    // =========================================================
+    const CAMERA_VIEWS = [
+      {
+        name: 'Meadow Liftoff',
+        pos: (t) => new THREE.Vector3(
+          -118 + Math.sin(t * 0.14) * 24,
+          24 + Math.sin(t * 0.19) * 5,
+          122 + Math.cos(t * 0.12) * 18
+        ),
+        look: (t) => new THREE.Vector3(
+          12 + Math.sin(t * 0.11) * 16,
+          40 + Math.cos(t * 0.15) * 6,
+          -28
+        )
+      },
+      {
+        name: 'River Valley Glide',
+        pos: (t) => new THREE.Vector3(
+          68 + Math.sin(t * 0.16) * 32,
+          26 + Math.cos(t * 0.14) * 6,
+          115 + Math.cos(t * 0.11) * 46
+        ),
+        look: (t) => new THREE.Vector3(
+          18 + Math.cos(t * 0.13) * 18,
+          44,
+          -65
+        )
+      },
+      {
+        name: 'Skybound Drift',
+        pos: (t) => new THREE.Vector3(
+          -24 + Math.cos(t * 0.15) * 42,
+          62 + Math.sin(t * 0.2) * 10,
+          48 + Math.sin(t * 0.13) * 36
+        ),
+        look: (t) => new THREE.Vector3(
+          62,
+          56 + Math.sin(t * 0.16) * 8,
+          -68
+        )
+      },
+      {
+        name: 'Sunrise Ridge Panorama',
+        pos: (t) => new THREE.Vector3(
+          -155 + Math.sin(t * 0.1) * 30,
+          88 + Math.cos(t * 0.12) * 8,
+          145 + Math.cos(t * 0.09) * 22
+        ),
+        look: () => new THREE.Vector3(38, 36, -42)
+      }
+    ];
+
+    const VIEW_DURATION = 16.0;
+    const BLEND_DURATION = 3.2;
+    let viewIndex = 0;
+    let prevViewIndex = 0;
+    let viewTimer = 0;
+    let blendAlpha = 1;
+
+    const hudInfo = document.getElementById('hud-info');
+    const btnCam = document.getElementById('btn-cam');
+
+    function switchCameraView(nextIdx) {
+      prevViewIndex = viewIndex;
+      viewIndex = nextIdx % CAMERA_VIEWS.length;
+      viewTimer = 0;
+      blendAlpha = 0;
+      hudInfo.textContent = `${BALLOON_COUNT} Balloons · ${CAMERA_VIEWS[viewIndex].name}`;
+    }
+
+    btnCam.addEventListener('click', () => {
+      switchCameraView(viewIndex + 1);
+    });
+
+    const curCamPos = new THREE.Vector3();
+    const curCamLook = new THREE.Vector3();
+    const tmpPosA = new THREE.Vector3();
+    const tmpPosB = new THREE.Vector3();
+    const tmpLookA = new THREE.Vector3();
+    const tmpLookB = new THREE.Vector3();
+
+    function updateCamera(dt, elapsed) {
+      viewTimer += dt;
+      if (viewTimer >= VIEW_DURATION) {
+        switchCameraView(viewIndex + 1);
+      }
+
+      if (blendAlpha < 1) {
+        blendAlpha = Math.min(1, blendAlpha + dt / BLEND_DURATION);
+      }
+      // Smooth quintic ease
+      const u = blendAlpha;
+      const ease = u * u * u * (u * (u * 6 - 15) + 10);
+
+      tmpPosA.copy(CAMERA_VIEWS[prevViewIndex].pos(elapsed));
+      tmpPosB.copy(CAMERA_VIEWS[viewIndex].pos(elapsed));
+      tmpLookA.copy(CAMERA_VIEWS[prevViewIndex].look(elapsed));
+      tmpLookB.copy(CAMERA_VIEWS[viewIndex].look(elapsed));
+
+      curCamPos.lerpVectors(tmpPosA, tmpPosB, ease);
+      curCamLook.lerpVectors(tmpLookA, tmpLookB, ease);
+
+      camera.position.copy(curCamPos);
+      camera.lookAt(curCamLook);
+    }
+
+    // =========================================================
+    // 10. RESIZE & MAIN ANIMATION LOOP
+    // =========================================================
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Position all balloons and camera immediately so frame 0 looks finished
+    updateBalloons(0, 0);
+    updateCamera(0, 0);
+    hudInfo.textContent = `${BALLOON_COUNT} Balloons · ${CAMERA_VIEWS[0].name}`;
+
+    let lastTime = performance.now();
+    let elapsed = 0;
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - lastTime) * 0.001);
+      lastTime = now;
+      elapsed += dt;
+
+      skyUniforms.uTime.value = elapsed;
+      waterUniforms.uTime.value = elapsed;
+
+      // Update balloons & burners
+      updateBalloons(dt, elapsed);
+
+      // Flutter launch meadow flags
+      for (let i = 0; i < meadowFlags.length; i++) {
+        const f = meadowFlags[i];
+        f.mesh.rotation.y = -0.35 + Math.sin(elapsed * 5.2 + f.phase) * 0.22;
+      }
+
+      // Drift morning valley mist
+      for (let i = 0; i < mistSprites.length; i++) {
+        const m = mistSprites[i];
+        m.sprite.position.x = m.baseX + Math.sin(elapsed * 0.08 * m.speed + m.phase) * 26;
+      }
+
+      // Drift golden sunlit motes
+      const mArr = moteGeo.attributes.position.array;
+      for (let i = 0; i < moteCount; i++) {
+        let x = mArr[i * 3] + WIND_DIR.x * dt * 3.8;
+        let y = mArr[i * 3 + 1] + Math.sin(elapsed * 0.9 + i) * dt * 0.45;
+        let z = mArr[i * 3 + 2] + WIND_DIR.y * dt * 3.8;
+        if (x > 210) x -= 420;
+        if (z < -210) z += 420;
+        mArr[i * 3] = x;
+        mArr[i * 3 + 1] = y;
+        mArr[i * 3 + 2] = z;
+      }
+      moteGeo.attributes.position.needsUpdate = true;
+
+      // Glide birds across the river valley
+      for (let i = 0; i < birds.length; i++) {
+        const b = birds[i];
+        b.angle += b.speed * dt;
+        const bx = 42 + Math.cos(b.angle) * b.radius;
+        const bz = -30 + Math.sin(b.angle) * (b.radius * 0.72);
+        const by = b.height + Math.sin(elapsed * 0.7 + b.flapPhase) * 2.5;
+        b.group.position.set(bx, by, bz);
+        b.group.rotation.y = -b.angle;
+        const flap = Math.sin(elapsed * b.flapSpeed + b.flapPhase) * 0.55;
+        b.leftWing.rotation.z = flap;
+        b.rightWing.rotation.z = -flap;
+      }
+
+      // Autonomous camera sweep
+      updateCamera(dt, elapsed);
+
+      renderer.render(scene, camera);
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sunrise Balloon Race</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#e9b796}
+  canvas{display:block}
+  #title{position:fixed;left:24px;bottom:20px;font:600 15px/1.3 Georgia,serif;color:rgba(255,248,235,.85);
+    letter-spacing:.18em;text-transform:uppercase;text-shadow:0 1px 6px rgba(80,30,10,.5);pointer-events:none}
+  #title small{display:block;font-weight:400;letter-spacing:.1em;opacity:.75;text-transform:none;font-style:italic}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="title">Sunrise Balloon Race<small>dawn lift-off over the river valley</small></div>
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({antialias:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xe6b08c, 0.00105);
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.5, 5000);
+const sunDir = new THREE.Vector3(1, 0.09, -0.32).normalize();
+
+// ---------- helpers ----------
+const ss = (a,b,x)=>{ const t=Math.min(1,Math.max(0,(x-a)/(b-a))); return t*t*(3-2*t); };
+const lerp = (a,b,t)=>a+(b-a)*t;
+const rand = (a=0,b=1)=>a+Math.random()*(b-a);
+const hash = (i,j)=>{ const s=Math.sin(i*127.1+j*311.7)*43758.5453; return s-Math.floor(s); };
+const FIELD = new THREE.Vector2(-40, 0);
+const riverX = z => 175 + 55*Math.sin(z*0.0042+0.6) + 25*Math.sin(z*0.011+2.0);
+const riverW = z => 13 + 4*Math.sin(z*0.01+1.0);
+function rawH(x,z){
+  return 14*Math.sin(x*0.012+1.3)*Math.cos(z*0.010+0.4) + 9*Math.sin(x*0.021+z*0.017+2.1)
+       + 4*Math.cos(x*0.047-z*0.039) + 2*Math.sin(x*0.09+z*0.07);
+}
+function terrainH(x,z){
+  const d = Math.hypot(x-FIELD.x, z-FIELD.y);
+  let h = (rawH(x,z)+12) * ss(80,280,d);
+  const far = Math.hypot(x-100, z);
+  h += 110*ss(550,1400,far)*(0.6+0.4*Math.sin(Math.atan2(z,x-100)*5+1));
+  const dr = Math.abs(x-riverX(z));
+  return lerp(-3.5, h, ss(riverW(z)-2, riverW(z)+30, dr));
+}
+
+// ---------- sky ----------
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite:false, fog:false,
+  uniforms:{ sunDir:{value:sunDir}, fogCol:{value:scene.fog.color}, time:{value:0} },
+  vertexShader:`varying vec3 vDir; void main(){ vDir=position; vec4 p=modelViewMatrix*vec4(position,1.); gl_Position=projectionMatrix*p; }`,
+  fragmentShader:`
+    uniform vec3 sunDir; uniform vec3 fogCol; uniform float time; varying vec3 vDir;
+    float h21(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+      return mix(mix(h21(i),h21(i+vec2(1,0)),f.x), mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x), f.y); }
+    float fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<5;i++){ s+=a*vn(p); p*=2.03; a*=.5; } return s; }
+    void main(){
+      vec3 d=normalize(vDir); float h=d.y; float mu=max(dot(d,sunDir),0.);
+      vec3 zen=vec3(0.06,0.17,0.46), hor=vec3(1.0,0.48,0.27);
+      vec3 c=mix(hor,zen,pow(clamp(h,0.,1.),0.5));
+      c+=vec3(1.0,0.42,0.12)*pow(mu,5.)*0.7*(1.-clamp(h*1.6,0.,1.));
+      c+=vec3(1.0,0.75,0.45)*pow(mu,180.)*1.5;
+      c+=vec3(1.,0.95,0.8)*smoothstep(0.9988,0.9994,mu)*6.;
+      vec2 p=d.xz/(h+0.12)*1.6 + vec2(time*0.004,0.);
+      float n=fbm(p*vec2(1.,2.6));
+      float cl=smoothstep(0.52,0.78,n)*smoothstep(0.0,0.18,h);
+      vec3 cc=mix(vec3(0.95,0.42,0.38), vec3(1.0,0.82,0.6), pow(mu,3.));
+      c=mix(c, cc, cl*0.75);
+      c=mix(c, fogCol, smoothstep(0.07,-0.01,h));
+      gl_FragColor=vec4(c,1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(3500,40,20), skyMat);
+scene.add(sky);
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0xffc9a8, 0x4a5a30, 0.9));
+const sun = new THREE.DirectionalLight(0xffb070, 2.6);
+sun.position.copy(sunDir).multiplyScalar(500);
+scene.add(sun);
+
+// ---------- terrain ----------
+{
+  const geo = new THREE.PlaneGeometry(3600, 3600, 280, 280);
+  geo.rotateX(-Math.PI/2);
+  const pos = geo.attributes.position, cols = new Float32Array(pos.count*3);
+  const c = new THREE.Color();
+  for(let i=0;i<pos.count;i++){
+    const x=pos.getX(i), z=pos.getZ(i), y=terrainH(x,z);
+    pos.setY(i,y);
+    const pi=Math.floor((x+7)/70), pj=Math.floor((z+3)/55), hv=hash(pi,pj);
+    if(hv<0.2) c.setRGB(0.42,0.36,0.12); else if(hv<0.35) c.setRGB(0.30,0.36,0.10);
+    else if(hv<0.5) c.setRGB(0.16,0.27,0.07); else c.setRGB(0.20,0.33,0.09);
+    const v = 0.85+0.15*Math.sin(x*0.05)*Math.cos(z*0.07);
+    c.multiplyScalar(v);
+    const fd = Math.hypot(x-FIELD.x, z-FIELD.y);
+    if(fd<120){
+      const stripe = (Math.floor((x+z*0.3)/9)&1) ? 0.30 : 0.26;
+      c.lerp(new THREE.Color(stripe+0.05, stripe+0.2, 0.08), 1-ss(95,120,fd));
+    }
+    const dr=Math.abs(x-riverX(z)), w=riverW(z);
+    if(dr<w+10) c.lerp(new THREE.Color(0.32,0.26,0.16), 1-ss(w+2,w+10,dr));
+    if(y>45) c.lerp(new THREE.Color(0.22,0.26,0.15), ss(45,110,y));
+    cols[i*3]=c.r; cols[i*3+1]=c.g; cols[i*3+2]=c.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(cols,3));
+  geo.computeVertexNormals();
+  scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({vertexColors:true})));
+}
+
+// ---------- river ----------
+const riverMat = new THREE.ShaderMaterial({
+  fog:true,
+  uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {time:{value:0}, sunDir:{value:sunDir}}]),
+  vertexShader:`
+    varying vec3 vW;
+    #include <fog_pars_vertex>
+    void main(){ vec4 wp=modelMatrix*vec4(position,1.); vW=wp.xyz;
+      vec4 mvPosition=viewMatrix*wp; gl_Position=projectionMatrix*mvPosition;
+      #include <fog_vertex>
+    }`,
+  fragmentShader:`
+    uniform float time; uniform vec3 sunDir; varying vec3 vW;
+    #include <fog_pars_fragment>
+    void main(){
+      vec3 V=normalize(cameraPosition-vW);
+      float fres=pow(1.-max(V.y,0.),4.);
+      float r=sin(vW.x*0.7+time*1.4+sin(vW.z*0.25))*sin(vW.z*0.55-time*1.1)
+             +0.5*sin(vW.z*1.7+vW.x*0.9-time*2.3);
+      vec3 N=normalize(vec3(r*0.06,1.,r*0.05));
+      vec3 R=reflect(-V,N);
+      vec3 sky=mix(vec3(0.95,0.45,0.28), vec3(0.15,0.25,0.5), clamp(R.y*2.,0.,1.));
+      vec3 c=mix(vec3(0.03,0.07,0.1), sky, 0.45+0.5*fres);
+      c+=vec3(1.,0.75,0.45)*pow(max(dot(R,sunDir),0.),90.)*4.;
+      gl_FragColor=vec4(c,1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      #include <fog_fragment>
+    }`
+});
+{
+  const verts=[], idx=[];
+  let n=0;
+  for(let z=-1800; z<=1800; z+=6){
+    const x=riverX(z), w=riverW(z)+1;
+    verts.push(x-w,-1.2,z, x+w,-1.2,z);
+    if(n>0){ const a=(n-1)*2; idx.push(a,a+2,a+1, a+1,a+2,a+3); }
+    n++;
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(verts,3));
+  g.setIndex(idx);
+  scene.add(new THREE.Mesh(g, riverMat));
+}
+
+// ---------- soft sprite texture ----------
+function radialTex(stops, size=128){
+  const cv=document.createElement('canvas'); cv.width=cv.height=size;
+  const g=cv.getContext('2d'), gr=g.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+  stops.forEach(([o,col])=>gr.addColorStop(o,col));
+  g.fillStyle=gr; g.fillRect(0,0,size,size);
+  const t=new THREE.CanvasTexture(cv); t.colorSpace=THREE.SRGBColorSpace; return t;
+}
+const mistTex = radialTex([[0,'rgba(255,255,255,1)'],[0.5,'rgba(255,255,255,0.35)'],[1,'rgba(255,255,255,0)']]);
+const flameTex = radialTex([[0,'rgba(255,255,235,1)'],[0.25,'rgba(255,215,110,0.95)'],[0.55,'rgba(255,120,25,0.5)'],[1,'rgba(255,60,0,0)']]);
+const glowTex = radialTex([[0,'rgba(255,190,110,0.9)'],[0.4,'rgba(255,120,40,0.3)'],[1,'rgba(255,80,0,0)']]);
+
+// ---------- river mist ----------
+const MIST=500;
+const mistGeo=new THREE.BufferGeometry(), mistPos=new Float32Array(MIST*3), mistSeed=[];
+for(let i=0;i<MIST;i++){
+  const z=rand(-900,900), off=rand(-30,30);
+  mistSeed.push({z, off, y:rand(0.5,7), s:rand(1.5,4)});
+}
+mistGeo.setAttribute('position', new THREE.BufferAttribute(mistPos,3));
+const mist=new THREE.Points(mistGeo, new THREE.PointsMaterial({map:mistTex, size:46, transparent:true,
+  opacity:0.13, depthWrite:false, color:0xffe2cc, sizeAttenuation:true}));
+mist.frustumCulled=false;
+scene.add(mist);
+function updateMist(dt){
+  for(let i=0;i<MIST;i++){
+    const m=mistSeed[i]; m.z+=m.s*dt; if(m.z>900) m.z-=1800;
+    mistPos[i*3]=riverX(m.z)+m.off; mistPos[i*3+1]=m.y; mistPos[i*3+2]=m.z;
+  }
+  mistGeo.attributes.position.needsUpdate=true;
+}
+
+// ---------- trees ----------
+{
+  const cone=new THREE.ConeGeometry(1,1,7); cone.translate(0,0.5,0);
+  const ball=new THREE.IcosahedronGeometry(1,1); ball.translate(0,1.2,0);
+  const N=2600;
+  const conifers=new THREE.InstancedMesh(cone,new THREE.MeshLambertMaterial(),N);
+  const leafy=new THREE.InstancedMesh(ball,new THREE.MeshLambertMaterial(),N);
+  const m=new THREE.Matrix4(), q=new THREE.Quaternion(), s=new THREE.Vector3(), p=new THREE.Vector3(), col=new THREE.Color();
+  let a=0,b=0;
+  for(let k=0;k<40000 && (a<N||b<N);k++){
+    const x=rand(-1500,1600), z=rand(-1500,1500);
+    if(Math.hypot(x-FIELD.x,z-FIELD.y)<135) continue;
+    const dr=Math.abs(x-riverX(z))-riverW(z);
+    const forest=Math.sin(x*0.008+1)*Math.cos(z*0.011)+0.5*Math.sin(x*0.02-z*0.015);
+    const ok = forest>0.45 || (dr>6 && dr<22 && Math.random()<0.5) || Math.random()<0.03;
+    if(!ok || dr<5) continue;
+    const y=terrainH(x,z)-0.3;
+    if(Math.random()<0.55 && a<N){
+      const h=rand(7,15); p.set(x,y,z); s.set(h*0.3,h,h*0.3);
+      m.compose(p,q.identity(),s); conifers.setMatrixAt(a,m);
+      col.setRGB(rand(0.04,0.08),rand(0.14,0.22),rand(0.05,0.09)); conifers.setColorAt(a++,col);
+    } else if(b<N){
+      const r=rand(2.5,5); p.set(x,y,z); s.set(r,r*rand(0.9,1.3),r);
+      m.compose(p,q.identity(),s); leafy.setMatrixAt(b,m);
+      col.setRGB(rand(0.1,0.2),rand(0.2,0.32),rand(0.05,0.1)); leafy.setColorAt(b++,col);
+    }
+  }
+  conifers.count=a; leafy.count=b;
+  scene.add(conifers, leafy);
+}
+
+// ---------- chase vehicles parked on the field edge ----------
+{
+  const body=new THREE.BoxGeometry(2.2,2,5); body.translate(0,1,0);
+  const cols=[0xd8d4c8,0x3b5b8a,0x8a2b22,0x2f4a2a,0xe0b43a,0xf0f0f0];
+  for(let i=0;i<14;i++){
+    const a=-1.2+i*0.17, r=128;
+    const x=FIELD.x+Math.cos(a+Math.PI)*r, z=FIELD.y+Math.sin(a+Math.PI)*r;
+    const v=new THREE.Mesh(body,new THREE.MeshLambertMaterial({color:cols[i%cols.length]}));
+    v.position.set(x,terrainH(x,z),z); v.rotation.y=a+rand(-0.3,0.3); scene.add(v);
+  }
+}
+
+// ---------- balloon textures ----------
+const PALETTES=[
+  ['#e63946','#f1faee','#1d3557','#ffb703','#457b9d'],
+  ['#ffbe0b','#fb5607','#ff006e','#8338ec','#3a86ff'],
+  ['#06d6a0','#118ab2','#ffd166','#ef476f','#073b4c'],
+  ['#f94144','#f3722c','#f9c74f','#90be6d','#577590'],
+  ['#ffffff','#d62828','#003049','#fcbf49','#f77f00'],
+  ['#7b2cbf','#ffd60a','#e0aaff','#3c096c','#ff9e00'],
+  ['#2a9d8f','#e9c46a','#f4a261','#e76f51','#264653'],
+  ['#ff595e','#ffca3a','#8ac926','#1982c4','#6a4c93'],
+  ['#0077b6','#ffffff','#ef233c','#00b4d8','#03045e'],
+  ['#ff7b00','#ffd000','#ff4800','#5a189a','#fff3b0'],
+];
+function balloonTex(i){
+  const W=512,H=256, cv=document.createElement('canvas'); cv.width=W; cv.height=H;
+  const g=cv.getContext('2d'), P=PALETTES[i%PALETTES.length], type=Math.floor(i/PALETTES.length+i)%6;
+  g.fillStyle=P[0]; g.fillRect(0,0,W,H);
+  const gores=16, gw=W/gores;
+  if(type===0){ for(let k=0;k<gores;k++){ g.fillStyle=P[k%2]; g.fillRect(k*gw,0,gw+1,H);} 
+    g.fillStyle=P[2]; g.fillRect(0,0,W,34); g.fillStyle=P[3]; g.fillRect(0,H-40,W,40); }
+  else if(type===1){ const hs=[0,40,85,125,165,200,256]; for(let k=0;k<6;k++){ g.fillStyle=P[k%5]; g.fillRect(0,hs[k],W,hs[k+1]-hs[k]+1);} }
+  else if(type===2){ g.fillStyle=P[1]; g.fillRect(0,0,W,50);
+    const zig=(y0,amp,th,col)=>{ g.fillStyle=col; g.beginPath(); g.moveTo(0,y0);
+      for(let k=0;k<=gores;k++) g.lineTo(k*gw, y0+((k&1)?amp:-amp));
+      for(let k=gores;k>=0;k--) g.lineTo(k*gw, y0+th+((k&1)?amp:-amp)); g.fill(); };
+    zig(110,22,34,P[2]); zig(160,22,14,P[3]); zig(75,22,10,P[4]); }
+  else if(type===3){ for(let k=0;k<gores;k++){ g.fillStyle=`hsl(${k*360/gores},85%,55%)`; g.fillRect(k*gw,0,gw+1,H);} 
+    g.fillStyle='#fff'; g.fillRect(0,H-26,W,26); }
+  else if(type===4){ const dw=W/8, dh=64;
+    for(let r=0;r<5;r++) for(let k=0;k<=8;k++){ g.fillStyle=P[(r+k)%2?1:2];
+      const cx=k*dw+(r&1?dw/2:0), cy=r*dh-10;
+      g.beginPath(); g.moveTo(cx,cy-dh/2); g.lineTo(cx+dw/2,cy); g.lineTo(cx,cy+dh/2); g.lineTo(cx-dw/2,cy); g.fill(); } }
+  else { for(let k=-8;k<20;k++){ g.fillStyle=P[1+(k&1)*2]; g.beginPath();
+      g.moveTo(k*48,0); g.lineTo(k*48+30,0); g.lineTo(k*48+30-120,H); g.lineTo(k*48-120,H); g.fill(); }
+    g.fillStyle=P[4]; g.fillRect(0,0,W,26); }
+  // seams and load tapes
+  g.strokeStyle='rgba(0,0,0,0.18)'; g.lineWidth=2;
+  for(let k=0;k<gores;k++){ g.beginPath(); g.moveTo(k*gw,0); g.lineTo(k*gw,H); g.stroke(); }
+  g.strokeStyle='rgba(0,0,0,0.08)'; g.lineWidth=1;
+  for(let y=16;y<H;y+=22){ g.beginPath(); g.moveTo(0,y); g.lineTo(W,y); g.stroke(); }
+  const t=new THREE.CanvasTexture(cv); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
+const TEX=[]; for(let i=0;i<18;i++) TEX.push(balloonTex(i));
+
+// ---------- balloon geometry (shared) ----------
+const envGeo=(()=>{
+  const pts=[new THREE.Vector2(1.3,-0.6)];
+  const N=30;
+  for(let i=0;i<=N;i++){
+    const t=i/N, y=t*22; let r;
+    if(t<0.55) r=1.5+(8-1.5)*Math.pow(Math.sin(t/0.55*Math.PI/2),1.25);
+    else r=8*Math.sqrt(Math.max(0,1-Math.pow((t-0.55)/0.45,2)));
+    pts.push(new THREE.Vector2(Math.max(r,0.001),y));
+  }
+  return new THREE.LatheGeometry(pts,32);
+})();
+const basketGeo=new THREE.BoxGeometry(1.8,1.3,1.8); basketGeo.translate(0,-4.2,0);
+const basketMat=new THREE.MeshLambertMaterial({color:0x7a5230});
+const ropeGeo=(()=>{
+  const v=[];
+  for(const [sx,sz] of [[1,1],[1,-1],[-1,1],[-1,-1]]){
+    v.push(sx*1.05,-0.5,sz*1.05, sx*0.85,-3.55,sz*0.85);
+    v.push(sx*0.85,-3.55,sz*0.85, 0,-2.2,0);
+  }
+  const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(v,3)); return g;
+})();
+const ropeMat=new THREE.LineBasicMaterial({color:0x2a2018});
+const burnerGeo=new THREE.CylinderGeometry(0.35,0.45,0.5,8); burnerGeo.translate(0,-2.2,0);
+const burnerMat=new THREE.MeshLambertMaterial({color:0x666660});
+
+// ---------- balloon objects ----------
+const BALLOONS=[], NB=44, BASE=4.85;
+function fieldSpot(){
+  let best=null;
+  for(let k=0;k<25;k++){
+    const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*95;
+    const x=FIELD.x+Math.cos(a)*r, z=FIELD.y+Math.sin(a)*r;
+    let md=1e9; for(const b of BALLOONS) if(b.state!=='fly'||b.g.position.y<40) md=Math.min(md,Math.hypot(b.g.position.x-x,b.g.position.z-z));
+    if(!best||md>best.md) best={x,z,md};
+    if(md>26) break;
+  }
+  return best;
+}
+function windAt(y,gy,mul){
+  const alt=Math.max(0,y-gy);
+  const a=-0.25+0.0035*alt;
+  const s=(2.8+0.05*alt)*mul;
+  return [Math.cos(a)*s, Math.sin(a)*s];
+}
+function resetToField(b, delay){
+  const p=fieldSpot();
+  b.g.position.set(p.x, terrainH(p.x,p.z)+BASE*b.sc, p.z);
+  b.state='wait'; b.timer=delay; b.p=0; b.vy=0; b.heat=0.3; b.burn=0; b.cool=0;
+  b.alt=rand(35,230); b.lieDir=rand(0,Math.PI*2);
+  b.env.rotation.set(0,0,0);
+}
+for(let i=0;i<NB;i++){
+  const g=new THREE.Group();
+  const mat=new THREE.MeshStandardMaterial({map:TEX[i%TEX.length], emissiveMap:TEX[i%TEX.length],
+    emissive:0xffb070, emissiveIntensity:0, roughness:0.8, side:THREE.DoubleSide});
+  const envPivot=new THREE.Group(), env=new THREE.Mesh(envGeo,mat);
+  envPivot.add(env);
+  const flame=new THREE.Sprite(new THREE.SpriteMaterial({map:flameTex,blending:THREE.AdditiveBlending,depthWrite:false,transparent:true}));
+  flame.position.y=-1.3;
+  const glow=new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex,blending:THREE.AdditiveBlending,depthWrite:false,transparent:true,opacity:0}));
+  glow.position.y=-1.0; glow.scale.setScalar(12);
+  g.add(envPivot, new THREE.Mesh(basketGeo,basketMat), new THREE.LineSegments(ropeGeo,ropeMat),
+        new THREE.Mesh(burnerGeo,burnerMat), flame, glow);
+  const sc=rand(0.85,1.2); g.scale.setScalar(sc);
+  scene.add(g);
+  const b={g, env:envPivot, mat, flame, glow, sc, windMul:rand(0.85,1.15), ph:rand(0,100), spin:rand(-0.08,0.08),
+    state:'wait', timer:0, p:0, vy:0, heat:0.5, burn:0, cool:0, alt:100, glowI:0, lieDir:0};
+  BALLOONS.push(b);
+}
+// initial layout: some on the field (inflating), most already aloft
+BALLOONS.forEach((b,i)=>{
+  if(i<16){
+    resetToField(b, i<8 ? 0 : rand(0.5,12));
+    if(i<8){ b.state='inflate'; b.p=rand(0,0.95); }
+  } else {
+    const p=fieldSpot();
+    const gy=terrainH(p.x,p.z);
+    let x=p.x, z=p.z, y=gy+rand(25,210);
+    const [wx,wz]=windAt(y,gy,b.windMul), age=rand(20,780)/Math.hypot(wx,wz);
+    x+=wx*age; z+=wz*age;
+    const gy2=terrainH(x,z); y=Math.max(y, gy2+30);
+    b.g.position.set(x,y,z); b.state='fly'; b.heat=0.5; b.alt=y-gy2+rand(-20,20);
+    b.cool=rand(0,4);
+  }
+});
+
+// ---------- simulation ----------
+const tmpTarget=new THREE.Vector3(FIELD.x+60,40,0), camTarget=tmpTarget.clone();
+function updateBalloon(b,dt,t){
+  const g=b.g, base=BASE*b.sc;
+  const gy=terrainH(g.position.x,g.position.z);
+  if(b.state==='wait'){
+    b.timer-=dt; b.p=0;
+    if(b.timer<=0) b.state='inflate';
+  } else if(b.state==='inflate'){
+    b.p=Math.min(1,b.p+dt/10);
+    if(b.burn>0){ b.burn-=dt; if(b.burn<=0) b.cool=rand(0.6,1.8); } else b.cool-=dt;
+    if(b.p>0.4 && b.burn<=0 && b.cool<=0) b.burn=rand(1,2.4);
+    if(b.p>=1){ b.state='fly'; b.heat=0.62; b.vy=0.5; b.burn=rand(1.5,2.5); }
+  } else {
+    if(b.burn>0){ b.burn-=dt; b.heat+=dt*0.22; if(b.burn<=0) b.cool=rand(1.5,4); }
+    else { b.cool-=dt; b.heat-=dt*0.035; }
+    b.heat=Math.min(1,Math.max(0.2,b.heat));
+    const target=gy+b.alt;
+    if(b.burn<=0 && b.cool<=0){
+      if(g.position.y+b.vy*5<target) b.burn=rand(1.2,3.2);
+      else if(Math.random()<dt*0.04) b.burn=rand(0.4,0.9);
+    }
+    if(Math.random()<dt*0.01) b.alt=rand(35,230);
+    const vyT=(b.heat-0.5)*16;
+    b.vy+=(vyT-b.vy)*Math.min(1,dt*0.6);
+    g.position.y+=b.vy*dt;
+    if(g.position.y<gy+base){ g.position.y=gy+base; b.vy=Math.max(b.vy,0); }
+    const [wx,wz]=windAt(g.position.y,gy,b.windMul);
+    const k=ss(0,8,g.position.y-gy-base);
+    g.position.x+=wx*dt*k; g.position.z+=wz*dt*k;
+    b.env.children[0].rotation.y+=b.spin*dt;
+    g.rotation.z=Math.sin(t*0.5+b.ph)*0.025; g.rotation.x=Math.sin(t*0.37+b.ph*1.3)*0.02;
+    const x=g.position.x, z=g.position.z;
+    if(x>1050||x<-800||Math.abs(z)>1000) resetToField(b,rand(0.5,8));
+  }
+  // envelope pose (lying -> standing during inflation)
+  const p=b.state==='fly'?1:b.p;
+  const rad=lerp(0.32,1,ss(0,0.55,p)), stand=ss(0.45,1,p);
+  b.env.rotation.set(0,b.lieDir,-Math.PI/2*(1-stand));
+  b.env.position.y=(-BASE+0.3+rad*8)*(1-stand);
+  b.env.children[0].scale.set(rad,lerp(0.9,1,p),rad);
+  if(b.state!=='fly'){ g.position.y=gy+base; g.rotation.set(0,0,0); }
+  // burner flame
+  const on=b.burn>0?1:0;
+  b.glowI+=(on-b.glowI)*Math.min(1,dt*9);
+  const fl=0.85+0.15*Math.sin(t*37+b.ph)+0.1*Math.random();
+  const gi=b.glowI*(b.state==='wait'?0:1);
+  b.flame.scale.set(1.2*(0.35+gi*1.2)*fl, 3*(0.3+gi*1.1)*fl, 1);
+  b.flame.position.y=-1.6+(0.3+gi*1.1)*1.2;
+  b.flame.material.opacity=b.state==='wait'?0.25:0.55+0.45*gi;
+  b.glow.material.opacity=gi*0.55*fl;
+  b.mat.emissiveIntensity=gi*0.6*fl*stand;
+}
+
+// ---------- camera ----------
+function updateCamera(t,dt){
+  const a=2.77+t*0.021, R=270+50*Math.sin(t*0.017);
+  const cx=60+Math.cos(a)*R, cz=Math.sin(a)*R;
+  let cy=24+38*(0.5-0.5*Math.cos(t*0.033));
+  cy=Math.max(cy, terrainH(cx,cz)+22);
+  camera.position.set(cx,cy,cz);
+  let sx=0,sy=0,sz=0,n=0;
+  for(const b of BALLOONS){ const p=b.g.position; if(Math.hypot(p.x-cx,p.z-cz)<600){ sx+=p.x; sy+=p.y; sz+=p.z; n++; } }
+  if(n){ sx/=n; sy/=n; sz/=n; }
+  const m=0.45+0.25*Math.sin(t*0.03);
+  tmpTarget.set(lerp(FIELD.x+30,sx,m), Math.min(110,Math.max(18,lerp(20,sy,m))), lerp(FIELD.y,sz,m));
+  camTarget.lerp(tmpTarget, t<0.1?1:Math.min(1,dt*0.4));
+  camera.lookAt(camTarget);
+}
+
+// ---------- loop ----------
+const clock=new THREE.Clock();
+let T=0;
+updateMist(0);
+function frame(){
+  const dt=Math.min(clock.getDelta(),0.05); T+=dt;
+  for(const b of BALLOONS) updateBalloon(b,dt,T);
+  updateMist(dt);
+  updateCamera(T,dt);
+  sky.position.copy(camera.position);
+  skyMat.uniforms.time.value=T; riverMat.uniforms.time.value=T;
+  renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+frame();
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>

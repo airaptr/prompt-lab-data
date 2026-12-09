@@ -1,0 +1,1464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autumn Maple Park</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1e1610;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE, CAMERA & DETERMINISTIC PRNG
+    // =========================================================================
+    function createRng(seed) {
+      let s = seed >>> 0;
+      return function () {
+        s = (s + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rng = createRng(20261018);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0xd8a878, 0.0175);
+
+    const camera = new THREE.PerspectiveCamera(
+      44,
+      window.innerWidth / window.innerHeight,
+      0.15,
+      160
+    );
+    camera.position.set(6.0, 2.55, 9.5);
+    const cameraTarget = new THREE.Vector3(-0.4, 2.35, -0.5);
+    camera.lookAt(cameraTarget);
+
+    // =========================================================================
+    // 2. GOLDEN-HOUR AUTUMN SKY DOME & LIGHTING
+    // =========================================================================
+    const sunDir = new THREE.Vector3(-0.62, 0.34, -0.71).normalize();
+
+    const skyGeo = new THREE.SphereGeometry(115, 32, 20);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uSunDir: { value: sunDir },
+        uTopColor: { value: new THREE.Color(0x3a6a9c) },
+        uMidColor: { value: new THREE.Color(0xc88d65) },
+        uHorizonColor: { value: new THREE.Color(0xf5c384) },
+        uSunColor: { value: new THREE.Color(0xfff1cc) }
+      },
+      vertexShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(wp.xyz);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform vec3 uTopColor;
+        uniform vec3 uMidColor;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uSunColor;
+        varying vec3 vWorldDir;
+        void main() {
+          vec3 d = normalize(vWorldDir);
+          float h = clamp(d.y, 0.0, 1.0);
+          vec3 col = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.28, h));
+          col = mix(col, uTopColor, smoothstep(0.22, 0.78, h));
+
+          float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+          float glow = pow(sunDot, 7.0) * 0.42 + pow(sunDot, 48.0) * 0.45;
+          float disc = smoothstep(0.9975, 0.9992, sunDot);
+          col += uSunColor * (glow + disc * 1.15);
+
+          // Warm golden haze band near horizon
+          float haze = exp(-abs(d.y) * 9.0) * 0.25;
+          col = mix(col, uHorizonColor * 1.08, haze);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+    const hemiLight = new THREE.HemisphereLight(0x9dc2e6, 0x7a4e26, 0.78);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xffcf8b, 2.55);
+    sunLight.position.copy(sunDir).multiplyScalar(26);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.near = 4;
+    sunLight.shadow.camera.far = 55;
+    sunLight.shadow.camera.left = -14;
+    sunLight.shadow.camera.right = 14;
+    sunLight.shadow.camera.top = 14;
+    sunLight.shadow.camera.bottom = -12;
+    sunLight.shadow.bias = -0.00045;
+    sunLight.shadow.normalBias = 0.025;
+    scene.add(sunLight);
+
+    // Subtle warm bounce fill from opposite side
+    const fillLight = new THREE.DirectionalLight(0xe89b5a, 0.45);
+    fillLight.position.set(12, 6, 10);
+    scene.add(fillLight);
+
+    // =========================================================================
+    // 3. TERRAIN HEIGHT & WINDING PARK PATH MATH
+    // =========================================================================
+    function pathCenterX(z) {
+      return 1.35 + Math.sin(z * 0.16 + 0.4) * 1.85 + Math.cos(z * 0.07) * 0.45;
+    }
+
+    function pathHalfWidth(z) {
+      return 1.38 + Math.sin(z * 0.11) * 0.12;
+    }
+
+    function getGroundY(x, z) {
+      const distFromPath = Math.abs(x - pathCenterX(z));
+      const pathFlatten = THREE.MathUtils.smoothstep(distFromPath, pathHalfWidth(z) * 0.85, pathHalfWidth(z) + 2.2);
+      const gentleHills =
+        Math.sin(x * 0.14 + 0.5) * Math.cos(z * 0.13) * 0.32 +
+        Math.sin(x * 0.31 - z * 0.24) * 0.08 +
+        Math.max(0, (-z - 8) * 0.045);
+      // Slight gentle mound around the maple tree trunk at (-3.1, -1.6)
+      const dxT = x + 3.1;
+      const dzT = z + 1.6;
+      const treeMound = Math.exp(-(dxT * dxT + dzT * dzT) * 0.18) * 0.26;
+      return gentleHills * pathFlatten + treeMound;
+    }
+
+    // =========================================================================
+    // 4. PROCEDURAL CANVAS TEXTURES
+    // =========================================================================
+    function createGrassTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#5a6332';
+      ctx.fillRect(0, 0, 512, 512);
+
+      const gRng = createRng(101);
+      // Warm/olive autumn moss & grass patches
+      for (let i = 0; i < 420; i++) {
+        const x = gRng() * 512;
+        const y = gRng() * 512;
+        const r = 10 + gRng() * 36;
+        const hues = ['#656c35', '#4d572a', '#7c6f36', '#6d5e31', '#465127'];
+        ctx.fillStyle = hues[Math.floor(gRng() * hues.length)];
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Fine grass blades
+      ctx.globalAlpha = 0.42;
+      for (let i = 0; i < 6500; i++) {
+        const x = gRng() * 512;
+        const y = gRng() * 512;
+        const len = 3 + gRng() * 7;
+        const ang = -Math.PI * 0.5 + (gRng() - 0.5) * 0.8;
+        ctx.strokeStyle = gRng() > 0.35 ? '#757d3b' : '#8b7438';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+        ctx.stroke();
+      }
+      // Tiny scattered dry leaf flecks baked into ground
+      ctx.globalAlpha = 0.55;
+      const leafTints = ['#b8501c', '#cc7a22', '#9e3818', '#d9a432'];
+      for (let i = 0; i < 380; i++) {
+        ctx.fillStyle = leafTints[Math.floor(gRng() * leafTints.length)];
+        ctx.beginPath();
+        ctx.ellipse(gRng() * 512, gRng() * 512, 2 + gRng() * 3, 1.5 + gRng() * 2, gRng() * Math.PI, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(14, 14);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createPathTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#9b8b76';
+      ctx.fillRect(0, 0, 512, 512);
+
+      const pRng = createRng(202);
+      // Warm flagstone / gravel tiles
+      const rows = 10;
+      const rowH = 512 / rows;
+      for (let r = 0; r < rows; r++) {
+        let x = (r % 2) * -28;
+        while (x < 512) {
+          const w = 48 + pRng() * 44;
+          const h = rowH - 5;
+          const shade = 138 + Math.floor(pRng() * 38);
+          const warm = Math.floor(pRng() * 14);
+          ctx.fillStyle = `rgb(${shade + warm}, ${shade - 4 + Math.floor(warm * 0.5)}, ${shade - 18})`;
+          ctx.beginPath();
+          ctx.roundRect(x + 2, r * rowH + 2, w - 4, h, 6);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(72, 60, 48, 0.45)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          x += w;
+        }
+      }
+      // Fine gravel & sandy grit overlay
+      for (let i = 0; i < 4500; i++) {
+        const v = 100 + Math.floor(pRng() * 100);
+        ctx.fillStyle = `rgba(${v + 12}, ${v + 4}, ${v - 8}, 0.22)`;
+        ctx.fillRect(pRng() * 512, pRng() * 512, 2, 2);
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(2, 18);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createBarkTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#4a3a2e';
+      ctx.fillRect(0, 0, 256, 512);
+      const bRng = createRng(303);
+      for (let i = 0; i < 240; i++) {
+        const x = bRng() * 256;
+        const w = 2 + bRng() * 9;
+        ctx.fillStyle = bRng() > 0.5 ? '#362920' : '#5e4b3c';
+        ctx.globalAlpha = 0.45;
+        ctx.fillRect(x, 0, w, 512);
+      }
+      for (let i = 0; i < 160; i++) {
+        const x = bRng() * 256;
+        const y = bRng() * 512;
+        const h = 30 + bRng() * 90;
+        ctx.strokeStyle = bRng() > 0.4 ? '#2b2018' : '#6c5a4a';
+        ctx.lineWidth = 1.5 + bRng() * 2.5;
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.bezierCurveTo(x + (bRng() - 0.5) * 14, y + h * 0.35, x + (bRng() - 0.5) * 14, y + h * 0.7, x, y + h);
+        ctx.stroke();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(2, 4);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createWoodTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#8d532b';
+      ctx.fillRect(0, 0, 512, 128);
+      const wRng = createRng(404);
+      for (let i = 0; i < 90; i++) {
+        const y = wRng() * 128;
+        ctx.strokeStyle = wRng() > 0.5 ? '#723f1e' : '#a96a3a';
+        ctx.lineWidth = 1 + wRng() * 2.5;
+        ctx.globalAlpha = 0.42;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.bezierCurveTo(170, y + (wRng() - 0.5) * 10, 340, y + (wRng() - 0.5) * 10, 512, y);
+        ctx.stroke();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function drawMapleLeafPath(ctx, cx, cy, scale) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + 0.85 * scale);
+      ctx.lineTo(cx, cy + 0.42 * scale);
+      // Lower right lobe
+      ctx.lineTo(cx + 0.42 * scale, cy + 0.46 * scale);
+      ctx.lineTo(cx + 0.34 * scale, cy + 0.24 * scale);
+      // Mid right lobe
+      ctx.lineTo(cx + 0.86 * scale, cy + 0.14 * scale);
+      ctx.lineTo(cx + 0.62 * scale, cy - 0.06 * scale);
+      ctx.lineTo(cx + 0.72 * scale, cy - 0.26 * scale);
+      ctx.lineTo(cx + 0.36 * scale, cy - 0.22 * scale);
+      // Center top lobe
+      ctx.lineTo(cx + 0.28 * scale, cy - 0.58 * scale);
+      ctx.lineTo(cx + 0.14 * scale, cy - 0.52 * scale);
+      ctx.lineTo(cx, cy - 0.92 * scale);
+      ctx.lineTo(cx - 0.14 * scale, cy - 0.52 * scale);
+      ctx.lineTo(cx - 0.28 * scale, cy - 0.58 * scale);
+      // Mid left lobe
+      ctx.lineTo(cx - 0.36 * scale, cy - 0.22 * scale);
+      ctx.lineTo(cx - 0.72 * scale, cy - 0.26 * scale);
+      ctx.lineTo(cx - 0.62 * scale, cy - 0.06 * scale);
+      ctx.lineTo(cx - 0.86 * scale, cy + 0.14 * scale);
+      // Lower left lobe
+      ctx.lineTo(cx - 0.34 * scale, cy + 0.24 * scale);
+      ctx.lineTo(cx - 0.42 * scale, cy + 0.46 * scale);
+      ctx.lineTo(cx, cy + 0.42 * scale);
+      ctx.closePath();
+    }
+
+    function createCanopyClusterTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, 256, 256);
+
+      const cRng = createRng(505);
+      // Cluster of 7 crisp overlapping maple leaves in white/greyscale so instance color tints them vibrantly
+      const offsets = [
+        [128, 128, 56, 0],
+        [76, 98, 48, -0.55],
+        [182, 102, 48, 0.52],
+        [82, 166, 46, -1.1],
+        [176, 164, 46, 1.05],
+        [128, 68, 44, 0.1],
+        [128, 186, 42, -0.15]
+      ];
+      for (const [ox, oy, sc, rot] of offsets) {
+        ctx.save();
+        ctx.translate(ox, oy);
+        ctx.rotate(rot + (cRng() - 0.5) * 0.25);
+        const lum = 212 + Math.floor(cRng() * 43);
+        const grad = ctx.createRadialGradient(0, -sc * 0.15, sc * 0.1, 0, 0, sc);
+        grad.addColorStop(0, `rgb(${Math.min(255, lum + 15)}, ${lum}, ${Math.max(175, lum - 20)})`);
+        grad.addColorStop(1, `rgb(${Math.max(145, lum - 45)}, ${Math.max(135, lum - 55)}, ${Math.max(120, lum - 65)})`);
+        ctx.fillStyle = grad;
+        drawMapleLeafPath(ctx, 0, 0, sc);
+        ctx.fill();
+        // Delicate central veins
+        ctx.strokeStyle = 'rgba(90, 45, 20, 0.25)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, sc * 0.42);
+        ctx.lineTo(0, -sc * 0.72);
+        ctx.moveTo(0, sc * 0.2);
+        ctx.lineTo(sc * 0.62, 0.05 * sc);
+        ctx.moveTo(0, sc * 0.2);
+        ctx.lineTo(-sc * 0.62, 0.05 * sc);
+        ctx.stroke();
+        ctx.restore();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const grassTex = createGrassTexture();
+    const pathTex = createPathTexture();
+    const barkTex = createBarkTexture();
+    const woodTex = createWoodTexture();
+    const canopyTex = createCanopyClusterTexture();
+
+    // =========================================================================
+    // 5. PARK TERRAIN, WINDING STONE PATH, BENCH, LAMP & DISTANT TREES
+    // =========================================================================
+    // Terrain
+    const terrainGeo = new THREE.PlaneGeometry(110, 110, 96, 96);
+    terrainGeo.rotateX(-Math.PI / 2);
+    const tPos = terrainGeo.attributes.position;
+    for (let i = 0; i < tPos.count; i++) {
+      const x = tPos.getX(i);
+      const z = tPos.getZ(i);
+      tPos.setY(i, getGroundY(x, z));
+    }
+    terrainGeo.computeVertexNormals();
+    const terrainMat = new THREE.MeshStandardMaterial({
+      map: grassTex,
+      roughness: 0.94,
+      metalness: 0.0
+    });
+    const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+    terrainMesh.receiveShadow = true;
+    scene.add(terrainMesh);
+
+    // Winding Park Path ribbon
+    const pathSegs = 90;
+    const zMin = -42;
+    const zMax = 24;
+    const pathPositions = [];
+    const pathUVs = [];
+    const pathIndices = [];
+    for (let i = 0; i <= pathSegs; i++) {
+      const t = i / pathSegs;
+      const z = THREE.MathUtils.lerp(zMax, zMin, t);
+      const cx = pathCenterX(z);
+      const hw = pathHalfWidth(z);
+      const yL = getGroundY(cx - hw, z) + 0.025;
+      const yC = getGroundY(cx, z) + 0.042;
+      const yR = getGroundY(cx + hw, z) + 0.025;
+
+      pathPositions.push(cx - hw, yL, z);
+      pathPositions.push(cx, yC, z);
+      pathPositions.push(cx + hw, yR, z);
+
+      pathUVs.push(0, t);
+      pathUVs.push(0.5, t);
+      pathUVs.push(1, t);
+
+      if (i < pathSegs) {
+        const b = i * 3;
+        pathIndices.push(b, b + 3, b + 1, b + 1, b + 3, b + 4);
+        pathIndices.push(b + 1, b + 4, b + 2, b + 2, b + 4, b + 5);
+      }
+    }
+    const pathGeo = new THREE.BufferGeometry();
+    pathGeo.setAttribute('position', new THREE.Float32BufferAttribute(pathPositions, 3));
+    pathGeo.setAttribute('uv', new THREE.Float32BufferAttribute(pathUVs, 2));
+    pathGeo.setIndex(pathIndices);
+    pathGeo.computeVertexNormals();
+
+    const pathMat = new THREE.MeshStandardMaterial({
+      map: pathTex,
+      roughness: 0.88,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1
+    });
+    const pathMesh = new THREE.Mesh(pathGeo, pathMat);
+    pathMesh.receiveShadow = true;
+    scene.add(pathMesh);
+
+    // Subtle stone curbing along both edges of the path
+    const curbGeo = new THREE.BoxGeometry(0.16, 0.12, 0.62);
+    const curbMat = new THREE.MeshStandardMaterial({ color: 0x877b6d, roughness: 0.9 });
+    const curbCount = 130;
+    const curbMesh = new THREE.InstancedMesh(curbGeo, curbMat, curbCount * 2);
+    curbMesh.receiveShadow = true;
+    curbMesh.castShadow = true;
+    const dummy = new THREE.Object3D();
+    let ci = 0;
+    for (let i = 0; i < curbCount; i++) {
+      const z = THREE.MathUtils.lerp(18, -32, i / (curbCount - 1));
+      const zNext = z - 0.4;
+      const cx = pathCenterX(z);
+      const cxNext = pathCenterX(zNext);
+      const hw = pathHalfWidth(z);
+      const yaw = Math.atan2(cxNext - cx, zNext - z);
+      for (const side of [-1, 1]) {
+        const x = cx + side * (hw + 0.05);
+        const y = getGroundY(x, z) + 0.035;
+        dummy.position.set(x, y, z);
+        dummy.rotation.set((rng() - 0.5) * 0.05, yaw, (rng() - 0.5) * 0.04);
+        dummy.scale.set(1, 0.85 + rng() * 0.3, 0.9 + rng() * 0.25);
+        dummy.updateMatrix();
+        curbMesh.setMatrixAt(ci++, dummy.matrix);
+      }
+    }
+    curbMesh.instanceMatrix.needsUpdate = true;
+    scene.add(curbMesh);
+
+    // Classic Cast-Iron & Warm Oak Park Bench positioned beside the path under the maple canopy
+    const benchGroup = new THREE.Group();
+    const benchX = -0.32;
+    const benchZ = 0.65;
+    const benchY = getGroundY(benchX, benchZ);
+    const benchYaw = 0.42; // Angled gracefully facing the curving path
+    benchGroup.position.set(benchX, benchY, benchZ);
+    benchGroup.rotation.y = benchYaw;
+
+    const woodMat = new THREE.MeshStandardMaterial({
+      map: woodTex,
+      roughness: 0.62,
+      metalness: 0.04
+    });
+    const ironMat = new THREE.MeshStandardMaterial({
+      color: 0x222625,
+      roughness: 0.42,
+      metalness: 0.78
+    });
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xc29b4a,
+      roughness: 0.3,
+      metalness: 0.85
+    });
+
+    const benchLen = 2.15;
+    // Seat slats (5 horizontal curved-profile slats)
+    const seatSlatData = [
+      { y: 0.46, z: 0.22, rx: 0.05 },
+      { y: 0.455, z: 0.11, rx: 0.02 },
+      { y: 0.448, z: 0.0, rx: 0.0 },
+      { y: 0.442, z: -0.11, rx: -0.04 },
+      { y: 0.438, z: -0.22, rx: -0.07 }
+    ];
+    for (const s of seatSlatData) {
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(benchLen, 0.032, 0.088), woodMat);
+      slat.position.set(0, s.y, s.z);
+      slat.rotation.x = s.rx;
+      slat.castShadow = true;
+      slat.receiveShadow = true;
+      benchGroup.add(slat);
+    }
+
+    // Backrest slats (4 ergonomic reclined slats)
+    const backSlatData = [
+      { y: 0.59, z: -0.30, rx: -0.24 },
+      { y: 0.70, z: -0.33, rx: -0.23 },
+      { y: 0.81, z: -0.36, rx: -0.21 },
+      { y: 0.92, z: -0.385, rx: -0.18 }
+    ];
+    for (const b of backSlatData) {
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(benchLen, 0.082, 0.028), woodMat);
+      slat.position.set(0, b.y, b.z);
+      slat.rotation.x = b.rx;
+      slat.castShadow = true;
+      slat.receiveShadow = true;
+      benchGroup.add(slat);
+    }
+
+    // Cast-iron side frames + center brace + armrests
+    function buildIronFrame(xPos, hasArm) {
+      const g = new THREE.Group();
+      g.position.x = xPos;
+
+      // Front leg
+      const frontLeg = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.46, 0.05), ironMat);
+      frontLeg.position.set(0, 0.23, 0.21);
+      frontLeg.rotation.x = -0.06;
+      frontLeg.castShadow = true;
+      g.add(frontLeg);
+
+      // Rear leg
+      const rearLeg = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.46, 0.05), ironMat);
+      rearLeg.position.set(0, 0.23, -0.23);
+      rearLeg.rotation.x = 0.08;
+      rearLeg.castShadow = true;
+      g.add(rearLeg);
+
+      // Horizontal seat runner
+      const runner = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.045, 0.52), ironMat);
+      runner.position.set(0, 0.42, -0.01);
+      runner.castShadow = true;
+      g.add(runner);
+
+      // Curved backrest upright
+      const backBar = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.54, 0.042), ironMat);
+      backBar.position.set(0, 0.69, -0.34);
+      backBar.rotation.x = -0.21;
+      backBar.castShadow = true;
+      g.add(backBar);
+
+      // Decorative diagonal brace
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.028, 0.48), ironMat);
+      brace.position.set(0, 0.24, -0.01);
+      brace.rotation.x = 0.35;
+      g.add(brace);
+
+      if (hasArm) {
+        const armTop = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.032, 0.48), ironMat);
+        armTop.position.set(0, 0.64, 0.02);
+        armTop.castShadow = true;
+        g.add(armTop);
+        const armPost = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.21, 0.036), ironMat);
+        armPost.position.set(0, 0.535, 0.23);
+        armPost.castShadow = true;
+        g.add(armPost);
+        // Scroll loop accent
+        const scroll = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.014, 8, 16), ironMat);
+        scroll.rotation.y = Math.PI / 2;
+        scroll.position.set(0, 0.54, 0.08);
+        g.add(scroll);
+      }
+
+      // Small brass carriage bolts along seat & back
+      for (const s of seatSlatData) {
+        const bolt = new THREE.Mesh(new THREE.SphereGeometry(0.011, 6, 6), brassMat);
+        bolt.position.set(0, s.y + 0.017, s.z);
+        g.add(bolt);
+      }
+      return g;
+    }
+
+    benchGroup.add(buildIronFrame(-0.92, true));
+    benchGroup.add(buildIronFrame(0.0, false));
+    benchGroup.add(buildIronFrame(0.92, true));
+    scene.add(benchGroup);
+
+    // Precompute bench world-space inverse transform for exact leaf-on-bench collisions
+    benchGroup.updateMatrixWorld(true);
+    const benchInvMatrix = benchGroup.matrixWorld.clone().invert();
+    const benchWorldMatrix = benchGroup.matrixWorld.clone();
+
+    // Vintage Cast-Iron Park Lamp Post along the curving path in the midground
+    const lampGroup = new THREE.Group();
+    const lampX = pathCenterX(-7.2) + pathHalfWidth(-7.2) + 0.65;
+    const lampZ = -7.2;
+    lampGroup.position.set(lampX, getGroundY(lampX, lampZ), lampZ);
+
+    const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 0.65, 10), ironMat);
+    lampBase.position.y = 0.325;
+    lampBase.castShadow = true;
+    lampGroup.add(lampBase);
+
+    const lampPole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.085, 3.25, 10), ironMat);
+    lampPole.position.y = 2.25;
+    lampPole.castShadow = true;
+    lampGroup.add(lampPole);
+
+    const lampCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.08, 0.14, 8), ironMat);
+    lampCollar.position.y = 3.85;
+    lampGroup.add(lampCollar);
+
+    const lampGlass = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.12, 0.42, 6),
+      new THREE.MeshStandardMaterial({
+        color: 0xffe9be,
+        emissive: 0xffb347,
+        emissiveIntensity: 0.45,
+        roughness: 0.25,
+        transparent: true,
+        opacity: 0.85
+      })
+    );
+    lampGlass.position.y = 4.12;
+    lampGroup.add(lampGlass);
+
+    const lampCap = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.24, 6), ironMat);
+    lampCap.position.y = 4.44;
+    lampCap.castShadow = true;
+    lampGroup.add(lampCap);
+    scene.add(lampGroup);
+
+    // Softly fogged distant autumn park trees for rich depth & horizon framing
+    const bgTreeSpots = [
+      { x: -12, z: -13, s: 1.15, col: 0xc9551e },
+      { x: -5.5, z: -17, s: 1.35, col: 0xd98624 },
+      { x: 5.5, z: -15, s: 1.2, col: 0xb53c1b },
+      { x: 11.5, z: -11, s: 1.05, col: 0xdca12a },
+      { x: -16, z: -5, s: 1.1, col: 0xb84c1c },
+      { x: 14, z: -19, s: 1.45, col: 0xc96920 },
+      { x: -1.5, z: -24, s: 1.5, col: 0xab3c1c },
+      { x: 7.5, z: -25, s: 1.35, col: 0xd69628 },
+      { x: -10, z: -23, s: 1.4, col: 0xc4561e }
+    ];
+    const bgTrunkMat = new THREE.MeshStandardMaterial({ color: 0x43352b, roughness: 0.95 });
+    for (const bt of bgTreeSpots) {
+      const g = new THREE.Group();
+      const gy = getGroundY(bt.x, bt.z);
+      g.position.set(bt.x, gy, bt.z);
+      const tr = new THREE.Mesh(new THREE.CylinderGeometry(0.18 * bt.s, 0.32 * bt.s, 3.6 * bt.s, 7), bgTrunkMat);
+      tr.position.y = 1.8 * bt.s;
+      g.add(tr);
+      const folMat = new THREE.MeshStandardMaterial({ color: bt.col, roughness: 0.92 });
+      for (let k = 0; k < 5; k++) {
+        const puff = new THREE.Mesh(new THREE.DodecahedronGeometry((1.35 + rng() * 0.7) * bt.s, 1), folMat);
+        puff.position.set(
+          (rng() - 0.5) * 2.1 * bt.s,
+          (3.6 + rng() * 1.6) * bt.s,
+          (rng() - 0.5) * 2.1 * bt.s
+        );
+        puff.scale.y = 0.78 + rng() * 0.25;
+        g.add(puff);
+      }
+      scene.add(g);
+    }
+    // =========================================================================
+    // 6. GRAND HERO MAPLE TREE & WIND-SWAYING CANOPY
+    // =========================================================================
+    const mapleGroup = new THREE.Group();
+    const treeBaseX = -3.1;
+    const treeBaseZ = -1.6;
+    const treeBaseY = getGroundY(treeBaseX, treeBaseZ) - 0.08;
+    mapleGroup.position.set(treeBaseX, treeBaseY, treeBaseZ);
+    scene.add(mapleGroup);
+
+    const barkMat = new THREE.MeshStandardMaterial({
+      map: barkTex,
+      roughness: 0.92,
+      metalness: 0.0
+    });
+
+    function createTaperedBranch(points, rStart, rEnd, tubularSegs, radialSegs) {
+      const curve = new THREE.CatmullRomCurve3(points);
+      const geo = new THREE.TubeGeometry(curve, tubularSegs, 1, radialSegs, false);
+      const pos = geo.attributes.position;
+      const center = new THREE.Vector3();
+      const v = new THREE.Vector3();
+      for (let i = 0; i <= tubularSegs; i++) {
+        const t = i / tubularSegs;
+        curve.getPointAt(t, center);
+        const radius = THREE.MathUtils.lerp(rStart, rEnd, Math.pow(t, 0.82));
+        for (let j = 0; j <= radialSegs; j++) {
+          const idx = i * (radialSegs + 1) + j;
+          v.fromBufferAttribute(pos, idx).sub(center).multiplyScalar(radius).add(center);
+          pos.setXYZ(idx, v.x, v.y, v.z);
+        }
+      }
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, barkMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return { mesh, curve };
+    }
+
+    // Main sturdy maple trunk curving gently upward and leaning slightly toward the path
+    const trunkPts = [
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0.08, 1.35, 0.05),
+      new THREE.Vector3(0.24, 2.7, 0.16),
+      new THREE.Vector3(0.42, 4.1, 0.25),
+      new THREE.Vector3(0.55, 5.4, 0.22)
+    ];
+    mapleGroup.add(createTaperedBranch(trunkPts, 0.62, 0.24, 16, 12).mesh);
+
+    // Flared surface roots gripping the park mound
+    const rootAngles = [0.2, 1.15, 2.1, 3.3, 4.4, 5.45];
+    for (const ang of rootAngles) {
+      const len = 1.25 + rng() * 0.65;
+      const rPts = [
+        new THREE.Vector3(Math.cos(ang) * 0.22, 0.65, Math.sin(ang) * 0.22),
+        new THREE.Vector3(Math.cos(ang) * (len * 0.55), 0.18, Math.sin(ang) * (len * 0.55)),
+        new THREE.Vector3(Math.cos(ang) * len, -0.18, Math.sin(ang) * len)
+      ];
+      mapleGroup.add(createTaperedBranch(rPts, 0.24, 0.06, 8, 7).mesh);
+    }
+
+    // Primary and secondary spreading limbs (several overarching the park bench & path!)
+    const canopyCenters = [];
+    const limbDefs = [
+      // Grand overarching bough reaching directly over the park bench and path
+      {
+        pts: [
+          new THREE.Vector3(0.28, 3.05, 0.18),
+          new THREE.Vector3(1.55, 3.85, 0.95),
+          new THREE.Vector3(2.95, 4.35, 1.55),
+          new THREE.Vector3(4.35, 4.15, 1.95)
+        ],
+        r0: 0.26, r1: 0.065
+      },
+      // Overarching upper-right bough toward the sunlit path
+      {
+        pts: [
+          new THREE.Vector3(0.42, 4.0, 0.24),
+          new THREE.Vector3(1.85, 5.1, 0.2),
+          new THREE.Vector3(3.35, 5.65, 0.45),
+          new THREE.Vector3(4.65, 5.5, 0.8)
+        ],
+        r0: 0.23, r1: 0.055
+      },
+      // Left-rear sweeping limb
+      {
+        pts: [
+          new THREE.Vector3(0.22, 3.15, 0.12),
+          new THREE.Vector3(-1.15, 4.15, -0.55),
+          new THREE.Vector3(-2.45, 4.85, -1.1),
+          new THREE.Vector3(-3.45, 4.95, -1.55)
+        ],
+        r0: 0.24, r1: 0.06
+      },
+      // Front-left limb framing the left edge
+      {
+        pts: [
+          new THREE.Vector3(0.26, 3.45, 0.22),
+          new THREE.Vector3(-0.75, 4.35, 1.35),
+          new THREE.Vector3(-1.65, 4.85, 2.35),
+          new THREE.Vector3(-2.15, 4.7, 3.15)
+        ],
+        r0: 0.21, r1: 0.055
+      },
+      // Deep-back bough
+      {
+        pts: [
+          new THREE.Vector3(0.38, 3.9, 0.15),
+          new THREE.Vector3(0.9, 5.05, -1.25),
+          new THREE.Vector3(1.45, 5.75, -2.55),
+          new THREE.Vector3(1.85, 5.8, -3.55)
+        ],
+        r0: 0.22, r1: 0.055
+      },
+      // High crown central leader
+      {
+        pts: [
+          new THREE.Vector3(0.52, 5.1, 0.22),
+          new THREE.Vector3(0.75, 6.45, 0.3),
+          new THREE.Vector3(0.45, 7.65, 0.1)
+        ],
+        r0: 0.22, r1: 0.05
+      },
+      // High crown right-front spire
+      {
+        pts: [
+          new THREE.Vector3(0.5, 5.05, 0.24),
+          new THREE.Vector3(1.55, 6.25, 1.05),
+          new THREE.Vector3(2.45, 7.1, 1.55)
+        ],
+        r0: 0.18, r1: 0.045
+      },
+      // High crown left spire
+      {
+        pts: [
+          new THREE.Vector3(0.45, 4.95, 0.18),
+          new THREE.Vector3(-0.75, 6.2, -0.15),
+          new THREE.Vector3(-1.75, 7.0, -0.35)
+        ],
+        r0: 0.19, r1: 0.045
+      }
+    ];
+
+    for (const ld of limbDefs) {
+      const { mesh, curve } = createTaperedBranch(ld.pts, ld.r0, ld.r1, 12, 8);
+      mapleGroup.add(mesh);
+
+      // Record foliage anchors along outer half of each main limb
+      for (const t of [0.55, 0.78, 0.98]) {
+        const p = curve.getPointAt(t);
+        canopyCenters.push({
+          x: p.x,
+          y: p.y + 0.18,
+          z: p.z,
+          radius: 1.55 + rng() * 0.55
+        });
+      }
+
+      // Add 2-3 organic sub-branches per primary limb
+      for (let s = 0; s < 3; s++) {
+        const t0 = 0.42 + s * 0.22;
+        const origin = curve.getPointAt(t0);
+        const dir = new THREE.Vector3(
+          (rng() - 0.5) * 2.2,
+          0.65 + rng() * 1.1,
+          (rng() - 0.5) * 2.2
+        );
+        const mid = origin.clone().addScaledVector(dir, 0.55);
+        mid.y += 0.25;
+        const tip = origin.clone().add(dir);
+        const sub = createTaperedBranch([origin, mid, tip], ld.r0 * 0.45, 0.025, 7, 6);
+        mapleGroup.add(sub.mesh);
+        canopyCenters.push({
+          x: tip.x,
+          y: tip.y + 0.12,
+          z: tip.z,
+          radius: 1.25 + rng() * 0.5
+        });
+      }
+    }
+
+    // Rich autumn maple color palette (crimson, scarlet, burnt orange, amber, golden yellow)
+    const maplePalette = [
+      new THREE.Color(0xc92a1d), // deep crimson red
+      new THREE.Color(0xe0401b), // vibrant red-orange
+      new THREE.Color(0xf0651a), // fiery maple orange
+      new THREE.Color(0xf58b1f), // warm tangerine
+      new THREE.Color(0xf7b228), // sunlit amber
+      new THREE.Color(0xfcd344), // golden maple yellow
+      new THREE.Color(0xa62018)  // rich burgundy shadow red
+    ];
+
+    // Wind uniforms shared by canopy shader & leaf physics
+    const windUniforms = {
+      uTime: { value: 0 },
+      uWindStrength: { value: 0.35 },
+      uWindDir: { value: new THREE.Vector2(0.88, 0.47) }
+    };
+
+    // Instanced Maple Canopy (1,700 lush layered leaf-cluster cards with wind sway)
+    const canopyCount = 1700;
+    const clusterGeo = new THREE.PlaneGeometry(0.95, 0.95);
+    const canopyMat = new THREE.MeshStandardMaterial({
+      map: canopyTex,
+      alphaTest: 0.42,
+      side: THREE.DoubleSide,
+      roughness: 0.72,
+      metalness: 0.0
+    });
+    canopyMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = windUniforms.uTime;
+      shader.uniforms.uWindStrength = windUniforms.uWindStrength;
+      shader.uniforms.uWindDir = windUniforms.uWindDir;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform float uTime;
+           uniform float uWindStrength;
+           uniform vec2 uWindDir;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vec3 instPos = vec3(0.0);
+           #ifdef USE_INSTANCING
+             instPos = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+           #endif
+           float phase = instPos.x * 1.3 + instPos.z * 1.1 + instPos.y * 0.7;
+           float gust = sin(uTime * 2.1 + phase) * 0.65 + sin(uTime * 4.7 + phase * 1.9) * 0.35;
+           float flutter = sin(uTime * 6.5 + phase * 3.1 + position.x * 4.0) * 0.05 * (0.4 + uWindStrength);
+           float swayAmt = (0.06 + uWindStrength * 0.24) * gust;
+           transformed.x += uWindDir.x * swayAmt + flutter;
+           transformed.z += uWindDir.y * swayAmt;
+           transformed.y += sin(uTime * 3.2 + phase) * 0.04 * (0.5 + uWindStrength);`
+        );
+    };
+
+    const canopyMesh = new THREE.InstancedMesh(clusterGeo, canopyMat, canopyCount);
+    canopyMesh.castShadow = true;
+    canopyMesh.receiveShadow = true;
+
+    const cDummy = new THREE.Object3D();
+    const tmpColor = new THREE.Color();
+    // Store world-space spawn anchors for falling leaves
+    const leafSpawnAnchors = [];
+
+    for (let i = 0; i < canopyCount; i++) {
+      const center = canopyCenters[Math.floor(rng() * canopyCenters.length)];
+      const theta = rng() * Math.PI * 2;
+      const phi = Math.acos(2 * rng() - 1);
+      const rad = center.radius * Math.cbrt(rng());
+      const lx = center.x + rad * Math.sin(phi) * Math.cos(theta) * 1.15;
+      const ly = center.y + rad * Math.cos(phi) * 0.78;
+      const lz = center.z + rad * Math.sin(phi) * Math.sin(theta) * 1.15;
+
+      cDummy.position.set(lx, ly, lz);
+      cDummy.rotation.set(
+        (rng() - 0.5) * 1.5,
+        rng() * Math.PI * 2,
+        (rng() - 0.5) * 1.5
+      );
+      const sc = 0.72 + rng() * 0.78;
+      cDummy.scale.set(sc, sc, sc);
+      cDummy.updateMatrix();
+      canopyMesh.setMatrixAt(i, cDummy.matrix);
+
+      // Sunlit crown tends slightly warmer gold/orange; inner/lower canopy slightly richer crimson
+      const heightFactor = THREE.MathUtils.clamp((ly - 3.2) / 4.5, 0, 1);
+      const baseCol = maplePalette[Math.floor(rng() * maplePalette.length)];
+      tmpColor.copy(baseCol);
+      tmpColor.multiplyScalar(0.78 + heightFactor * 0.34 + (rng() - 0.5) * 0.14);
+      canopyMesh.setColorAt(i, tmpColor);
+
+      if (i % 6 === 0) {
+        leafSpawnAnchors.push(
+          new THREE.Vector3(treeBaseX + lx, treeBaseY + ly - 0.25, treeBaseZ + lz)
+        );
+      }
+    }
+    canopyMesh.instanceMatrix.needsUpdate = true;
+    canopyMesh.instanceColor.needsUpdate = true;
+    mapleGroup.add(canopyMesh);
+
+    // Subtle volumetric golden sunbeams angling through the maple canopy
+    const beamGroup = new THREE.Group();
+    const beamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: windUniforms.uTime,
+        uColor: { value: new THREE.Color(0xffd28a) }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uColor;
+        varying vec2 vUv;
+        void main() {
+          float edge = sin(vUv.x * 3.14159);
+          float fade = smoothstep(0.0, 0.25, vUv.y) * (1.0 - smoothstep(0.55, 1.0, vUv.y));
+          float shimmer = 0.8 + 0.2 * sin(uTime * 0.9 + vUv.x * 6.0);
+          float alpha = pow(edge, 2.2) * fade * shimmer * 0.055;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `
+    });
+    const beamPositions = [
+      { x: -1.1, y: 3.4, z: -0.6, w: 2.2, h: 9.5 },
+      { x: 0.4, y: 3.3, z: 0.3, w: 2.6, h: 10.0 },
+      { x: 1.9, y: 3.1, z: -1.4, w: 2.0, h: 9.0 }
+    ];
+    for (const b of beamPositions) {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(b.w, b.h), beamMat);
+      m.position.set(b.x, b.y, b.z);
+      m.rotation.set(0.32, 0.45, -0.46);
+      beamGroup.add(m);
+    }
+    scene.add(beamGroup);
+    // =========================================================================
+    // 7. 3D MAPLE LEAF GEOMETRY & DYNAMIC WIND / SWIRL SIMULATION
+    // =========================================================================
+    function createMapleLeafGeometry() {
+      const s = new THREE.Shape();
+      // Classic 5-lobed maple leaf silhouette
+      s.moveTo(0, -0.58);
+      s.lineTo(0.025, -0.32);
+      // Lower right lobe
+      s.lineTo(0.32, -0.35);
+      s.lineTo(0.24, -0.16);
+      // Mid right lobe
+      s.lineTo(0.64, -0.06);
+      s.lineTo(0.45, 0.08);
+      s.lineTo(0.52, 0.24);
+      s.lineTo(0.26, 0.20);
+      // Center top lobe
+      s.lineTo(0.20, 0.48);
+      s.lineTo(0.10, 0.42);
+      s.lineTo(0, 0.72);
+      s.lineTo(-0.10, 0.42);
+      s.lineTo(-0.20, 0.48);
+      // Mid left lobe
+      s.lineTo(-0.26, 0.20);
+      s.lineTo(-0.52, 0.24);
+      s.lineTo(-0.45, 0.08);
+      s.lineTo(-0.64, -0.06);
+      // Lower left lobe
+      s.lineTo(-0.24, -0.16);
+      s.lineTo(-0.32, -0.35);
+      s.lineTo(-0.025, -0.32);
+      s.closePath();
+
+      const geo = new THREE.ShapeGeometry(s, 1);
+      // Rotate so leaf lies roughly in XZ plane with natural gentle organic curl
+      geo.rotateX(-Math.PI / 2);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const z = pos.getZ(i);
+        const curl = (x * x * 0.22) + (z * z * 0.14) - 0.03;
+        pos.setY(i, curl);
+      }
+      geo.computeVertexNormals();
+      geo.scale(0.19, 0.19, 0.19);
+      return geo;
+    }
+
+    const leafGeo = createMapleLeafGeometry();
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0x2a0e02,
+      emissiveIntensity: 0.22,
+      roughness: 0.52,
+      metalness: 0.02,
+      side: THREE.DoubleSide
+    });
+
+    const LEAF_COUNT = 1150;
+    const leafMesh = new THREE.InstancedMesh(leafGeo, leafMat, LEAF_COUNT);
+    leafMesh.castShadow = true;
+    leafMesh.receiveShadow = true;
+    scene.add(leafMesh);
+
+    const STATE_FALLING = 0;
+    const STATE_REST_GROUND = 1;
+    const STATE_REST_BENCH = 2;
+
+    const leaves = [];
+    const leafPalette = [
+      new THREE.Color(0xd92e1c), // vivid maple red
+      new THREE.Color(0xe84a1c), // scarlet orange
+      new THREE.Color(0xf56c18), // bright autumn orange
+      new THREE.Color(0xf7941d), // warm tangerine
+      new THREE.Color(0xf9bd24), // golden amber
+      new THREE.Color(0xfce043), // sunlit yellow
+      new THREE.Color(0xb82418)  // deep crimson
+    ];
+
+    const tmpLocal = new THREE.Vector3();
+    const tmpWorld = new THREE.Vector3();
+    const lDummy = new THREE.Object3D();
+
+    function pickSpawnAnchor() {
+      const a = leafSpawnAnchors[Math.floor(rng() * leafSpawnAnchors.length)];
+      return {
+        x: a.x + (rng() - 0.5) * 0.9,
+        y: a.y + (rng() - 0.5) * 0.6,
+        z: a.z + (rng() - 0.5) * 0.9
+      };
+    }
+
+    function createLeafData(i) {
+      const scale = 0.72 + rng() * 0.68;
+      const baseCol = leafPalette[Math.floor(rng() * leafPalette.length)].clone();
+      baseCol.offsetHSL((rng() - 0.5) * 0.025, (rng() - 0.5) * 0.08, (rng() - 0.5) * 0.06);
+      leafMesh.setColorAt(i, baseCol);
+
+      const leaf = {
+        x: 0, y: 0, z: 0,
+        vx: 0, vy: 0, vz: 0,
+        rx: 0, ry: rng() * Math.PI * 2, rz: 0,
+        vrx: 0, vry: 0, vrz: 0,
+        scale,
+        flutterPhase: rng() * Math.PI * 2,
+        flutterSpeed: 2.2 + rng() * 2.4,
+        flutterAmp: 0.45 + rng() * 0.65,
+        fallSpeed: 0.42 + rng() * 0.34,
+        liftThreshold: 0.42 + rng() * 0.52,
+        state: STATE_FALLING,
+        restAge: 0
+      };
+
+      // Pre-populate scene immediately so frame 0 already looks rich & finished
+      if (i < 55) {
+        // Resting on the park bench seat & backrest slats
+        const onSeat = rng() < 0.78;
+        const bx = (rng() - 0.5) * 1.92;
+        let by, bz, pitch;
+        if (onSeat) {
+          bz = (rng() - 0.5) * 0.42;
+          by = 0.478 + (bz * 0.03) + rng() * 0.008;
+          pitch = (rng() - 0.5) * 0.14;
+        } else {
+          by = 0.58 + rng() * 0.34;
+          bz = -0.295 - (by - 0.58) * 0.25 + 0.022;
+          pitch = Math.PI * 0.42;
+        }
+        tmpWorld.set(bx, by, bz).applyMatrix4(benchWorldMatrix);
+        leaf.x = tmpWorld.x;
+        leaf.y = tmpWorld.y;
+        leaf.z = tmpWorld.z;
+        leaf.rx = pitch;
+        leaf.ry = rng() * Math.PI * 2;
+        leaf.rz = (rng() - 0.5) * 0.14;
+        leaf.state = STATE_REST_BENCH;
+        leaf.restAge = rng() * 14;
+      } else if (i < 520) {
+        // Resting on the winding park path and surrounding autumn grass
+        const onPath = rng() < 0.54;
+        let gx, gz;
+        if (onPath) {
+          gz = -12 + rng() * 21;
+          gx = pathCenterX(gz) + (rng() - 0.5) * pathHalfWidth(gz) * 2.1;
+        } else {
+          const ang = rng() * Math.PI * 2;
+          const dist = 0.8 + Math.sqrt(rng()) * 8.2;
+          gx = -1.6 + Math.cos(ang) * dist;
+          gz = -0.5 + Math.sin(ang) * dist;
+        }
+        const distP = Math.abs(gx - pathCenterX(gz));
+        const pathBoost = distP < pathHalfWidth(gz) ? 0.048 : 0.024;
+        leaf.x = gx;
+        leaf.z = gz;
+        leaf.y = getGroundY(gx, gz) + pathBoost + rng() * 0.012;
+        leaf.rx = (rng() - 0.5) * 0.22;
+        leaf.ry = rng() * Math.PI * 2;
+        leaf.rz = (rng() - 0.5) * 0.22;
+        leaf.state = STATE_REST_GROUND;
+        leaf.restAge = rng() * 22;
+      } else {
+        // Drifting mid-air at all heights between the maple canopy and the ground
+        const sp = pickSpawnAnchor();
+        const gy = getGroundY(sp.x, sp.z);
+        leaf.x = sp.x + (rng() - 0.35) * 3.8;
+        leaf.z = sp.z + (rng() - 0.4) * 3.4;
+        leaf.y = THREE.MathUtils.lerp(gy + 0.35, sp.y, rng());
+        leaf.rx = (rng() - 0.5) * 1.4;
+        leaf.ry = rng() * Math.PI * 2;
+        leaf.rz = (rng() - 0.5) * 1.4;
+        leaf.vx = 0.25 + (rng() - 0.5) * 0.3;
+        leaf.vy = -leaf.fallSpeed;
+        leaf.vz = 0.1 + (rng() - 0.5) * 0.25;
+        leaf.state = STATE_FALLING;
+      }
+      return leaf;
+    }
+
+    for (let i = 0; i < LEAF_COUNT; i++) {
+      leaves.push(createLeafData(i));
+    }
+    leafMesh.instanceColor.needsUpdate = true;
+
+    // Subtle floating golden dust / pollen motes catching the sunlight
+    const moteCount = 130;
+    const motePos = new Float32Array(moteCount * 3);
+    const motePhase = new Float32Array(moteCount);
+    for (let i = 0; i < moteCount; i++) {
+      motePos[i * 3] = -5 + rng() * 12;
+      motePos[i * 3 + 1] = 0.4 + rng() * 5.2;
+      motePos[i * 3 + 2] = -6 + rng() * 12;
+      motePhase[i] = rng() * Math.PI * 2;
+    }
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    const moteMat = new THREE.PointsMaterial({
+      color: 0xffe2a8,
+      size: 0.055,
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const motePoints = new THREE.Points(moteGeo, moteMat);
+    scene.add(motePoints);
+
+    // =========================================================================
+    // 8. WIND GUST & SWIRLING VORTEX CONTROLLER
+    // =========================================================================
+    // Cycles organically between calm drifting breezes and sweeping swirling gusts
+    let gustStrength = 0.15;
+    let vortexX = -1.5;
+    let vortexZ = 2.0;
+
+    function updateWind(t) {
+      // Smooth wave with periodic stronger gusts every ~8.5s (first gust swells gently around t=2.2s)
+      const baseBreeze = 0.22 + 0.12 * Math.sin(t * 0.45) + 0.06 * Math.cos(t * 1.13);
+      const gustCycle = Math.sin(t * 0.72 - 0.35);
+      const gustPulse = Math.pow(Math.max(0, gustCycle), 3.0);
+      const secondaryGust = Math.pow(Math.max(0, Math.sin(t * 0.41 + 1.8)), 4.0) * 0.55;
+      gustStrength = THREE.MathUtils.clamp(baseBreeze + gustPulse * 1.05 + secondaryGust, 0.12, 1.45);
+
+      const windAngle = 0.42 + Math.sin(t * 0.28) * 0.38 + gustPulse * 0.22;
+      windUniforms.uTime.value = t;
+      windUniforms.uWindStrength.value = gustStrength;
+      windUniforms.uWindDir.value.set(Math.cos(windAngle), Math.sin(windAngle));
+
+      // Moving helical eddy center that sweeps across the bench and park path during gusts
+      const sweep = (t * 0.65) % (Math.PI * 2);
+      vortexX = 0.4 + Math.sin(sweep) * 3.1;
+      vortexZ = 0.6 + Math.cos(sweep * 0.85) * 3.4;
+
+      return {
+        wx: Math.cos(windAngle) * gustStrength,
+        wz: Math.sin(windAngle) * gustStrength,
+        gustPulse
+      };
+    }
+
+    // Subtle pointer parallax (never required — scene drifts cinematically on its own)
+    let pointerX = 0;
+    let pointerY = 0;
+    window.addEventListener('pointermove', (e) => {
+      pointerX = (e.clientX / window.innerWidth - 0.5) * 2;
+      pointerY = (e.clientY / window.innerHeight - 0.5) * 2;
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // =========================================================================
+    // 9. MAIN ANIMATION LOOP
+    // =========================================================================
+    const clock = new THREE.Clock();
+    let elapsed = 0;
+
+    function respawnLeaf(leaf) {
+      const sp = pickSpawnAnchor();
+      leaf.x = sp.x;
+      leaf.y = sp.y;
+      leaf.z = sp.z;
+      leaf.vx = (rng() - 0.3) * 0.4;
+      leaf.vy = -leaf.fallSpeed * (0.7 + rng() * 0.5);
+      leaf.vz = (rng() - 0.4) * 0.35;
+      leaf.rx = (rng() - 0.5) * 1.5;
+      leaf.ry = rng() * Math.PI * 2;
+      leaf.rz = (rng() - 0.5) * 1.5;
+      leaf.state = STATE_FALLING;
+      leaf.restAge = 0;
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      elapsed += dt;
+
+      const { wx, wz, gustPulse } = updateWind(elapsed);
+      const isSwirling = gustStrength > 0.58;
+
+      for (let i = 0; i < LEAF_COUNT; i++) {
+        const l = leaves[i];
+
+        if (l.state === STATE_FALLING) {
+          // Distance to moving swirling wind eddy
+          const dxV = l.x - vortexX;
+          const dzV = l.z - vortexZ;
+          const distSq = dxV * dxV + dzV * dzV;
+          const vortexInfluence = isSwirling ? Math.exp(-distSq * 0.14) * (gustStrength - 0.42) : 0;
+
+          // Tangential swirl + gentle updraft inside the wind vortex
+          const dist = Math.sqrt(distSq) + 0.15;
+          const tangX = -dzV / dist;
+          const tangZ = dxV / dist;
+
+          const flutter = Math.sin(elapsed * l.flutterSpeed + l.flutterPhase);
+          const flutterCos = Math.cos(elapsed * l.flutterSpeed * 0.78 + l.flutterPhase);
+
+          const targetVx = wx * 2.15 + tangX * vortexInfluence * 4.4 + flutter * l.flutterAmp * 0.65;
+          const targetVz = wz * 2.15 + tangZ * vortexInfluence * 4.4 + flutterCos * l.flutterAmp * 0.55;
+          const updraft = vortexInfluence * 2.35 + (gustPulse * 0.48 * Math.max(0, flutter));
+          const targetVy = -l.fallSpeed + updraft;
+
+          const drag = Math.min(1, dt * 3.4);
+          l.vx += (targetVx - l.vx) * drag;
+          l.vy += (targetVy - l.vy) * drag;
+          l.vz += (targetVz - l.vz) * drag;
+
+          l.x += l.vx * dt;
+          l.y += l.vy * dt;
+          l.z += l.vz * dt;
+
+          // Tumbling & rocking rotation driven by flutter and swirl intensity
+          const spinBoost = 1.0 + vortexInfluence * 3.2;
+          l.rx += (flutter * 1.9 + vortexInfluence * 2.6) * dt;
+          l.ry += (0.85 + Math.abs(l.vx) * 0.55) * spinBoost * dt;
+          l.rz += (flutterCos * 2.1 - vortexInfluence * 2.1) * dt;
+
+          // Check collision with the park bench seat (in bench local space)
+          if (l.vy < 0 && l.y > benchY + 0.35 && l.y < benchY + 0.98) {
+            tmpLocal.set(l.x, l.y, l.z).applyMatrix4(benchInvMatrix);
+            if (Math.abs(tmpLocal.x) < 1.02 && tmpLocal.z > -0.26 && tmpLocal.z < 0.25 && tmpLocal.y <= 0.485 && tmpLocal.y >= 0.41) {
+              tmpLocal.y = 0.48 + (rng() * 0.008);
+              tmpLocal.applyMatrix4(benchWorldMatrix);
+              l.x = tmpLocal.x;
+              l.y = tmpLocal.y;
+              l.z = tmpLocal.z;
+              l.rx = (rng() - 0.5) * 0.14;
+              l.rz = (rng() - 0.5) * 0.14;
+              l.vx = l.vy = l.vz = 0;
+              l.state = STATE_REST_BENCH;
+              l.restAge = 0;
+            }
+          }
+
+          // Check collision with path / ground
+          if (l.state === STATE_FALLING) {
+            const distP = Math.abs(l.x - pathCenterX(l.z));
+            const surfaceOffset = distP < pathHalfWidth(l.z) ? 0.048 : 0.025;
+            const groundY = getGroundY(l.x, l.z) + surfaceOffset;
+            if (l.y <= groundY) {
+              l.y = groundY + (i % 7) * 0.0022;
+              l.rx = (rng() - 0.5) * 0.2;
+              l.rz = (rng() - 0.5) * 0.2;
+              l.vx = l.vy = l.vz = 0;
+              l.state = STATE_REST_GROUND;
+              l.restAge = 0;
+            }
+          }
+
+          // Recycle leaves that blow far outside the park view
+          if (l.x > 11.5 || l.x < -11.5 || l.z > 12.5 || l.z < -15.5 || l.y > 10.5) {
+            respawnLeaf(l);
+          }
+        } else {
+          // Resting on ground, path, or park bench
+          l.restAge += dt;
+
+          // When the wind picks up, nearby leaves lift off and swirl across the path and bench!
+          if (isSwirling) {
+            const dxV = l.x - vortexX;
+            const dzV = l.z - vortexZ;
+            const distSq = dxV * dxV + dzV * dzV;
+            const localGust = gustStrength * (0.55 + Math.exp(-distSq * 0.12) * 1.15);
+            if (localGust > l.liftThreshold + 0.35 && rng() < dt * (1.2 + gustPulse * 2.8)) {
+              l.state = STATE_FALLING;
+              l.y += 0.06;
+              l.vx = wx * 1.8 + (-dzV * 0.35);
+              l.vy = 0.85 + rng() * 1.45;
+              l.vz = wz * 1.8 + (dxV * 0.35);
+            }
+          }
+
+          // Gently recycle very old resting leaves back to the maple canopy so the snowfall never thins
+          if (l.restAge > 26 + (i % 15) * 1.4) {
+            respawnLeaf(l);
+          }
+        }
+
+        lDummy.position.set(l.x, l.y, l.z);
+        lDummy.rotation.set(l.rx, l.ry, l.rz);
+        lDummy.scale.setScalar(l.scale);
+        lDummy.updateMatrix();
+        leafMesh.setMatrixAt(i, lDummy.matrix);
+      }
+      leafMesh.instanceMatrix.needsUpdate = true;
+
+      // Drift golden air motes smoothly in the breeze
+      const mAttr = moteGeo.attributes.position;
+      for (let i = 0; i < moteCount; i++) {
+        let mx = mAttr.getX(i) + (wx * 0.55 + Math.sin(elapsed * 0.7 + motePhase[i]) * 0.08) * dt;
+        let my = mAttr.getY(i) + Math.cos(elapsed * 0.9 + motePhase[i]) * 0.06 * dt;
+        let mz = mAttr.getZ(i) + (wz * 0.55 + Math.cos(elapsed * 0.6 + motePhase[i]) * 0.08) * dt;
+        if (mx > 7.5) mx = -5.5;
+        if (mz > 7.0) mz = -6.0;
+        if (my < 0.35) my = 5.2;
+        if (my > 5.8) my = 0.5;
+        mAttr.setXYZ(i, mx, my, mz);
+      }
+      mAttr.needsUpdate = true;
+
+      // Gentle autonomous cinematic camera sway + optional subtle pointer parallax
+      const camOrbit = Math.sin(elapsed * 0.14) * 0.85;
+      const camBob = Math.sin(elapsed * 0.23) * 0.12;
+      const targetCamX = 6.0 + camOrbit + pointerX * 0.45;
+      const targetCamY = 2.55 + camBob - pointerY * 0.22;
+      const targetCamZ = 9.5 + Math.cos(elapsed * 0.11) * 0.45;
+
+      camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 2.5);
+      camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 2.5);
+      camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 2.5);
+      camera.lookAt(cameraTarget);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>

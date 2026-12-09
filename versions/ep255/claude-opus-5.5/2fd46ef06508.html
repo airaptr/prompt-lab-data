@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jellyfish Bloom</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#021226}
+  canvas{display:block;position:fixed;inset:0;width:100vw;height:100vh}
+  .vignette{position:fixed;inset:0;pointer-events:none;z-index:2;
+    background:radial-gradient(ellipse at 50% 42%,rgba(0,0,0,0) 45%,rgba(0,2,10,.7) 100%)}
+</style>
+</head>
+<body>
+<div class="vignette"></div>
+<script type="module">
+const SOURCES = [
+  'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
+  'https://unpkg.com/three@0.160.0/build/three.module.js'
+];
+async function loadThree() {
+  for (const s of SOURCES) { try { return await import(s); } catch (e) {} }
+  return null;
+}
+
+// Pulse shape: quick contraction, slow relaxation (0 = relaxed, 1 = contracted)
+function contraction(f) {
+  if (f < 0.32) { const s = f / 0.32; return s * s * (3 - 2 * s); }
+  const s = (f - 0.32) / 0.68; return 1 - s * s * (3 - 2 * s);
+}
+
+// Canvas 2D fallback, used only if three.js cannot load quickly
+function run2D() {
+  const cv = document.createElement('canvas');
+  document.body.prepend(cv);
+  const ctx = cv.getContext('2d');
+  let W, H;
+  const rs = () => { W = cv.width = innerWidth; H = cv.height = innerHeight; };
+  rs(); addEventListener('resize', rs);
+  const HUES = [185, 300, 265, 160, 20, 210];
+  const mk = init => {
+    const z = Math.random();
+    return { x: Math.random() * W, y: init ? Math.random() * H * 1.2 : H + 60 + Math.random() * 120,
+      s: 10 + z * 30, z, ph: Math.random(), fr: 0.25 + Math.random() * 0.12,
+      hue: HUES[(Math.random() * HUES.length) | 0], seed: Math.random() * 100 };
+  };
+  const J = Array.from({ length: 36 }, () => mk(true)).sort((a, b) => a.z - b.z);
+  let last = performance.now(), stopped = false;
+  function frame(now) {
+    if (stopped) return;
+    const dt = Math.min(0.05, (now - last) / 1000); last = now; const t = now / 1000;
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0b4f80'); g.addColorStop(0.45, '#04234d'); g.addColorStop(1, '#010612');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+    for (const j of J) {
+      j.ph = (j.ph + dt * j.fr) % 1;
+      const c = contraction(j.ph), th = j.ph < 0.4 ? Math.sin(j.ph / 0.4 * Math.PI) : 0;
+      j.y -= (0.15 + th * 0.9) * j.s * dt * 1.2;
+      j.x += Math.sin(t * 0.2 + j.seed) * dt * 5;
+      if (j.y < -j.s * 6) Object.assign(j, mk(false), { z: j.z, s: j.s });
+      const s = j.s, a = 0.35 + 0.65 * j.z, w = s * (1 - 0.25 * c), h = s * 0.8 * (1 + 0.15 * c);
+      ctx.strokeStyle = `hsla(${j.hue},90%,70%,${0.35 * a})`; ctx.lineWidth = 1;
+      for (let i = 0; i < 8; i++) {
+        const ox = j.x + (i / 7 - 0.5) * w * 1.8;
+        ctx.beginPath(); ctx.moveTo(ox, j.y);
+        for (let k = 1; k <= 12; k++) {
+          const sk = k / 12;
+          ctx.lineTo(ox + Math.sin(t * 0.9 + sk * 3 + i + j.seed) * sk * s * 0.6, j.y + sk * s * 5);
+        }
+        ctx.stroke();
+      }
+      const cy = j.y - h * 0.4;
+      const hg = ctx.createRadialGradient(j.x, cy, 0, j.x, cy, s * 2.5);
+      hg.addColorStop(0, `hsla(${j.hue},100%,70%,${(0.25 + 0.25 * c) * a})`);
+      hg.addColorStop(1, 'hsla(0,0%,0%,0)');
+      ctx.fillStyle = hg; ctx.fillRect(j.x - s * 2.5, cy - s * 2.5, s * 5, s * 5);
+      ctx.beginPath(); ctx.ellipse(j.x, j.y, w, h, 0, Math.PI, 0);
+      ctx.fillStyle = `hsla(${j.hue},90%,65%,${0.3 * a})`; ctx.fill();
+      ctx.strokeStyle = `hsla(${j.hue},100%,80%,${0.7 * a})`; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  return () => { stopped = true; removeEventListener('resize', rs); cv.remove(); };
+}
+
+function run3D(THREE) {
+  THREE.ColorManagement.enabled = false;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  let DPR = Math.min(window.devicePixelRatio || 1, 1.75);
+  renderer.setPixelRatio(DPR);
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setClearColor(0x010812);
+  document.body.prepend(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const FOV = 55, CAMZ = 38;
+  const camera = new THREE.PerspectiveCamera(FOV, innerWidth / innerHeight, 0.1, 600);
+  camera.position.set(0, 0, CAMZ);
+  const TANF = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+  const ADD = { transparent: true, depthWrite: false, blending: THREE.AdditiveBlending };
+
+  // --- Deep water backdrop ---
+  const bgMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, uniforms: { uTime: { value: 0 } },
+    vertexShader: `varying vec3 vDir;
+      void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }`,
+    fragmentShader: `varying vec3 vDir; uniform float uTime;
+      void main(){
+        vec3 d = normalize(vDir); float y = d.y;
+        vec3 deep = vec3(0.0,0.018,0.06), mid = vec3(0.01,0.09,0.22), top = vec3(0.07,0.36,0.6);
+        vec3 c = mix(deep, mid, smoothstep(-0.75, 0.1, y));
+        c = mix(c, top, smoothstep(0.1, 0.95, y));
+        float a = atan(d.x, d.z);
+        float r = sin(a*9.+uTime*.13) * sin(a*17.-uTime*.09) * sin(a*5.+uTime*.05);
+        r = pow(max(r,0.),2.) * smoothstep(0.05, 0.85, y);
+        c += vec3(0.1,0.35,0.5) * r * 0.35;
+        float sun = pow(max(dot(d, normalize(vec3(0.15,1.,-0.3))),0.), 14.);
+        c += vec3(0.25,0.55,0.7) * sun * 0.6;
+        gl_FragColor = vec4(c,1.);
+      }`
+  });
+  const bg = new THREE.Mesh(new THREE.SphereGeometry(400, 48, 24), bgMat);
+  bg.renderOrder = -10;
+  scene.add(bg);
+
+  // --- God-ray light shafts ---
+  const shaftGeo = new THREE.PlaneGeometry(1, 1);
+  const shaftMat = new THREE.ShaderMaterial({
+    ...ADD, side: THREE.DoubleSide,
+    uniforms: { uTime: { value: 0 }, uSeed: { value: 0 }, uStrength: { value: 1 } },
+    vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }`,
+    fragmentShader: `varying vec2 vUv; uniform float uTime, uSeed, uStrength;
+      void main(){
+        float x = abs(vUv.x - 0.5) * 2.;
+        float side = pow(1. - x, 2.5);
+        float v = pow(vUv.y, 1.8);
+        float fl = 0.55 + 0.45 * sin(uTime*0.35 + uSeed*7.) * sin(uTime*0.21 + uSeed*3.);
+        gl_FragColor = vec4(vec3(0.22,0.5,0.7) * side * v * fl * uStrength, 1.);
+      }`
+  });
+  const shafts = [];
+  for (let i = 0; i < 8; i++) {
+    const m = new THREE.Mesh(shaftGeo, shaftMat.clone());
+    m.material.uniforms.uSeed.value = Math.random() * 10;
+    m.material.uniforms.uStrength.value = 0.12 + Math.random() * 0.14;
+    const z = -25 - Math.random() * 50;
+    m.position.set((Math.random() * 2 - 1) * 55, 18, z);
+    m.scale.set(4 + Math.random() * 9, 120, 1);
+    m.userData.rz = 0.18 + Math.random() * 0.12;
+    m.userData.ph = Math.random() * 6;
+    m.renderOrder = -5;
+    shafts.push(m); scene.add(m);
+  }
+
+  // --- Marine snow (fully GPU animated) ---
+  const SN = 2600;
+  const snPos = new Float32Array(SN * 3), snSeed = new Float32Array(SN);
+  for (let i = 0; i < SN; i++) {
+    snPos[i * 3] = (Math.random() * 2 - 1) * 60;
+    snPos[i * 3 + 1] = (Math.random() * 2 - 1) * 40;
+    snPos[i * 3 + 2] = -60 + Math.random() * 92;
+    snSeed[i] = Math.random();
+  }
+  const snGeo = new THREE.BufferGeometry();
+  snGeo.setAttribute('position', new THREE.BufferAttribute(snPos, 3));
+  snGeo.setAttribute('aSeed', new THREE.BufferAttribute(snSeed, 1));
+  const snMat = new THREE.ShaderMaterial({
+    ...ADD, uniforms: { uTime: { value: 0 }, uPR: { value: DPR } },
+    vertexShader: `uniform float uTime, uPR; attribute float aSeed; varying float vA;
+      void main(){
+        vec3 p = position;
+        p.y = mod(p.y - uTime*(0.15 + aSeed*0.35) + 40., 80.) - 40.;
+        p.x += sin(uTime*0.2 + aSeed*30.) * 0.8;
+        p.z += cos(uTime*0.17 + aSeed*20.) * 0.8;
+        vec4 mv = modelViewMatrix * vec4(p,1.);
+        float d = max(-mv.z, 0.5);
+        gl_PointSize = min(uPR * (0.6 + aSeed*1.6) * (60./d), 10. * uPR);
+        vA = (0.2 + 0.5*fract(aSeed*13.)) * exp(-max(0., d-30.)*0.03) * (0.7 + 0.3*sin(uTime*2. + aSeed*50.));
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `varying float vA;
+      void main(){
+        float r = length(gl_PointCoord - 0.5);
+        if (r > 0.5) discard;
+        gl_FragColor = vec4(vec3(0.55,0.75,0.9) * smoothstep(0.5, 0.0, r) * vA, 1.);
+      }`
+  });
+  scene.add(new THREE.Points(snGeo, snMat));
+
+  // --- Jellyfish ---
+  const bellGeo = new THREE.SphereGeometry(1, 40, 20, 0, Math.PI * 2, 0, Math.PI * 0.56);
+  const bellMat = new THREE.ShaderMaterial({
+    ...ADD, side: THREE.DoubleSide,
+    uniforms: {
+      uPulse: { value: 0 }, uTime: { value: 0 }, uSeed: { value: 0 }, uFade: { value: 1 },
+      uColor: { value: new THREE.Color() }, uColor2: { value: new THREE.Color() }
+    },
+    vertexShader: `uniform float uPulse, uTime, uSeed;
+      varying vec3 vN; varying vec3 vV; varying float vH; varying float vAng;
+      void main(){
+        vec3 p = position;
+        float h = acos(clamp(p.y,-1.,1.)) / (3.14159*0.56);
+        float ang = atan(p.z, p.x);
+        float rs = 1. - uPulse * 0.3 * pow(h, 1.3);
+        rs += 0.035 * sin(ang*8. + uTime*1.5 + uSeed) * pow(h, 3.);
+        rs += 0.02 * sin(ang*22.) * pow(h, 6.);
+        p.xz *= rs;
+        p.y = p.y * 0.72 * (1. + uPulse*0.18) - (1. - uPulse) * 0.08 * pow(h, 4.);
+        vH = h; vAng = ang;
+        vec4 mv = modelViewMatrix * vec4(p,1.);
+        vV = -mv.xyz; vN = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `uniform vec3 uColor, uColor2; uniform float uPulse, uFade;
+      varying vec3 vN; varying vec3 vV; varying float vH; varying float vAng;
+      void main(){
+        float f = 1. - abs(dot(normalize(vN), normalize(vV)));
+        float fr = pow(f, 2.2);
+        float rim = smoothstep(0.78, 1.0, vH);
+        float gon = pow(abs(cos(vAng*2.)), 6.) * smoothstep(0.12, 0.35, vH) * smoothstep(0.75, 0.45, vH);
+        float canals = pow(abs(cos(vAng*8.)), 30.) * smoothstep(0.1, 0.9, vH) * 0.5;
+        float cap = smoothstep(0.35, 0.0, vH) * 0.25;
+        vec3 c = uColor * (0.06 + 1.1*fr + rim*0.9 + cap) + uColor2 * (gon*0.6 + canals*0.45);
+        c *= (0.7 + 0.65*uPulse) * uFade;
+        gl_FragColor = vec4(c, 1.);
+      }`
+  });
+
+  const haloCv = document.createElement('canvas'); haloCv.width = haloCv.height = 128;
+  { const hc = haloCv.getContext('2d'), g = hc.createRadialGradient(64, 64, 0, 64, 64, 64);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.2, 'rgba(255,255,255,0.45)');
+    g.addColorStop(0.5, 'rgba(255,255,255,0.12)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    hc.fillStyle = g; hc.fillRect(0, 0, 128, 128); }
+  const haloTex = new THREE.CanvasTexture(haloCv);
+
+  const PAL = [[0x5ff3ff, 0xc08bff], [0xff6ad5, 0xffc0ea], [0x9d7bff, 0x5fd0ff],
+               [0x6bffc8, 0x4fb0ff], [0xffa860, 0xff6fa8], [0x7fb8ff, 0xe8f6ff]];
+  const NJ = 44, NT = 10, NS = 20, NO = 4, NOS = 16;
+  const PER = NT * NS + NO * NOS, TOTAL = NJ * PER;
+  const tPos = new Float32Array(TOTAL * 3), tCol = new Float32Array(TOTAL * 3);
+  const idx = [];
+  for (let j = 0; j < NJ; j++) {
+    let b = j * PER;
+    for (let i = 0; i < NT; i++, b += NS) for (let k = 0; k < NS - 1; k++) idx.push(b + k, b + k + 1);
+    for (let i = 0; i < NO; i++, b += NOS) for (let k = 0; k < NOS - 1; k++) idx.push(b + k, b + k + 1);
+  }
+  const posAttr = new THREE.BufferAttribute(tPos, 3).setUsage(THREE.DynamicDrawUsage);
+  const colAttr = new THREE.BufferAttribute(tCol, 3).setUsage(THREE.DynamicDrawUsage);
+  const lineGeo = new THREE.BufferGeometry();
+  lineGeo.setAttribute('position', posAttr); lineGeo.setAttribute('color', colAttr);
+  lineGeo.setIndex(idx);
+  const lines = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ ...ADD, vertexColors: true }));
+  lines.frustumCulled = false; scene.add(lines);
+
+  const sparkGeo = new THREE.BufferGeometry();
+  sparkGeo.setAttribute('position', posAttr); sparkGeo.setAttribute('aColor', colAttr);
+  const sparkMat = new THREE.ShaderMaterial({
+    ...ADD, uniforms: { uPR: { value: DPR } },
+    vertexShader: `uniform float uPR; attribute vec3 aColor; varying vec3 vC;
+      void main(){
+        vec4 mv = modelViewMatrix * vec4(position,1.);
+        gl_PointSize = min(uPR * 2.2 * (40. / max(-mv.z, 1.)), 8. * uPR);
+        vC = aColor; gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `varying vec3 vC;
+      void main(){
+        float r = length(gl_PointCoord - 0.5);
+        if (r > 0.5) discard;
+        gl_FragColor = vec4(vC * smoothstep(0.5, 0.0, r) * 0.9, 1.);
+      }`
+  });
+  const sparks = new THREE.Points(sparkGeo, sparkMat);
+  sparks.frustumCulled = false; scene.add(sparks);
+
+  const jellies = [];
+  function halfH(z) { return (CAMZ - z) * TANF; }
+  function spawn(j, initial) {
+    j.size = 0.7 + Math.pow(Math.random(), 1.5) * 1.5;
+    const z = -42 + Math.random() * 50, hh = halfH(z);
+    j.g.position.set((Math.random() * 2 - 1) * hh * camera.aspect * 0.95,
+      initial ? (Math.random() * 2.2 - 1.2) * hh : -hh - 2.5 * j.size - Math.random() * 8, z);
+    j.g.scale.setScalar(j.size);
+    j.kick = 2.4 + Math.random() * 1.2;
+    j.vy = 0.4;
+  }
+  for (let i = 0; i < NJ; i++) {
+    const pal = PAL[i % PAL.length];
+    const color = new THREE.Color(pal[0]).offsetHSL((Math.random() - 0.5) * 0.06, 0, 0);
+    const color2 = new THREE.Color(pal[1]);
+    const g = new THREE.Group();
+    const mat = bellMat.clone();
+    mat.uniforms.uColor.value.copy(color); mat.uniforms.uColor2.value.copy(color2);
+    mat.uniforms.uSeed.value = Math.random() * 50;
+    g.add(new THREE.Mesh(bellGeo, mat));
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloTex, color, ...ADD }));
+    sprite.position.y = 0.05; sprite.scale.set(5.6, 5.6, 1);
+    g.add(sprite);
+    scene.add(g);
+    const tent = [];
+    for (let t = 0; t < NT; t++) tent.push({
+      a: t / NT * Math.PI * 2 + Math.random() * 0.3, lm: 0.75 + Math.random() * 0.35,
+      p1: Math.random() * 6.28, p2: Math.random() * 6.28 });
+    const oral = [];
+    for (let o = 0; o < NO; o++) oral.push({ a: o / NO * Math.PI * 2 + Math.random() * 0.4, p: Math.random() * 6.28 });
+    const j = { g, mat, sprite, color, color2, tent, oral, seed: Math.random() * 100,
+      phase: Math.random(), freq: 0.22 + Math.random() * 0.14, len: 5 + Math.random() * 4 };
+    spawn(j, true);
+    jellies.push(j);
+  }
+
+  // --- Animation ---
+  const UP = new THREE.Vector3(), clock = new THREE.Clock();
+  let t = 0, slowAcc = 0, slowFrames = 0;
+
+  function updateJelly(j, dt, base) {
+    const g = j.g;
+    j.phase = (j.phase + dt * j.freq) % 1;
+    const f = j.phase, c = contraction(f);
+    const thrust = f < 0.4 ? Math.sin(f / 0.4 * Math.PI) : 0;
+    j.vy += (j.kick * thrust - j.vy * 1.1 - 0.12) * dt;
+    g.rotation.set(Math.sin(t * 0.11 + j.seed * 1.7) * 0.22, 0, Math.sin(t * 0.13 + j.seed) * 0.28);
+    UP.set(0, 1, 0).applyQuaternion(g.quaternion);
+    g.position.addScaledVector(UP, Math.max(j.vy, -0.1) * j.size * dt);
+    g.position.x += Math.sin(t * 0.07 + j.seed) * 0.15 * dt;
+
+    const hh = halfH(g.position.z);
+    if (g.position.y - j.len * j.size > hh + 3) spawn(j, false);
+
+    const dist = g.position.distanceTo(camera.position);
+    const fade = Math.exp(-Math.max(0, dist - 30) * 0.03);
+    const u = j.mat.uniforms;
+    u.uPulse.value = c; u.uTime.value = t; u.uFade.value = fade;
+    j.sprite.material.opacity = (0.35 + 0.45 * c) * fade;
+    g.updateMatrixWorld();
+
+    // Tentacles: computed in bell space, then transformed with the bell's world matrix
+    const e = g.matrixWorld.elements;
+    const cr = j.color.r * fade, cg = j.color.g * fade, cb = j.color.b * fade;
+    const c2r = j.color2.r * fade, c2g = j.color2.g * fade, c2b = j.color2.b * fade;
+    const rimY = -0.135 * (1 + 0.18 * c) - (1 - c) * 0.08;
+    let p = base * 3;
+    const put = (lx, ly, lz, r, gg, b) => {
+      tPos[p] = e[0] * lx + e[4] * ly + e[8] * lz + e[12];
+      tPos[p + 1] = e[1] * lx + e[5] * ly + e[9] * lz + e[13];
+      tPos[p + 2] = e[2] * lx + e[6] * ly + e[10] * lz + e[14];
+      tCol[p] = r; tCol[p + 1] = gg; tCol[p + 2] = b; p += 3;
+    };
+    for (const tt of j.tent) {
+      const ca = Math.cos(tt.a), sa = Math.sin(tt.a), L = j.len * tt.lm;
+      for (let k = 0; k < NS; k++) {
+        const s = k / (NS - 1);
+        const cd = contraction((f - s * 0.3 + 1) % 1);
+        const r = 0.93 * (1 - 0.3 * cd) + s * 0.3 * (1 - cd);
+        const sw = 0.85 * s * Math.sqrt(s);
+        const lx = ca * r + sw * Math.sin(t * 0.8 + s * 3.2 + tt.p1);
+        const lz = sa * r + sw * Math.cos(t * 0.65 + s * 2.7 + tt.p2);
+        const ly = rimY - L * s * (1 - 0.06 * cd);
+        const br = (0.15 + 0.6 * Math.pow(1 - s, 1.3));
+        put(lx, ly, lz, cr * br, cg * br, cb * br);
+      }
+    }
+    for (let o = 0; o < NO; o++) {
+      const oa = j.oral[o], ca = Math.cos(oa.a), sa = Math.sin(oa.a), L = j.len * 0.42;
+      for (let k = 0; k < NOS; k++) {
+        const s = k / (NOS - 1);
+        const frill = 0.08 * s * Math.sin(s * 22 - t * 2.4 + o);
+        const r = 0.1 + s * 0.22;
+        const lx = ca * r + 0.32 * s * Math.sin(t * 1.0 + s * 4 + oa.p) + frill * sa;
+        const lz = sa * r + 0.32 * s * Math.cos(t * 0.85 + s * 3.5 + oa.p) - frill * ca;
+        const ly = -0.02 - L * s;
+        const br = 0.3 + 0.55 * (1 - s);
+        put(lx, ly, lz, c2r * br, c2g * br, c2b * br);
+      }
+    }
+  }
+
+  function resize() {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  }
+  addEventListener('resize', resize);
+
+  function frame() {
+    const dt = Math.min(clock.getDelta(), 0.05);
+    t += dt;
+    camera.position.set(Math.sin(t * 0.045) * 5, Math.sin(t * 0.06) * 2.5, CAMZ + Math.sin(t * 0.03) * 3);
+    camera.lookAt(0, 1, -8);
+    bg.position.copy(camera.position);
+    bgMat.uniforms.uTime.value = t;
+    snMat.uniforms.uTime.value = t;
+    for (const s of shafts) {
+      s.material.uniforms.uTime.value = t;
+      s.rotation.z = s.userData.rz + Math.sin(t * 0.05 + s.userData.ph) * 0.05;
+    }
+    for (let i = 0; i < NJ; i++) updateJelly(jellies[i], dt, i * PER);
+    posAttr.needsUpdate = true; colAttr.needsUpdate = true;
+    renderer.render(scene, camera);
+
+    // Adaptive quality: drop pixel ratio if the machine struggles
+    if (DPR > 1 && t > 3) {
+      slowAcc += dt; slowFrames++;
+      if (slowFrames >= 90) {
+        if (slowAcc / slowFrames > 1 / 40) {
+          DPR = Math.max(1, DPR - 0.5);
+          renderer.setPixelRatio(DPR); renderer.setSize(innerWidth, innerHeight);
+          snMat.uniforms.uPR.value = DPR; sparkMat.uniforms.uPR.value = DPR;
+        }
+        slowAcc = 0; slowFrames = 0;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  frame();
+}
+
+// Bootstrap: start immediately; show 2D fallback if the CDN is slow or unavailable
+let stop2D = null;
+const fbTimer = setTimeout(() => { stop2D = run2D(); }, 1200);
+const THREE = await loadThree();
+clearTimeout(fbTimer);
+if (THREE) {
+  try { run3D(THREE); if (stop2D) { stop2D(); stop2D = null; } }
+  catch (e) { console.error(e); if (!stop2D) stop2D = run2D(); }
+} else if (!stop2D) stop2D = run2D();
+</script>
+</body>
+</html>

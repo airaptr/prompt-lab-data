@@ -1,0 +1,944 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Abyssal Bloom — Bioluminescent Jellyfish</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #010918;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    canvas#ocean {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="ocean" aria-label="Dozens of glowing bioluminescent jellyfish pulsing upward through deep blue water"></canvas>
+
+  <script>
+  (() => {
+    'use strict';
+
+    const canvas = document.getElementById('ocean');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    let W = window.innerWidth;
+    let H = window.innerHeight;
+    let DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Subtle optional pointer current (no input required)
+    const pointer = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
+
+    function resize() {
+      W = window.innerWidth;
+      H = window.innerHeight;
+      DPR = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(W * DPR);
+      canvas.height = Math.round(H * DPR);
+      canvas.style.width = W + 'px';
+      canvas.style.height = H + 'px';
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      rebuildStaticGradients();
+    }
+
+    // ---- Color Palettes (Harmonious Deep-Sea Bioluminescence) ----
+    const PALETTES = [
+      {
+        name: 'electric-cyan',
+        weight: 0.28,
+        core: [185, 252, 255],
+        mid: [38, 210, 255],
+        outer: [14, 118, 224],
+        rim: [125, 248, 255],
+        tentacle: [72, 218, 255],
+        glow: 'rgba(32, 208, 255, 1)'
+      },
+      {
+        name: 'ice-sapphire',
+        weight: 0.24,
+        core: [208, 236, 255],
+        mid: [68, 152, 255],
+        outer: [26, 76, 198],
+        rim: [142, 214, 255],
+        tentacle: [96, 178, 255],
+        glow: 'rgba(64, 148, 255, 1)'
+      },
+      {
+        name: 'abyssal-violet',
+        weight: 0.20,
+        core: [238, 206, 255],
+        mid: [164, 92, 255],
+        outer: [86, 36, 184],
+        rim: [216, 154, 255],
+        tentacle: [176, 118, 255],
+        glow: 'rgba(156, 86, 255, 1)'
+      },
+      {
+        name: 'rose-medusa',
+        weight: 0.16,
+        core: [255, 212, 240],
+        mid: [246, 78, 176],
+        outer: [138, 28, 134],
+        rim: [255, 154, 216],
+        tentacle: [248, 112, 196],
+        glow: 'rgba(244, 72, 172, 1)'
+      },
+      {
+        name: 'coral-amber',
+        weight: 0.12,
+        core: [255, 232, 196],
+        mid: [255, 118, 128],
+        outer: [166, 46, 98],
+        rim: [255, 178, 148],
+        tentacle: [255, 142, 134],
+        glow: 'rgba(255, 114, 124, 1)'
+      }
+    ];
+
+    function rgba(rgb, a) {
+      return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a.toFixed(3)})`;
+    }
+
+    function pickPalette() {
+      let r = Math.random();
+      for (let i = 0; i < PALETTES.length; i++) {
+        r -= PALETTES[i].weight;
+        if (r <= 0) return PALETTES[i];
+      }
+      return PALETTES[0];
+    }
+
+    // ---- Pre-rendered Glow Sprites (fast additive bloom without shadowBlur) ----
+    const glowSprites = new Map();
+    function createGlowSprites() {
+      const size = 128;
+      const half = size / 2;
+      for (const p of PALETTES) {
+        const off = document.createElement('canvas');
+        off.width = size;
+        off.height = size;
+        const octx = off.getContext('2d');
+        const g = octx.createRadialGradient(half, half, 0, half, half, half);
+        g.addColorStop(0.0, rgba(p.core, 0.72));
+        g.addColorStop(0.22, rgba(p.mid, 0.36));
+        g.addColorStop(0.55, rgba(p.outer, 0.12));
+        g.addColorStop(1.0, rgba(p.outer, 0.0));
+        octx.fillStyle = g;
+        octx.fillRect(0, 0, size, size);
+        glowSprites.set(p.name, off);
+      }
+    }
+
+    // ---- Deep Ocean Backdrop, God-Rays, Caustics & Vignette ----
+    let bgGradient = null;
+    let vignetteGradient = null;
+
+    function rebuildStaticGradients() {
+      bgGradient = ctx.createLinearGradient(0, 0, 0, H);
+      bgGradient.addColorStop(0.0, '#072a52');
+      bgGradient.addColorStop(0.18, '#041d3e');
+      bgGradient.addColorStop(0.48, '#02122b');
+      bgGradient.addColorStop(0.80, '#010a1c');
+      bgGradient.addColorStop(1.0, '#000510');
+
+      const cx = W * 0.5;
+      const cy = H * 0.45;
+      const rInner = Math.min(W, H) * 0.36;
+      const rOuter = Math.hypot(W, H) * 0.65;
+      vignetteGradient = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+      vignetteGradient.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      vignetteGradient.addColorStop(0.75, 'rgba(0, 4, 14, 0.22)');
+      vignetteGradient.addColorStop(1, 'rgba(0, 2, 10, 0.58)');
+    }
+
+    // Smooth ambient ocean current field
+    function oceanCurrentX(x, y, t) {
+      return (
+        Math.sin(y * 0.0038 + t * 0.42) * 14 +
+        Math.cos(y * 0.0019 - t * 0.26 + x * 0.0012) * 9
+      );
+    }
+
+    // Volumetric light shafts descending from the ocean surface
+    const lightRays = Array.from({ length: 8 }, (_, i) => ({
+      xFrac: 0.08 + (i / 7) * 0.84 + (Math.random() - 0.5) * 0.06,
+      widthFrac: 0.055 + Math.random() * 0.075,
+      angle: -0.18 + (Math.random() - 0.5) * 0.14,
+      speed: 0.16 + Math.random() * 0.22,
+      phase: Math.random() * Math.PI * 2,
+      baseAlpha: 0.032 + Math.random() * 0.038
+    }));
+
+    function drawOceanBackdrop(t) {
+      ctx.fillStyle = bgGradient;
+      ctx.fillRect(0, 0, W, H);
+
+      // Soft pelagic glow near the surface
+      const surfGlow = ctx.createRadialGradient(
+        W * (0.5 + Math.sin(t * 0.12) * 0.08),
+        -H * 0.1,
+        10,
+        W * 0.5,
+        0,
+        Math.max(W, H) * 0.72
+      );
+      surfGlow.addColorStop(0, 'rgba(36, 168, 224, 0.20)');
+      surfGlow.addColorStop(0.38, 'rgba(14, 92, 168, 0.09)');
+      surfGlow.addColorStop(1, 'rgba(2, 18, 44, 0)');
+      ctx.fillStyle = surfGlow;
+      ctx.fillRect(0, 0, W, H * 0.75);
+
+      // Volumetric god-rays
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (const ray of lightRays) {
+        const sway = Math.sin(t * ray.speed + ray.phase);
+        const topX = W * ray.xFrac + sway * 38;
+        const topW = W * ray.widthFrac * (0.85 + 0.22 * Math.cos(t * ray.speed * 0.7 + ray.phase));
+        const len = H * 0.86;
+        const dx = Math.sin(ray.angle + sway * 0.03) * len;
+        const botX = topX + dx;
+        const botW = topW * 2.4;
+        const alpha = ray.baseAlpha * (0.68 + 0.32 * Math.sin(t * ray.speed * 1.3 + ray.phase * 1.7));
+
+        const rg = ctx.createLinearGradient(topX, 0, botX, len);
+        rg.addColorStop(0, `rgba(98, 214, 255, ${(alpha * 1.35).toFixed(4)})`);
+        rg.addColorStop(0.35, `rgba(42, 154, 228, ${(alpha * 0.65).toFixed(4)})`);
+        rg.addColorStop(1, 'rgba(10, 62, 132, 0)');
+
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.moveTo(topX - topW * 0.5, -10);
+        ctx.lineTo(topX + topW * 0.5, -10);
+        ctx.lineTo(botX + botW * 0.5, len);
+        ctx.lineTo(botX - botW * 0.5, len);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // ---- Drifting Marine Snow, Bioluminescent Plankton & Micro-Bubbles ----
+    const MOTES_COUNT = 150;
+    const motes = [];
+
+    function initMotes() {
+      motes.length = 0;
+      for (let i = 0; i < MOTES_COUNT; i++) {
+        const z = 0.15 + Math.random() * 0.85;
+        const isBubble = i < 24;
+        const isBio = !isBubble && Math.random() < 0.38;
+        motes.push({
+          x: Math.random() * W,
+          y: Math.random() * H,
+          z,
+          r: isBubble ? (1.1 + z * 2.4) : (0.6 + z * 1.7),
+          vy: isBubble ? -(18 + z * 28) : -(4 + z * 11),
+          phase: Math.random() * Math.PI * 2,
+          twinkleSpeed: 1.1 + Math.random() * 2.6,
+          isBubble,
+          isBio,
+          hue: isBio ? (Math.random() < 0.72 ? 192 : 282) : 202
+        });
+      }
+    }
+
+    function updateAndDrawMotes(dt, t, minZ, maxZ) {
+      ctx.save();
+      for (let i = 0; i < motes.length; i++) {
+        const m = motes[i];
+        if (m.z < minZ || m.z >= maxZ) continue;
+
+        const drift = oceanCurrentX(m.x, m.y, t) * 0.25 * m.z;
+        m.x += (drift + Math.sin(t * 0.9 + m.phase) * (m.isBubble ? 8 : 3.5)) * dt;
+        m.y += m.vy * dt;
+
+        // Subtle pointer push
+        if (pointer.active) {
+          const dx = m.x - pointer.x;
+          const dy = m.y - pointer.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < 16000 && d2 > 1) {
+            const f = (1 - Math.sqrt(d2) / 126) * 24 * m.z * dt;
+            m.x += (dx / Math.sqrt(d2)) * f;
+            m.y += (dy / Math.sqrt(d2)) * f;
+          }
+        }
+
+        if (m.y < -15) {
+          m.y = H + 15;
+          m.x = Math.random() * W;
+        }
+        if (m.x < -20) m.x = W + 20;
+        if (m.x > W + 20) m.x = -20;
+
+        const twinkle = 0.55 + 0.45 * Math.sin(t * m.twinkleSpeed + m.phase);
+        if (m.isBubble) {
+          const a = (0.12 + 0.26 * m.z) * twinkle;
+          ctx.strokeStyle = `rgba(170, 232, 255, ${a.toFixed(3)})`;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = `rgba(220, 248, 255, ${(a * 0.85).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(m.x - m.r * 0.32, m.y - m.r * 0.32, m.r * 0.28, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          const a = (m.isBio ? 0.22 + 0.52 * m.z : 0.08 + 0.22 * m.z) * twinkle;
+          ctx.fillStyle = `hsla(${m.hue}, 92%, ${m.isBio ? 78 : 82}%, ${a.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // ---- Jellyfish Anatomy, Kinematics & Trailing Tentacle Physics ----
+    function smoothContraction(p) {
+      // p in [0, 1): fast contraction 0..0.34, slow graceful recovery 0.34..1.0
+      if (p < 0.34) {
+        const u = p / 0.34;
+        return 0.5 - 0.5 * Math.cos(u * Math.PI);
+      }
+      const u = (p - 0.34) / 0.66;
+      return 0.5 + 0.5 * Math.cos(u * Math.PI);
+    }
+
+    class Jellyfish {
+      constructor(z, initialY) {
+        this.z = z; // 0.16 (far) .. 1.0 (foreground hero)
+        this.palette = pickPalette();
+        this.glowSprite = glowSprites.get(this.palette.name);
+
+        const scaleRef = Math.min(W, H) / 900;
+        const sizeScale = Math.max(0.68, Math.min(1.22, scaleRef));
+        this.baseR = (13 + Math.pow(z, 1.32) * 56) * sizeScale * (0.86 + Math.random() * 0.28);
+
+        // Position & motion
+        this.x = Math.random() * (W + 160) - 80;
+        this.y = initialY !== undefined ? initialY : (H + this.baseR * 3 + Math.random() * H * 0.25);
+        this.vx = 0;
+        this.vy = -(10 + z * 16);
+
+        // Gentle heading oscillation around upward vertical
+        this.baseTilt = (Math.random() - 0.5) * 0.34;
+        this.tiltAmp = 0.08 + Math.random() * 0.12;
+        this.tiltSpeed = 0.22 + Math.random() * 0.24;
+        this.tiltPhase = Math.random() * Math.PI * 2;
+        this.angle = this.baseTilt;
+
+        // Pulsing rhythm (larger jellies pulse slightly slower)
+        this.pulseRate = (0.34 + (1 - z) * 0.22) * (0.85 + Math.random() * 0.30);
+        this.phase = Math.random();
+        this.contraction = smoothContraction(this.phase);
+        this.bioWave = Math.random() * Math.PI * 2;
+
+        // Bell visual parameters
+        this.lappets = z > 0.55 ? 8 : 6;
+        this.ribCount = z > 0.6 ? 8 : (z > 0.32 ? 6 : 4);
+        this.alpha = 0.30 + Math.pow(z, 0.85) * 0.66;
+
+        // Build trailing marginal tentacles & ruffled oral arms
+        this.tentacles = [];
+        this.oralArms = [];
+        this.initAppendages();
+      }
+
+      initAppendages() {
+        const z = this.z;
+        const tentacleCount = z > 0.72 ? 12 : (z > 0.42 ? 8 : 5);
+        const segCount = z > 0.72 ? 16 : (z > 0.42 ? 12 : 8);
+
+        this.tentacles.length = 0;
+        for (let i = 0; i < tentacleCount; i++) {
+          const frac = tentacleCount === 1 ? 0 : (i / (tentacleCount - 1)) * 2 - 1; // -1..1
+          const attachXFrac = frac * 0.86 + (Math.random() - 0.5) * 0.08;
+          const totalLen = this.baseR * (2.6 + Math.random() * 2.2) * (0.85 + 0.25 * (1 - Math.abs(frac)));
+          const segLen = totalLen / segCount;
+          const pts = [];
+          for (let k = 0; k <= segCount; k++) {
+            pts.push({ x: this.x + attachXFrac * this.baseR, y: this.y + k * segLen });
+          }
+          this.tentacles.push({
+            attachXFrac,
+            depthOrder: Math.sin((frac + 1) * Math.PI * 0.5), // center slightly behind/front
+            segLen,
+            pts,
+            phase: Math.random() * Math.PI * 2,
+            swaySpeed: 1.2 + Math.random() * 1.1,
+            swayAmp: (0.45 + Math.random() * 0.65) * this.baseR * 0.22,
+            width: Math.max(0.55, (0.7 + z * 1.25) * (0.75 + Math.random() * 0.45)),
+            isFront: i % 2 === 0
+          });
+        }
+
+        // 4 ruffled oral arms (fewer for far background jellies)
+        const armCount = z > 0.45 ? 4 : (z > 0.26 ? 3 : 2);
+        const armSegs = z > 0.65 ? 13 : 9;
+        this.oralArms.length = 0;
+        for (let i = 0; i < armCount; i++) {
+          const frac = armCount === 1 ? 0 : (i / (armCount - 1)) * 2 - 1;
+          const attachXFrac = frac * 0.34;
+          const totalLen = this.baseR * (1.75 + Math.random() * 1.15);
+          const segLen = totalLen / armSegs;
+          const pts = [];
+          for (let k = 0; k <= armSegs; k++) {
+            pts.push({ x: this.x + attachXFrac * this.baseR, y: this.y + k * segLen });
+          }
+          this.oralArms.push({
+            attachXFrac,
+            segLen,
+            pts,
+            phase: Math.random() * Math.PI * 2,
+            swaySpeed: 1.0 + Math.random() * 0.7,
+            swayAmp: (0.35 + Math.random() * 0.45) * this.baseR * 0.18,
+            ribbonW: this.baseR * (0.14 + Math.random() * 0.06),
+            ruffleFreq: 0.75 + Math.random() * 0.4
+          });
+        }
+      }
+
+      getBellDims() {
+        const c = this.contraction;
+        return {
+          w: this.baseR * (1.08 - 0.24 * c),
+          h: this.baseR * (0.74 + 0.21 * c),
+          flare: (1 - c) * 0.14 * this.baseR
+        };
+      }
+
+      update(dt, t) {
+        // Advance pulse phase
+        this.phase = (this.phase + dt * this.pulseRate) % 1;
+        this.contraction = smoothContraction(this.phase);
+
+        // Smooth propulsion thrust during contraction stroke (0.04..0.38)
+        let thrust = 0;
+        if (this.phase > 0.04 && this.phase < 0.38) {
+          const u = (this.phase - 0.04) / 0.34;
+          thrust = Math.sin(u * Math.PI);
+        }
+
+        // Gentle heading oscillation
+        this.angle = this.baseTilt + Math.sin(t * this.tiltSpeed + this.tiltPhase) * this.tiltAmp;
+
+        // Acceleration along heading + ocean current + water drag
+        const thrustPower = (36 + this.z * 58) * thrust;
+        const ax = Math.sin(this.angle) * thrustPower;
+        const ay = -Math.cos(this.angle) * thrustPower;
+
+        const currentX = oceanCurrentX(this.x, this.y, t) * (0.35 + 0.65 * this.z);
+        const drag = Math.exp(-1.55 * dt);
+
+        this.vx = (this.vx + ax * dt) * drag + (currentX - this.vx) * 0.35 * dt;
+        // Maintain a gentle minimum upward buoyancy so jellies never stall
+        const minUp = -(7 + this.z * 11);
+        this.vy = (this.vy + ay * dt) * drag;
+        if (this.vy > minUp) {
+          this.vy += (minUp - this.vy) * 2.2 * dt;
+        }
+
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+
+        // Wrap horizontally gently
+        const marginX = this.baseR * 3 + 60;
+        if (this.x < -marginX) {
+          const shift = W + marginX * 2;
+          this.shiftAll(shift, 0);
+        } else if (this.x > W + marginX) {
+          const shift = -(W + marginX * 2);
+          this.shiftAll(shift, 0);
+        }
+
+        // Wrap vertically once entire trailing tentacles clear the top
+        const clearTop = -this.baseR * 6.2;
+        if (this.y < clearTop) {
+          const newX = Math.random() * (W + 100) - 50;
+          const newY = H + this.baseR * 2.2 + Math.random() * 140;
+          this.shiftAll(newX - this.x, newY - this.y);
+        }
+
+        this.updateChainSet(this.tentacles, dt, t, true);
+        this.updateChainSet(this.oralArms, dt, t, false);
+      }
+
+      shiftAll(dx, dy) {
+        this.x += dx;
+        this.y += dy;
+        for (const chain of this.tentacles) {
+          for (const pt of chain.pts) {
+            pt.x += dx;
+            pt.y += dy;
+          }
+        }
+        for (const chain of this.oralArms) {
+          for (const pt of chain.pts) {
+            pt.x += dx;
+            pt.y += dy;
+          }
+        }
+      }
+
+      updateChainSet(chains, dt, t, isTentacle) {
+        const dims = this.getBellDims();
+        const cosA = Math.cos(this.angle);
+        const sinA = Math.sin(this.angle);
+        // Rearward unit vector along bell axis
+        const rearX = -sinA;
+        const rearY = cosA;
+
+        for (let c = 0; c < chains.length; c++) {
+          const ch = chains[c];
+          const pts = ch.pts;
+          const localX = ch.attachXFrac * (dims.w + (isTentacle ? dims.flare * 0.5 : 0));
+          const localY = isTentacle ? dims.h * 0.14 : dims.h * 0.06;
+
+          // Anchor root point to the bell rim in world space
+          pts[0].x = this.x + localX * cosA - localY * sinA;
+          pts[0].y = this.y + localX * sinA + localY * cosA;
+
+          const segLen = ch.segLen;
+          const n = pts.length;
+          const followRate = Math.min(1, dt * (isTentacle ? 9.5 : 11.5));
+
+          for (let k = 1; k < n; k++) {
+            const p = pts[k];
+            const prev = pts[k - 1];
+            const progress = k / (n - 1);
+
+            // Harmonic sway traveling down the tentacle + ambient current
+            const wave = Math.sin(t * ch.swaySpeed - k * 0.58 + ch.phase);
+            const sway = wave * ch.swayAmp * (0.25 + progress * 1.15);
+            const curr = oceanCurrentX(p.x, p.y, t) * 0.18 * this.z * progress;
+
+            // Natural trailing target behind previous segment
+            const targetX = prev.x + rearX * segLen + (cosA * sway + curr) * dt * 3.2;
+            const targetY = prev.y + rearY * segLen + (sinA * sway) * dt * 2.0;
+
+            p.x += (targetX - p.x) * followRate;
+            p.y += (targetY - p.y) * followRate;
+
+            // Optional gentle pointer wake
+            if (pointer.active && this.z > 0.35) {
+              const dx = p.x - pointer.x;
+              const dy = p.y - pointer.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < 22500 && d2 > 4) {
+                const dist = Math.sqrt(d2);
+                const push = (1 - dist / 150) * 65 * this.z * dt;
+                p.x += (dx / dist) * push;
+                p.y += (dy / dist) * push;
+              }
+            }
+
+            // Distance constraint to keep smooth organic length
+            const vx = p.x - prev.x;
+            const vy = p.y - prev.y;
+            const d = Math.hypot(vx, vy) || 0.0001;
+            const diff = (d - segLen) / d;
+            p.x -= vx * diff;
+            p.y -= vy * diff;
+          }
+        }
+      }
+
+      prewarm(steps, dt, t) {
+        for (let i = 0; i < steps; i++) {
+          this.updateChainSet(this.tentacles, dt, t - (steps - i) * dt, true);
+          this.updateChainSet(this.oralArms, dt, t - (steps - i) * dt, false);
+        }
+      }
+
+      drawTentacles(frontOnly) {
+        const pal = this.palette;
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        for (let i = 0; i < this.tentacles.length; i++) {
+          const ch = this.tentacles[i];
+          if (ch.isFront !== frontOnly) continue;
+          const pts = ch.pts;
+          const last = pts[pts.length - 1];
+
+          const grad = ctx.createLinearGradient(pts[0].x, pts[0].y, last.x, last.y);
+          const aBase = this.alpha * (frontOnly ? 0.56 : 0.34);
+          grad.addColorStop(0.0, rgba(pal.rim, aBase));
+          grad.addColorStop(0.45, rgba(pal.tentacle, aBase * 0.65));
+          grad.addColorStop(1.0, rgba(pal.outer, 0.0));
+
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = ch.width;
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let k = 1; k < pts.length - 1; k++) {
+            const mx = (pts[k].x + pts[k + 1].x) * 0.5;
+            const my = (pts[k].y + pts[k + 1].y) * 0.5;
+            ctx.quadraticCurveTo(pts[k].x, pts[k].y, mx, my);
+          }
+          ctx.lineTo(last.x, last.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      drawOralArms(t) {
+        const pal = this.palette;
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+
+        for (let i = 0; i < this.oralArms.length; i++) {
+          const arm = this.oralArms[i];
+          const pts = arm.pts;
+          const n = pts.length;
+          const last = pts[n - 1];
+
+          // Build ruffled ribbon left & right edges
+          const leftPts = [];
+          const rightPts = [];
+          for (let k = 0; k < n; k++) {
+            const p = pts[k];
+            const prev = pts[Math.max(0, k - 1)];
+            const next = pts[Math.min(n - 1, k + 1)];
+            const tx = next.x - prev.x;
+            const ty = next.y - prev.y;
+            const len = Math.hypot(tx, ty) || 1;
+            const nx = -ty / len;
+            const ny = tx / len;
+
+            const frac = k / (n - 1);
+            const taper = Math.sin(Math.min(1, frac * 1.15) * Math.PI * 0.5) * (1 - frac * 0.88);
+            const ruffle = 0.65 + 0.45 * Math.sin(k * 1.55 * arm.ruffleFreq - t * 3.1 + arm.phase);
+            const halfW = arm.ribbonW * taper * ruffle;
+
+            leftPts.push({ x: p.x + nx * halfW, y: p.y + ny * halfW });
+            rightPts.push({ x: p.x - nx * halfW, y: p.y - ny * halfW });
+          }
+
+          const grad = ctx.createLinearGradient(pts[0].x, pts[0].y, last.x, last.y);
+          const a = this.alpha * 0.36;
+          grad.addColorStop(0.0, rgba(pal.core, a * 1.25));
+          grad.addColorStop(0.4, rgba(pal.mid, a * 0.85));
+          grad.addColorStop(0.8, rgba(pal.outer, a * 0.3));
+          grad.addColorStop(1.0, rgba(pal.outer, 0.0));
+
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(leftPts[0].x, leftPts[0].y);
+          for (let k = 1; k < n; k++) {
+            ctx.lineTo(leftPts[k].x, leftPts[k].y);
+          }
+          for (let k = n - 1; k >= 0; k--) {
+            ctx.lineTo(rightPts[k].x, rightPts[k].y);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          // Luminous center spine along the oral arm
+          ctx.strokeStyle = rgba(pal.core, this.alpha * 0.28);
+          ctx.lineWidth = Math.max(0.7, this.baseR * 0.032);
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let k = 1; k < n - 1; k++) {
+            const mx = (pts[k].x + pts[k + 1].x) * 0.5;
+            const my = (pts[k].y + pts[k + 1].y) * 0.5;
+            ctx.quadraticCurveTo(pts[k].x, pts[k].y, mx, my);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      drawBell(t) {
+        const pal = this.palette;
+        const dims = this.getBellDims();
+        const w = dims.w;
+        const h = dims.h;
+        const flare = dims.flare;
+        const pulseGlow = 0.72 + 0.36 * this.contraction;
+
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.angle);
+
+        // 1. Soft additive bioluminescent aura around the bell
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = this.alpha * 0.68 * pulseGlow;
+        const haloR = this.baseR * 2.55;
+        ctx.drawImage(this.glowSprite, -haloR, -haloR - h * 0.25, haloR * 2, haloR * 2);
+        ctx.restore();
+
+        // 2. Subumbrella back cavity ellipse (3D dome depth)
+        ctx.fillStyle = rgba(pal.outer, this.alpha * 0.34);
+        ctx.beginPath();
+        ctx.ellipse(0, h * 0.10, (w + flare * 0.55) * 0.94, h * 0.24, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 3. Translucent exumbrella bell dome with scalloped lappet margin
+        const buildBellPath = () => {
+          const rimW = w + flare * 0.6;
+          const rimY = h * 0.12;
+          ctx.beginPath();
+          ctx.moveTo(-rimW, rimY);
+          // Left dome curve up to apex
+          ctx.bezierCurveTo(
+            -rimW * 1.06, -h * 0.58,
+            -w * 0.58, -h * 1.06,
+            0, -h * 1.06
+          );
+          // Right dome curve down to rim
+          ctx.bezierCurveTo(
+            w * 0.58, -h * 1.06,
+            rimW * 1.06, -h * 0.58,
+            rimW, rimY
+          );
+          // Scalloped lappet margin along the bottom from right to left
+          const lobes = this.lappets;
+          for (let i = 0; i < lobes; i++) {
+            const x1 = rimW - (i / lobes) * (rimW * 2);
+            const x2 = rimW - ((i + 1) / lobes) * (rimW * 2);
+            const xm = (x1 + x2) * 0.5;
+            const arch = Math.sin(((i + 0.5) / lobes) * Math.PI);
+            const dip = rimY + h * (0.15 + 0.08 * arch) + (1 - this.contraction) * h * 0.05;
+            ctx.quadraticCurveTo(xm, dip, x2, rimY + h * 0.05 * arch);
+          }
+          ctx.closePath();
+        };
+
+        const bellGrad = ctx.createRadialGradient(0, -h * 0.46, w * 0.06, 0, -h * 0.25, Math.max(w, h) * 1.25);
+        bellGrad.addColorStop(0.0, rgba(pal.core, this.alpha * (0.78 * pulseGlow)));
+        bellGrad.addColorStop(0.32, rgba(pal.mid, this.alpha * 0.56));
+        bellGrad.addColorStop(0.72, rgba(pal.outer, this.alpha * 0.36));
+        bellGrad.addColorStop(1.0, rgba(pal.rim, this.alpha * 0.68));
+
+        buildBellPath();
+        ctx.fillStyle = bellGrad;
+        ctx.fill();
+
+        // 4. Internal bioluminescent gonads & radial canals (mid & foreground jellies)
+        if (this.z > 0.25) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+
+          // Glowing internal clover/horseshoe core inside upper dome
+          const coreY = -h * 0.44;
+          const coreR = w * 0.26;
+          for (let g = 0; g < 4; g++) {
+            const ga = (g / 4) * Math.PI * 2 + 0.38;
+            const gx = Math.cos(ga) * coreR * 0.58;
+            const gy = coreY + Math.sin(ga) * coreR * 0.34;
+            const gg = ctx.createRadialGradient(gx, gy, 0, gx, gy, coreR * 0.85);
+            gg.addColorStop(0, rgba(pal.core, this.alpha * 0.52 * pulseGlow));
+            gg.addColorStop(0.55, rgba(pal.mid, this.alpha * 0.22));
+            gg.addColorStop(1, rgba(pal.mid, 0));
+            ctx.fillStyle = gg;
+            ctx.beginPath();
+            ctx.arc(gx, gy, coreR * 0.85, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Radial canals curving from apex to margin
+          const rimW = w + flare * 0.55;
+          const wavePos = (this.phase * 1.35) % 1;
+          ctx.lineWidth = Math.max(0.6, this.baseR * 0.022);
+          for (let r = 0; r < this.ribCount; r++) {
+            const rf = (r / (this.ribCount - 1)) * 2 - 1; // -1..1
+            const endX = rf * rimW * 0.86;
+            const cpX = rf * w * 0.92;
+            const ribAlpha = this.alpha * (0.18 + 0.22 * (1 - Math.abs(rf) * 0.4)) * pulseGlow;
+
+            ctx.strokeStyle = rgba(pal.rim, ribAlpha);
+            ctx.beginPath();
+            ctx.moveTo(0, -h * 0.96);
+            ctx.quadraticCurveTo(cpX, -h * 0.48, endX, h * 0.14);
+            ctx.stroke();
+
+            // Traveling bioluminescent pulse bead along each canal
+            if (this.z > 0.45) {
+              const u = wavePos;
+              const inv = 1 - u;
+              const bx = 2 * inv * u * cpX + u * u * endX;
+              const by = inv * inv * (-h * 0.96) + 2 * inv * u * (-h * 0.48) + u * u * (h * 0.14);
+              const beadA = this.alpha * 0.55 * Math.sin(u * Math.PI);
+              ctx.fillStyle = rgba(pal.core, beadA);
+              ctx.beginPath();
+              ctx.arc(bx, by, Math.max(1.0, this.baseR * 0.036), 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          ctx.restore();
+        }
+
+        // 5. Crisp glowing bell rim & crown specular highlight
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        buildBellPath();
+        ctx.strokeStyle = rgba(pal.rim, this.alpha * 0.62 * pulseGlow);
+        ctx.lineWidth = Math.max(0.9, this.baseR * 0.032);
+        ctx.stroke();
+
+        // Delicate upper dome specular arc
+        ctx.strokeStyle = rgba(pal.core, this.alpha * 0.45);
+        ctx.lineWidth = Math.max(1.0, this.baseR * 0.045);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, -h * 0.22, w * 0.66, -Math.PI * 0.78, -Math.PI * 0.28);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.restore();
+      }
+
+      draw(t) {
+        this.drawTentacles(false);
+        this.drawOralArms(t);
+        this.drawBell(t);
+        this.drawTentacles(true);
+      }
+    }
+
+    // ---- Bloom Initialization & Layered Animation Loop ----
+    const jellies = [];
+
+    function spawnBloom() {
+      jellies.length = 0;
+
+      // 38 jellyfish across 3 rich depth layers (far, mid, near hero)
+      const layers = [
+        { count: 16, zMin: 0.16, zMax: 0.36 },
+        { count: 16, zMin: 0.38, zMax: 0.72 },
+        { count: 6,  zMin: 0.76, zMax: 1.00 }
+      ];
+
+      for (const layer of layers) {
+        for (let i = 0; i < layer.count; i++) {
+          const z = layer.zMin + Math.random() * (layer.zMax - layer.zMin);
+          // Distribute across full viewport height immediately so frame 1 looks finished
+          const bandY = ((i + 0.15 + Math.random() * 0.7) / layer.count) * (H + 220) - 80;
+          const jelly = new Jellyfish(z, bandY);
+          // Spread horizontally nicely for hero layer so they don't bunch up
+          if (layer.zMin > 0.7) {
+            jelly.x = ((i + 0.18 + Math.random() * 0.64) / layer.count) * W;
+            jelly.initAppendages();
+          }
+          jelly.prewarm(32, 0.04, 0);
+          jellies.push(jelly);
+        }
+      }
+
+      // Sort back-to-front by depth z
+      jellies.sort((a, b) => a.z - b.z);
+    }
+
+    function drawSurfaceCaustics(t) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 4; i++) {
+        const yBase = 10 + i * 16;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        for (let x = 0; x <= W; x += 48) {
+          const wave =
+            Math.sin(x * 0.008 + t * (0.7 + i * 0.15) + i * 1.4) * 10 +
+            Math.cos(x * 0.015 - t * 0.5 + i) * 6;
+          ctx.lineTo(x, yBase + wave);
+        }
+        ctx.lineTo(W, 0);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(92, 206, 255, ${(0.032 - i * 0.006).toFixed(4)})`;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Optional subtle water wake when moving pointer (autonomous with zero input)
+    window.addEventListener('pointermove', (e) => {
+      pointer.vx = e.clientX - pointer.x;
+      pointer.vy = e.clientY - pointer.y;
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+      pointer.active = true;
+    }, { passive: true });
+
+    window.addEventListener('pointerleave', () => {
+      pointer.active = false;
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      resize();
+      // Keep motes inside resized bounds
+      for (const m of motes) {
+        if (m.x > W) m.x = Math.random() * W;
+        if (m.y > H) m.y = Math.random() * H;
+      }
+    });
+
+    // Boot immediately — zero clicks, zero external assets, finished within 1 frame
+    createGlowSprites();
+    resize();
+    initMotes();
+    spawnBloom();
+
+    let lastTime = performance.now();
+    let elapsed = 0;
+
+    function frame(now) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+      elapsed += dt;
+
+      drawOceanBackdrop(elapsed);
+      drawSurfaceCaustics(elapsed);
+
+      // Update all jellyfish first
+      for (let i = 0; i < jellies.length; i++) {
+        jellies[i].update(dt, elapsed);
+      }
+
+      // Render interleaved depth layers: far -> mid -> near for true oceanic depth
+      updateAndDrawMotes(dt, elapsed, 0.0, 0.40);
+      for (let i = 0; i < jellies.length; i++) {
+        if (jellies[i].z < 0.40) jellies[i].draw(elapsed);
+      }
+
+      updateAndDrawMotes(dt, elapsed, 0.40, 0.75);
+      for (let i = 0; i < jellies.length; i++) {
+        if (jellies[i].z >= 0.40 && jellies[i].z < 0.75) jellies[i].draw(elapsed);
+      }
+
+      updateAndDrawMotes(dt, elapsed, 0.75, 1.01);
+      for (let i = 0; i < jellies.length; i++) {
+        if (jellies[i].z >= 0.75) jellies[i].draw(elapsed);
+      }
+
+      // Subtle abyssal framing vignette
+      ctx.fillStyle = vignetteGradient;
+      ctx.fillRect(0, 0, W, H);
+
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>

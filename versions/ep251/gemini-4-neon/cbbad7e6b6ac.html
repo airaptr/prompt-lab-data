@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lava Lamp</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #07040c;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas#scene {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const gl = canvas.getContext('webgl', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false
+  }) || canvas.getContext('experimental-webgl');
+
+  if (!gl) {
+    document.body.style.background = 'radial-gradient(circle at 50% 60%, #3a1448, #07040c)';
+    return;
+  }
+
+  // --- SHADERS ---
+  const VERT_SRC = `
+    attribute vec2 aPos;
+    void main() {
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const FRAG_SRC = `
+    precision highp float;
+
+    uniform vec2 uResolution;
+    uniform float uTime;
+    uniform vec2 uMouse;
+    uniform vec4 uBlobs[16];
+    uniform vec4 uBlobMeta[16];
+
+    const float GLASS_Y_MIN = 0.60;
+    const float GLASS_Y_MAX = 2.58;
+    const float PI = 3.14159265;
+
+    // Hash & value noise for desk grain, micro-bubbles, and dithering
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float noise2D(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash12(i + vec2(0.0, 0.0)), hash12(i + vec2(1.0, 0.0)), u.x),
+        mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    float fbm2(vec2 p) {
+      float v = 0.0;
+      float a = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += a * noise2D(p);
+        p = p * 2.07 + vec2(17.1, 31.7);
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    // Exact shared glass silhouette profile
+    float glassRadius(float y) {
+      float t = clamp((y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+      float u = (t - 0.16) / 0.84;
+      float ramp = 0.5 * (u + sqrt(u * u + 0.015));
+      float bellyT = max(0.0, 1.0 - t / 0.18);
+      float belly = 0.075 * bellyT * bellyT;
+      return 0.428 - 0.233 * ramp - belly;
+    }
+
+    // Spun-metal base profile (y in [0.0, 0.63])
+    float baseRadius(float y) {
+      float t = clamp(y / 0.63, 0.0, 1.0);
+      // Classic hourglass: flared foot (0.48) -> narrow waist (0.255 at t=0.62) -> flared cradle (0.362 at t=1.0)
+      float foot = mix(0.485, 0.255, smoothstep(0.0, 0.63, t));
+      float cradle = mix(0.255, 0.362, smoothstep(0.58, 1.0, t));
+      float r = mix(foot, cradle, smoothstep(0.55, 0.68, t));
+      // Subtle flared collar lip at top of base
+      float lip = (t - 0.96) / 0.04;
+      r += 0.008 * exp(-lip * lip);
+      return r;
+    }
+
+    // Spun-metal top cap profile (y in [2.55, 2.95])
+    float capRadius(float y) {
+      float t = clamp((y - 2.55) / 0.40, 0.0, 1.0);
+      float r = mix(0.206, 0.146, t);
+      // Subtle bevel near very top
+      r -= 0.014 * smoothstep(0.86, 1.0, t);
+      return r;
+    }
+
+    // Signed distance to solid metal parts (base + top cap)
+    float sdMetal(vec3 p) {
+      float rad = length(p.xz);
+
+      // Base: y in [0.0, 0.63]
+      float yb = clamp(p.y, 0.015, 0.618);
+      float dBase = length(vec2(max(0.0, rad - baseRadius(yb)), p.y - yb)) - 0.015;
+      // Flatten bottom slightly so it sits flush on desk y=0
+      dBase = max(dBase, -p.y);
+
+      // Cap: y in [2.55, 2.95]
+      float yc = clamp(p.y, 2.562, 2.938);
+      float dCap = length(vec2(max(0.0, rad - capRadius(yc)), p.y - yc)) - 0.012;
+
+      return min(dBase, dCap);
+    }
+
+    // Signed distance to outer glass bottle surface
+    float sdGlass(vec3 p) {
+      float rad = length(p.xz);
+      if (p.y >= GLASS_Y_MIN && p.y <= GLASS_Y_MAX) {
+        return rad - glassRadius(p.y);
+      }
+      float yg = clamp(p.y, GLASS_Y_MIN, GLASS_Y_MAX);
+      return length(vec2(max(0.0, rad - glassRadius(yg)), p.y - yg));
+    }
+
+    // Polynomial smooth-min with blended temperature attribute
+    vec2 sminTemp(vec2 a, vec2 b, float k) {
+      float h = max(k - abs(a.x - b.x), 0.0) / k;
+      float m = h * h * 0.5;
+      float s = m * k * 0.5;
+      float d = min(a.x, b.x) - s;
+      float w = (a.x < b.x) ? m : (1.0 - m);
+      return vec2(d, mix(a.y, b.y, w));
+    }
+
+    // Glowing wax SDF + smooth blended temperature
+    vec2 mapWax(vec3 p) {
+      // Molten undulating wax pool at bottom over the heater coil
+      vec3 qPool = p - vec3(0.0, 0.60, 0.0);
+      float ripple = 0.022 * sin(p.x * 5.2 + uTime * 0.85) * cos(p.z * 5.0 - uTime * 0.7)
+                   + 0.014 * sin(length(p.xz) * 9.0 - uTime * 1.3);
+      qPool.y -= ripple;
+      qPool.y *= 1.95;
+      vec2 res = vec2(length(qPool) - 0.355, 0.98);
+
+      // Small soft cooling wax meniscus resting near the top cap
+      vec3 qTop = p - vec3(0.0, 2.52, 0.0);
+      qTop.y *= 2.15;
+      vec2 topCap = vec2(length(qTop) - 0.145, 0.10);
+      res = sminTemp(res, topCap, 0.14);
+
+      // 16 convection blobs with organic stretch and wobble
+      for (int i = 0; i < 16; i++) {
+        vec4 b = uBlobs[i];
+        vec4 meta = uBlobMeta[i];
+        vec3 q = p - b.xyz;
+
+        float stretch = meta.y;
+        float invSq = inversesqrt(max(0.5, stretch));
+        // Volume-preserving vertical stretch
+        q.y /= stretch;
+        q.xz /= invSq;
+
+        // Subtle organic liquid wobble
+        float wob = 0.008 * sin(p.y * 9.5 + meta.z + uTime * 1.4)
+                  * cos(p.x * 7.5 - p.z * 7.5 + meta.z);
+        float d = (length(q) - b.w + wob) * min(1.0, invSq);
+
+        res = sminTemp(res, vec2(d, meta.x), 0.165);
+      }
+
+      // Keep wax slightly recessed inside inner glass wall
+      float innerWall = length(p.xz) - (glassRadius(p.y) - 0.024);
+      res.x = max(res.x, innerWall);
+      return res;
+    }
+
+    vec3 calcMetalNormal(vec3 p) {
+      vec2 e = vec2(0.002, 0.0);
+      return normalize(vec3(
+        sdMetal(p + e.xyy) - sdMetal(p - e.xyy),
+        sdMetal(p + e.yxy) - sdMetal(p - e.yxy),
+        sdMetal(p + e.yyx) - sdMetal(p - e.yyx)
+      ));
+    }
+
+    vec3 calcGlassNormal(vec3 p) {
+      vec2 e = vec2(0.0025, 0.0);
+      return normalize(vec3(
+        sdGlass(p + e.xyy) - sdGlass(p - e.xyy),
+        sdGlass(p + e.yxy) - sdGlass(p - e.yxy),
+        sdGlass(p + e.yyx) - sdGlass(p - e.yyx)
+      ));
+    }
+
+    vec3 calcWaxNormal(vec3 p) {
+      vec2 e = vec2(0.0035, 0.0);
+      return normalize(vec3(
+        mapWax(p + e.xyy).x - mapWax(p - e.xyy).x,
+        mapWax(p + e.yxy).x - mapWax(p - e.yxy).x,
+        mapWax(p + e.yyx).x - mapWax(p - e.yyx).x
+      ));
+    }
+
+    // Ray-cylinder intersection (infinite Y, bounded later) for fast culling
+    vec2 intersectCylinder(vec3 ro, vec3 rd, float r) {
+      float a = dot(rd.xz, rd.xz);
+      float b = dot(ro.xz, rd.xz);
+      float c = dot(ro.xz, ro.xz) - r * r;
+      float disc = b * b - a * c;
+      if (disc < 0.0) return vec2(-1.0);
+      float s = sqrt(disc);
+      return vec2((-b - s) / a, (-b + s) / a);
+    }
+
+    // Rich orange-to-magenta-to-violet glowing wax color ramp
+    vec3 waxPalette(float temp, float normY) {
+      // Blend physical temperature with vertical proximity to the bottom heater bulb
+      float heat = clamp(temp * 0.65 + (1.0 - normY) * 0.45, 0.0, 1.0);
+
+      vec3 cViolet  = vec3(0.48, 0.08, 0.62);
+      vec3 cMagenta = vec3(0.92, 0.14, 0.46);
+      vec3 cOrange  = vec3(1.00, 0.36, 0.05);
+      vec3 cAmber   = vec3(1.00, 0.78, 0.24);
+
+      vec3 col = mix(cViolet, cMagenta, smoothstep(0.05, 0.42, heat));
+      col = mix(col, cOrange, smoothstep(0.36, 0.74, heat));
+      col = mix(col, cAmber, smoothstep(0.72, 1.00, heat));
+      return col;
+    }
+
+    // Dark atmospheric room background + soft dual-tone wall glow behind lamp
+    vec3 renderBackground(vec3 ro, vec3 rd) {
+      // Subtle vertical gradient of dark room
+      float gy = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+      vec3 bg = mix(vec3(0.016, 0.008, 0.028), vec3(0.010, 0.005, 0.020), gy);
+
+      // Intersect imaginary back wall plane at z = -2.4 to cast soft lamp aura
+      if (rd.z < -0.05) {
+        float tWall = (-2.4 - ro.z) / rd.z;
+        if (tWall > 0.0) {
+          vec3 wp = ro + rd * tWall;
+          float pulse = 0.94 + 0.06 * sin(uTime * 0.75);
+
+          // Warm orange lower wall aura
+          vec2 dWarm = (wp.xy - vec2(0.0, 1.05)) * vec2(0.55, 0.65);
+          float gWarm = exp(-dot(dWarm, dWarm) * 1.15) * pulse;
+          bg += vec3(0.36, 0.11, 0.03) * gWarm * 0.65;
+
+          // Rich purple upper wall aura
+          vec2 dPurp = (wp.xy - vec2(0.0, 2.05)) * vec2(0.45, 0.52);
+          float gPurp = exp(-dot(dPurp, dPurp) * 0.95);
+          bg += vec3(0.24, 0.06, 0.38) * gPurp * 0.72;
+
+          // Subtle wall texture
+          float wTex = fbm2(wp.xy * 1.8) * 0.08 + 0.96;
+          bg *= wTex;
+        }
+      }
+
+      // Soft ambient floating bokeh dust motes in the dark room
+      vec2 uv = rd.xy / max(0.2, -rd.z);
+      for (int i = 0; i < 6; i++) {
+        float fi = float(i);
+        vec2 center = vec2(
+          sin(fi * 2.13 + uTime * (0.04 + fi * 0.008)) * 0.85,
+          0.1 + mod(fi * 0.37 + uTime * (0.012 + fi * 0.003), 1.4) - 0.5
+        );
+        float d = length(uv - center);
+        float r = 0.025 + 0.018 * sin(fi * 3.7);
+        float bokeh = smoothstep(r, r * 0.25, d) * 0.045;
+        vec3 bCol = mod(fi, 2.0) < 0.5 ? vec3(1.0, 0.45, 0.15) : vec3(0.65, 0.25, 0.95);
+        bg += bCol * bokeh;
+      }
+
+      return bg;
+    }
+
+    // Dark satin desk surface at y = 0 with wood grain, contact shadow, warm/purple spill & lamp reflection
+    vec3 renderDesk(vec3 ro, vec3 rd, float tDesk) {
+      vec3 p = ro + rd * tDesk;
+      float r = length(p.xz);
+
+      // Procedural dark walnut/slate desk grain
+      float grain = fbm2(vec2(p.x * 2.2, p.z * 14.0 + fbm2(p.xz * 2.5) * 1.5));
+      float micro = noise2D(p.xz * 48.0);
+      vec3 baseAlbedo = mix(vec3(0.024, 0.016, 0.030), vec3(0.046, 0.030, 0.052), grain);
+      baseAlbedo *= 0.92 + 0.16 * micro;
+
+      // Soft contact shadow directly under the lamp base (foot radius ~ 0.485)
+      float shadow = smoothstep(0.45, 0.68, r);
+      float deepContact = smoothstep(0.44, 0.52, r);
+
+      // Subtle light shimmer from lowest blobs
+      float shimmer = 0.92 + 0.08 * sin(uTime * 1.3 + atan(p.z, p.x) * 2.0);
+
+      // Warm orange light pool radiating from the base / lower glass onto the desk
+      float warmFalloff = 1.0 / (1.0 + r * r * 1.45);
+      vec3 warmLight = vec3(1.05, 0.38, 0.07) * warmFalloff * shadow * shimmer * 0.85;
+
+      // Broader cool purple ambient wash from the tall purple upper vessel
+      float purpFalloff = 1.0 / (1.0 + r * r * 0.42);
+      vec3 purpLight = vec3(0.48, 0.12, 0.78) * purpFalloff * (0.35 + 0.65 * shadow) * 0.55;
+
+      // Specular satin reflection of the glowing lamp on the desk
+      vec3 n = normalize(vec3((grain - 0.5) * 0.04, 1.0, (micro - 0.5) * 0.03));
+      vec3 refl = reflect(rd, n);
+      float fres = pow(1.0 - max(0.0, dot(n, -rd)), 4.0);
+
+      // Approximate reflected lamp column glow on the desk
+      vec3 lampRefl = vec3(0.0);
+      if (refl.y > 0.01) {
+        // Closest approach of reflected ray to the lamp central axis (x=0, z=0)
+        float tAxis = -dot(p.xz, refl.xz) / max(1e-4, dot(refl.xz, refl.xz));
+        if (tAxis > 0.0) {
+          vec3 rp = p + refl * tAxis;
+          float dAxis = length(rp.xz);
+          if (rp.y > 0.55 && rp.y < 2.65) {
+            float normY = clamp((rp.y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+            float gR = glassRadius(rp.y) * 1.35; // blurred by satin desk roughness
+            float dRatio = dAxis / gR;
+            float mask = exp(-dRatio * dRatio * 1.8);
+            vec3 glowCol = mix(vec3(1.0, 0.45, 0.10), vec3(0.62, 0.14, 0.88), smoothstep(0.1, 0.85, normY));
+            lampRefl = glowCol * mask * (0.28 + 0.55 * fres) * deepContact;
+          }
+        }
+      }
+
+      // Specular highlight from bulb & upper lamp
+      vec3 lDirWarm = normalize(vec3(0.0, 0.85, 0.0) - p);
+      vec3 hWarm = normalize(lDirWarm - rd);
+      float specWarm = pow(max(0.0, dot(n, hWarm)), 26.0) * warmFalloff * shadow * 0.48;
+
+      vec3 lDirPurp = normalize(vec3(0.0, 1.95, 0.0) - p);
+      vec3 hPurp = normalize(lDirPurp - rd);
+      float specPurp = pow(max(0.0, dot(n, hPurp)), 18.0) * purpFalloff * shadow * 0.32;
+
+      vec3 col = baseAlbedo * (0.18 + warmLight * 3.8 + purpLight * 2.8);
+      col += vec3(1.0, 0.46, 0.14) * specWarm;
+      col += vec3(0.65, 0.22, 0.95) * specPurp;
+      col += lampRefl;
+
+      // Smooth atmospheric fade into dark room at distance
+      float fog = exp(-0.022 * tDesk * tDesk);
+      vec3 fogCol = vec3(0.015, 0.007, 0.026);
+      return mix(fogCol, col, fog);
+    }
+
+    // Shade brushed spun-metal base and top cap
+    vec3 shadeMetal(vec3 p, vec3 n, vec3 rd) {
+      // Anisotropic horizontal brushed-metal lathe grooves
+      float brush = noise2D(vec2(atan(p.z, p.x) * 4.0, p.y * 140.0));
+      vec3 metalBase = vec3(0.065, 0.058, 0.082) * (0.86 + 0.28 * brush);
+
+      vec3 v = -rd;
+      float ndv = max(0.0, dot(n, v));
+      float fres = pow(1.0 - ndv, 3.5);
+
+      // Key warm orange rim/bounce from the lamp itself + left studio accent
+      vec3 lWarm = normalize(vec3(-0.75, 0.45, 0.65));
+      vec3 hWarm = normalize(lWarm + v);
+      float diffW = max(0.0, dot(n, lWarm));
+      float specW = pow(max(0.0, dot(n, hWarm)), 32.0);
+
+      // Cool purple rim light from right/above
+      vec3 lPurp = normalize(vec3(0.82, 0.55, 0.35));
+      vec3 hPurp = normalize(lPurp + v);
+      float diffP = max(0.0, dot(n, lPurp));
+      float specP = pow(max(0.0, dot(n, hPurp)), 24.0);
+
+      vec3 col = metalBase * 0.35;
+      col += metalBase * vec3(1.15, 0.52, 0.18) * diffW * 0.65;
+      col += vec3(1.00, 0.56, 0.24) * specW * (0.42 + 0.4 * fres);
+      col += metalBase * vec3(0.62, 0.24, 0.95) * diffP * 0.72;
+      col += vec3(0.72, 0.34, 1.00) * specP * (0.38 + 0.4 * fres);
+
+      // Warm orange light spilling down onto upper cradle collar of base
+      if (p.y < 1.0) {
+        float seam = (p.y - 0.625) / 0.055;
+        float seamGlow = exp(-seam * seam);
+        col += vec3(1.20, 0.46, 0.08) * seamGlow * (0.55 + 0.45 * max(0.0, n.y));
+
+        // Desk bounce light on lower flare
+        float deskBounce = exp(-p.y * 3.8) * max(0.0, -n.y * 0.5 + 0.5);
+        col += vec3(0.55, 0.20, 0.06) * deskBounce * 0.45;
+      } else {
+        // Purple/magenta glow reflecting on underside lip of top cap
+        float capSeam = (p.y - 2.555) / 0.055;
+        float capRim = exp(-capSeam * capSeam);
+        col += vec3(0.72, 0.18, 0.95) * capRim * 0.65;
+      }
+
+      // Soft metallic Fresnel edge highlight
+      col += mix(vec3(0.42, 0.16, 0.65), vec3(0.85, 0.38, 0.14), step(p.y, 1.0)) * fres * 0.32;
+      return col;
+    }
+
+    // Raymarch inside the glass vessel: translucent liquid + glowing wax metaballs + refraction
+    vec3 traceGlassInterior(vec3 pEntry, vec3 rdIn, vec3 nGlassFront, vec3 roOrig, vec3 rdOrig) {
+      // Slight optical refraction entering glass/liquid
+      vec3 refr = refract(rdIn, nGlassFront, 1.0 / 1.24);
+      vec3 rd = (dot(refr, refr) > 0.001) ? normalize(refr) : rdIn;
+
+      float t = 0.015;
+      float maxT = 1.05;
+      bool hitWax = false;
+      vec3 pHit = pEntry;
+      float hitTemp = 0.5;
+
+      vec3 liquidAccum = vec3(0.0);
+      float liquidDensity = 0.0;
+
+      for (int i = 0; i < 44; i++) {
+        vec3 p = pEntry + rd * t;
+
+        // Check if ray exited the glass volume
+        if (p.y < GLASS_Y_MIN - 0.01 || p.y > GLASS_Y_MAX + 0.01 || length(p.xz) > glassRadius(p.y) + 0.015) {
+          break;
+        }
+
+        vec2 w = mapWax(p);
+        if (w.x < 0.0025) {
+          hitWax = true;
+          pHit = p;
+          hitTemp = w.y;
+          break;
+        }
+
+        float stepSize = clamp(w.x * 0.72, 0.014, 0.055);
+        float normY = clamp((p.y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+
+        // Volumetric liquid color: glowing amber-orange bulb light below -> rich purple-violet above
+        float bulbGlow = exp(-normY * 3.1) * exp(-dot(p.xz, p.xz) * 2.2);
+        vec3 liqCol = mix(vec3(0.32, 0.06, 0.56), vec3(0.18, 0.04, 0.38), normY);
+        liqCol += vec3(1.15, 0.42, 0.07) * bulbGlow * 1.45;
+        // Soft proximity scatter glow near wax surfaces
+        float nearWax = exp(-w.x * 11.0);
+        liqCol += waxPalette(w.y, normY) * nearWax * 0.42;
+
+        // Subtle rising micro-bubbles/shimmer inside the liquid
+        vec2 bubUV = vec2(atan(p.z, p.x) * 6.0, p.y * 16.0 - uTime * 0.9);
+        float bub = pow(noise2D(bubUV * 2.5), 10.0) * 1.6;
+        liqCol += mix(vec3(1.0, 0.55, 0.2), vec3(0.8, 0.4, 1.0), normY) * bub;
+
+        liquidAccum += liqCol * stepSize * 1.35;
+        liquidDensity += stepSize;
+
+        t += stepSize;
+        if (t > maxT) break;
+      }
+
+      vec3 interiorCol = vec3(0.0);
+
+      if (hitWax) {
+        vec3 n = calcWaxNormal(pHit);
+        float normY = clamp((pHit.y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+        vec3 baseCol = waxPalette(hitTemp, normY);
+
+        // Subsurface scattering estimate by probing deeper inside the wax toward the bulb
+        vec3 bulbPos = vec3(0.0, 0.52, 0.0);
+        vec3 toBulb = bulbPos - pHit;
+        float bulbDist = length(toBulb);
+        vec3 lBulb = toBulb / max(0.001, bulbDist);
+
+        float thickness = clamp(-mapWax(pHit + lBulb * 0.14).x * 6.5, 0.0, 1.0);
+        float sss = (1.0 - thickness * 0.65) * exp(-bulbDist * 0.85);
+
+        // Forward backlit translucency + core incandescence
+        float facing = max(0.0, dot(n, -rd));
+        float rim = pow(1.0 - facing, 2.4);
+        float bottomLit = max(0.0, dot(n, lBulb) * 0.55 + 0.45);
+
+        // Bright glowing core, saturated glowing midtones, luminous translucent edges
+        vec3 coreGlow = baseCol * (0.68 + 0.95 * bottomLit + 0.85 * sss);
+        // Extra molten golden-orange inner glow on hot lower blobs
+        coreGlow += vec3(1.0, 0.62, 0.18) * pow(max(0.0, 1.0 - normY), 1.8) * (0.45 + 0.55 * sss);
+        // Translucent magenta-orange subsurface rim
+        coreGlow += mix(vec3(1.0, 0.48, 0.15), vec3(0.95, 0.25, 0.85), normY) * rim * 0.68;
+
+        // Glossy waxy specular from bulb below & purple room key light
+        vec3 hBulb = normalize(lBulb - rd);
+        float specBulb = pow(max(0.0, dot(n, hBulb)), 22.0) * exp(-bulbDist * 0.7);
+        coreGlow += vec3(1.0, 0.75, 0.35) * specBulb * 0.55;
+
+        vec3 lTop = normalize(vec3(0.55, 0.85, 0.65));
+        vec3 hTop = normalize(lTop - rd);
+        float specTop = pow(max(0.0, dot(n, hTop)), 36.0);
+        coreGlow += vec3(0.85, 0.45, 1.0) * specTop * 0.32;
+
+        // Attenuate wax slightly through foreground purple liquid
+        float trans = exp(-liquidDensity * 0.58);
+        interiorCol = coreGlow * trans + liquidAccum * 0.88;
+      } else {
+        // Ray passed through liquid to the far side of the glass
+        vec3 bgBehind = renderBackground(roOrig, rd);
+        float trans = exp(-liquidDensity * 1.15);
+        interiorCol = bgBehind * trans * 0.75 + liquidAccum * 1.18;
+      }
+
+      // Front glass optical Fresnel reflection & crisp vertical specular studio highlights
+      float ndv = max(0.0, dot(nGlassFront, -rdIn));
+      float fres = pow(1.0 - ndv, 3.6);
+      float glassNormY = clamp((pEntry.y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+
+      // Left warm studio highlight streak + right purple-violet rim streak
+      vec3 lSpec1 = normalize(vec3(-0.72, 0.32, 0.68));
+      vec3 h1 = normalize(lSpec1 - rdIn);
+      float s1 = pow(max(0.0, dot(nGlassFront, h1)), 72.0);
+      float s1Soft = pow(max(0.0, dot(nGlassFront, h1)), 14.0);
+
+      vec3 lSpec2 = normalize(vec3(0.78, 0.40, 0.52));
+      vec3 h2 = normalize(lSpec2 - rdIn);
+      float s2 = pow(max(0.0, dot(nGlassFront, h2)), 54.0);
+
+      vec3 glassRimCol = mix(vec3(1.0, 0.52, 0.22), vec3(0.72, 0.30, 1.0), smoothstep(0.05, 0.85, glassNormY));
+
+      vec3 finalGlass = interiorCol * (1.0 - fres * 0.28);
+      finalGlass += glassRimCol * fres * 0.62;
+      finalGlass += vec3(1.0, 0.84, 0.68) * s1 * 0.72;
+      finalGlass += vec3(1.0, 0.55, 0.25) * s1Soft * 0.14;
+      finalGlass += vec3(0.82, 0.52, 1.0) * s2 * 0.48;
+
+      return finalGlass;
+    }
+
+    // ACES Filmic tone mapping
+    vec3 acesFilm(vec3 x) {
+      float a = 2.51;
+      float b = 0.03;
+      float c = 2.43;
+      float d = 0.59;
+      float e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
+    void main() {
+      vec2 uv = (gl_FragCoord.xy - 0.5 * uResolution.xy) / uResolution.y;
+
+      // Responsive camera distance so full tall lamp + desk frame cleanly on wide & portrait screens
+      float aspect = uResolution.x / max(1.0, uResolution.y);
+      float fitDist = (aspect < 0.65) ? (6.25 / max(0.45, aspect * 1.54)) : 6.25;
+
+      // Slow autonomous hypnotic camera drift + optional gentle pointer parallax
+      float yaw = 0.24 * sin(uTime * 0.15) + uMouse.x * 0.30;
+      float camY = 1.66 + 0.08 * sin(uTime * 0.21 + 0.8) - uMouse.y * 0.18;
+      float camDist = fitDist + 0.14 * sin(uTime * 0.12);
+
+      vec3 ro = vec3(sin(yaw) * camDist, camY, cos(yaw) * camDist);
+      vec3 target = vec3(0.0, 1.38, 0.0);
+      vec3 fwd = normalize(target - ro);
+      vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+      vec3 up = cross(fwd, right);
+
+      float fl = 1.65;
+      vec3 rd = normalize(fwd * fl + right * uv.x + up * uv.y);
+
+      // 1. Background & desk plane intersection
+      vec3 col = renderBackground(ro, rd);
+      float tScene = 1e5;
+
+      if (rd.y < -0.001) {
+        float tDesk = -ro.y / rd.y;
+        if (tDesk > 0.0 && tDesk < 40.0) {
+          col = renderDesk(ro, rd, tDesk);
+          tScene = tDesk;
+        }
+      }
+
+      // 2. Fast bounding cylinder culling for the lava lamp
+      vec2 cyl = intersectCylinder(ro, rd, 0.56);
+      bool hitLamp = false;
+
+      if (cyl.y > 0.0) {
+        float tStart = max(0.01, cyl.x);
+        float tEnd = min(tScene, cyl.y);
+
+        if (tStart < tEnd) {
+          // Check Y bounds of ray segment through cylinder
+          float y0 = ro.y + rd.y * tStart;
+          float y1 = ro.y + rd.y * tEnd;
+          if (max(y0, y1) >= -0.02 && min(y0, y1) <= 3.02) {
+            float t = tStart;
+            int hitType = 0; // 1 = metal, 2 = glass
+            vec3 pHit = vec3(0.0);
+
+            for (int i = 0; i < 64; i++) {
+              vec3 p = ro + rd * t;
+              float dM = sdMetal(p);
+              float dG = sdGlass(p);
+
+              if (dM < 0.0018) {
+                hitType = 1;
+                pHit = p;
+                break;
+              }
+              if (dG < 0.0018 && p.y >= GLASS_Y_MIN && p.y <= GLASS_Y_MAX) {
+                hitType = 2;
+                pHit = p;
+                break;
+              }
+
+              float d = min(dM, dG);
+              t += max(0.004, d * 0.85);
+              if (t > tEnd) break;
+            }
+
+            if (hitType == 1) {
+              vec3 n = calcMetalNormal(pHit);
+              col = shadeMetal(pHit, n, rd);
+              hitLamp = true;
+            } else if (hitType == 2) {
+              vec3 n = calcGlassNormal(pHit);
+              col = traceGlassInterior(pHit, rd, n, ro, rd);
+              hitLamp = true;
+            }
+          }
+        }
+      }
+
+      // 3. Soft optical bloom / atmospheric glow halo around the glass body
+      {
+        // Closest point on view ray to lamp vertical segment [0.65, 2.50]
+        float tAxis = -dot(ro.xz, rd.xz) / max(1e-4, dot(rd.xz, rd.xz));
+        if (tAxis > 0.0) {
+          vec3 pAxis = ro + rd * tAxis;
+          float cy = clamp(pAxis.y, 0.65, 2.50);
+          float distToLamp = length(pAxis - vec3(0.0, cy, 0.0)) - glassRadius(cy) * 0.72;
+          float normY = clamp((cy - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN), 0.0, 1.0);
+
+          float glowFalloff = exp(-max(0.0, distToLamp) * 3.2);
+          float halo = exp(-max(0.0, distToLamp) * 1.15) * 0.22;
+          vec3 glowCol = mix(vec3(1.0, 0.38, 0.06), vec3(0.58, 0.14, 0.92), smoothstep(0.08, 0.88, normY));
+
+          float bloomBoost = hitLamp ? 0.10 : 0.36;
+          col += glowCol * (glowFalloff * bloomBoost + halo * 0.45);
+        }
+      }
+
+      // 4. Filmic tone mapping, gentle vignette, and subtle anti-banding dither
+      col = acesFilm(col * 1.12);
+      col = pow(col, vec3(1.0 / 2.2));
+
+      float vig = 1.0 - dot(uv * vec2(0.55, 0.48), uv * vec2(0.55, 0.48));
+      col *= smoothstep(0.15, 1.0, vig);
+
+      // Micro film grain / dither to eliminate 8-bit dark gradient banding
+      float dither = (hash12(gl_FragCoord.xy + fract(uTime) * 100.0) - 0.5) / 255.0;
+      col += dither * 1.5;
+
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    }
+  `;
+
+  // --- PHYSICS ---
+  const NUM_BLOBS = 16;
+  const GLASS_Y_MIN = 0.60;
+  const GLASS_Y_MAX = 2.58;
+
+  function glassRadius(y) {
+    const t = Math.max(0, Math.min(1, (y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN)));
+    const u = (t - 0.16) / 0.84;
+    const ramp = 0.5 * (u + Math.sqrt(u * u + 0.015));
+    const bellyT = Math.max(0, 1.0 - t / 0.18);
+    const belly = 0.075 * bellyT * bellyT;
+    return 0.428 - 0.233 * ramp - belly;
+  }
+
+  // Deterministic PRNG for guaranteed rich initial composition
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const rand = mulberry32(421337);
+  const blobs = [];
+
+  for (let i = 0; i < NUM_BLOBS; i++) {
+    let baseR;
+    if (i < 3) {
+      baseR = 0.132 + rand() * 0.028;       // Large hero blobs
+    } else if (i < 10) {
+      baseR = 0.088 + rand() * 0.036;       // Medium convection blobs
+    } else {
+      baseR = 0.052 + rand() * 0.028;       // Small pinched droplets
+    }
+
+    const y = GLASS_Y_MIN + 0.15 + (i / NUM_BLOBS) * 1.65 + (rand() - 0.5) * 0.12;
+    const maxR = Math.max(0.02, glassRadius(y) - baseR - 0.038);
+    const angle = rand() * Math.PI * 2;
+    const dist = Math.sqrt(rand()) * maxR * 0.78;
+    const temp = Math.max(0.05, Math.min(0.95, 1.0 - (y - GLASS_Y_MIN) / (GLASS_Y_MAX - GLASS_Y_MIN) + (rand() - 0.5) * 0.35));
+
+    blobs.push({
+      x: Math.cos(angle) * dist,
+      y,
+      z: Math.sin(angle) * dist,
+      vx: (rand() - 0.5) * 0.04,
+      vy: (temp - 0.5) * 0.18,
+      vz: (rand() - 0.5) * 0.04,
+      baseR,
+      r: baseR,
+      temp,
+      stretch: 1.0,
+      phase: rand() * Math.PI * 2,
+      swirlDir: rand() > 0.5 ? 1 : -1,
+      thermalRate: 0.16 + rand() * 0.14
+    });
+  }
+
+  let simTime = 0;
+
+  function stepPhysics(dt) {
+    simTime += dt;
+    const hSpan = GLASS_Y_MAX - GLASS_Y_MIN;
+
+    for (let i = 0; i < NUM_BLOBS; i++) {
+      const b = blobs[i];
+      const normY = (b.y - GLASS_Y_MIN) / hSpan;
+
+      // Thermal exchange: strong heating near bulb at bottom, cooling near cap at top
+      const heatZone = Math.exp(-Math.pow(normY / 0.24, 2.0));
+      const coolZone = Math.exp(-Math.pow((1.0 - normY) / 0.24, 2.0));
+      const ambientCool = 0.022 * (normY - 0.38);
+
+      b.temp += (heatZone * 0.62 - coolZone * 0.58 - ambientCool) * b.thermalRate * dt * 2.1;
+      // Subtle convective fluctuation so blobs never stagnate at equilibrium
+      b.temp += Math.sin(simTime * 0.45 + b.phase) * 0.035 * dt;
+      b.temp = Math.max(0.0, Math.min(1.0, b.temp));
+
+      // Buoyancy vs gravity (larger blobs rise slightly more decisively)
+      const buoyancy = (b.temp - 0.495) * (0.48 + b.baseR * 1.4);
+      b.vy += buoyancy * dt;
+
+      // Gentle helical convection currents inside the glass
+      const swirlAngle = simTime * 0.35 * b.swirlDir + b.phase + normY * 2.8;
+      const swirlStrength = 0.055 + 0.045 * Math.sin(simTime * 0.28 + b.phase);
+      b.vx += Math.cos(swirlAngle) * swirlStrength * dt;
+      b.vz += Math.sin(swirlAngle) * swirlStrength * dt;
+
+      // Soft centering toward central plume when rising, outward drift when cooling
+      const radialBias = b.temp > 0.52 ? -0.22 : 0.08;
+      b.vx += b.x * radialBias * dt;
+      b.vz += b.z * radialBias * dt;
+    }
+
+    // Pairwise viscous interaction: gentle merge pull at medium range, soft core separation & shear split
+    for (let i = 0; i < NUM_BLOBS; i++) {
+      const a = blobs[i];
+      for (let j = i + 1; j < NUM_BLOBS; j++) {
+        const b = blobs[j];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dz = b.z - a.z;
+        const d2 = dx * dx + dy * dy + dz * dz + 1e-5;
+        const d = Math.sqrt(d2);
+        const sumR = a.baseR + b.baseR;
+
+        if (d < sumR * 1.55) {
+          const nx = dx / d;
+          const ny = dy / d;
+          const nz = dz / d;
+
+          if (d < sumR * 0.68) {
+            // Soft core repulsion + slight vertical shear so merged blobs eventually split apart cleanly
+            const push = (sumR * 0.68 - d) * 0.65;
+            a.vx -= nx * push * dt;
+            a.vy -= ny * push * dt;
+            a.vz -= nz * push * dt;
+            b.vx += nx * push * dt;
+            b.vy += ny * push * dt;
+            b.vz += nz * push * dt;
+
+            // Thermal sharing while merged
+            const avgT = (a.temp + b.temp) * 0.5;
+            a.temp += (avgT - a.temp) * 0.4 * dt;
+            b.temp += (avgT - b.temp) * 0.4 * dt;
+          } else {
+            // Gentle surface-tension attraction encourages dramatic bridges and merges
+            const pull = 0.045 * (1.0 - d / (sumR * 1.55));
+            a.vx += nx * pull * dt;
+            a.vy += ny * pull * dt * 0.5;
+            a.vz += nz * pull * dt;
+            b.vx -= nx * pull * dt;
+            b.vy -= ny * pull * dt * 0.5;
+            b.vz -= nz * pull * dt;
+          }
+        }
+      }
+    }
+
+    // Integrate, damp, and constrain to tapered glass interior
+    const dragY = Math.exp(-1.25 * dt);
+    const dragXZ = Math.exp(-2.1 * dt);
+
+    for (let i = 0; i < NUM_BLOBS; i++) {
+      const b = blobs[i];
+      b.vy *= dragY;
+      b.vx *= dragXZ;
+      b.vz *= dragXZ;
+
+      // Clamp max speed for fluid, viscous lava motion
+      b.vy = Math.max(-0.28, Math.min(0.32, b.vy));
+
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.z += b.vz * dt;
+
+      // Vertical bounds inside bottle
+      const yMin = GLASS_Y_MIN + 0.08 + b.baseR * 0.45;
+      const yMax = GLASS_Y_MAX - 0.09 - b.baseR * 0.55;
+      if (b.y < yMin) {
+        b.y = yMin;
+        if (b.vy < 0) b.vy *= -0.15;
+      } else if (b.y > yMax) {
+        b.y = yMax;
+        if (b.vy > 0) b.vy *= -0.15;
+      }
+
+      // Radial glass wall containment
+      const allowedR = Math.max(0.015, glassRadius(b.y) - b.baseR * 0.88 - 0.032);
+      const radialDist = Math.hypot(b.x, b.z);
+      if (radialDist > allowedR) {
+        const scale = allowedR / radialDist;
+        b.x *= scale;
+        b.z *= scale;
+        // Soft inward bounce
+        const nx = b.x / allowedR;
+        const nz = b.z / allowedR;
+        const vn = b.vx * nx + b.vz * nz;
+        if (vn > 0) {
+          b.vx -= 1.35 * vn * nx;
+          b.vz -= 1.35 * vn * nz;
+        }
+      }
+
+      // Thermal expansion + organic stretch based on vertical velocity
+      b.r = b.baseR * (0.94 + 0.14 * b.temp + 0.03 * Math.sin(simTime * 1.1 + b.phase));
+      const targetStretch = 1.0 + Math.min(0.58, Math.abs(b.vy) * 2.15) - (b.y < GLASS_Y_MIN + 0.16 ? 0.14 : 0.0);
+      b.stretch += (targetStretch - b.stretch) * Math.min(1.0, dt * 3.5);
+    }
+  }
+
+  // Pre-warm physics so frame 0 is already rich, active, and mid-convection
+  for (let w = 0; w < 600; w++) {
+    stepPhysics(1 / 30);
+  }
+
+  // --- RENDER LOOP & WEBGL SETUP ---
+  function compileShader(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+  const fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+  if (!vs || !fs) return;
+
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.error('Program link error:', gl.getProgramInfoLog(program));
+    return;
+  }
+  gl.useProgram(program);
+
+  // Fullscreen triangle (covers clip space with 3 vertices, zero seam)
+  const posBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(program, 'aPos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  const uResolution = gl.getUniformLocation(program, 'uResolution');
+  const uTime = gl.getUniformLocation(program, 'uTime');
+  const uMouse = gl.getUniformLocation(program, 'uMouse');
+  const uBlobs = gl.getUniformLocation(program, 'uBlobs[0]') || gl.getUniformLocation(program, 'uBlobs');
+  const uBlobMeta = gl.getUniformLocation(program, 'uBlobMeta[0]') || gl.getUniformLocation(program, 'uBlobMeta');
+
+  const blobPosData = new Float32Array(NUM_BLOBS * 4);
+  const blobMetaData = new Float32Array(NUM_BLOBS * 4);
+
+  // Adaptive resolution scale for smooth laptop performance
+  let dprScale = Math.min(window.devicePixelRatio || 1, 1.5);
+  let canvasW = 1;
+  let canvasH = 1;
+
+  function resize() {
+    const w = Math.max(1, Math.floor(window.innerWidth * dprScale));
+    const h = Math.max(1, Math.floor(window.innerHeight * dprScale));
+    if (w !== canvasW || h !== canvasH) {
+      canvasW = w;
+      canvasH = h;
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+  resize();
+  window.addEventListener('resize', resize, { passive: true });
+
+  // Optional gentle pointer parallax (never required)
+  let targetMouseX = 0;
+  let targetMouseY = 0;
+  let smoothMouseX = 0;
+  let smoothMouseY = 0;
+  window.addEventListener('pointermove', (e) => {
+    targetMouseX = (e.clientX / window.innerWidth) * 2 - 1;
+    targetMouseY = (e.clientY / window.innerHeight) * 2 - 1;
+  }, { passive: true });
+  window.addEventListener('pointerleave', () => {
+    targetMouseX = 0;
+    targetMouseY = 0;
+  }, { passive: true });
+
+  let lastTime = performance.now();
+  let startTime = lastTime;
+  let slowFrames = 0;
+  let fastFrames = 0;
+
+  function render(now) {
+    requestAnimationFrame(render);
+
+    const rawDt = (now - lastTime) * 0.001;
+    lastTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+    // Adaptive DPR: keep silky 60fps on laptops without sudden jumps
+    if (rawDt > 0.026) {
+      slowFrames++;
+      fastFrames = 0;
+      if (slowFrames > 18 && dprScale > 0.75) {
+        dprScale = Math.max(0.75, dprScale - 0.15);
+        slowFrames = 0;
+        resize();
+      }
+    } else if (rawDt < 0.015) {
+      fastFrames++;
+      slowFrames = 0;
+      const maxDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      if (fastFrames > 90 && dprScale < maxDpr - 0.05) {
+        dprScale = Math.min(maxDpr, dprScale + 0.1);
+        fastFrames = 0;
+        resize();
+      }
+    }
+
+    stepPhysics(dt);
+
+    // Pack blob uniforms
+    for (let i = 0; i < NUM_BLOBS; i++) {
+      const b = blobs[i];
+      const idx = i * 4;
+      blobPosData[idx]     = b.x;
+      blobPosData[idx + 1] = b.y;
+      blobPosData[idx + 2] = b.z;
+      blobPosData[idx + 3] = b.r;
+
+      blobMetaData[idx]     = b.temp;
+      blobMetaData[idx + 1] = b.stretch;
+      blobMetaData[idx + 2] = b.phase;
+      blobMetaData[idx + 3] = b.vy;
+    }
+
+    smoothMouseX += (targetMouseX - smoothMouseX) * Math.min(1, dt * 2.5);
+    smoothMouseY += (targetMouseY - smoothMouseY) * Math.min(1, dt * 2.5);
+
+    const elapsed = (now - startTime) * 0.001;
+    gl.uniform2f(uResolution, canvasW, canvasH);
+    gl.uniform1f(uTime, elapsed);
+    gl.uniform2f(uMouse, smoothMouseX, smoothMouseY);
+    gl.uniform4fv(uBlobs, blobPosData);
+    gl.uniform4fv(uBlobMeta, blobMetaData);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lava Lamp</title>
+<style>
+  html,body{margin:0;height:100%;background:#050307;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #fallback{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#c9a;font:16px system-ui,sans-serif}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="fallback">WebGL is not available in this browser.</div>
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 aPos;
+void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }
+</script>
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+#define NB 9
+uniform vec2 uRes;
+uniform float uTime;
+uniform vec3 uCam;
+uniform vec3 uTgt;
+uniform float uFocal;
+uniform vec4 uB[NB];   // xyz = centre, w = radius
+uniform float uS[NB];  // vertical stretch
+
+const float GY0 = 0.9;
+const float GY1 = 3.0;
+const vec3 WARM = vec3(1.0, 0.42, 0.10);
+const vec3 PURP = vec3(0.55, 0.16, 0.95);
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+
+float glassR(float y){
+  float s = clamp((y - GY0) / (GY1 - GY0), 0.0, 1.0);
+  return 0.31 + 0.13 * sin(3.14159 * pow(s + 1e-4, 0.8)) - 0.11 * s;
+}
+float sdGlass(vec3 p){
+  float d = (length(p.xz) - glassR(p.y)) * 0.85;
+  return max(d, max(p.y - GY1, GY0 - p.y));
+}
+float sdBase(vec3 p){
+  float h = clamp(p.y / GY0, 0.0, 1.0);
+  float r = mix(0.54, 0.32, h) - 0.05 * sin(3.14159 * h);
+  float d = max((length(p.xz) - r) * 0.8, max(p.y - GY0, -p.y));
+  vec2 q = vec2(length(p.xz) - 0.325, p.y - GY0);
+  return min(d, length(q) - 0.025);
+}
+float sdCap(vec3 p){
+  float h = clamp((p.y - GY1) / 0.55, 0.0, 1.0);
+  float r = mix(0.215, 0.11, h);
+  float d = max((length(p.xz) - r) * 0.85, max(p.y - GY1 - 0.55, GY1 - p.y));
+  vec2 q = vec2(length(p.xz) - 0.205, p.y - GY1);
+  return min(d - 0.008, length(q) - 0.02);
+}
+float sdObj(vec3 p){ return min(sdBase(p), sdCap(p)); }
+
+float sdEll(vec3 p, vec3 r){
+  float k0 = length(p / r);
+  float k1 = length(p / (r * r));
+  return k0 * (k0 - 1.0) / k1;
+}
+float smin(float a, float b, float k){
+  float h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+float sdWax(vec3 p){
+  float t = uTime;
+  float d = sdEll(p - vec3(0.0, GY0 + 0.04, 0.0),
+                  vec3(0.30 + 0.015 * sin(t * 0.7), 0.13 + 0.025 * sin(t * 0.9 + 1.0), 0.30));
+  for (int i = 0; i < NB; i++) {
+    vec4 b = uB[i];
+    float s = uS[i];
+    float w = b.w / sqrt(s);
+    d = smin(d, sdEll(p - b.xyz, vec3(w, b.w * s, w)), 0.24);
+  }
+  d += 0.012 * sin(p.x * 13.0 + t * 1.1) * sin(p.y * 11.0 - t * 1.3) * sin(p.z * 12.0 + t * 0.9);
+  return max(d, sdGlass(p) + 0.022);
+}
+
+vec3 nWax(vec3 p){
+  vec2 e = vec2(0.003, -0.003);
+  return normalize(e.xyy * sdWax(p + e.xyy) + e.yyx * sdWax(p + e.yyx) + e.yxy * sdWax(p + e.yxy) + e.xxx * sdWax(p + e.xxx));
+}
+vec3 nGlass(vec3 p){
+  vec2 e = vec2(0.002, -0.002);
+  return normalize(e.xyy * sdGlass(p + e.xyy) + e.yyx * sdGlass(p + e.yyx) + e.yxy * sdGlass(p + e.yxy) + e.xxx * sdGlass(p + e.xxx));
+}
+vec3 nObj(vec3 p){
+  vec2 e = vec2(0.002, -0.002);
+  return normalize(e.xyy * sdObj(p + e.xyy) + e.yyx * sdObj(p + e.yyx) + e.yxy * sdObj(p + e.yxy) + e.xxx * sdObj(p + e.xxx));
+}
+
+// colour of the glowing lamp at a given height
+vec3 lampCol(float y){ return mix(WARM * 1.2, PURP, smoothstep(1.1, 2.7, y)); }
+
+// light from the lamp reaching a surface point
+vec3 lampLight(vec3 p, vec3 n){
+  vec3 c = vec3(0.0);
+  vec3 L1 = vec3(0.0, 1.25, 0.0) - p; float d1 = length(L1);
+  vec3 L2 = vec3(0.0, 2.4, 0.0) - p;  float d2 = length(L2);
+  c += WARM * max(dot(n, L1 / d1), 0.0) * 1.7 / (1.0 + d1 * d1 * 0.9);
+  c += PURP * max(dot(n, L2 / d2), 0.0) * 1.3 / (1.0 + d2 * d2 * 0.9);
+  return c;
+}
+
+// soft halo of light around the lamp, seen along a ray
+vec3 lampGlow(vec3 ro, vec3 rd, float tmax){
+  vec2 dxz = rd.xz;
+  float dd = max(dot(dxz, dxz), 1e-4);
+  float t = clamp(-dot(ro.xz, dxz) / dd, 0.0, tmax);
+  vec3 p = ro + rd * t;
+  float r = length(p.xz);
+  float y = clamp(p.y, GY0 + 0.2, GY1 - 0.1);
+  float dist = length(vec2(r, (p.y - y)));
+  float fall = exp(-dist * 2.2) * 0.22 + exp(-dist * 7.0) * 0.18;
+  return lampCol(y) * fall;
+}
+
+vec3 shadeEnv(vec3 ro, vec3 rd){
+  float far = 40.0;
+  float tDesk = rd.y < 0.0 ? -ro.y / rd.y : far;
+  float tWall = rd.z < 0.0 ? (-2.4 - ro.z) / rd.z : far;
+  float tPlane = min(tDesk, tWall);
+  vec3 col;
+  // lamp body (metal base and cap)
+  float tObj = far;
+  vec2 dxz = rd.xz;
+  float tc = -dot(ro.xz, dxz) / max(dot(dxz, dxz), 1e-4);
+  if (length(ro.xz + dxz * max(tc, 0.0)) < 0.6) {
+    float t = max(tc - 1.0, 0.0);
+    for (int i = 0; i < 64; i++) {
+      float d = sdObj(ro + rd * t);
+      if (d < 0.001) { tObj = t; break; }
+      t += d;
+      if (t > tc + 1.0 || t > tPlane) break;
+    }
+  }
+  if (tObj < tPlane) {
+    vec3 p = ro + rd * tObj;
+    vec3 n = nObj(p);
+    vec3 rf = reflect(rd, n);
+    float fr = 0.25 + 0.75 * pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+    vec3 base = vec3(0.05, 0.04, 0.045);
+    col = base * 0.3 + lampLight(p, n) * 0.35;
+    // anisotropic brushed metal highlight
+    float ang = atan(p.z, p.x);
+    float brush = 0.75 + 0.25 * vnoise(vec2(ang * 40.0, p.y * 2.0));
+    col += (lampGlow(p + n * 0.05, rf, 6.0) * 2.2 + vec3(0.02, 0.015, 0.02)) * fr * brush;
+    col += vec3(1.0, 0.85, 0.75) * pow(max(dot(rf, normalize(vec3(-0.6, 0.7, 0.4))), 0.0), 60.0) * 0.6;
+    col += vec3(0.6, 0.6, 1.0) * pow(max(dot(rf, normalize(vec3(0.8, 0.3, 0.5))), 0.0), 30.0) * 0.12;
+    // warm bulb glow leaking at the collar
+    col += WARM * exp(-abs(p.y - GY0) * 30.0) * 0.6;
+    return col;
+  }
+  if (tDesk < tWall) {
+    vec3 p = ro + rd * tDesk;
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float g = vnoise(vec2(p.x * 1.5, p.z * 18.0 + sin(p.x * 2.0) * 3.0));
+    float grain = 0.6 + 0.4 * sin(p.z * 60.0 + g * 9.0);
+    vec3 wood = vec3(0.07, 0.04, 0.028) * (0.7 + 0.3 * grain);
+    col = wood * 0.15 + wood * lampLight(p, n) * 3.0;
+    // contact shadow under the base
+    float r = length(p.xz);
+    col *= smoothstep(0.5, 0.9, r) * 0.7 + 0.3;
+    // glossy reflection of the lamp
+    vec3 rf = reflect(rd, n);
+    float fr = 0.04 + 0.5 * pow(1.0 - max(-rd.y, 0.0), 5.0);
+    col += lampGlow(p, rf, 8.0) * (0.6 + fr * 2.0) * (0.8 + 0.2 * g);
+    col *= smoothstep(-2.4, -2.2, p.z) * 0.6 + 0.4;
+    col *= exp(-max(tDesk - 6.0, 0.0) * 0.15);
+    return col;
+  }
+  if (tWall < far) {
+    vec3 p = ro + rd * tWall;
+    vec3 n = vec3(0.0, 0.0, 1.0);
+    float tex = 0.85 + 0.15 * vnoise(p.xy * 6.0);
+    col = vec3(0.025, 0.016, 0.03) * tex * 0.5 + vec3(0.12, 0.08, 0.12) * lampLight(p, n) * tex;
+    col *= smoothstep(-0.1, 0.4, p.y) * 0.5 + 0.5;
+    return col;
+  }
+  return vec3(0.01, 0.006, 0.012);
+}
+
+vec3 shadeWax(vec3 p, vec3 rd){
+  vec3 n = nWax(p);
+  float ndv = max(dot(n, -rd), 0.0);
+  float rim = pow(1.0 - ndv, 2.0);
+  float th = clamp(-sdWax(p - n * 0.1) / 0.1, 0.0, 1.0);
+  float hgt = smoothstep(0.9, 2.9, p.y);
+  vec3 core = vec3(1.0, 0.30, 0.05);
+  vec3 hot  = vec3(1.0, 0.70, 0.28);
+  vec3 cool = vec3(0.85, 0.16, 0.30);
+  vec3 base = mix(core, cool, hgt * 0.7);
+  float below = clamp(-n.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 c = base * (0.25 + 0.95 * below * (1.0 - hgt * 0.45));
+  c += hot * rim * (1.0 - th * 0.6) * (1.1 - hgt * 0.5);
+  c += PURP * max(n.y, 0.0) * 0.22;
+  vec3 rf = reflect(rd, n);
+  c += vec3(1.0, 0.9, 0.8) * pow(max(dot(rf, normalize(vec3(-0.5, 0.6, 0.6))), 0.0), 30.0) * 0.45;
+  return c;
+}
+
+vec3 render(vec3 ro, vec3 rd){
+  // find the glass
+  vec2 dxz = rd.xz;
+  float tc = -dot(ro.xz, dxz) / max(dot(dxz, dxz), 1e-4);
+  float tG = -1.0;
+  if (length(ro.xz + dxz * max(tc, 0.0)) < 0.45) {
+    float t = max(tc - 0.8, 0.0);
+    for (int i = 0; i < 48; i++) {
+      float d = sdGlass(ro + rd * t);
+      if (d < 0.001) { tG = t; break; }
+      t += d;
+      if (t > tc + 0.8) break;
+    }
+  }
+  if (tG < 0.0) return shadeEnv(ro, rd) + lampGlow(ro, rd, 20.0);
+
+  vec3 p = ro + rd * tG;
+  vec3 n = nGlass(p);
+  float cosi = max(dot(n, -rd), 0.0);
+  float F = 0.04 + 0.96 * pow(1.0 - cosi, 5.0);
+  vec3 rd2 = refract(rd, n, 1.0 / 1.15);
+  if (dot(rd2, rd2) < 0.5) rd2 = rd;
+
+  // march through the liquid
+  vec3 glow = vec3(0.0);
+  vec3 scat = vec3(0.0);
+  float t = 0.005;
+  bool hit = false;
+  for (int i = 0; i < 64; i++) {
+    vec3 q = p + rd2 * t;
+    float dw = sdWax(q);
+    if (dw < 0.002) { hit = true; break; }
+    if (sdGlass(q) > 0.0) break;
+    float st = clamp(dw * 0.9, 0.012, 0.12);
+    glow += vec3(1.0, 0.42, 0.12) * exp(-dw * 16.0) * st * (1.3 - smoothstep(1.0, 2.9, q.y) * 0.6);
+    float ly = smoothstep(1.0, 2.8, q.y);
+    scat += mix(vec3(0.55, 0.16, 0.18), vec3(0.30, 0.08, 0.48), ly) * (0.55 - 0.25 * ly) * st;
+    t += st;
+  }
+  vec3 trans = exp(-t * vec3(1.1, 2.4, 0.8));
+  vec3 behind;
+  if (hit) {
+    behind = shadeWax(p + rd2 * t, rd2);
+  } else {
+    vec3 pe = p + rd2 * t;
+    behind = shadeEnv(pe + rd * 0.02, rd) * 0.8 + lampGlow(pe, rd, 20.0) * 0.5;
+  }
+  vec3 col = behind * trans + scat + glow * 1.4;
+
+  // glass reflections and highlights
+  vec3 rf = reflect(rd, n);
+  vec3 env = vec3(0.02, 0.015, 0.025);
+  env += vec3(1.0, 0.92, 0.85) * smoothstep(0.93, 0.99, dot(rf, normalize(vec3(-0.6, 0.35, 0.7)))) * 1.2;
+  env += vec3(0.6, 0.65, 1.0) * smoothstep(0.96, 0.995, dot(rf, normalize(vec3(0.75, 0.2, 0.6)))) * 0.5;
+  col = mix(col, env, F) + env * 0.05;
+  col += lampGlow(ro, rd, tG) ;
+  return col;
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+  vec3 ro = uCam;
+  vec3 fw = normalize(uTgt - ro);
+  vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
+  vec3 up = cross(rt, fw);
+  vec3 rd = normalize(fw * uFocal + uv.x * rt + uv.y * up);
+
+  vec3 col = render(ro, rd);
+
+  // tone map, vignette, grain
+  col = 1.0 - exp(-col * 1.35);
+  col = pow(col, vec3(0.4545));
+  vec2 q = gl_FragCoord.xy / uRes;
+  col *= 0.35 + 0.65 * pow(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), 0.25);
+  col += (hash(gl_FragCoord.xy + fract(uTime) * 100.0) - 0.5) * 0.015;
+  gl_FragColor = vec4(col, 1.0);
+}
+</script>
+<script>
+(function () {
+  'use strict';
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' }) ||
+             canvas.getContext('experimental-webgl');
+  if (!gl) { document.getElementById('fallback').style.display = 'flex'; return; }
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  try {
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, document.getElementById('vs').textContent));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  } catch (e) {
+    console.error(e);
+    const fb = document.getElementById('fallback');
+    fb.textContent = 'Shader failed to compile.';
+    fb.style.display = 'flex';
+    return;
+  }
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  const U = {};
+  ['uRes', 'uTime', 'uCam', 'uTgt', 'uFocal', 'uB', 'uS'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+
+  // ---- wax simulation -------------------------------------------------
+  const NB = 9, GY0 = 0.9, GY1 = 3.0;
+  const glassR = y => {
+    const s = Math.min(Math.max((y - GY0) / (GY1 - GY0), 0), 1);
+    return 0.31 + 0.13 * Math.sin(Math.PI * Math.pow(s + 1e-4, 0.8)) - 0.11 * s;
+  };
+  const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const blobs = [];
+  for (let i = 0; i < NB; i++) {
+    const rising = i % 2 === 0;
+    blobs.push({
+      y: 1.05 + (i / (NB - 1)) * 1.7,
+      vy: rising ? 0.15 : -0.1,
+      T: rising ? 0.85 : 0.25,
+      R: 0.085 + rnd() * 0.085,
+      ang: rnd() * Math.PI * 2,
+      rad: rnd() * 0.12,
+      hr: 0.7 + rnd() * 0.6,
+      ph: rnd() * 10,
+      s: 1
+    });
+  }
+  const bData = new Float32Array(NB * 4);
+  const sData = new Float32Array(NB);
+
+  function simulate(dt, t) {
+    for (const b of blobs) {
+      const hot = smooth(1.45, 0.98, b.y);
+      const cold = smooth(1.9, 2.85, b.y);
+      b.T += dt * (hot * 0.42 * b.hr - cold * 0.2 / b.hr - 0.025);
+      b.T = Math.min(Math.max(b.T, 0), 1);
+      const acc = (b.T - 0.5) * 0.6 - b.vy * 0.9;
+      b.vy += acc * dt;
+      b.y += b.vy * dt;
+      const lo = 0.97, hi = 2.9 - b.R * 1.15;
+      if (b.y < lo) { b.y = lo; b.vy = Math.max(b.vy, 0); }
+      if (b.y > hi) { b.y = hi; b.vy = Math.min(b.vy, 0); b.T -= dt * 0.25; }
+      b.ang += dt * (0.12 + 0.1 * Math.sin(t * 0.3 + b.ph));
+      const rmax = Math.max(0, glassR(b.y) - b.R * 0.75 - 0.03);
+      const target = Math.min(0.13 * (0.5 + 0.5 * Math.sin(t * 0.19 + b.ph * 1.7)), rmax);
+      b.rad += (target - b.rad) * Math.min(1, dt * 1.2);
+      b.rad = Math.min(b.rad, rmax);
+      const st = 1 + Math.min(Math.abs(b.vy) * 1.8, 0.75);
+      b.s += (st - b.s) * Math.min(1, dt * 2.5);
+    }
+  }
+  // warm up so the lamp is mid-cycle on the first frame
+  for (let i = 0; i < 240; i++) simulate(1 / 30, i / 30);
+
+  // ---- rendering loop -------------------------------------------------
+  let scale = Math.min(window.devicePixelRatio || 1, 1.5) * 0.75;
+  const maxScale = Math.min(window.devicePixelRatio || 1, 1.5);
+  function resize() {
+    const w = Math.max(2, Math.floor(innerWidth * scale));
+    const h = Math.max(2, Math.floor(innerHeight * scale));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  let simTime = 8, last = performance.now(), ftAcc = 0, ftN = 0;
+  function frame(now) {
+    let dt = (now - last) / 1000;
+    last = now;
+    if (!(dt > 0)) dt = 1 / 60;
+    // adaptive resolution to keep things smooth
+    ftAcc += dt; ftN++;
+    if (dt > 0.25) { ftAcc = 0; ftN = 0; }
+    if (ftN >= 30) {
+      const avg = ftAcc / ftN;
+      if (avg > 0.024 && scale > 0.4) { scale = Math.max(0.4, scale * 0.85); resize(); }
+      else if (avg < 0.0135 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.08); resize(); }
+      ftAcc = 0; ftN = 0;
+    }
+    dt = Math.min(dt, 0.05);
+    simTime += dt;
+    simulate(dt, simTime);
+
+    for (let i = 0; i < NB; i++) {
+      const b = blobs[i];
+      bData[i * 4] = Math.cos(b.ang) * b.rad;
+      bData[i * 4 + 1] = b.y;
+      bData[i * 4 + 2] = Math.sin(b.ang) * b.rad;
+      bData[i * 4 + 3] = b.R;
+      sData[i] = b.s;
+    }
+
+    const a = Math.sin(simTime * 0.06) * 0.38;
+    const dist = 5.7 + Math.sin(simTime * 0.045) * 0.3;
+    const aspect = canvas.width / canvas.height;
+    gl.uniform2f(U.uRes, canvas.width, canvas.height);
+    gl.uniform1f(U.uTime, simTime);
+    gl.uniform3f(U.uCam, Math.sin(a) * dist, 2.15 + Math.sin(simTime * 0.05) * 0.2, Math.cos(a) * dist);
+    gl.uniform3f(U.uTgt, 0, 1.72, 0);
+    gl.uniform1f(U.uFocal, 1.35 * Math.min(1, aspect / 0.62));
+    gl.uniform4fv(U.uB, bData);
+    gl.uniform1fv(U.uS, sData);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

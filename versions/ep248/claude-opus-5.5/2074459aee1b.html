@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxy Collision</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; }
+  #label {
+    position: fixed; left: 28px; bottom: 24px; color: rgba(210,225,255,.75);
+    font: 300 13px/1.5 "Helvetica Neue", Helvetica, Arial, sans-serif;
+    letter-spacing: .22em; text-transform: uppercase; pointer-events: none;
+    text-shadow: 0 0 12px rgba(120,160,255,.5);
+  }
+  #label b { display: block; font-weight: 500; font-size: 15px; color: #fff; letter-spacing: .3em; }
+  #phase { transition: opacity 1s; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,.55) 100%);
+  }
+</style>
+</head>
+<body>
+<div id="vignette"></div>
+<div id="label"><b>Galactic Merger</b><span id="phase">Approach</span></div>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const DPR = Math.min(window.devicePixelRatio, 1.5);
+renderer.setPixelRatio(DPR);
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 500);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.9, 0.55, 0.22);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  starMat.uniforms.uScale.value = galMat.uniforms.uScale.value = innerHeight * DPR;
+});
+
+// ---------- point shader (soft glowing stars) ----------
+function makePointMaterial() {
+  return new THREE.ShaderMaterial({
+    uniforms: { uScale: { value: innerHeight * DPR }, uFade: { value: 1 } },
+    vertexShader: `
+      attribute vec3 color; attribute float size;
+      uniform float uScale; varying vec3 vC;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        float s = size * uScale / -mv.z;
+        vC = color * min(1.0, s / 1.5);           // dim sub-pixel points instead of shrinking to nothing
+        gl_PointSize = clamp(s, 1.5, 64.0);
+      }`,
+    fragmentShader: `
+      uniform float uFade; varying vec3 vC;
+      void main() {
+        vec2 p = gl_PointCoord - 0.5;
+        float d = dot(p, p);
+        float a = exp(-d * 16.0) - 0.0183;
+        if (a <= 0.0) discard;
+        gl_FragColor = vec4(vC * a * uFade, 1.0);
+      }`,
+    blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, transparent: true,
+  });
+}
+
+// ---------- distant background stars ----------
+const starMat = makePointMaterial();
+{
+  const N = 4000, pos = new Float32Array(N * 3), col = new Float32Array(N * 3), siz = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const u = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2, r = 120 + Math.random() * 80;
+    const s = Math.sqrt(1 - u * u);
+    pos.set([r * s * Math.cos(t), r * u, r * s * Math.sin(t)], i * 3);
+    const w = Math.random(), b = 0.15 + Math.pow(Math.random(), 4) * 0.7;
+    col.set([b * (0.8 + 0.2 * w), b * 0.85, b * (1.1 - 0.3 * w)], i * 3);
+    siz[i] = 0.25 + Math.random() * 0.5;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('size', new THREE.BufferAttribute(siz, 1));
+  scene.add(new THREE.Points(g, starMat));
+}
+
+// ---------- faint nebula backdrop ----------
+function glowTexture(stops) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const x = c.getContext('2d'), gr = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+  stops.forEach(([o, s]) => gr.addColorStop(o, s));
+  x.fillStyle = gr; x.fillRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const coreTex = glowTexture([[0, 'rgba(255,245,225,1)'], [0.12, 'rgba(255,220,170,.55)'],
+                             [0.4, 'rgba(255,170,110,.12)'], [1, 'rgba(0,0,0,0)']]);
+const hazeTex = glowTexture([[0, 'rgba(255,255,255,.5)'], [0.5, 'rgba(255,255,255,.12)'], [1, 'rgba(0,0,0,0)']]);
+[[-60, 20, -150, 0x2a3a88, 160], [70, -30, -140, 0x5a2266, 140], [10, 50, -170, 0x1c4a66, 120]].forEach(([x, y, z, c, s]) => {
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: hazeTex, color: c, blending: THREE.AdditiveBlending,
+    depthWrite: false, transparent: true, opacity: 0.35 }));
+  sp.position.set(x, y, z); sp.scale.setScalar(s); scene.add(sp);
+});
+
+// ---------- simulation: two massive cores + test-particle stars (Toomre-style) ----------
+const PER_GAL = 22000, N = PER_GAL * 2, EPS2 = 0.012, CORE_EPS2 = 0.09, FRICTION = 0.2;
+const pos = new Float32Array(N * 3), vel = new Float32Array(N * 3);
+const col = new Float32Array(N * 3), siz = new Float32Array(N);
+const galGeo = new THREE.BufferGeometry();
+const posAttr = new THREE.BufferAttribute(pos, 3); posAttr.setUsage(THREE.DynamicDrawUsage);
+galGeo.setAttribute('position', posAttr);
+galGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+galGeo.setAttribute('size', new THREE.BufferAttribute(siz, 1));
+const galMat = makePointMaterial();
+const galPoints = new THREE.Points(galGeo, galMat);
+galPoints.frustumCulled = false;
+scene.add(galPoints);
+
+const cores = [
+  { m: 1.0, p: new THREE.Vector3(), v: new THREE.Vector3() },
+  { m: 0.8, p: new THREE.Vector3(), v: new THREE.Vector3() },
+];
+const coreSprites = cores.map(() => {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: coreTex, blending: THREE.AdditiveBlending,
+    depthWrite: false, depthTest: false, transparent: true }));
+  scene.add(s); return s;
+});
+
+const gauss = () => { let u = 0, v = 0; while (!u) u = Math.random(); v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+
+function buildGalaxy(g, core, normal, spin, palette, offset) {
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal.clone().normalize());
+  const Rd = 0.42 * Math.sqrt(core.m), arms = 2, pitch = 0.32 + Math.random() * 0.08;
+  const armPhase = Math.random() * Math.PI * 2;
+  const p = new THREE.Vector3(), t = new THREE.Vector3();
+  for (let k = 0; k < PER_GAL; k++) {
+    const i = g * PER_GAL + k, roll = Math.random();
+    let r, th, y, bright, c;
+    if (roll < 0.14) {                                    // bulge
+      r = Math.abs(gauss()) * 0.16 * Rd / 0.42 + 0.02;
+      th = Math.random() * Math.PI * 2; y = gauss() * r * 0.6;
+      c = palette.bulge; bright = 0.55 + Math.random() * 0.4; siz[i] = 0.035 + Math.random() * 0.03;
+    } else {                                              // disk with log-spiral arms
+      r = Math.min(-Math.log(1 - Math.random() * 0.985) * Rd + 0.06, 4.2 * Rd);
+      const inArm = Math.random() < 0.72;
+      th = inArm ? Math.log(r / 0.1) / Math.tan(pitch) + armPhase + (Math.floor(Math.random() * arms) * 2 * Math.PI / arms)
+                   + gauss() * (0.22 + 0.15 * Math.random())
+                 : Math.random() * Math.PI * 2;
+      y = gauss() * 0.025;
+      const f = Math.min(1, r / (3 * Rd));
+      c = [0, 1, 2].map(j => palette.inner[j] * (1 - f) + palette.outer[j] * f);
+      bright = (inArm ? 0.45 : 0.25) + Math.random() * 0.3;
+      siz[i] = 0.03 + Math.random() * 0.035;
+      if (inArm && Math.random() < 0.035 && r > Rd * 0.6) { c = palette.hii; bright = 1.1; siz[i] = 0.09 + Math.random() * 0.08; }
+      else if (Math.random() < 0.02) { c = [1, 1, 1]; bright = 1.2; siz[i] = 0.06; }
+    }
+    p.set(r * Math.cos(th), y, r * Math.sin(th));
+    const r2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    const vc = Math.sqrt(core.m * r2 / Math.pow(r2 + EPS2, 1.5));
+    if (roll < 0.14) { // bulge: circular orbit in a random plane, mostly co-rotating
+      const rn = p.clone().normalize();
+      t.set(gauss(), gauss(), gauss()).cross(rn).normalize();
+      t.lerp(new THREE.Vector3(p.z, 0, -p.x).normalize().multiplyScalar(spin), 0.5).normalize();
+    } else t.set(p.z, 0, -p.x).normalize().multiplyScalar(spin); // angular momentum along +normal
+    t.multiplyScalar(vc).applyQuaternion(q).add(core.v);
+    p.applyQuaternion(q).add(core.p);
+    pos[i * 3] = p.x; pos[i * 3 + 1] = p.y; pos[i * 3 + 2] = p.z;
+    vel[i * 3] = t.x; vel[i * 3 + 1] = t.y; vel[i * 3 + 2] = t.z;
+    col[i * 3] = c[0] * bright * 0.55; col[i * 3 + 1] = c[1] * bright * 0.55; col[i * 3 + 2] = c[2] * bright * 0.55;
+  }
+}
+
+const PALETTES = [
+  { bulge: [1.0, 0.82, 0.55], inner: [1.0, 0.85, 0.65], outer: [0.55, 0.72, 1.0], hii: [1.0, 0.45, 0.7] },
+  { bulge: [1.0, 0.78, 0.6], inner: [0.95, 0.85, 0.8], outer: [0.6, 0.85, 1.0], hii: [0.9, 0.5, 1.0] },
+];
+let simTime = 0, merged = false, mergeTime = 0, cycle = 0;
+
+function resetSim() {
+  const M = cores[0].m + cores[1].m, s = Math.random() < 0.5 ? 1 : -1;
+  const rel = new THREE.Vector3(8.5, 0, 2.5 * s), vrel = new THREE.Vector3(-0.32, 0, -0.12 * s);
+  const ang = Math.random() * Math.PI * 2, up = new THREE.Vector3(0, 1, 0);
+  rel.applyAxisAngle(up, ang); vrel.applyAxisAngle(up, ang);
+  // keep centre of mass at origin and at rest
+  cores[0].p.copy(rel).multiplyScalar(-cores[1].m / M); cores[1].p.copy(rel).multiplyScalar(cores[0].m / M);
+  cores[0].v.copy(vrel).multiplyScalar(-cores[1].m / M); cores[1].v.copy(vrel).multiplyScalar(cores[0].m / M);
+  // orbital angular momentum direction; prograde disks (spin aligned) make the longest tails
+  const L = new THREE.Vector3().crossVectors(rel, vrel).normalize();
+  const tilt = (a, b) => L.clone().applyAxisAngle(new THREE.Vector3(1, 0, 0), a).applyAxisAngle(new THREE.Vector3(0, 0, 1), b);
+  buildGalaxy(0, cores[0], tilt(0.35 + Math.random() * 0.3, Math.random() * 0.4), 1, PALETTES[0]);
+  buildGalaxy(1, cores[1], tilt(-0.5 - Math.random() * 0.5, 0.6 + Math.random() * 0.5), 1, PALETTES[1]);
+  galGeo.attributes.color.needsUpdate = true; galGeo.attributes.size.needsUpdate = true;
+  simTime = 0; merged = false; mergeTime = 0; cycle++;
+}
+
+const d = new THREE.Vector3();
+function step(dt) {
+  // cores: mutual softened gravity + dynamical friction that grows as they overlap
+  const [A, B] = cores, M = A.m + B.m;
+  d.subVectors(B.p, A.p);
+  const r2 = d.lengthSq(), inv = 1 / Math.pow(r2 + CORE_EPS2, 1.5), k = FRICTION / (r2 + 0.6);
+  const vx = B.v.x - A.v.x, vy = B.v.y - A.v.y, vz = B.v.z - A.v.z;
+  A.v.x += (B.m * d.x * inv + k * vx * B.m / M) * dt; A.v.y += (B.m * d.y * inv + k * vy * B.m / M) * dt; A.v.z += (B.m * d.z * inv + k * vz * B.m / M) * dt;
+  B.v.x -= (A.m * d.x * inv + k * vx * A.m / M) * dt; B.v.y -= (A.m * d.y * inv + k * vy * A.m / M) * dt; B.v.z -= (A.m * d.z * inv + k * vz * A.m / M) * dt;
+  A.p.addScaledVector(A.v, dt); B.p.addScaledVector(B.v, dt);
+  if (!merged && r2 < 0.01 && (vx * vx + vy * vy + vz * vz) < 0.09) { merged = true; mergeTime = simTime; }
+
+  const ax = A.p.x, ay = A.p.y, az = A.p.z, am = A.m, bx = B.p.x, by = B.p.y, bz = B.p.z, bm = B.m;
+  for (let i = 0; i < N * 3; i += 3) {
+    const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+    let dx = ax - x, dy = ay - y, dz = az - z, q = dx * dx + dy * dy + dz * dz + EPS2;
+    let f = am / (q * Math.sqrt(q));
+    let gx = dx * f, gy = dy * f, gz = dz * f;
+    dx = bx - x; dy = by - y; dz = bz - z; q = dx * dx + dy * dy + dz * dz + EPS2;
+    f = bm / (q * Math.sqrt(q));
+    gx += dx * f; gy += dy * f; gz += dz * f;
+    const vx2 = vel[i] + gx * dt, vy2 = vel[i + 1] + gy * dt, vz2 = vel[i + 2] + gz * dt;
+    vel[i] = vx2; vel[i + 1] = vy2; vel[i + 2] = vz2;
+    pos[i] = x + vx2 * dt; pos[i + 1] = y + vy2 * dt; pos[i + 2] = z + vz2 * dt;
+  }
+  simTime += dt;
+}
+
+// ---------- main loop ----------
+const phaseEl = document.getElementById('phase');
+let phaseText = '', firstPass = false, fade = 0, fadingOut = false;
+function setPhase(t) { if (t !== phaseText) { phaseText = t; phaseEl.style.opacity = 0;
+  setTimeout(() => { phaseEl.textContent = t; phaseEl.style.opacity = 1; }, 500); } }
+
+function start() {
+  resetSim(); firstPass = false;
+  for (let i = 0; i < 50; i++) step(0.02);   // brief warm-up so arms look natural on frame one
+}
+start();
+
+const clock = new THREE.Clock();
+let camAngle = Math.random() * Math.PI * 2, camDist = 13.5;
+function frame() {
+  const real = clock.getElapsedTime();
+  requestAnimationFrame(frame);
+  const dtReal = Math.min(frameDt(), 1 / 20);
+
+  // advance physics (fixed sub-steps for stability)
+  const SUB = 3, h = dtReal * 1.05 / SUB;
+  for (let s = 0; s < SUB; s++) step(h);
+
+  // story beats
+  const sep = cores[0].p.distanceTo(cores[1].p);
+  if (sep < 2) firstPass = true;
+  if (merged) setPhase(simTime - mergeTime < 6 ? 'Coalescence' : 'Merged remnant');
+  else if (!firstPass) setPhase('Approach');
+  else if (sep < 2.2) setPhase('Close passage');
+  else setPhase('Tidal tails');
+
+  // cycle: hold the remnant for a while, then fade out and begin a new encounter
+  if (!fadingOut && ((merged && simTime - mergeTime > 24) || simTime > 85)) fadingOut = true;
+  if (fadingOut) { fade -= dtReal / 1.8; if (fade <= 0) { fade = 0; fadingOut = false; start(); } }
+  else fade = Math.min(1, fade + dtReal / 1.2);
+  const ease = fade * fade * (3 - 2 * fade);
+  galMat.uniforms.uFade.value = ease;
+
+  // glowing cores: brighten as they overlap, flare into one core after merging
+  const glow = merged ? 1.6 + 0.25 * Math.sin(real * 1.7) : 0.85 + 0.6 * Math.max(0, 1 - sep / 3);
+  cores.forEach((c, i) => {
+    const sp = coreSprites[i];
+    sp.position.copy(c.p);
+    sp.scale.setScalar((merged ? 1.9 : 1.0 + 0.3 * c.m) * glow * (i && merged ? 0.6 : 1));
+    sp.material.opacity = ease * Math.min(1, glow);
+  });
+  bloom.strength = 0.8 + (merged ? 0.35 : 0.25 * Math.max(0, 1 - sep / 3));
+
+  // slow cinematic orbit around the centre of mass
+  camAngle += dtReal * 0.06;
+  const want = 13.5 + 1.5 * Math.sin(real * 0.05) - (merged ? Math.min(2.5, (simTime - mergeTime) * 0.12) : 0);
+  camDist += (want - camDist) * Math.min(1, dtReal * 0.6);
+  const dist = camDist;
+  const elev = 0.55 + 0.3 * Math.sin(real * 0.031);
+  camera.position.set(dist * Math.cos(elev) * Math.cos(camAngle), dist * Math.sin(elev), dist * Math.cos(elev) * Math.sin(camAngle));
+  camera.lookAt(0, 0, 0);
+
+  posAttr.needsUpdate = true;
+  composer.render();
+}
+let last = performance.now();
+function frameDt() { const n = performance.now(), d = (n - last) / 1000; last = n; return d; }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

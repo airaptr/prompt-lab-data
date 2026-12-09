@@ -1,0 +1,1385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Galactic Merger — Spiral Collision Simulation</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #02030a;
+    color: #e6ecff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #glcanvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: grab;
+  }
+  #glcanvas:active {
+    cursor: grabbing;
+  }
+  .hud {
+    position: fixed;
+    left: 24px;
+    bottom: 22px;
+    pointer-events: none;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    opacity: 0.78;
+    transition: opacity 0.6s ease;
+  }
+  .hud-kicker {
+    font-size: 10px;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: rgba(168, 198, 255, 0.72);
+    font-weight: 600;
+  }
+  .hud-phase {
+    font-size: 15px;
+    letter-spacing: 0.08em;
+    font-weight: 500;
+    color: rgba(242, 246, 255, 0.92);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+  }
+  .hud-bar-wrap {
+    width: 168px;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: 3px;
+  }
+  .hud-bar {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #6da8ff, #ffdca8);
+    border-radius: 2px;
+    transition: width 0.2s linear;
+  }
+  .controls {
+    position: fixed;
+    right: 22px;
+    bottom: 20px;
+    z-index: 10;
+    display: flex;
+    gap: 8px;
+    opacity: 0.42;
+    transition: opacity 0.3s ease;
+  }
+  .controls:hover {
+    opacity: 0.92;
+  }
+  .btn {
+    background: rgba(12, 16, 32, 0.62);
+    border: 1px solid rgba(170, 195, 255, 0.22);
+    color: rgba(232, 240, 255, 0.9);
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 6px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    transition: background 0.2s ease, border-color 0.2s ease;
+  }
+  .btn:hover {
+    background: rgba(34, 48, 88, 0.72);
+    border-color: rgba(190, 214, 255, 0.5);
+  }
+  #fallback {
+    display: none;
+    position: fixed;
+    inset: 0;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 32px;
+    color: #c7d5f5;
+    font-size: 15px;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+
+<div class="hud" aria-hidden="true">
+  <div class="hud-kicker">N-Body Tidal Merger</div>
+  <div class="hud-phase" id="phaseLabel">Approach &amp; Alignment</div>
+  <div class="hud-bar-wrap"><div class="hud-bar" id="phaseBar"></div></div>
+</div>
+
+<div class="controls">
+  <button class="btn" id="btnReset" title="Restart merger">Restart</button>
+  <button class="btn" id="btnPause" title="Pause / Resume">Pause</button>
+</div>
+
+<div id="fallback">WebGL2 is required to view this galactic merger simulation.</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('glcanvas');
+  const phaseLabel = document.getElementById('phaseLabel');
+  const phaseBar = document.getElementById('phaseBar');
+  const btnReset = document.getElementById('btnReset');
+  const btnPause = document.getElementById('btnPause');
+
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: false
+  });
+
+  if (!gl) {
+    document.getElementById('fallback').style.display = 'flex';
+    return;
+  }
+
+  // Enable float render targets if available for true HDR bloom
+  let hasFloatFBO = !!gl.getExtension('EXT_color_buffer_float');
+
+  // ---------------------------------------------------------------------------
+  // GLSL SHADERS
+  // ---------------------------------------------------------------------------
+
+  const STAR_VS = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec3 a_pos;
+  layout(location = 1) in vec4 a_color;   // rgb + base brightness
+  layout(location = 2) in vec2 a_meta;    // x = size, y = starburst/sparkle seed
+
+  uniform mat4 u_viewProj;
+  uniform float u_pixelRatio;
+  uniform float u_time;
+  uniform float u_fade;
+  uniform float u_starburst;
+
+  out vec3 v_color;
+  out float v_alpha;
+  out float v_sparkle;
+
+  void main() {
+    vec4 clip = u_viewProj * vec4(a_pos, 1.0);
+    gl_Position = clip;
+
+    float dist = max(clip.w, 1.5);
+    float twinkle = 0.88 + 0.12 * sin(u_time * (1.7 + a_meta.y * 3.1) + a_meta.y * 62.83);
+
+    // Subtle starburst brightening for outer-arm young stars during merger
+    float burst = 1.0 + u_starburst * smoothstep(0.55, 1.0, a_meta.y) * 0.55;
+
+    float ptSize = (a_meta.x * 165.0 * u_pixelRatio) / dist;
+    gl_PointSize = clamp(ptSize * twinkle, 1.15 * u_pixelRatio, 26.0 * u_pixelRatio);
+
+    v_color = a_color.rgb * burst;
+    // Attenuate slightly if point is clamped small so density stays balanced
+    v_alpha = a_color.a * twinkle * u_fade;
+    v_sparkle = a_meta.y;
+  }
+  `;
+
+  const STAR_FS = `#version 300 es
+  precision highp float;
+
+  in vec3 v_color;
+  in float v_alpha;
+  in float v_sparkle;
+
+  out vec4 outColor;
+
+  void main() {
+    vec2 uv = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(uv, uv);
+    if (r2 > 1.0) discard;
+
+    // Hot white-tinted stellar core + soft exponential halo
+    float core = exp(-r2 * 10.5);
+    float halo = exp(-r2 * 2.6) * 0.42;
+
+    // Subtle 4-point diffraction spikes on the brightest foreground stars
+    float spike = 0.0;
+    if (v_sparkle > 0.92) {
+      float ax = exp(-abs(uv.y) * 18.0) * exp(-abs(uv.x) * 3.2);
+      float ay = exp(-abs(uv.x) * 18.0) * exp(-abs(uv.y) * 3.2);
+      spike = (ax + ay) * 0.35 * (v_sparkle - 0.92) * 12.5;
+    }
+
+    float intensity = (core + halo + spike) * v_alpha;
+    vec3 col = mix(v_color, vec3(1.0, 0.99, 0.96), core * 0.62);
+    outColor = vec4(col * intensity, intensity);
+  }
+  `;
+
+  const NEBULA_VS = `#version 300 es
+  precision highp float;
+
+  layout(location = 0) in vec3 a_pos;
+  layout(location = 1) in vec4 a_color;   // rgb + opacity
+  layout(location = 2) in vec2 a_meta;    // x = radius, y = phase/type
+
+  uniform mat4 u_viewProj;
+  uniform float u_pixelRatio;
+  uniform float u_fade;
+  uniform float u_starburst;
+
+  out vec3 v_color;
+  out float v_alpha;
+  out float v_seed;
+
+  void main() {
+    vec4 clip = u_viewProj * vec4(a_pos, 1.0);
+    gl_Position = clip;
+
+    float dist = max(clip.w, 2.0);
+    float sz = (a_meta.x * 260.0 * u_pixelRatio) / dist;
+    gl_PointSize = clamp(sz, 8.0 * u_pixelRatio, 260.0 * u_pixelRatio);
+
+    // Slight warm/rose boost during close encounters
+    vec3 burstTint = mix(a_color.rgb, vec3(1.0, 0.56, 0.78), u_starburst * 0.22 * step(0.5, a_meta.y));
+    v_color = burstTint * (1.0 + u_starburst * 0.38);
+    v_alpha = a_color.a * u_fade;
+    v_seed = a_meta.y;
+  }
+  `;
+
+  const NEBULA_FS = `#version 300 es
+  precision highp float;
+
+  in vec3 v_color;
+  in float v_alpha;
+  in float v_seed;
+
+  out vec4 outColor;
+
+  void main() {
+    vec2 uv = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(uv, uv);
+    if (r2 > 1.0) discard;
+
+    // Smooth radial cloud falloff with subtle organic asymmetry
+    float ang = atan(uv.y, uv.x);
+    float wobble = 1.0 + 0.14 * sin(ang * 2.0 + v_seed * 19.0) * smoothstep(0.0, 0.7, r2);
+    float falloff = exp(-r2 * 3.1 * wobble) * smoothstep(1.0, 0.15, r2);
+
+    float intensity = falloff * v_alpha;
+    outColor = vec4(v_color * intensity, intensity);
+  }
+  `;
+
+  const QUAD_VS = `#version 300 es
+  precision highp float;
+  out vec2 v_uv;
+  void main() {
+    vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    v_uv = pos;
+    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+  }
+  `;
+
+  const BLUR_FS = `#version 300 es
+  precision highp float;
+  in vec2 v_uv;
+  uniform sampler2D u_tex;
+  uniform vec2 u_dir;
+  uniform float u_threshold;
+  out vec4 outColor;
+
+  void main() {
+    const float weights[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    vec3 sum = vec3(0.0);
+
+    vec3 c0 = texture(u_tex, v_uv).rgb;
+    if (u_threshold > 0.0) {
+      float lum = dot(c0, vec3(0.2126, 0.7152, 0.0722));
+      c0 *= smoothstep(u_threshold, u_threshold + 0.65, lum);
+    }
+    sum += c0 * weights[0];
+
+    for (int i = 1; i < 5; i++) {
+      vec2 off = u_dir * float(i);
+      vec3 cp = texture(u_tex, v_uv + off).rgb;
+      vec3 cm = texture(u_tex, v_uv - off).rgb;
+      if (u_threshold > 0.0) {
+        float lp = dot(cp, vec3(0.2126, 0.7152, 0.0722));
+        float lm = dot(cm, vec3(0.2126, 0.7152, 0.0722));
+        cp *= smoothstep(u_threshold, u_threshold + 0.65, lp);
+        cm *= smoothstep(u_threshold, u_threshold + 0.65, lm);
+      }
+      sum += (cp + cm) * weights[i];
+    }
+    outColor = vec4(sum, 1.0);
+  }
+  `;
+
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 v_uv;
+  uniform sampler2D u_scene;
+  uniform sampler2D u_bloom1;
+  uniform sampler2D u_bloom2;
+  uniform float u_exposure;
+  out vec4 outColor;
+
+  vec3 aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  }
+
+  void main() {
+    vec3 scene = texture(u_scene, v_uv).rgb;
+    vec3 bloom = texture(u_bloom1, v_uv).rgb * 0.65 + texture(u_bloom2, v_uv).rgb * 0.95;
+
+    // Deep cosmic background gradient
+    vec2 centered = v_uv * 2.0 - 1.0;
+    float r2 = dot(centered, centered);
+    vec3 bg = mix(vec3(0.011, 0.015, 0.036), vec3(0.003, 0.004, 0.011), clamp(r2 * 0.65, 0.0, 1.0));
+
+    vec3 hdr = bg + scene + bloom;
+    vec3 mapped = aces(hdr * u_exposure);
+
+    // Subtle filmic vignette
+    float vig = 1.0 - smoothstep(0.65, 1.85, r2) * 0.34;
+    mapped *= vig;
+
+    // Gamma correction
+    mapped = pow(mapped, vec3(1.0 / 2.2));
+    outColor = vec4(mapped, 1.0);
+  }
+  `;
+
+  // ---------------------------------------------------------------------------
+  // 3D MATH UTILITIES
+  // ---------------------------------------------------------------------------
+  function mat4Perspective(out, fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy * 0.5);
+    const nf = 1.0 / (near - far);
+    out[0] = f / aspect; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = f; out[6] = 0; out[7] = 0;
+    out[8] = 0; out[9] = 0; out[10] = (far + near) * nf; out[11] = -1;
+    out[12] = 0; out[13] = 0; out[14] = (2 * far * near) * nf; out[15] = 0;
+    return out;
+  }
+
+  function mat4LookAt(out, eye, center, up) {
+    let zx = eye[0] - center[0], zy = eye[1] - center[1], zz = eye[2] - center[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    out[15] = 1;
+    return out;
+  }
+
+  function mat4Multiply(out, a, b) {
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+      out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  // Deterministic fast PRNG (Mulberry32) so every run looks rich and balanced
+  let rngState = 133791;
+  function rand() {
+    rngState |= 0;
+    rngState = (rngState + 0x6D2B79F5) | 0;
+    let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  function randGauss() {
+    const u1 = Math.max(1e-6, rand());
+    const u2 = rand();
+    return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(6.2831853 * u2);
+  }
+
+  // ---------------------------------------------------------------------------
+  // ASTROPHYSICAL SIMULATION ENGINE
+  // ---------------------------------------------------------------------------
+  const STAR_COUNT_A = 26000;
+  const STAR_COUNT_B = 20000;
+  const STAR_COUNT = STAR_COUNT_A + STAR_COUNT_B;
+
+  const NEBULA_COUNT_A = 880;
+  const NEBULA_COUNT_B = 720;
+  const CORE_SPRITES = 24;
+  const NEBULA_COUNT = NEBULA_COUNT_A + NEBULA_COUNT_B + CORE_SPRITES;
+
+  const BG_STAR_COUNT = 3200;
+
+  // Star arrays (Structure of Arrays for fast CPU physics + direct GPU upload)
+  const starPos = new Float32Array(STAR_COUNT * 3);
+  const starVel = new Float32Array(STAR_COUNT * 3);
+  const starCol = new Float32Array(STAR_COUNT * 4);
+  const starMeta = new Float32Array(STAR_COUNT * 2);
+
+  // Nebula cloud arrays
+  const nebPos = new Float32Array(NEBULA_COUNT * 3);
+  const nebVel = new Float32Array(NEBULA_COUNT * 3);
+  const nebCol = new Float32Array(NEBULA_COUNT * 4);
+  const nebMeta = new Float32Array(NEBULA_COUNT * 2);
+
+  // Background stars (static deep field)
+  const bgPos = new Float32Array(BG_STAR_COUNT * 3);
+  const bgCol = new Float32Array(BG_STAR_COUNT * 4);
+  const bgMeta = new Float32Array(BG_STAR_COUNT * 2);
+
+  function initBackgroundStars() {
+    rngState = 90210;
+    for (let i = 0; i < BG_STAR_COUNT; i++) {
+      // Distribute on a distant sphere (radius 180..320)
+      const u = rand() * 2 - 1;
+      const phi = rand() * Math.PI * 2;
+      const s = Math.sqrt(1 - u * u);
+      const r = 185 + rand() * 140;
+      bgPos[i * 3 + 0] = r * s * Math.cos(phi);
+      bgPos[i * 3 + 1] = r * s * Math.sin(phi);
+      bgPos[i * 3 + 2] = r * u;
+
+      // Realistic stellar spectral tint (blue-white, pure white, pale gold, soft orange)
+      const temp = rand();
+      let cr, cg, cb;
+      if (temp < 0.25) {
+        cr = 0.68; cg = 0.82; cb = 1.0;
+      } else if (temp < 0.68) {
+        cr = 0.92; cg = 0.95; cb = 1.0;
+      } else if (temp < 0.90) {
+        cr = 1.0; cg = 0.91; cb = 0.76;
+      } else {
+        cr = 1.0; cg = 0.72; cb = 0.56;
+      }
+      const bright = Math.pow(rand(), 3.2) * 0.72 + 0.08;
+      bgCol[i * 4 + 0] = cr;
+      bgCol[i * 4 + 1] = cg;
+      bgCol[i * 4 + 2] = cb;
+      bgCol[i * 4 + 3] = bright;
+
+      bgMeta[i * 2 + 0] = 0.9 + Math.pow(rand(), 4.0) * 3.8;
+      bgMeta[i * 2 + 1] = rand();
+    }
+  }
+
+  // Two massive galaxy cores (Plummer potential + dynamical friction)
+  const coreA = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, mass: 145.0, eps2: 1.65 * 1.65 };
+  const coreB = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, mass: 108.0, eps2: 1.48 * 1.48 };
+
+  const CYCLE_DURATION = 56.0; // seconds per full merger cycle
+  let simElapsed = 0.0;
+  let simCycleIndex = 0;
+  let minCoreDist = 999.0;
+  let starburstLevel = 0.0;
+  let mergerGlow = 0.0;
+
+  function buildGalaxy(opts) {
+    const {
+      core,
+      starOffset,
+      starCount,
+      nebOffset,
+      nebCount,
+      radius,
+      arms,
+      armTwist,
+      tiltX,
+      tiltY,
+      spinDir,
+      palette
+    } = opts;
+
+    const cx = Math.cos(tiltX), sx = Math.sin(tiltX);
+    const cy = Math.cos(tiltY), sy = Math.sin(tiltY);
+
+    function toWorld(lx, ly, lz) {
+      // Rotate around X then Y
+      const y1 = ly * cx - lz * sx;
+      const z1 = ly * sx + lz * cx;
+      const x2 = lx * cy + z1 * sy;
+      const z2 = -lx * sy + z1 * cy;
+      return [x2, y1, z2];
+    }
+
+    const G = 1.0;
+    const M = core.mass;
+    const eps2 = core.eps2;
+
+    // Populate stars
+    for (let i = 0; i < starCount; i++) {
+      const idx = starOffset + i;
+      const frac = rand();
+
+      let r, theta, z, isBulge = false, isKnot = false;
+      if (frac < 0.22) {
+        // Dense luminous central bulge / bar
+        isBulge = true;
+        r = Math.pow(rand(), 1.75) * (radius * 0.26);
+        theta = rand() * Math.PI * 2;
+        z = randGauss() * (0.28 + r * 0.16);
+      } else {
+        // Logarithmic spiral arms + exponential disk
+        const u = Math.pow(rand(), 0.78);
+        r = 0.55 + u * (radius - 0.55);
+        const armIndex = i % arms;
+        const baseAngle = (armIndex / arms) * Math.PI * 2;
+        const spiralAngle = spinDir * armTwist * Math.log(1.0 + r * 0.72);
+
+        // Tighter scatter near inner arms, broader in outer disk
+        const armSpread = (0.17 + 0.28 * (r / radius)) * (rand() < 0.18 ? 2.4 : 1.0);
+        theta = baseAngle + spiralAngle + randGauss() * armSpread;
+
+        // Thin disk vertically
+        z = randGauss() * (0.14 + 0.04 * r);
+        isKnot = (!isBulge && Math.abs(armSpread) < 0.45 && rand() < 0.075 && r > radius * 0.22);
+      }
+
+      const lx = r * Math.cos(theta);
+      const ly = r * Math.sin(theta);
+
+      // Circular velocity in Plummer potential: v = sqrt(G*M*r^2 / (r^2 + eps^2)^1.5)
+      const r2 = r * r;
+      const vCirc = Math.sqrt((G * M * r2) / Math.pow(r2 + eps2, 1.5));
+      const vDisp = isBulge ? 0.18 * vCirc : 0.035 * vCirc;
+
+      const vtx = -spinDir * Math.sin(theta) * vCirc + randGauss() * vDisp;
+      const vty =  spinDir * Math.cos(theta) * vCirc + randGauss() * vDisp;
+      const vtz = randGauss() * (vDisp * 0.55);
+
+      const p = toWorld(lx, ly, z);
+      const v = toWorld(vtx, vty, vtz);
+
+      starPos[idx * 3 + 0] = core.x + p[0];
+      starPos[idx * 3 + 1] = core.y + p[1];
+      starPos[idx * 3 + 2] = core.z + p[2];
+
+      starVel[idx * 3 + 0] = core.vx + v[0];
+      starVel[idx * 3 + 1] = core.vy + v[1];
+      starVel[idx * 3 + 2] = core.vz + v[2];
+
+      // Color gradient from warm golden core to vivid blue/cyan spiral arms + magenta H-II knots
+      const rn = Math.min(1.0, r / radius);
+      let cr, cg, cb, alpha, size;
+      if (isBulge) {
+        const t = Math.min(1.0, r / (radius * 0.26));
+        cr = palette.core[0] * (1 - t) + palette.mid[0] * t;
+        cg = palette.core[1] * (1 - t) + palette.mid[1] * t;
+        cb = palette.core[2] * (1 - t) + palette.mid[2] * t;
+        alpha = 0.24 + (1.0 - t) * 0.34;
+        size = 1.35 + Math.pow(rand(), 2.5) * 1.9;
+      } else if (isKnot) {
+        // H-II star-forming rose-magenta / bright cyan-white knots along spiral arms
+        if (rand() < 0.58) {
+          cr = 1.0; cg = 0.42; cb = 0.72;
+        } else {
+          cr = 0.62; cg = 0.90; cb = 1.0;
+        }
+        alpha = 0.36 + rand() * 0.38;
+        size = 1.7 + rand() * 2.4;
+      } else {
+        const t = Math.pow(rn, 0.75);
+        cr = palette.mid[0] * (1 - t) + palette.arm[0] * t;
+        cg = palette.mid[1] * (1 - t) + palette.arm[1] * t;
+        cb = palette.mid[2] * (1 - t) + palette.arm[2] * t;
+        // Subtle per-star spectral variation
+        const jitter = (rand() - 0.5) * 0.14;
+        cr = Math.min(1.0, Math.max(0.1, cr + jitter));
+        cg = Math.min(1.0, Math.max(0.1, cg + jitter * 0.6));
+        cb = Math.min(1.0, Math.max(0.1, cb - jitter * 0.5));
+        alpha = (0.18 + Math.pow(rand(), 2.2) * 0.36) * (1.0 - rn * 0.25);
+        size = 1.15 + Math.pow(rand(), 3.0) * 2.5;
+      }
+
+      starCol[idx * 4 + 0] = cr;
+      starCol[idx * 4 + 1] = cg;
+      starCol[idx * 4 + 2] = cb;
+      starCol[idx * 4 + 3] = alpha;
+
+      starMeta[idx * 2 + 0] = size;
+      starMeta[idx * 2 + 1] = isKnot ? (0.75 + rand() * 0.25) : rand();
+    }
+
+    // Populate volumetric nebula / dust gas clouds along the same arms
+    for (let i = 0; i < nebCount; i++) {
+      const idx = nebOffset + i;
+      const isCoreCloud = i < nebCount * 0.24;
+      let r, theta, z;
+      if (isCoreCloud) {
+        r = Math.pow(rand(), 1.5) * (radius * 0.28);
+        theta = rand() * Math.PI * 2;
+        z = randGauss() * 0.25;
+      } else {
+        r = 0.9 + Math.pow(rand(), 0.85) * (radius * 0.92);
+        const armIndex = i % arms;
+        const baseAngle = (armIndex / arms) * Math.PI * 2;
+        const spiralAngle = spinDir * armTwist * Math.log(1.0 + r * 0.72);
+        theta = baseAngle + spiralAngle + randGauss() * 0.24;
+        z = randGauss() * 0.16;
+      }
+
+      const lx = r * Math.cos(theta);
+      const ly = r * Math.sin(theta);
+      const r2 = r * r;
+      const vCirc = Math.sqrt((G * M * r2) / Math.pow(r2 + eps2, 1.5));
+
+      const p = toWorld(lx, ly, z);
+      const v = toWorld(-spinDir * Math.sin(theta) * vCirc, spinDir * Math.cos(theta) * vCirc, 0);
+
+      nebPos[idx * 3 + 0] = core.x + p[0];
+      nebPos[idx * 3 + 1] = core.y + p[1];
+      nebPos[idx * 3 + 2] = core.z + p[2];
+
+      nebVel[idx * 3 + 0] = core.vx + v[0];
+      nebVel[idx * 3 + 1] = core.vy + v[1];
+      nebVel[idx * 3 + 2] = core.vz + v[2];
+
+      const rn = Math.min(1.0, r / radius);
+      if (isCoreCloud) {
+        nebCol[idx * 4 + 0] = palette.core[0];
+        nebCol[idx * 4 + 1] = palette.core[1] * 0.92;
+        nebCol[idx * 4 + 2] = palette.core[2] * 0.82;
+        nebCol[idx * 4 + 3] = 0.042 + (1.0 - rn) * 0.032;
+        nebMeta[idx * 2 + 0] = 3.2 + rand() * 3.8;
+        nebMeta[idx * 2 + 1] = rand() * 0.45;
+      } else {
+        const isH2 = rand() < 0.22;
+        if (isH2) {
+          nebCol[idx * 4 + 0] = 0.95;
+          nebCol[idx * 4 + 1] = 0.34;
+          nebCol[idx * 4 + 2] = 0.65;
+          nebCol[idx * 4 + 3] = 0.024 + rand() * 0.018;
+          nebMeta[idx * 2 + 1] = 0.55 + rand() * 0.45;
+        } else {
+          nebCol[idx * 4 + 0] = palette.neb[0];
+          nebCol[idx * 4 + 1] = palette.neb[1];
+          nebCol[idx * 4 + 2] = palette.neb[2];
+          nebCol[idx * 4 + 3] = (0.022 + rand() * 0.022) * (1.0 - rn * 0.35);
+          nebMeta[idx * 2 + 1] = rand() * 0.5;
+        }
+        nebMeta[idx * 2 + 0] = 3.8 + rand() * 5.2;
+      }
+    }
+  }
+
+  function updateCoreSprites(coreDist) {
+    // 24 layered volumetric core glow sprites anchored to Core A, Core B, and their midpoint during merger
+    const baseIdx = NEBULA_COUNT_A + NEBULA_COUNT_B;
+    const mergeBlend = Math.max(0.0, Math.min(1.0, 1.0 - (coreDist - 0.8) / 5.5));
+    mergerGlow = mergeBlend;
+
+    const midX = (coreA.x * coreA.mass + coreB.x * coreB.mass) / (coreA.mass + coreB.mass);
+    const midY = (coreA.y * coreA.mass + coreB.y * coreB.mass) / (coreA.mass + coreB.mass);
+    const midZ = (coreA.z * coreA.mass + coreB.z * coreB.mass) / (coreA.mass + coreB.mass);
+
+    // 8 sprites on Core A, 8 on Core B, 8 on merged super-core
+    for (let k = 0; k < 8; k++) {
+      const t = k / 7;
+      // Core A
+      const iA = baseIdx + k;
+      nebPos[iA * 3 + 0] = coreA.x;
+      nebPos[iA * 3 + 1] = coreA.y;
+      nebPos[iA * 3 + 2] = coreA.z;
+      nebCol[iA * 4 + 0] = 1.0;
+      nebCol[iA * 4 + 1] = 0.90 - t * 0.24;
+      nebCol[iA * 4 + 2] = 0.72 - t * 0.28;
+      nebCol[iA * 4 + 3] = (0.28 * Math.pow(1 - t, 1.6) + 0.04) * (1.0 - mergeBlend * 0.35);
+      nebMeta[iA * 2 + 0] = 1.6 + t * 9.5;
+      nebMeta[iA * 2 + 1] = 0.1;
+
+      // Core B
+      const iB = baseIdx + 8 + k;
+      nebPos[iB * 3 + 0] = coreB.x;
+      nebPos[iB * 3 + 1] = coreB.y;
+      nebPos[iB * 3 + 2] = coreB.z;
+      nebCol[iB * 4 + 0] = 1.0;
+      nebCol[iB * 4 + 1] = 0.86 - t * 0.20;
+      nebCol[iB * 4 + 2] = 0.78 - t * 0.18;
+      nebCol[iB * 4 + 3] = (0.24 * Math.pow(1 - t, 1.6) + 0.035) * (1.0 - mergeBlend * 0.35);
+      nebMeta[iB * 2 + 0] = 1.4 + t * 8.2;
+      nebMeta[iB * 2 + 1] = 0.2;
+
+      // Unified radiant merged core glow (intensifies dramatically as cores coalesce)
+      const iM = baseIdx + 16 + k;
+      nebPos[iM * 3 + 0] = midX;
+      nebPos[iM * 3 + 1] = midY;
+      nebPos[iM * 3 + 2] = midZ;
+      nebCol[iM * 4 + 0] = 1.0;
+      nebCol[iM * 4 + 1] = 0.95 - t * 0.22;
+      nebCol[iM * 4 + 2] = 0.84 - t * 0.25;
+      nebCol[iM * 4 + 3] = (0.38 * Math.pow(1 - t, 1.4) + 0.05) * mergeBlend * (1.0 + 0.18 * Math.sin(simElapsed * 1.4 + t * 3.0));
+      nebMeta[iM * 2 + 0] = 2.2 + t * 14.5;
+      nebMeta[iM * 2 + 1] = 0.3;
+    }
+  }
+
+  function resetSimulation(cycleSeed) {
+    simElapsed = 0.0;
+    minCoreDist = 999.0;
+    starburstLevel = 0.0;
+    mergerGlow = 0.0;
+
+    rngState = 424242 + cycleSeed * 7919;
+
+    // Slight variation in approach angle across cycles so every replay feels fresh
+    const angleVar = (cycleSeed % 4) * 0.28;
+    const totalMass = coreA.mass + coreB.mass;
+
+    // Grazing prograde orbit tuned for:
+    // 0-8s approach -> ~8s first close passage (d~7.2) -> 16-20s apocenter tidal tails (d~16.3)
+    // -> 26-36s second passage & inspiral -> 40-56s unified radiant core
+    const sepX = 24.0;
+    const sepY = -9.0;
+    const sepZ = 3.0 * Math.cos(angleVar);
+
+    const relVx = -1.90;
+    const relVy =  2.95;
+    const relVz = -0.28 * Math.sin(angleVar);
+
+    const fracA = coreB.mass / totalMass;
+    const fracB = coreA.mass / totalMass;
+
+    coreA.x = -sepX * fracA;
+    coreA.y = -sepY * fracA;
+    coreA.z = -sepZ * fracA;
+    coreA.vx = -relVx * fracA;
+    coreA.vy = -relVy * fracA;
+    coreA.vz = -relVz * fracA;
+
+    coreB.x =  sepX * fracB;
+    coreB.y =  sepY * fracB;
+    coreB.z =  sepZ * fracB;
+    coreB.vx =  relVx * fracB;
+    coreB.vy =  relVy * fracB;
+    coreB.vz =  relVz * fracB;
+
+    // Galaxy A: Grand warm-gold core & royal sapphire-blue spiral arms
+    buildGalaxy({
+      core: coreA,
+      starOffset: 0,
+      starCount: STAR_COUNT_A,
+      nebOffset: 0,
+      nebCount: NEBULA_COUNT_A,
+      radius: 9.6,
+      arms: 2,
+      armTwist: 3.15,
+      tiltX: 0.34 + 0.08 * Math.sin(angleVar),
+      tiltY: -0.22,
+      spinDir: 1.0,
+      palette: {
+        core: [1.0, 0.90, 0.68],
+        mid:  [0.92, 0.85, 0.95],
+        arm:  [0.36, 0.64, 1.0],
+        neb:  [0.24, 0.48, 0.95]
+      }
+    });
+
+    // Galaxy B: Creamy amber-peach core & icy cyan-violet spiral arms
+    buildGalaxy({
+      core: coreB,
+      starOffset: STAR_COUNT_A,
+      starCount: STAR_COUNT_B,
+      nebOffset: NEBULA_COUNT_A,
+      nebCount: NEBULA_COUNT_B,
+      radius: 8.2,
+      arms: 2,
+      armTwist: 2.95,
+      tiltX: -0.38,
+      tiltY: 0.28 + 0.08 * Math.cos(angleVar),
+      spinDir: 1.0,
+      palette: {
+        core: [1.0, 0.84, 0.62],
+        mid:  [0.98, 0.82, 0.88],
+        arm:  [0.38, 0.84, 1.0],
+        neb:  [0.32, 0.62, 0.92]
+      }
+    });
+
+    // Brief warm-up so arms are smoothly in motion on frame 0
+    for (let w = 0; w < 4; w++) {
+      stepPhysics(0.03, false);
+    }
+    simElapsed = 0.0;
+    const d0 = Math.hypot(coreB.x - coreA.x, coreB.y - coreA.y, coreB.z - coreA.z);
+    updateCoreSprites(d0);
+  }
+
+  function stepPhysics(dt, advanceClock = true) {
+    // 1. Integrate the two galaxy cores with Plummer gravity + dynamical friction
+    const dx = coreB.x - coreA.x;
+    const dy = coreB.y - coreA.y;
+    const dz = coreB.z - coreA.z;
+    const dist2 = dx * dx + dy * dy + dz * dz;
+    const dist = Math.sqrt(dist2);
+
+    const coreSoft2 = 3.2 * 3.2;
+    const invR3 = 1.0 / Math.pow(dist2 + coreSoft2, 1.5);
+
+    let axA =  dx * coreB.mass * invR3;
+    let ayA =  dy * coreB.mass * invR3;
+    let azA =  dz * coreB.mass * invR3;
+
+    let axB = -dx * coreA.mass * invR3;
+    let ayB = -dy * coreA.mass * invR3;
+    let azB = -dz * coreA.mass * invR3;
+
+    // Chandrasekhar-inspired dynamical friction when dark-matter halos overlap
+    // Tuned for a wide first apocenter (huge tidal tails) followed by clean coalescence
+    const haloScale = 12.0;
+    const overlap = Math.exp(-dist2 / (haloScale * haloScale));
+    const lateBoost = simElapsed > 20.0 ? (1.0 + Math.min(3.5, (simElapsed - 20.0) * 0.22)) : 1.0;
+    const drag = 0.062 * overlap * lateBoost;
+
+    const rvx = coreB.vx - coreA.vx;
+    const rvy = coreB.vy - coreA.vy;
+    const rvz = coreB.vz - coreA.vz;
+
+    const totalM = coreA.mass + coreB.mass;
+    const fA = coreB.mass / totalM;
+    const fB = coreA.mass / totalM;
+
+    axA +=  rvx * drag * fA;
+    ayA +=  rvy * drag * fA;
+    azA +=  rvz * drag * fA;
+
+    axB -=  rvx * drag * fB;
+    ayB -=  rvy * drag * fB;
+    azB -=  rvz * drag * fB;
+
+    coreA.vx += axA * dt;
+    coreA.vy += ayA * dt;
+    coreA.vz += azA * dt;
+    coreB.vx += axB * dt;
+    coreB.vy += ayB * dt;
+    coreB.vz += azB * dt;
+
+    coreA.x += coreA.vx * dt;
+    coreA.y += coreA.vy * dt;
+    coreA.z += coreA.vz * dt;
+    coreB.x += coreB.vx * dt;
+    coreB.y += coreB.vy * dt;
+    coreB.z += coreB.vz * dt;
+
+    // 2. Integrate all stars in the combined potential of both cores
+    const cAx = coreA.x, cAy = coreA.y, cAz = coreA.z, mA = coreA.mass, eA = coreA.eps2;
+    const cBx = coreB.x, cBy = coreB.y, cBz = coreB.z, mB = coreB.mass, eB = coreB.eps2;
+
+    for (let i = 0, i3 = 0; i < STAR_COUNT; i++, i3 += 3) {
+      const px = starPos[i3];
+      const py = starPos[i3 + 1];
+      const pz = starPos[i3 + 2];
+
+      const dAx = cAx - px, dAy = cAy - py, dAz = cAz - pz;
+      const rA2 = dAx * dAx + dAy * dAy + dAz * dAz + eA;
+      const fA3 = mA / (rA2 * Math.sqrt(rA2));
+
+      const dBx = cBx - px, dBy = cBy - py, dBz = cBz - pz;
+      const rB2 = dBx * dBx + dBy * dBy + dBz * dBz + eB;
+      const fB3 = mB / (rB2 * Math.sqrt(rB2));
+
+      const vx = starVel[i3]     + (dAx * fA3 + dBx * fB3) * dt;
+      const vy = starVel[i3 + 1] + (dAy * fA3 + dBy * fB3) * dt;
+      const vz = starVel[i3 + 2] + (dAz * fA3 + dBz * fB3) * dt;
+
+      starVel[i3]     = vx;
+      starVel[i3 + 1] = vy;
+      starVel[i3 + 2] = vz;
+
+      starPos[i3]     = px + vx * dt;
+      starPos[i3 + 1] = py + vy * dt;
+      starPos[i3 + 2] = pz + vz * dt;
+    }
+
+    // 3. Integrate volumetric nebula clouds (excluding the 24 core sprites)
+    const activeNeb = NEBULA_COUNT_A + NEBULA_COUNT_B;
+    for (let i = 0, i3 = 0; i < activeNeb; i++, i3 += 3) {
+      const px = nebPos[i3];
+      const py = nebPos[i3 + 1];
+      const pz = nebPos[i3 + 2];
+
+      const dAx = cAx - px, dAy = cAy - py, dAz = cAz - pz;
+      const rA2 = dAx * dAx + dAy * dAy + dAz * dAz + eA;
+      const fA3 = mA / (rA2 * Math.sqrt(rA2));
+
+      const dBx = cBx - px, dBy = cBy - py, dBz = cBz - pz;
+      const rB2 = dBx * dBx + dBy * dBy + dBz * dBz + eB;
+      const fB3 = mB / (rB2 * Math.sqrt(rB2));
+
+      const vx = nebVel[i3]     + (dAx * fA3 + dBx * fB3) * dt;
+      const vy = nebVel[i3 + 1] + (dAy * fA3 + dBy * fB3) * dt;
+      const vz = nebVel[i3 + 2] + (dAz * fA3 + dBz * fB3) * dt;
+
+      nebVel[i3]     = vx;
+      nebVel[i3 + 1] = vy;
+      nebVel[i3 + 2] = vz;
+
+      nebPos[i3]     = px + vx * dt;
+      nebPos[i3 + 1] = py + vy * dt;
+      nebPos[i3 + 2] = pz + vz * dt;
+    }
+
+    if (advanceClock) {
+      if (dist < minCoreDist) minCoreDist = dist;
+      // Starburst intensity rises sharply during close passages & coalescence
+      const targetBurst = Math.exp(-Math.max(0, dist - 2.0) * 0.16);
+      starburstLevel += (targetBurst - starburstLevel) * Math.min(1.0, dt * 1.5);
+      updateCoreSprites(dist);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // WEBGL2 PIPELINE & HDR BLOOM RENDERER
+  // ---------------------------------------------------------------------------
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(sh));
+      throw new Error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('Program link error:', gl.getProgramInfoLog(prog));
+      throw new Error(gl.getProgramInfoLog(prog));
+    }
+    return prog;
+  }
+
+  const starProg = createProgram(STAR_VS, STAR_FS);
+  const nebProg = createProgram(NEBULA_VS, NEBULA_FS);
+  const blurProg = createProgram(QUAD_VS, BLUR_FS);
+  const compProg = createProgram(QUAD_VS, COMPOSITE_FS);
+
+  const uStar = {
+    viewProj: gl.getUniformLocation(starProg, 'u_viewProj'),
+    pixelRatio: gl.getUniformLocation(starProg, 'u_pixelRatio'),
+    time: gl.getUniformLocation(starProg, 'u_time'),
+    fade: gl.getUniformLocation(starProg, 'u_fade'),
+    starburst: gl.getUniformLocation(starProg, 'u_starburst')
+  };
+
+  const uNeb = {
+    viewProj: gl.getUniformLocation(nebProg, 'u_viewProj'),
+    pixelRatio: gl.getUniformLocation(nebProg, 'u_pixelRatio'),
+    fade: gl.getUniformLocation(nebProg, 'u_fade'),
+    starburst: gl.getUniformLocation(nebProg, 'u_starburst')
+  };
+
+  const uBlur = {
+    tex: gl.getUniformLocation(blurProg, 'u_tex'),
+    dir: gl.getUniformLocation(blurProg, 'u_dir'),
+    threshold: gl.getUniformLocation(blurProg, 'u_threshold')
+  };
+
+  const uComp = {
+    scene: gl.getUniformLocation(compProg, 'u_scene'),
+    bloom1: gl.getUniformLocation(compProg, 'u_bloom1'),
+    bloom2: gl.getUniformLocation(compProg, 'u_bloom2'),
+    exposure: gl.getUniformLocation(compProg, 'u_exposure')
+  };
+
+  // Create VAOs and VBOs
+  function makeParticleVAO(posArr, colArr, metaArr, dynamicPos, dynamicAll) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, posArr, dynamicPos ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const colBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, colArr, dynamicAll ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+
+    const metaBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, metaBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, metaArr, dynamicAll ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindVertexArray(null);
+    return { vao, posBuf, colBuf, metaBuf };
+  }
+
+  initBackgroundStars();
+  resetSimulation(0);
+
+  const bgMesh = makeParticleVAO(bgPos, bgCol, bgMeta, false, false);
+  const starMesh = makeParticleVAO(starPos, starCol, starMeta, true, false);
+  const nebMesh = makeParticleVAO(nebPos, nebCol, nebMeta, true, true);
+  const quadVao = gl.createVertexArray();
+
+  // Framebuffer helpers for 2-level HDR Bloom
+  function createFBO(w, h) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const internalFormat = hasFloatFBO ? gl.RGBA16F : gl.RGBA8;
+    const type = hasFloatFBO ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.RGBA, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (hasFloatFBO && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      hasFloatFBO = false;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  function destroyFBO(target) {
+    if (!target) return;
+    gl.deleteFramebuffer(target.fbo);
+    gl.deleteTexture(target.tex);
+  }
+
+  let sceneFBO = null;
+  let bloom1A = null, bloom1B = null;
+  let bloom2A = null, bloom2B = null;
+  let viewW = 1, viewH = 1, dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    viewW = Math.max(2, Math.floor(window.innerWidth * dpr));
+    viewH = Math.max(2, Math.floor(window.innerHeight * dpr));
+    canvas.width = viewW;
+    canvas.height = viewH;
+
+    destroyFBO(sceneFBO);
+    destroyFBO(bloom1A); destroyFBO(bloom1B);
+    destroyFBO(bloom2A); destroyFBO(bloom2B);
+
+    sceneFBO = createFBO(viewW, viewH);
+    const w1 = Math.max(2, viewW >> 1), h1 = Math.max(2, viewH >> 1);
+    const w2 = Math.max(2, viewW >> 2), h2 = Math.max(2, viewH >> 2);
+    bloom1A = createFBO(w1, h1);
+    bloom1B = createFBO(w1, h1);
+    bloom2A = createFBO(w2, h2);
+    bloom2B = createFBO(w2, h2);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------------------------------------------------------------------
+  // CINEMATIC CAMERA & OPTIONAL POINTER ORBIT
+  // ---------------------------------------------------------------------------
+  let userYaw = 0.0;
+  let userPitch = 0.0;
+  let userZoom = 1.0;
+  let targetYaw = 0.0;
+  let targetPitch = 0.0;
+  let targetZoom = 1.0;
+  let dragging = false;
+  let lastX = 0, lastY = 0;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    targetYaw -= dx * 0.0055;
+    targetPitch = Math.max(-0.85, Math.min(0.85, targetPitch + dy * 0.0045));
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('pointercancel', () => { dragging = false; });
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    targetZoom = Math.max(0.55, Math.min(1.85, targetZoom * (1 + e.deltaY * 0.0008)));
+  }, { passive: false });
+
+  let paused = false;
+  btnPause.addEventListener('click', () => {
+    paused = !paused;
+    btnPause.textContent = paused ? 'Resume' : 'Pause';
+  });
+  btnReset.addEventListener('click', () => {
+    simCycleIndex++;
+    resetSimulation(simCycleIndex);
+    uploadStaticColorsAndMeta();
+  });
+
+  function uploadStaticColorsAndMeta() {
+    gl.bindBuffer(gl.ARRAY_BUFFER, starMesh.colBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, starCol);
+    gl.bindBuffer(gl.ARRAY_BUFFER, starMesh.metaBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, starMeta);
+  }
+
+  function updateHUD(coreDist) {
+    const pct = Math.min(100, (simElapsed / CYCLE_DURATION) * 100);
+    phaseBar.style.width = pct.toFixed(1) + '%';
+
+    let label = 'Approach & Alignment';
+    if (simElapsed < 7.5) {
+      label = 'Approach & Alignment';
+    } else if (simElapsed < 17.5) {
+      label = 'First Passage · Tidal Tails';
+    } else if (simElapsed < 29.0) {
+      label = 'Sweeping Stellar Streams';
+    } else if (coreDist > 2.2 && simElapsed < 41.0) {
+      label = 'Inspiral & Starburst Merger';
+    } else {
+      label = 'Unified Radiant Core';
+    }
+    if (phaseLabel.textContent !== label) {
+      phaseLabel.textContent = label;
+    }
+  }
+
+  const projMat = new Float32Array(16);
+  const viewMat = new Float32Array(16);
+  const viewProjMat = new Float32Array(16);
+
+  let lastFrameTime = performance.now();
+  let totalWallTime = 0.0;
+
+  function renderFrame(now) {
+    requestAnimationFrame(renderFrame);
+
+    const rawDt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) * 0.001));
+    lastFrameTime = now;
+    totalWallTime += rawDt;
+
+    // Smooth pointer inertia
+    userYaw += (targetYaw - userYaw) * Math.min(1, rawDt * 6.0);
+    userPitch += (targetPitch - userPitch) * Math.min(1, rawDt * 6.0);
+    userZoom += (targetZoom - userZoom) * Math.min(1, rawDt * 6.0);
+
+    // Physics update (2 substeps for crisp, accurate close-passage orbits)
+    if (!paused) {
+      simElapsed += rawDt;
+      if (simElapsed >= CYCLE_DURATION) {
+        simCycleIndex++;
+        resetSimulation(simCycleIndex);
+        uploadStaticColorsAndMeta();
+      } else {
+        const simRate = 0.74;
+        const subDt = (rawDt * simRate) * 0.5;
+        stepPhysics(subDt, true);
+        stepPhysics(subDt, true);
+      }
+
+      // Upload dynamic positions & core sprite glow to GPU
+      gl.bindBuffer(gl.ARRAY_BUFFER, starMesh.posBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, starPos);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, nebMesh.posBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, nebPos);
+      gl.bindBuffer(gl.ARRAY_BUFFER, nebMesh.colBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, nebCol);
+      gl.bindBuffer(gl.ARRAY_BUFFER, nebMesh.metaBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, nebMeta);
+    }
+
+    const coreDist = Math.hypot(coreB.x - coreA.x, coreB.y - coreA.y, coreB.z - coreA.z);
+    updateHUD(coreDist);
+
+    // Smooth fade-in (0.45s so it looks finished immediately) and cycle-end crossfade (2.4s)
+    let fade = 1.0;
+    if (simElapsed < 0.45) {
+      fade = simElapsed / 0.45;
+      fade = fade * fade * (3 - 2 * fade);
+    } else if (simElapsed > CYCLE_DURATION - 2.4) {
+      fade = Math.max(0, (CYCLE_DURATION - simElapsed) / 2.4);
+      fade = fade * fade * (3 - 2 * fade);
+    }
+
+    // Cinematic camera: continuous graceful 3D orbit + framing zoom curve
+    // Pulls back slightly during peak tidal tail expansion, glides closer for merged core
+    const tailExpansion = Math.sin(Math.min(1.0, simElapsed / 38.0) * Math.PI);
+    const mergeZoomIn = Math.max(0, (simElapsed - 34.0) / 22.0);
+    const baseDist = (44.0 + tailExpansion * 10.5 - mergeZoomIn * 7.5) * userZoom;
+
+    const autoYaw = 0.42 + totalWallTime * 0.068;
+    const autoPitch = 0.58 + 0.16 * Math.sin(totalWallTime * 0.11);
+
+    const yaw = autoYaw + userYaw;
+    const pitch = Math.max(-1.25, Math.min(1.25, autoPitch + userPitch));
+
+    const camX = Math.cos(pitch) * Math.sin(yaw) * baseDist;
+    const camY = Math.sin(pitch) * baseDist;
+    const camZ = Math.cos(pitch) * Math.cos(yaw) * baseDist;
+
+    // Track weighted center of mass smoothly
+    const comX = (coreA.x * coreA.mass + coreB.x * coreB.mass) / (coreA.mass + coreB.mass);
+    const comY = (coreA.y * coreA.mass + coreB.y * coreB.mass) / (coreA.mass + coreB.mass);
+    const comZ = (coreA.z * coreA.mass + coreB.z * coreB.mass) / (coreA.mass + coreB.mass);
+
+    mat4Perspective(projMat, 0.76, viewW / viewH, 0.5, 650.0);
+    mat4LookAt(viewMat, [camX + comX, camY + comY, camZ + comZ], [comX, comY, comZ], [0, 1, 0]);
+    mat4Multiply(viewProjMat, projMat, viewMat);
+
+    // -------------------------------------------------------------------------
+    // PASS 1: Render HDR Scene into sceneFBO
+    // -------------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO.fbo);
+    gl.viewport(0, 0, viewW, viewH);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE); // Pure physical additive light accumulation
+
+    // 1a. Distant background starfield
+    gl.useProgram(starProg);
+    gl.uniformMatrix4fv(uStar.viewProj, false, viewProjMat);
+    gl.uniform1f(uStar.pixelRatio, dpr);
+    gl.uniform1f(uStar.time, totalWallTime);
+    gl.uniform1f(uStar.fade, 1.0);
+    gl.uniform1f(uStar.starburst, 0.0);
+    gl.bindVertexArray(bgMesh.vao);
+    gl.drawArrays(gl.POINTS, 0, BG_STAR_COUNT);
+
+    // 1b. Volumetric nebula gas clouds + radiant galaxy cores
+    gl.useProgram(nebProg);
+    gl.uniformMatrix4fv(uNeb.viewProj, false, viewProjMat);
+    gl.uniform1f(uNeb.pixelRatio, dpr);
+    gl.uniform1f(uNeb.fade, fade);
+    gl.uniform1f(uNeb.starburst, starburstLevel);
+    gl.bindVertexArray(nebMesh.vao);
+    gl.drawArrays(gl.POINTS, 0, NEBULA_COUNT);
+
+    // 1c. 46,000 interacting galaxy stars
+    gl.useProgram(starProg);
+    gl.uniformMatrix4fv(uStar.viewProj, false, viewProjMat);
+    gl.uniform1f(uStar.pixelRatio, dpr);
+    gl.uniform1f(uStar.time, totalWallTime);
+    gl.uniform1f(uStar.fade, fade);
+    gl.uniform1f(uStar.starburst, starburstLevel);
+    gl.bindVertexArray(starMesh.vao);
+    gl.drawArrays(gl.POINTS, 0, STAR_COUNT);
+
+    gl.disable(gl.BLEND);
+
+    // -------------------------------------------------------------------------
+    // PASS 2: Multi-scale Separable Gaussian Bloom
+    // -------------------------------------------------------------------------
+    gl.useProgram(blurProg);
+    gl.bindVertexArray(quadVao);
+    gl.uniform1i(uBlur.tex, 0);
+
+    // Level 1 (half-res): Horizontal with soft bright-pass threshold
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloom1A.fbo);
+    gl.viewport(0, 0, bloom1A.w, bloom1A.h);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFBO.tex);
+    gl.uniform2f(uBlur.dir, 1.35 / bloom1A.w, 0.0);
+    gl.uniform1f(uBlur.threshold, hasFloatFBO ? 0.35 : 0.18);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Level 1: Vertical
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloom1B.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, bloom1A.tex);
+    gl.uniform2f(uBlur.dir, 0.0, 1.35 / bloom1A.h);
+    gl.uniform1f(uBlur.threshold, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Level 2 (quarter-res): Wide atmospheric galactic glow
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloom2A.fbo);
+    gl.viewport(0, 0, bloom2A.w, bloom2A.h);
+    gl.bindTexture(gl.TEXTURE_2D, bloom1B.tex);
+    gl.uniform2f(uBlur.dir, 2.2 / bloom2A.w, 0.0);
+    gl.uniform1f(uBlur.threshold, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloom2B.fbo);
+    gl.bindTexture(gl.TEXTURE_2D, bloom2A.tex);
+    gl.uniform2f(uBlur.dir, 0.0, 2.2 / bloom2A.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // -------------------------------------------------------------------------
+    // PASS 3: ACES Filmic Composite to Screen
+    // -------------------------------------------------------------------------
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, viewW, viewH);
+    gl.useProgram(compProg);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneFBO.tex);
+    gl.uniform1i(uComp.scene, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bloom1B.tex);
+    gl.uniform1i(uComp.bloom1, 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, bloom2B.tex);
+    gl.uniform1i(uComp.bloom2, 2);
+
+    // Subtle exposure breathing as the unified core peaks
+    const exposure = (hasFloatFBO ? 1.15 : 1.35) + mergerGlow * 0.16;
+    gl.uniform1f(uComp.exposure, exposure);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

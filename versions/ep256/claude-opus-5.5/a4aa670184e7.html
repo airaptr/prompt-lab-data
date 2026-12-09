@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Droplet — Extreme Slow Motion</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#04070d}
+  canvas{display:block}
+  #vig{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at 50% 45%,rgba(0,0,0,0) 55%,rgba(0,0,0,.6) 100%)}
+  .hud{position:fixed;font:500 11px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    letter-spacing:.18em;color:rgba(190,220,240,.72);text-transform:uppercase;pointer-events:none;
+    text-shadow:0 1px 6px rgba(0,0,0,.6)}
+  #tl{top:22px;left:26px}
+  #bl{bottom:22px;left:26px}
+  #br{bottom:22px;right:26px;text-align:right}
+  .rec{display:inline-block;width:7px;height:7px;border-radius:50%;background:#ff4040;
+    margin-right:9px;vertical-align:1px;animation:blink 1.2s infinite}
+  @keyframes blink{50%{opacity:.15}}
+  .big{font-size:20px;letter-spacing:.06em;color:rgba(230,243,255,.92)}
+  .dim{opacity:.55}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="vig"></div>
+<div class="hud" id="tl"><span class="rec"></span>High-speed capture · 12 000 fps<br><span class="dim">Water drop · Ø 4 mm · played back 200× slower</span></div>
+<div class="hud" id="bl"><span class="dim">Phase</span><br><span id="phase" style="color:rgba(230,243,255,.9)">Free fall</span></div>
+<div class="hud" id="br"><span class="big" id="tc">−00.00 ms</span><br><span class="dim">Time since impact</span></div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- shared GLSL ----------
+const SKY_GLSL = /* glsl */`
+float softbox(vec3 d, vec3 k, float sx, float sy){
+  float c = dot(d,k);
+  if(c <= 0.0) return 0.0;
+  vec3 u = normalize(cross(k, vec3(0.0,1.0,0.0)));
+  vec3 w = cross(u, k);
+  vec2 q = vec2(dot(d,u), dot(d,w)) / c;
+  return smoothstep(sx, sx*0.82, abs(q.x)) * smoothstep(sy, sy*0.78, abs(q.y));
+}
+vec3 sky(vec3 d){
+  float y = d.y;
+  vec3 top = vec3(0.008,0.018,0.040);
+  vec3 hor = vec3(0.085,0.135,0.20);
+  vec3 col = mix(hor, top, pow(smoothstep(-0.02,0.75,y),0.6));
+  col = mix(col, vec3(0.02,0.035,0.055), smoothstep(0.0,-0.25,y));
+  col += vec3(0.25,0.36,0.48) * exp(-abs(y)*28.0) * 0.45;
+  col += softbox(d, normalize(vec3(-0.30,0.20,-0.93)), 0.45, 0.03) * vec3(1.7,1.65,1.55);
+  col += softbox(d, normalize(vec3(-0.45,0.55,-0.70)), 0.16, 0.08) * vec3(1.5,1.45,1.4);
+  col += softbox(d, normalize(vec3(0.85,0.22,-0.45)), 0.10, 0.32) * vec3(1.2,1.6,2.3);
+  col += softbox(d, normalize(vec3(0.15,0.75,0.65)), 0.30, 0.10) * vec3(0.25,0.3,0.4);
+  return col;
+}
+`;
+
+const HEIGHT_GLSL = /* glsl */`
+uniform vec4 uSrc[6];   // x, z, age, amplitude
+uniform vec4 uCrater;   // x, z, depth, radius
+uniform float uTime;
+float ripple(vec2 p, vec4 s){
+  if(s.w <= 0.0 || s.z <= 0.0) return 0.0;
+  float r = length(p - s.xy);
+  float a = s.z;
+  float d = r - 0.62*a;
+  float trail = 0.45 + 0.35*a;
+  float env = d > 0.0 ? exp(-d*d*40.0) : exp(d/trail);
+  float k = 13.0/(1.0 + 0.12*a);
+  float fall = 1.0/(1.0 + 2.2*r) * exp(-0.09*a) * smoothstep(0.0,0.25,a);
+  fall *= 0.45 + 0.55*smoothstep(0.0,0.5,r);
+  return s.w * cos(k*d) * env * fall;
+}
+float height(vec2 p){
+  float h = 0.0;
+  for(int i = 0; i < 6; i++) h += ripple(p, uSrc[i]);
+  float r = length(p - uCrater.xy);
+  float R = max(uCrater.w, 0.01);
+  float q = (r - R*1.15)/(0.35*R);
+  h += -uCrater.z*exp(-(r*r)/(R*R)) + uCrater.z*0.35*exp(-q*q);
+  h += 0.0025*sin(p.x*3.1 + uTime*0.7)*sin(p.y*2.7 - uTime*0.6)
+     + 0.0015*sin(p.x*7.0 - p.y*5.0 + uTime*1.3);
+  return h;
+}
+`;
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.05, 300);
+
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  vertexShader: `varying vec3 vDir;
+    void main(){ vDir = position; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: SKY_GLSL + `varying vec3 vDir;
+    void main(){ gl_FragColor = vec4(sky(normalize(vDir)),1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+// environment map built from the same studio sky so reflections match
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envScene = new THREE.Scene();
+envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 64, 32), skyMat));
+scene.environment = pmrem.fromScene(envScene, 0, 0.1, 50).texture;
+const dome = new THREE.Mesh(new THREE.SphereGeometry(150, 64, 32), skyMat);
+dome.renderOrder = -1;
+scene.add(dome);
+
+// ---------- water surface ----------
+const waterGeo = new THREE.PlaneGeometry(2, 2, 420, 420);
+waterGeo.rotateX(-Math.PI / 2);
+{ // denser vertices near the splash
+  const p = waterGeo.attributes.position, S = 40;
+  const warp = u => S * (0.22 * u + 0.78 * u * u * u);
+  for (let i = 0; i < p.count; i++) { p.setX(i, warp(p.getX(i))); p.setZ(i, warp(p.getZ(i))); }
+  waterGeo.computeBoundingSphere();
+}
+const srcUniform = Array.from({ length: 6 }, () => new THREE.Vector4());
+const waterUniforms = {
+  uSrc: { value: srcUniform },
+  uCrater: { value: new THREE.Vector4() },
+  uTime: { value: 0 },
+  uSun: { value: new THREE.Vector3(-0.30, 0.20, -0.93).normalize() }
+};
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: HEIGHT_GLSL + `
+    varying vec3 vW; varying float vH;
+    void main(){
+      vec3 p = position;
+      float h = height(p.xz);
+      p.y += h; vH = h;
+      vW = (modelMatrix*vec4(p,1.0)).xyz;
+      gl_Position = projectionMatrix*viewMatrix*vec4(vW,1.0);
+    }`,
+  fragmentShader: SKY_GLSL + HEIGHT_GLSL + `
+    uniform vec3 uSun;
+    varying vec3 vW; varying float vH;
+    void main(){
+      vec2 p = vW.xz;
+      float dist = length(cameraPosition - vW);
+      float e = 0.004 + dist*0.0015;
+      float h = height(p);
+      float hx = height(p + vec2(e,0.0));
+      float hz = height(p + vec2(0.0,e));
+      vec3 N = normalize(vec3(-(hx-h)/e, 1.0, -(hz-h)/e));
+      N = normalize(mix(N, vec3(0.0,1.0,0.0), smoothstep(12.0,35.0,dist)));
+      vec3 V = normalize(cameraPosition - vW);
+      float ndv = max(dot(N,V),0.0);
+      float F = 0.02 + 0.98*pow(1.0-ndv,5.0);
+      vec3 R = reflect(-V,N); R.y = abs(R.y);
+      vec3 refl = sky(R);
+      float r0 = length(p);
+      vec3 deep = vec3(0.004,0.022,0.036);
+      vec3 scatter = vec3(0.02,0.11,0.13)*clamp(vH*7.0+0.35,0.0,1.6);
+      scatter += vec3(0.01,0.05,0.06)*exp(-r0*r0*0.8);
+      vec3 col = mix(deep + scatter*0.6, refl, F);
+      vec3 H = normalize(uSun + V);
+      col += vec3(1.0,0.96,0.9)*pow(max(dot(N,H),0.0),700.0)*5.0;
+      vec3 fogC = sky(normalize(vec3(-V.x,0.015,-V.z)));
+      col = mix(col, fogC, smoothstep(10.0,38.0,dist));
+      gl_FragColor = vec4(col,1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.frustumCulled = false;
+scene.add(water);
+
+// ---------- helpers ----------
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const ss = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+function rng(seed) { let s = (seed >>> 0) || 1; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+
+function gridGeom(NS, NV) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array((NS + 1) * (NV + 1) * 3), 3).setUsage(THREE.DynamicDrawUsage));
+  const idx = [];
+  for (let i = 0; i < NV; i++) for (let j = 0; j < NS; j++) {
+    const a = i * (NS + 1) + j, b = a + 1, c = a + NS + 1, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  g.setIndex(idx);
+  return g;
+}
+function finishGrid(g, NS, NV) {
+  g.attributes.position.needsUpdate = true;
+  g.computeVertexNormals();
+  const n = g.attributes.normal; // weld the seam
+  for (let i = 0; i <= NV; i++) {
+    const a = i * (NS + 1), b = a + NS;
+    const x = n.getX(a) + n.getX(b), y = n.getY(a) + n.getY(b), z = n.getZ(a) + n.getZ(b);
+    const l = Math.hypot(x, y, z) || 1;
+    n.setXYZ(a, x / l, y / l, z / l); n.setXYZ(b, x / l, y / l, z / l);
+  }
+  n.needsUpdate = true;
+}
+
+// ---------- materials ----------
+const liquid = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff, metalness: 0, roughness: 0.02, transmission: 1, thickness: 0.18, ior: 1.33,
+  envMapIntensity: 2.2, specularIntensity: 1,
+  attenuationColor: new THREE.Color(0x8fdcff), attenuationDistance: 1.2
+});
+const sheet = liquid.clone();
+sheet.side = THREE.DoubleSide; sheet.thickness = 0.05;
+
+// ---------- falling drop ----------
+const sphereGeo = new THREE.SphereGeometry(1, 48, 32);
+const drop = new THREE.Mesh(sphereGeo, liquid);
+scene.add(drop);
+const DROP_R = 0.105, FALL_V = 1.3;
+
+// ---------- crown ----------
+const NSC = 160, NVC = 28, NSPK = 22;
+const crownGeo = gridGeom(NSC, NVC);
+const crown = new THREE.Mesh(crownGeo, sheet);
+crown.frustumCulled = false;
+scene.add(crown);
+const spk = [];
+const spCol = new Float32Array(NSC + 1);
+
+function crownParams(s) {
+  const R = 0.14 + 0.66 * (1 - Math.exp(-s * 1.7));
+  const dR = 0.66 * 1.7 * Math.exp(-s * 1.7);
+  const x = Math.max(s, 0) / 0.8;
+  const H = 0.72 * Math.pow(x * Math.exp(1 - x), 1.3) * (1 - ss(2.3, 3.3, s));
+  return { R, dR, H, spike: ss(0.12, 0.8, s), flare: 0.5 + 0.6 * ss(0, 1.4, s) };
+}
+const spikeFactor = (k, s) => s < k.rel ? 1 : Math.max(0.3, 1 - (s - k.rel) * 1.8);
+function tipPos(k, s, out) {
+  const c = crownParams(s);
+  const r = c.R * (1 + 0.45 * c.flare);
+  const y = c.H * (1 + 0.6 * c.spike * k.h * spikeFactor(k, s));
+  out[0] = Math.cos(k.th) * r; out[1] = y; out[2] = Math.sin(k.th) * r;
+  return c;
+}
+function updateCrown(s) {
+  if (s < 0.02 || s > 3.35) { crown.visible = false; return; }
+  crown.visible = true;
+  const c = crownParams(s);
+  const fac = spk.map(k => spikeFactor(k, s));
+  for (let j = 0; j <= NSC; j++) {
+    const th = j / NSC * Math.PI * 2;
+    let v = 0;
+    for (let i = 0; i < NSPK; i++) {
+      let d = th - spk[i].th;
+      d -= Math.round(d / (Math.PI * 2)) * Math.PI * 2;
+      v += spk[i].h * fac[i] * Math.exp(-(d * d) / 0.0036);
+    }
+    spCol[j] = v;
+  }
+  const pos = crownGeo.attributes.position.array;
+  let o = 0;
+  for (let i = 0; i <= NVC; i++) {
+    const v = i / NVC;
+    for (let j = 0; j <= NSC; j++) {
+      const th = j / NSC * Math.PI * 2;
+      const y = -0.12 + (c.H + 0.12) * v + c.H * 0.6 * c.spike * spCol[j] * Math.pow(v, 4);
+      const r = c.R * (1 + 0.45 * v * v * v * c.flare) * (1 + 0.018 * Math.sin(5 * th + s * 1.3) * v);
+      pos[o++] = Math.cos(th) * r; pos[o++] = y; pos[o++] = Math.sin(th) * r;
+    }
+  }
+  finishGrid(crownGeo, NSC, NVC);
+}
+
+// ---------- Worthington jet ----------
+const NSJ = 56, NVJ = 110;
+const jetGeo = gridGeom(NSJ, NVJ);
+const jet = new THREE.Mesh(jetGeo, liquid);
+jet.frustumCulled = false;
+scene.add(jet);
+const JET0 = 1.5, DET = 1.45, COLL = 1.5, HPK = 1.2, BULB = 0.12, RJ = 0.05;
+const JET_DROP_V = 0.22, G2 = -0.55;
+const Y_DET = HPK - BULB;
+const TAU_LAND = (JET_DROP_V + Math.sqrt(JET_DROP_V ** 2 - 4 * (G2 / 2) * Y_DET)) / (-G2);
+const S_COLLAPSE = JET0 + DET + COLL;
+const S_LAND2 = JET0 + DET + TAU_LAND;
+
+function jetParams(js) {
+  if (js < 0) return null;
+  if (js < DET) {
+    const H = HPK * (1 - Math.pow(1 - clamp01(js / 1.3), 3));
+    return { H, bulbR: 0.03 + (BULB - 0.03) * ss(0, 0.9, js), pinch: ss(1.0, DET, js), Htop: HPK };
+  }
+  const u = clamp01((js - DET) / COLL);
+  const H0 = HPK - 2.1 * BULB;
+  const H = H0 * (1 - u * u);
+  if (H < 0.01) return null;
+  return { H, bulbR: RJ * 1.05, pinch: 0, Htop: H0 };
+}
+function updateJet(js) {
+  const P = jetParams(js);
+  if (!P) { jet.visible = false; return; }
+  jet.visible = true;
+  const { H, bulbR, pinch, Htop } = P;
+  const yb = H - bulbR, yn = yb - bulbR * 1.1;
+  const pos = jetGeo.attributes.position.array;
+  let o = 0;
+  for (let i = 0; i <= NVJ; i++) {
+    const v = i / NVJ;
+    const vv = 1 - Math.pow(1 - v, 1.35);
+    const y = -0.15 + vv * (H + 0.15);
+    let r = RJ * (1 + 0.6 * (1 - Math.max(y, 0) / Htop)) + 0.22 * Math.exp(-Math.max(y, 0) / 0.12);
+    if (pinch > 0) {
+      const w = 0.05 + 0.05 * (1 - pinch), q = (y - yn) / w;
+      r *= 1 - 0.93 * pinch * Math.exp(-q * q);
+    }
+    const qb = (y - yb) / bulbR;
+    const b = Math.abs(qb) < 1 ? bulbR * Math.sqrt(1 - qb * qb) : 0;
+    r = y > yb ? b : Math.max(r, b);
+    if (i === NVJ) r = 0;
+    for (let j = 0; j <= NSJ; j++) {
+      const th = j / NSJ * Math.PI * 2;
+      const wob = 1 + 0.02 * Math.sin(3 * th + y * 9 + js * 2);
+      pos[o++] = Math.cos(th) * r * wob; pos[o++] = y; pos[o++] = Math.sin(th) * r * wob;
+    }
+  }
+  finishGrid(jetGeo, NSJ, NVJ);
+}
+const jetDrop = new THREE.Mesh(sphereGeo, liquid);
+scene.add(jetDrop);
+
+// ---------- droplets / spray ----------
+const MAXP = 120, G = -0.85;
+const parts = [];
+const spray = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 18, 12), liquid, MAXP);
+spray.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+spray.frustumCulled = false;
+scene.add(spray);
+const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3(),
+  _s = new THREE.Vector3(), _v = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0), ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
+
+function setupCycle(ci) {
+  const R = rng(ci * 7919 + 13);
+  spk.length = 0; parts.length = 0;
+  for (let i = 0; i < NSPK; i++) {
+    spk.push({ th: (i + (R() - 0.5) * 0.4) / NSPK * Math.PI * 2, h: 0.55 + R() * 0.7, rel: 0.75 + R() * 0.45 });
+  }
+  const tmp = [0, 0, 0];
+  for (const k of spk) { // rim beads that ride the spike tips, then break free
+    const size = 0.016 + R() * 0.014;
+    const c = tipPos(k, k.rel, tmp);
+    const vr = 0.22 + R() * 0.2 + c.dR * 0.6, vu = 0.08 + R() * 0.25;
+    parts.push({ tip: k, t0: k.rel, size, p0: [tmp[0], tmp[1] + size * 0.8, tmp[2]],
+      v0: [Math.cos(k.th) * vr, vu, Math.sin(k.th) * vr] });
+  }
+  const burst = (n, t0, rad, vr0, vr1, vu0, vu1, sz0, sz1, jit) => {
+    for (let i = 0; i < n; i++) {
+      const th = R() * Math.PI * 2, vr = vr0 + R() * (vr1 - vr0);
+      parts.push({ t0: t0 + R() * jit, size: sz0 + R() * (sz1 - sz0),
+        p0: [Math.cos(th) * rad, 0.02, Math.sin(th) * rad],
+        v0: [Math.cos(th) * vr, vu0 + R() * (vu1 - vu0), Math.sin(th) * vr] });
+    }
+  };
+  burst(44, 0.02, 0.11, 0.55, 1.35, 0.25, 0.85, 0.007, 0.02, 0.09); // prompt ejecta
+  burst(16, S_LAND2, 0.06, 0.18, 0.5, 0.25, 0.6, 0.007, 0.016, 0.06); // secondary impact
+  burst(10, S_COLLAPSE - 0.1, 0.07, 0.1, 0.3, 0.12, 0.3, 0.006, 0.012, 0.1); // jet collapse
+}
+
+function updateSpray(s) {
+  const tmp = [0, 0, 0];
+  for (let i = 0; i < MAXP; i++) {
+    const p = parts[i];
+    if (!p) { spray.setMatrixAt(i, ZERO); continue; }
+    let visible = false;
+    if (p.tip && s < p.t0) {
+      if (s > 0.25 && s < 3.3) {
+        tipPos(p.tip, s, tmp);
+        const sc = p.size * ss(0.25, 0.7, s);
+        _p.set(tmp[0], tmp[1] + sc * 0.8, tmp[2]);
+        _s.set(sc, sc * 1.15, sc); _q.identity();
+        visible = sc > 0.001;
+      }
+    } else if (s >= p.t0) {
+      const t = s - p.t0;
+      _p.set(p.p0[0] + p.v0[0] * t, p.p0[1] + p.v0[1] * t + 0.5 * G * t * t, p.p0[2] + p.v0[2] * t);
+      if (_p.y > -0.03) {
+        _v.set(p.v0[0], p.v0[1] + G * t, p.v0[2]);
+        const sp = _v.length();
+        _q.setFromUnitVectors(UP, _v.multiplyScalar(1 / (sp || 1)));
+        const st = 1 + Math.min(sp * 0.35, 0.6);
+        const grow = p.tip ? 1 : ss(0, 0.08, t);
+        _s.set(p.size / Math.sqrt(st), p.size * st, p.size / Math.sqrt(st)).multiplyScalar(grow);
+        visible = true;
+      }
+    }
+    spray.setMatrixAt(i, visible ? _m.compose(_p, _q, _s) : ZERO);
+  }
+  spray.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- timeline ----------
+const CYCLE = 11, T_IMPACT = 2.0;
+let T = 1.25;            // start mid-fall so the impact happens within the first second
+let cycleIdx = -1;
+let last = performance.now() / 1000;
+const phaseEl = document.getElementById('phase'), tcEl = document.getElementById('tc');
+let lastPhase = '';
+
+function phaseName(s) {
+  if (s < 0) return 'Free fall';
+  if (s < 0.25) return 'Impact · cavity opens';
+  if (s < 1.4) return 'Crown splash · rim breakup';
+  if (s < JET0 + 1.0) return 'Crown collapse · Worthington jet';
+  if (s < JET0 + DET) return 'Capillary pinch-off';
+  if (s < S_LAND2) return 'Rebound droplet';
+  if (s < S_LAND2 + 0.9) return 'Secondary impact';
+  return 'Capillary rings spreading';
+}
+
+function frame() {
+  const now = performance.now() / 1000;
+  const dt = Math.min(now - last, 1 / 20);
+  last = now;
+  T += dt;
+
+  const ci = Math.floor(T / CYCLE);
+  if (ci !== cycleIdx) { cycleIdx = ci; setupCycle(ci); }
+  const s = T - ci * CYCLE - T_IMPACT;
+
+  // drop
+  if (s < 0.25) {
+    drop.visible = true;
+    const y = DROP_R * 0.95 - FALL_V * s;
+    const w = 0.06 * Math.sin(T * 7.0);
+    drop.position.set(0, y, 0);
+    drop.scale.set(DROP_R * (1 - w * 0.5), DROP_R * (1 + w), DROP_R * (1 - w * 0.5));
+  } else drop.visible = false;
+
+  updateCrown(s);
+  updateJet(s - JET0);
+  updateSpray(s);
+
+  // rebound droplet after pinch-off
+  const jt = s - JET0 - DET;
+  if (jt > 0 && jt < TAU_LAND + 0.3) {
+    jetDrop.visible = true;
+    const y = Y_DET + JET_DROP_V * jt + 0.5 * G2 * jt * jt;
+    const osc = 0.16 * Math.cos(jt * 7.0) * Math.exp(-jt * 0.9);
+    const r = BULB * 0.93;
+    jetDrop.position.set(0, y, 0);
+    jetDrop.scale.set(r / Math.sqrt(1 + osc), r * (1 + osc), r / Math.sqrt(1 + osc));
+  } else jetDrop.visible = false;
+
+  // water: ripple sources for this cycle and the previous one
+  let n = 0;
+  for (const c of [ci, ci - 1]) {
+    const base = c * CYCLE + T_IMPACT;
+    srcUniform[n++].set(0, 0, T - base, 0.085);
+    srcUniform[n++].set(0, 0, T - base - S_COLLAPSE + 0.2, 0.03);
+    srcUniform[n++].set(0, 0, T - base - S_LAND2, 0.045);
+  }
+  const cp = crownParams(Math.max(s, 0));
+  const depth = s < 0 ? 0 : 0.28 * ss(0, 0.3, s) * (1 - ss(0.8, 1.6, s));
+  waterUniforms.uCrater.value.set(0, 0, depth, cp.R * 0.9);
+  waterUniforms.uTime.value = T;
+
+  // camera: slow orbit with gentle drift so the frame never freezes
+  const a = 0.25 + T * 0.055;
+  const rad = 3.7 + 0.3 * Math.sin(T * 0.11);
+  const h = 0.95 + 0.2 * Math.sin(T * 0.137 + 1.0);
+  camera.position.set(Math.sin(a) * rad, h, Math.cos(a) * rad);
+  camera.lookAt(0, 0.38 + 0.05 * Math.sin(T * 0.09), 0);
+  dome.position.copy(camera.position);
+
+  // HUD (12 000 fps played at 60 fps → 200× slower; 1 s on screen = 5 ms)
+  const ms = s * 5;
+  tcEl.textContent = (ms < 0 ? '−' : '+') + Math.abs(ms).toFixed(2).padStart(5, '0') + ' ms';
+  const ph = phaseName(s);
+  if (ph !== lastPhase) { phaseEl.textContent = ph; lastPhase = ph; }
+
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(frame);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

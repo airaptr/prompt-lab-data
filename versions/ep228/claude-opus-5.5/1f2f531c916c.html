@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clockwork Butterfly — Garden of Metal Flowers</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#17110c}
+canvas{display:block}
+#vig{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at 50% 45%,rgba(0,0,0,0) 50%,rgba(10,5,0,.6) 100%)}
+#plaque{position:fixed;left:24px;bottom:22px;font:500 11px/1.5 Georgia,'Times New Roman',serif;letter-spacing:.2em;text-transform:uppercase;color:#d9b77a;text-shadow:0 1px 8px #000;pointer-events:none;padding:10px 16px;border:1px solid rgba(217,183,122,.35);background:rgba(20,12,6,.35)}
+#plaque b{display:block;font-size:14px;letter-spacing:.26em;color:#f4dca6;font-weight:600}
+#state{margin-top:3px;color:#b8945c;transition:opacity .4s}
+#err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#e8c98a;font:16px Georgia,serif;text-align:center;padding:2em}
+</style>
+</head>
+<body>
+<div id="vig"></div>
+<div id="plaque"><b>Papilio Mechanicus · No. 7</b><span id="state">winding the mainspring</span></div>
+<div id="err">The clockwork garden needs WebGL and access to the three.js CDN.</div>
+<script>
+window.addEventListener('error',()=>{const e=document.getElementById('err');if(e&&!window.__ok)e.style.display='flex';});
+setTimeout(()=>{if(!window.__ok){const e=document.getElementById('err');if(e)e.style.display='flex';}},8000);
+</script>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.165.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.165.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+scene.environmentIntensity = 0.7;
+const HORIZON = 0x5a4530;
+scene.fog = new THREE.FogExp2(HORIZON, 0.055);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.03, 120);
+
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function rng(seed) { let s = seed >>> 0 || 1; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+const R = rng(7);
+const metal = (color, roughness = 0.3, extra = {}) => new THREE.MeshStandardMaterial({ color, metalness: 1, roughness, ...extra });
+
+// sky dome
+const sky = new THREE.Mesh(new THREE.SphereGeometry(80, 32, 16), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  uniforms: { top: { value: new THREE.Color(0x0e1c26) }, hor: { value: new THREE.Color(HORIZON) }, bot: { value: new THREE.Color(0x1a120b) }, sun: { value: V(0.6, 0.25, 0.4).normalize() } },
+  vertexShader: `varying vec3 vD; void main(){ vD = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `uniform vec3 top,hor,bot,sun; varying vec3 vD;
+    void main(){ float h=vD.y; vec3 c=mix(hor,top,smoothstep(0.0,0.55,h)); c=mix(c,bot,smoothstep(0.0,-0.25,h));
+      float g=max(dot(normalize(vD),sun),0.); c+=vec3(1.,.62,.28)*(pow(g,6.)*.35+pow(g,60.)*.6);
+      gl_FragColor=vec4(c,1.); #include <colorspace_fragment> }`
+}));
+sky.renderOrder = -1;
+scene.add(sky);
+
+// lights
+scene.add(new THREE.HemisphereLight(0xffe0b0, 0x2a1a10, 0.7));
+const sun = new THREE.DirectionalLight(0xffcf94, 2.6);
+sun.position.set(7, 10, 5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 1, far: 30 });
+sun.shadow.bias = -0.0005; sun.shadow.normalBias = 0.02;
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0x86b8ff, 1.0);
+rim.position.set(-6, 4, -7);
+scene.add(rim);
+
+// ground
+const ground = new THREE.Mesh(new THREE.CircleGeometry(45, 72).rotateX(-Math.PI / 2),
+  new THREE.MeshStandardMaterial({ color: 0x2c2419, roughness: 0.95, metalness: 0.15 }));
+ground.receiveShadow = true;
+scene.add(ground);
+const pathRing = new THREE.Mesh(new THREE.TorusGeometry(7.4, 0.05, 6, 160).rotateX(Math.PI / 2), metal(0xb08a44, 0.35));
+pathRing.position.y = 0.02; scene.add(pathRing);
+
+// ---------- gear geometry ----------
+function gearShape(Rad, teeth, spokes = 5) {
+  const s = new THREE.Shape(), root = Rad * 0.84, step = Math.PI * 2 / teeth;
+  for (let i = 0; i < teeth; i++) {
+    const a = i * step;
+    [[root, a], [Rad, a + step * 0.2], [Rad, a + step * 0.45], [root, a + step * 0.65]].forEach(([r, an], j) => {
+      const x = Math.cos(an) * r, y = Math.sin(an) * r;
+      (i === 0 && j === 0) ? s.moveTo(x, y) : s.lineTo(x, y);
+    });
+  }
+  s.closePath();
+  const ri = Rad * 0.66, rh = Rad * 0.3, st = Math.PI * 2 / Math.max(spokes, 1);
+  for (let k = 0; k < spokes; k++) {
+    const a0 = k * st + st * 0.15, a1 = (k + 1) * st - st * 0.15, p = new THREE.Path();
+    p.absarc(0, 0, ri, a0, a1, false); p.absarc(0, 0, rh, a1, a0, true); p.closePath();
+    s.holes.push(p);
+  }
+  const h = new THREE.Path(); h.absarc(0, 0, Rad * 0.1, 0, Math.PI * 2, true); s.holes.push(h);
+  return s;
+}
+const gearCache = new Map();
+function gearGeo(Rad, teeth, depth, spokes = 5) {
+  const k = [Rad, teeth, depth, spokes].join('|');
+  if (!gearCache.has(k)) {
+    const g = new THREE.ExtrudeGeometry(gearShape(Rad, teeth, spokes), { depth, bevelEnabled: true, bevelThickness: depth * 0.25, bevelSize: Rad * 0.015, bevelSegments: 1, curveSegments: 6 });
+    g.translate(0, 0, -depth / 2);
+    gearCache.set(k, g);
+  }
+  return gearCache.get(k);
+}
+// 2D gear for canvas textures
+function drawGear(g, x, y, Rad, teeth, rot, fill, spokes = 5) {
+  g.save(); g.translate(x, y); g.rotate(rot); g.beginPath();
+  const root = Rad * 0.84, step = Math.PI * 2 / teeth;
+  for (let i = 0; i < teeth; i++) {
+    const a = i * step;
+    [[root, a], [Rad, a + step * 0.2], [Rad, a + step * 0.45], [root, a + step * 0.65]].forEach(([r, an], j) => {
+      const px = Math.cos(an) * r, py = Math.sin(an) * r; (i === 0 && j === 0) ? g.moveTo(px, py) : g.lineTo(px, py);
+    });
+  }
+  g.closePath();
+  const ri = Rad * 0.66, rh = Rad * 0.3, st = Math.PI * 2 / spokes;
+  for (let k = 0; k < spokes; k++) {
+    const a0 = k * st + st * 0.15, a1 = (k + 1) * st - st * 0.15;
+    g.moveTo(Math.cos(a0) * ri, Math.sin(a0) * ri); g.arc(0, 0, ri, a0, a1); g.arc(0, 0, rh, a1, a0, true); g.closePath();
+  }
+  g.moveTo(Rad * 0.1, 0); g.arc(0, 0, Rad * 0.1, 0, Math.PI * 2);
+  g.fillStyle = fill; g.fill('evenodd');
+  g.strokeStyle = 'rgba(70,38,12,0.85)'; g.lineWidth = Math.max(1, Rad * 0.05); g.stroke();
+  g.restore();
+}
+
+// ---------- metal flower garden ----------
+const steel = metal(0x6f7a72, 0.45);
+const leafMat = metal(0x4f8a6c, 0.4, { side: THREE.DoubleSide });
+const brassMat = metal(0xd0a54c, 0.25);
+const darkBrass = metal(0x8a6428, 0.4);
+const palettes = [[0xb8734a, 0xe0a070], [0xc9a24a, 0xf0d890], [0xbfc4cc, 0xf2f4f8], [0x4a6fa5, 0xa6c0e0], [0xd49a8a, 0xf4cabb], [0x5fa38f, 0xb0e0cc], [0x9a5a8a, 0xd8a0c8]];
+const petalGeo = new THREE.SphereGeometry(1, 16, 8);
+const leafShape = new THREE.Shape();
+leafShape.moveTo(0, 0); leafShape.quadraticCurveTo(0.2, 0.13, 0.46, 0); leafShape.quadraticCurveTo(0.2, -0.13, 0, 0);
+const leafGeo = new THREE.ShapeGeometry(leafShape, 8).rotateX(-Math.PI / 2);
+const UP = V(0, 1, 0);
+const flowers = [];
+
+function makeFlower(x, z, h, pal, seed) {
+  const r = rng(seed * 97 + 13);
+  const g = new THREE.Group(); g.position.set(x, 0, z); scene.add(g);
+  const bx = (r() - 0.5) * 0.5, bz = (r() - 0.5) * 0.5;
+  const curve = new THREE.CatmullRomCurve3([V(0, 0, 0), V(bx * 0.15, h * 0.33, bz * 0.15), V(bx * 0.65, h * 0.7, bz * 0.65), V(bx, h, bz)]);
+  const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 0.022, 6), steel);
+  stem.castShadow = true; g.add(stem);
+  for (let k = 0; k < 2; k++) {
+    const p = curve.getPoint(0.22 + k * 0.25);
+    const leaf = new THREE.Mesh(leafGeo, leafMat);
+    leaf.position.copy(p); leaf.rotation.set(0, r() * Math.PI * 2, 0.35 + r() * 0.3, 'YZX');
+    const sc = 0.7 + r() * 0.5; leaf.scale.setScalar(sc * Math.min(1.2, h * 0.6));
+    leaf.castShadow = true; g.add(leaf);
+    const nut = new THREE.Mesh(gearGeo(0.045, 10, 0.02, 0), brassMat);
+    nut.position.copy(p); nut.rotation.x = Math.PI / 2; g.add(nut);
+  }
+  const head = new THREE.Group(); head.position.set(bx, h, bz);
+  head.quaternion.setFromUnitVectors(UP, curve.getTangent(1).normalize());
+  g.add(head);
+  const [c1, c2] = palettes[pal];
+  const outerMat = metal(c1, 0.28), innerMat = metal(c2, 0.22);
+  const gear = new THREE.Mesh(gearGeo(0.11, 14, 0.03), darkBrass);
+  gear.rotation.x = -Math.PI / 2; gear.position.y = 0.015; gear.castShadow = true; head.add(gear);
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 10), brassMat);
+  dome.scale.y = 0.6; dome.position.y = 0.035; head.add(dome);
+  const petals = [];
+  const tulip = r() < 0.3;
+  const layers = [
+    { n: 7 + Math.floor(r() * 5), len: 0.3 + r() * 0.14, w: 0.085, open: tulip ? 0.75 : 0.18, closed: 1.3, mat: outerMat, off: 0 },
+    { n: 5 + Math.floor(r() * 4), len: 0.19 + r() * 0.06, w: 0.065, open: tulip ? 1.0 : 0.6, closed: 1.4, mat: innerMat, off: 0.5 }
+  ];
+  for (const L of layers) for (let i = 0; i < L.n; i++) {
+    const pivot = new THREE.Object3D(); pivot.rotation.order = 'YXZ';
+    pivot.rotation.y = (i + L.off) / L.n * Math.PI * 2; pivot.position.y = 0.02;
+    const m = new THREE.Mesh(petalGeo, L.mat);
+    m.scale.set(L.w, 0.012, L.len / 2); m.position.z = L.len / 2 + 0.03; m.castShadow = true;
+    pivot.add(m); head.add(pivot);
+    petals.push({ pivot, open: L.open, closed: L.closed, ph: r() * 6.28 });
+  }
+  g.updateMatrixWorld(true);
+  const landing = head.localToWorld(V(0, 0.075, 0));
+  const f = { g, head, petals, gear, bloom: 0.5, seed: r() * 10, landing, gearSpeed: (r() < 0.5 ? -1 : 1) * (0.2 + r() * 0.4) };
+  flowers.push(f);
+  return f;
+}
+
+makeFlower(0, 0, 1.35, 1, 1);
+{
+  const placed = [[0, 0]];
+  let tries = 0;
+  while (placed.length < 18 && tries++ < 3000) {
+    const a = R() * Math.PI * 2, d = 1.3 + Math.sqrt(R()) * 5.4;
+    const x = Math.cos(a) * d, z = Math.sin(a) * d;
+    if (placed.some(([px, pz]) => Math.hypot(px - x, pz - z) < 1.1)) continue;
+    placed.push([x, z]);
+    makeFlower(x, z, 0.8 + R() * 1.6, Math.floor(R() * palettes.length), placed.length);
+  }
+}
+
+// metal grass with shader sway
+const grassUniform = { value: 0 };
+const grassGeo = new THREE.ConeGeometry(0.014, 0.36, 3).translate(0, 0.18, 0);
+const grassMat = metal(0x5d6e3e, 0.5);
+grassMat.onBeforeCompile = (sh) => {
+  sh.uniforms.uTime = grassUniform;
+  sh.vertexShader = 'uniform float uTime;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+    `#include <begin_vertex>
+     vec4 ip = instanceMatrix[3];
+     float hh = position.y;
+     transformed.x += sin(uTime*1.6 + ip.x*0.8 + ip.z*0.6) * 0.35 * hh * hh;
+     transformed.z += cos(uTime*1.2 + ip.x*0.5) * 0.2 * hh * hh;`);
+};
+const GRASS = 1800;
+const grass = new THREE.InstancedMesh(grassGeo, grassMat, GRASS);
+{
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  for (let i = 0; i < GRASS; i++) {
+    const a = R() * Math.PI * 2, d = Math.sqrt(R()) * 10;
+    e.set((R() - 0.5) * 0.4, R() * 6.28, (R() - 0.5) * 0.4); q.setFromEuler(e);
+    const s = 0.5 + R() * 1.1;
+    m.compose(V(Math.cos(a) * d, 0, Math.sin(a) * d), q, V(s, s * (0.7 + R() * 0.8), s));
+    grass.setMatrixAt(i, m);
+  }
+}
+scene.add(grass);
+
+// scattered little gears & bolts on the ground
+for (let i = 0; i < 45; i++) {
+  const a = R() * Math.PI * 2, d = 0.8 + R() * 8;
+  const gm = new THREE.Mesh(gearGeo(0.05 + R() * 0.08, 8 + Math.floor(R() * 8), 0.02, 4), R() < 0.5 ? brassMat : darkBrass);
+  gm.position.set(Math.cos(a) * d, 0.012, Math.sin(a) * d);
+  gm.rotation.set(-Math.PI / 2, 0, R() * 6.28); gm.receiveShadow = true;
+  scene.add(gm);
+}
+
+// giant background gears turning slowly
+const bigGears = [];
+for (let i = 0; i < 5; i++) {
+  const Rad = 2.4 + R() * 2.2, a = -0.6 + i * 0.55 + Math.PI * 0.95, d = 13 + R() * 4;
+  const gm = new THREE.Mesh(gearGeo(Rad, 18 + Math.floor(Rad * 5), 0.35, 6), metal(0x6d4f22, 0.45));
+  gm.position.set(Math.cos(a) * d, Rad * 0.55, Math.sin(a) * d);
+  gm.lookAt(0, gm.position.y, 0);
+  scene.add(gm);
+  bigGears.push({ m: gm, s: (i % 2 ? 1 : -1) * 0.6 / Rad });
+}
+for (let i = 0; i < 4; i++) {
+  const Rad = 2 + R() * 2, a = i * 0.7 + 0.4, d = 14 + R() * 4;
+  const gm = new THREE.Mesh(gearGeo(Rad, 16 + Math.floor(Rad * 5), 0.35, 5), metal(0x5a4a3a, 0.5));
+  gm.position.set(Math.cos(a) * d, Rad * 0.5, Math.sin(a) * d);
+  gm.lookAt(0, gm.position.y, 0);
+  scene.add(gm);
+  bigGears.push({ m: gm, s: (i % 2 ? -1 : 1) * 0.5 / Rad });
+}
+
+// ---------- the brass butterfly ----------
+const S = 0.42; // wing scale
+function wingTexture(pts, seed) {
+  const N = 512, c = document.createElement('canvas'); c.width = c.height = N;
+  const g = c.getContext('2d'), r = rng(seed);
+  let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+  for (const p of pts) { minx = Math.min(minx, p.x); maxx = Math.max(maxx, p.x); miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y); }
+  const w = maxx - minx, h = maxy - miny;
+  const mp = (x, y) => [(x - minx) / w * N, (1 - (y - miny) / h) * N];
+  g.save(); g.beginPath();
+  pts.forEach((p, i) => { const [x, y] = mp(p.x, p.y); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.closePath(); g.clip();
+  const [rx, ry] = mp(0, 0);
+  const gr = g.createRadialGradient(rx, ry, 10, rx, ry, N * 1.05);
+  gr.addColorStop(0, 'rgba(255,214,130,0.75)'); gr.addColorStop(0.5, 'rgba(230,140,50,0.45)'); gr.addColorStop(1, 'rgba(120,50,20,0.7)');
+  g.fillStyle = gr; g.fillRect(0, 0, N, N);
+  // stained-glass cells
+  for (let i = 0; i < 18; i++) {
+    g.fillStyle = `hsla(${20 + r() * 30},90%,${45 + r() * 20}%,0.22)`;
+    g.beginPath(); g.arc(r() * N, r() * N, 30 + r() * 70, 0, Math.PI * 2); g.fill();
+  }
+  // filigree veins
+  g.strokeStyle = 'rgba(110,60,20,0.8)'; g.lineWidth = 3;
+  for (let i = 0; i < 9; i++) {
+    const a = -1.2 + i * 0.32 + (minx < 0 ? 0 : 0);
+    g.beginPath(); g.moveTo(rx, ry);
+    g.quadraticCurveTo(rx + Math.cos(a) * N * 0.4 + 40, ry - Math.sin(a) * N * 0.2, rx + Math.cos(a) * N * 1.3, ry - Math.sin(a) * N * 1.3 * (maxy > 0.1 ? 1 : -1));
+    g.stroke();
+  }
+  // packed gears
+  const fills = ['rgba(222,178,90,0.95)', 'rgba(190,136,58,0.95)', 'rgba(240,206,128,0.92)', 'rgba(160,104,40,0.95)', 'rgba(205,120,70,0.92)'];
+  for (let i = 0; i < 34; i++) {
+    const Rad = 14 + r() * 52;
+    drawGear(g, r() * N, r() * N, Rad, 8 + Math.floor(Rad / 5), r() * 6.28, fills[i % fills.length], 3 + Math.floor(r() * 4));
+  }
+  g.restore();
+  g.beginPath();
+  pts.forEach((p, i) => { const [x, y] = mp(p.x, p.y); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.closePath(); g.lineWidth = 10; g.strokeStyle = 'rgba(90,50,16,1)'; g.stroke();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return { t, minx, miny, w, h };
+}
+
+const wingGears = [];
+function makeWing(raw, spots, seed) {
+  const grp = new THREE.Group();
+  const curve = new THREE.CatmullRomCurve3(raw.map(p => V(p[0] * S, p[1] * S, 0)), true, 'centripetal');
+  const pts = curve.getPoints(100).map(v => new THREE.Vector2(v.x, v.y)); pts.pop();
+  const tex = wingTexture(pts, seed);
+  const geo = new THREE.ShapeGeometry(new THREE.Shape(pts));
+  const pa = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < pa.count; i++) uv.setXY(i, (pa.getX(i) - tex.minx) / tex.w, (pa.getY(i) - tex.miny) / tex.h);
+  geo.rotateX(Math.PI / 2);
+  const mat = new THREE.MeshStandardMaterial({ map: tex.t, emissiveMap: tex.t, emissive: 0x7a4a18, emissiveIntensity: 0.45, transparent: true, side: THREE.DoubleSide, metalness: 0.55, roughness: 0.32, depthWrite: false });
+  const mem = new THREE.Mesh(geo, mat); mem.castShadow = true; grp.add(mem);
+  const rimCurve = new THREE.CatmullRomCurve3(pts.map(p => V(p.x, 0, p.y)), true);
+  const rimM = new THREE.Mesh(new THREE.TubeGeometry(rimCurve, 140, 0.0055, 5, true), brassMat); rimM.castShadow = true; grp.add(rimM);
+  const n = pts.length;
+  for (const f of [0.18, 0.36, 0.55, 0.72]) {
+    const e = pts[Math.floor(f * n)], end = V(e.x, 0, e.y);
+    const c = new THREE.QuadraticBezierCurve3(V(0.004, 0, 0), V(end.x * 0.4, 0.004, end.z * 0.7), end);
+    grp.add(new THREE.Mesh(new THREE.TubeGeometry(c, 16, 0.003, 4), darkBrass));
+  }
+  spots.forEach(([x, y, rad, teeth], i) => {
+    const gm = new THREE.Mesh(gearGeo(rad * S, teeth, 0.007, 4), i % 2 ? brassMat : metal(0xe0b860, 0.2));
+    gm.rotation.x = Math.PI / 2; gm.position.set(x * S, 0.0045, y * S); gm.castShadow = true;
+    grp.add(gm);
+    wingGears.push({ m: gm, s: (i % 2 ? -1 : 1) / rad * 0.12 });
+  });
+  return grp;
+}
+
+const FORE = [[0, 0.06], [0.25, 0.34], [0.6, 0.64], [1.0, 0.82], [1.24, 0.7], [1.18, 0.42], [0.95, 0.18], [0.55, 0.02], [0.15, -0.04]];
+const HIND = [[0.05, -0.04], [0.45, -0.07], [0.82, -0.3], [0.92, -0.62], [0.72, -0.9], [0.42, -0.84], [0.18, -0.56], [0.03, -0.22]];
+const FORE_G = [[0.36, 0.2, 0.12, 12], [0.6, 0.4, 0.1, 10], [0.88, 0.55, 0.13, 13], [1.05, 0.66, 0.07, 8]];
+const HIND_G = [[0.33, -0.25, 0.11, 11], [0.55, -0.48, 0.13, 13], [0.68, -0.7, 0.07, 8]];
+
+const bf = new THREE.Group(); scene.add(bf);
+const inner = new THREE.Group(); bf.add(inner);
+inner.rotation.order = 'YXZ';
+{
+  const thorax = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), brassMat);
+  thorax.scale.set(0.055, 0.055, 0.085); thorax.position.z = 0.02; thorax.castShadow = true; inner.add(thorax);
+  const segs = [[-0.07, 0.048], [-0.13, 0.043], [-0.185, 0.036], [-0.23, 0.028], [-0.265, 0.02]];
+  segs.forEach(([z, r], i) => {
+    const s = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), i % 2 ? darkBrass : brassMat);
+    s.scale.set(r, r * 0.95, r * 1.15); s.position.set(0, -0.005, z); s.castShadow = true; inner.add(s);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(r * 0.98, 0.004, 5, 20), metal(0x5a3a14, 0.35));
+    band.position.set(0, -0.005, z + r * 0.6); inner.add(band);
+  });
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.042, 18, 12), brassMat);
+  head.position.set(0, 0.008, 0.125); head.castShadow = true; inner.add(head);
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x5a0a04, emissive: 0xff3a10, emissiveIntensity: 1.4, metalness: 0.2, roughness: 0.1 });
+  for (const sx of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.021, 14, 10), eyeMat);
+    eye.position.set(sx * 0.03, 0.017, 0.145); inner.add(eye);
+    const ac = new THREE.QuadraticBezierCurve3(V(sx * 0.014, 0.035, 0.15), V(sx * 0.03, 0.12, 0.22), V(sx * 0.1, 0.13, 0.33));
+    inner.add(new THREE.Mesh(new THREE.TubeGeometry(ac, 16, 0.0035, 4), darkBrass));
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.011, 10, 8), brassMat);
+    tip.position.copy(ac.getPoint(1)); inner.add(tip);
+    for (let k = 0; k < 3; k++) {
+      const lc = new THREE.QuadraticBezierCurve3(V(sx * 0.02, -0.03, 0.05 - k * 0.04), V(sx * 0.07, -0.02, 0.06 - k * 0.05), V(sx * 0.08, -0.075, 0.07 - k * 0.07));
+      inner.add(new THREE.Mesh(new THREE.TubeGeometry(lc, 8, 0.003, 4), darkBrass));
+    }
+  }
+}
+// wind-up key at the tail
+const key = new THREE.Group(); key.position.set(0, 0, -0.29); inner.add(key);
+{
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.07, 8).rotateX(Math.PI / 2), darkBrass);
+  shaft.position.z = -0.03; key.add(shaft);
+  for (const sx of [-1, 1]) {
+    const loop = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.007, 8, 20), brassMat);
+    loop.position.set(sx * 0.032, 0, -0.07); loop.scale.set(1, 0.75, 1); loop.castShadow = true; key.add(loop);
+  }
+  const hub = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 8), brassMat); hub.position.z = -0.07; key.add(hub);
+}
+// wings: right side, and a mirrored copy on the left
+const wings = [];
+for (const sx of [1, -1]) {
+  const side = new THREE.Group(); side.position.set(sx * 0.04, 0.03, 0.02); side.scale.x = sx; inner.add(side);
+  const fore = new THREE.Group(), hind = new THREE.Group();
+  fore.add(makeWing(FORE, FORE_G, 11)); hind.add(makeWing(HIND, HIND_G, 23));
+  hind.position.z = -0.015;
+  side.add(fore, hind);
+  wings.push({ fore, hind });
+}
+const bfLight = new THREE.PointLight(0xffb060, 0.4, 2.5, 1.6);
+bfLight.position.set(0, 0.25, 0); bf.add(bfLight);
+
+// ---------- particles ----------
+const dotTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.3, 'rgba(255,220,150,0.7)'); gr.addColorStop(1, 'rgba(255,180,80,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c);
+})();
+const DUST = 320, dustPos = new Float32Array(DUST * 3);
+for (let i = 0; i < DUST; i++) { dustPos[i * 3] = (R() - 0.5) * 16; dustPos[i * 3 + 1] = R() * 5; dustPos[i * 3 + 2] = (R() - 0.5) * 16; }
+const dustGeo = new THREE.BufferGeometry(); dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({ size: 0.05, map: dotTex, color: 0xffd9a0, transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending }));
+scene.add(dust);
+
+const SP = 160, spPos = new Float32Array(SP * 3), spCol = new Float32Array(SP * 3), spVel = [], spLife = new Float32Array(SP), spMax = new Float32Array(SP);
+for (let i = 0; i < SP; i++) { spVel.push(V(0, 0, 0)); spPos[i * 3 + 1] = -99; }
+const spGeo = new THREE.BufferGeometry();
+spGeo.setAttribute('position', new THREE.BufferAttribute(spPos, 3));
+spGeo.setAttribute('color', new THREE.BufferAttribute(spCol, 3));
+const sparks = new THREE.Points(spGeo, new THREE.PointsMaterial({ size: 0.045, map: dotTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+sparks.frustumCulled = false; scene.add(sparks);
+let spNext = 0;
+function burst(p, n, speed = 1) {
+  for (let k = 0; k < n; k++) {
+    const i = spNext; spNext = (spNext + 1) % SP;
+    spPos[i * 3] = p.x; spPos[i * 3 + 1] = p.y; spPos[i * 3 + 2] = p.z;
+    spVel[i].set(Math.random() - 0.5, Math.random() * 0.8 + 0.2, Math.random() - 0.5).normalize().multiplyScalar(speed * (0.4 + Math.random()));
+    spMax[i] = spLife[i] = 0.5 + Math.random() * 0.6;
+  }
+}
+
+// ---------- behaviour ----------
+const stateEl = document.getElementById('state');
+const LABELS = { wind: 'winding the mainspring', open: 'click · click · click — wings unlocking', fly: 'in flight', perch: 'tasting a steel blossom', rest: 'spring running low — folding wings' };
+const B = { mode: 'wind', t: 0, dur: 2.0, spring: 0.2, open: 0, openVel: 0, openTarget: 0, key: 0, phase: 0, flap: 0,
+  visits: 0, maxVisits: 3, cur: 0, target: 0, yaw: 0.7, clicks: 0 };
+const pos = flowers[0].landing.clone(), vel = V(0, 0, 0);
+const CLOSED = 1.42, FLAT = 0.1;
+function setMode(m, dur) {
+  B.mode = m; B.t = 0; B.dur = dur;
+  if (stateEl.textContent !== LABELS[m]) stateEl.textContent = LABELS[m];
+}
+function pickTarget() {
+  const here = flowers[B.cur].landing;
+  const opts = flowers.map((f, i) => i).filter(i => i !== B.cur);
+  opts.sort((a, b) => flowers[a].landing.distanceTo(here) - flowers[b].landing.distanceTo(here));
+  B.target = opts[Math.floor(Math.random() * Math.min(6, opts.length))];
+}
+const tmp = V(0, 0, 0), tmp2 = V(0, 0, 0), wingRoot = V(0, 0, 0);
+const angDiff = (a, b) => { let d = b - a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
+
+function updateButterfly(dt, T) {
+  B.t += dt;
+  let flapTarget = 0, tremble = 0;
+  if (B.mode === 'wind') {
+    // ratchet-like key turning
+    const k = B.t * 7; B.key -= dt * (5 + 6 * Math.pow(Math.sin(k), 2));
+    B.spring = Math.min(1, B.spring + dt * 0.45);
+    B.openTarget = 0; tremble = 0.015 * B.spring;
+    inner.position.y = Math.sin(T * 45) * 0.002 * B.spring;
+    if (B.t > B.dur) { setMode('open', 1.5); B.clicks = 0; }
+  } else if (B.mode === 'open') {
+    const clickTimes = [0.12, 0.42, 0.72, 1.02];
+    while (B.clicks < 4 && B.t > clickTimes[B.clicks]) {
+      B.clicks++; B.openTarget = B.clicks / 4;
+      inner.localToWorld(wingRoot.set(0, 0.06, 0)); burst(wingRoot, 14, 0.9);
+      bfLight.intensity = 2.6; inner.position.y = 0.012;
+    }
+    inner.position.y *= Math.exp(-dt * 12);
+    if (B.t > B.dur) {
+      pickTarget(); setMode('fly', 0);
+      vel.set(Math.sin(B.yaw) * 0.3, 1.1, Math.cos(B.yaw) * 0.3);
+    }
+  } else if (B.mode === 'fly') {
+    flapTarget = 1; B.openTarget = 1;
+    B.spring = Math.max(0.15, B.spring - dt * 0.025);
+    B.key += dt * 2 * B.spring;
+    const tgt = flowers[B.target].landing;
+    tmp.copy(tgt);
+    const hd = Math.hypot(tgt.x - pos.x, tgt.z - pos.z);
+    if (hd > 0.5) tmp.y = Math.max(tgt.y + 0.55, pos.y > tgt.y + 0.3 ? tgt.y + 0.55 : tgt.y + 0.55);
+    tmp.sub(pos);
+    const d = tmp.length();
+    const speed = (1.3 + B.spring * 0.8) * Math.min(1, d / 0.7);
+    tmp.normalize().multiplyScalar(speed);
+    const wf = Math.min(1, d / 1.4);
+    tmp.x += Math.sin(T * 1.3) * 0.7 * wf; tmp.y += Math.sin(T * 2.3) * 0.35 * wf; tmp.z += Math.cos(T * 1.1) * 0.7 * wf;
+    vel.lerp(tmp, 1 - Math.exp(-dt * (hd < 0.5 ? 5 : 2.4)));
+    pos.addScaledVector(vel, dt);
+    if (pos.y < 0.35) { pos.y = 0.35; vel.y = Math.abs(vel.y); }
+    const full = pos.distanceTo(tgt);
+    if (full < 0.035 || (B.t > 14 && full < 0.3)) {
+      B.cur = B.target; pos.copy(tgt); vel.set(0, 0, 0);
+      inner.localToWorld(wingRoot.set(0, -0.05, 0)); burst(wingRoot, 8, 0.5);
+      setMode('perch', 1.8 + Math.random() * 1.4);
+    }
+  } else if (B.mode === 'perch') {
+    pos.lerp(flowers[B.cur].landing, 1 - Math.exp(-dt * 8));
+    B.openTarget = 0.45 + 0.35 * Math.sin(B.t * 2.2);
+    B.yaw += dt * 0.25;
+    if (B.t > B.dur) {
+      B.visits++;
+      if (B.visits >= B.maxVisits) setMode('rest', 1.1);
+      else { pickTarget(); setMode('fly', 0); vel.set(Math.sin(B.yaw) * 0.4, 1.0, Math.cos(B.yaw) * 0.4); }
+    }
+  } else if (B.mode === 'rest') {
+    pos.lerp(flowers[B.cur].landing, 1 - Math.exp(-dt * 8));
+    B.openTarget = 0; B.key += dt * 0.5;
+    if (B.t > B.dur) { B.visits = 0; B.maxVisits = 2 + Math.floor(Math.random() * 3); setMode('wind', 2.2); }
+  }
+
+  // springy wing opening (gives the "click" overshoot)
+  const acc = (B.openTarget - B.open) * 260 - B.openVel * 16;
+  B.openVel += acc * dt; B.open += B.openVel * dt;
+  B.flap += (flapTarget - B.flap) * (1 - Math.exp(-dt * 3));
+  B.phase += dt * Math.PI * 2 * (6 + 4 * B.spring);
+  const base = CLOSED + (FLAT - CLOSED) * B.open + Math.sin(T * 50) * tremble;
+  const fF = 0.3 + 0.85 * Math.sin(B.phase), fH = 0.3 + 0.8 * Math.sin(B.phase - 0.4);
+  for (const w of wings) {
+    w.fore.rotation.z = base + (fF - base) * B.flap;
+    w.hind.rotation.z = base + (fH - base) * B.flap;
+  }
+  if (B.mode === 'fly') inner.position.y = -0.03 * Math.sin(B.phase) * B.flap;
+  else if (B.mode !== 'open' && B.mode !== 'wind') inner.position.y *= Math.exp(-dt * 6);
+
+  // orientation
+  const hs = Math.hypot(vel.x, vel.z);
+  let yawRate = 0;
+  if (B.mode === 'fly' && hs > 0.15) {
+    const dy = angDiff(B.yaw, Math.atan2(vel.x, vel.z));
+    yawRate = dy * 3; B.yaw += dy * (1 - Math.exp(-dt * 3));
+  }
+  bf.position.copy(pos); bf.rotation.y = B.yaw;
+  const pitchT = B.mode === 'fly' ? -Math.atan2(vel.y, Math.max(hs, 0.3)) * 0.5 : 0;
+  inner.rotation.x += (pitchT - inner.rotation.x) * (1 - Math.exp(-dt * 4));
+  inner.rotation.z += (THREE.MathUtils.clamp(-yawRate * 0.12, -0.5, 0.5) - inner.rotation.z) * (1 - Math.exp(-dt * 4));
+  key.rotation.z = B.key;
+  for (const g of wingGears) g.m.rotation.z += dt * g.s * (2 + 10 * B.spring * (B.mode === 'wind' ? 2 : 1));
+  bfLight.intensity += (0.4 - bfLight.intensity) * (1 - Math.exp(-dt * 5));
+  if (B.mode === 'fly' && Math.random() < dt * 6) { inner.localToWorld(wingRoot.set(0, 0, -0.25)); burst(wingRoot, 1, 0.15); }
+}
+
+// ---------- camera ----------
+let camAng = 0.9, camR = 1.35;
+const camTarget = pos.clone();
+const camDesired = V(0, 0, 0);
+function camGoal() {
+  camDesired.set(camTarget.x + Math.sin(camAng) * camR, camTarget.y + 0.25 + camR * 0.38, camTarget.z + Math.cos(camAng) * camR);
+  camDesired.y = Math.max(camDesired.y, 0.35);
+}
+function updateCamera(dt, T) {
+  const close = B.mode === 'wind' || B.mode === 'open' || B.mode === 'rest';
+  const rT = close ? 1.3 : B.mode === 'perch' ? 1.9 : 2.7 + 0.9 * Math.sin(T * 0.11);
+  camR += (rT - camR) * (1 - Math.exp(-dt * 0.8));
+  camAng += dt * (close ? 0.22 : 0.09);
+  tmp2.copy(bf.position); tmp2.y += 0.05;
+  camTarget.lerp(tmp2, 1 - Math.exp(-dt * 2.2));
+  camGoal();
+  camera.position.lerp(camDesired, 1 - Math.exp(-dt * 1.8));
+  camera.lookAt(camTarget);
+}
+
+// ---------- garden animation ----------
+function updateGarden(dt, T) {
+  for (const f of flowers) {
+    const near = f.landing.distanceTo(bf.position);
+    const bt = near < 1.3 ? 1 : 0.5 + 0.15 * Math.sin(T * 0.4 + f.seed * 3);
+    f.bloom += (bt - f.bloom) * (1 - Math.exp(-dt * 1.5));
+    for (const p of f.petals) {
+      const e = p.closed + (p.open - p.closed) * f.bloom + Math.sin(T * 1.3 + p.ph) * 0.04;
+      p.pivot.rotation.x = -e;
+    }
+    f.gear.rotation.z += dt * f.gearSpeed * (near < 1.3 ? 4 : 1);
+  }
+  for (const g of bigGears) g.m.rotation.z += dt * g.s * 0.3;
+  grassUniform.value = T;
+  for (let i = 0; i < DUST; i++) {
+    dustPos[i * 3 + 1] += dt * 0.08; dustPos[i * 3] += Math.sin(T * 0.5 + i) * dt * 0.05;
+    if (dustPos[i * 3 + 1] > 5) dustPos[i * 3 + 1] = 0;
+  }
+  dustGeo.attributes.position.needsUpdate = true;
+  for (let i = 0; i < SP; i++) {
+    if (spLife[i] <= 0) { spCol[i * 3] = spCol[i * 3 + 1] = spCol[i * 3 + 2] = 0; continue; }
+    spLife[i] -= dt; const v = spVel[i]; v.y -= dt * 1.5;
+    spPos[i * 3] += v.x * dt; spPos[i * 3 + 1] += v.y * dt; spPos[i * 3 + 2] += v.z * dt;
+    const k = Math.max(0, spLife[i] / spMax[i]);
+    spCol[i * 3] = k; spCol[i * 3 + 1] = 0.75 * k; spCol[i * 3 + 2] = 0.4 * k * k;
+  }
+  spGeo.attributes.position.needsUpdate = true; spGeo.attributes.color.needsUpdate = true;
+}
+
+// ---------- loop ----------
+bf.position.copy(pos); bf.rotation.y = B.yaw;
+camGoal(); camera.position.copy(camDesired); camera.lookAt(camTarget);
+const clock = new THREE.Clock();
+let T = 0;
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  T += dt;
+  updateButterfly(dt, T);
+  updateGarden(dt, T);
+  updateCamera(dt, T);
+  sky.position.copy(camera.position);
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(frame);
+window.__ok = true;
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

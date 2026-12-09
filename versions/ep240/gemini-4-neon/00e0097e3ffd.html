@@ -1,0 +1,1903 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Late Night CRT — Static to Cartoon</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #06070a;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Offscreen buffers for fast, smooth rendering on laptops
+  const CRT_W = 360;
+  const CRT_H = 270;
+  const crtCanvas = document.createElement('canvas');
+  crtCanvas.width = CRT_W;
+  crtCanvas.height = CRT_H;
+  const crtCtx = crtCanvas.getContext('2d', { willReadFrequently: false });
+
+  // Pre-rendered static noise tiles (8 frames of grainy analog snow)
+  const NOISE_FRAMES = 8;
+  const noiseCanvases = [];
+  for (let f = 0; f < NOISE_FRAMES; f++) {
+    const nc = document.createElement('canvas');
+    nc.width = 180;
+    nc.height = 135;
+    const nctx = nc.getContext('2d');
+    const img = nctx.createImageData(nc.width, nc.height);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      // Slightly contrasty analog snow distribution
+      const r = Math.random();
+      let v = r < 0.15 ? 10 : r > 0.88 ? 245 : Math.floor(r * 235);
+      // Slight cool blue-white phosphor tint
+      d[i]     = Math.max(0, v - 8);
+      d[i + 1] = Math.min(255, v);
+      d[i + 2] = Math.min(255, v + 14);
+      d[i + 3] = 255;
+    }
+    nctx.putImageData(img, 0, 0);
+    noiseCanvases.push(nc);
+  }
+
+  // Pre-rendered walnut wood grain tile
+  const woodCanvas = document.createElement('canvas');
+  woodCanvas.width = 256;
+  woodCanvas.height = 256;
+  const woodCtx = woodCanvas.getContext('2d');
+  (function buildWoodTexture() {
+    woodCtx.fillStyle = '#3b2114';
+    woodCtx.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y++) {
+      const wave = Math.sin(y * 0.09) * 8 + Math.sin(y * 0.03) * 16;
+      const shade = Math.sin((y + wave) * 0.22) * 14 + (Math.random() - 0.5) * 6;
+      const r = Math.min(255, Math.max(0, 62 + shade));
+      const g = Math.min(255, Math.max(0, 34 + shade * 0.6));
+      const b = Math.min(255, Math.max(0, 19 + shade * 0.35));
+      woodCtx.fillStyle = `rgb(${r|0},${g|0},${b|0})`;
+      woodCtx.fillRect(0, y, 256, 1);
+    }
+    // Fine dark pores
+    woodCtx.fillStyle = 'rgba(15, 6, 2, 0.22)';
+    for (let i = 0; i < 420; i++) {
+      const x = Math.random() * 256;
+      const y = Math.random() * 256;
+      const w = 10 + Math.random() * 36;
+      woodCtx.fillRect(x, y, w, 1);
+    }
+  })();
+
+  // Floating dust motes illuminated by the TV cone
+  const dustMotes = Array.from({ length: 46 }, () => ({
+    x: Math.random(),
+    y: Math.random(),
+    r: 0.7 + Math.random() * 1.8,
+    vx: (Math.random() - 0.5) * 0.008,
+    vy: -0.004 - Math.random() * 0.01,
+    phase: Math.random() * Math.PI * 2,
+    alpha: 0.25 + Math.random() * 0.65
+  }));
+
+  // Viewport sizing with capped DPR for crispness & 60fps on laptops
+  let W = 1280, H = 720, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Utility helpers
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  // Layout geometry computed from viewport
+  function getLayout() {
+    const scale = Math.min(W / 1280, H / 720);
+    const tvW = 540 * scale;
+    const tvH = 405 * scale;
+    const tvX = W * 0.5 - tvW * 0.5;
+    const tvY = H * 0.5 - tvH * 0.48;
+
+    // Screen area inside TV (left 73% of cabinet)
+    const bezelPad = 26 * scale;
+    const panelW = 112 * scale;
+    const scrX = tvX + bezelPad;
+    const scrY = tvY + bezelPad;
+    const scrW = tvW - bezelPad * 2 - panelW - 10 * scale;
+    const scrH = tvH - bezelPad * 2;
+    const scrCx = scrX + scrW * 0.5;
+    const scrCy = scrY + scrH * 0.5;
+
+    // Right control panel
+    const panelX = scrX + scrW + 14 * scale;
+    const panelY = scrY;
+    const panelH = scrH;
+
+    // Sideboard / credenza beneath TV
+    const tableY = tvY + tvH - 6 * scale;
+    const tableH = H - tableY + 20;
+
+    return {
+      scale, tvX, tvY, tvW, tvH,
+      scrX, scrY, scrW, scrH, scrCx, scrCy,
+      panelX, panelY, panelW, panelH,
+      tableY, tableH
+    };
+  }
+
+  // Master cycle timeline (24s loop so it feels alive immediately and cycles smoothly)
+  // 0.0 - 2.1s:  Pure analog static snow (immediately finished look on load)
+  // 2.1 - 3.3s:  VHF dial turns through 3 clicks (ch 2 -> 3 -> 4 -> 5), static surges & tears
+  // 3.3 - 4.7s:  Picture flickers, vertical hold settles, cartoon locks in
+  // 4.7 - 18.2s: Full animated B&W rubber-hose cartoon (alternates Scene A & Scene B each cycle)
+  // 18.2 - 19.6s: Brief interference, dial clicks again -> transitions smoothly into static
+  // 19.6 - 24.0s: Static drift & brief ghosting before next dial turn
+  const CYCLE_LEN = 24.0;
+
+  function getTimelineState(elapsed) {
+    const cycleIndex = Math.floor(elapsed / CYCLE_LEN);
+    const t = elapsed % CYCLE_LEN;
+
+    // Base channel angle: rotates across clicks
+    const baseChannel = (cycleIndex * 4) % 12;
+    let channelFloat = baseChannel;
+    let staticMix = 1.0;        // 1 = pure static, 0 = clean cartoon
+    let vHoldRoll = 0;          // vertical hold offset (0..1)
+    let hTear = 0;              // horizontal sync tear intensity
+    let clickFlash = 0;         // white flash on detent click
+    let cabinetShake = 0;       // subtle mechanical jiggle when dial turns
+    let dialTurning = false;
+
+    if (t < 2.1) {
+      // Static phase
+      staticMix = 1.0;
+      hTear = 0.08 + 0.05 * Math.sin(t * 17);
+    } else if (t < 3.3) {
+      // Dial turning: 3 discrete detent clicks at 2.15, 2.55, 2.95
+      dialTurning = true;
+      const p = (t - 2.1) / 1.2;
+      // Stepped springy detent curve
+      const step = p * 3;
+      const idx = Math.floor(step);
+      const frac = step - idx;
+      const spring = smoothstep(0, 0.45, frac) + Math.sin(frac * Math.PI) * 0.08 * (1 - frac);
+      channelFloat = baseChannel + Math.min(3, idx + spring);
+
+      // Flash & shake at each click
+      const clickAge = frac;
+      clickFlash = Math.exp(-clickAge * 14) * 0.85;
+      cabinetShake = Math.exp(-clickAge * 18) * 1.0;
+      hTear = 0.35 + clickFlash * 0.65;
+      vHoldRoll = (frac * 1.4) % 1;
+      // Brief ghost glimpse of cartoon on final click
+      staticMix = idx >= 2 ? lerp(0.95, 0.65, smoothstep(0.3, 1.0, frac)) : 1.0;
+    } else if (t < 4.7) {
+      // Flickering lock-in into B&W cartoon
+      channelFloat = baseChannel + 3;
+      const p = (t - 3.3) / 1.4;
+      const flicker = Math.sin(p * 42) * 0.22 * (1 - p) + Math.sin(p * 19) * 0.14 * (1 - p);
+      staticMix = clamp(lerp(0.72, 0.04, smoothstep(0, 0.92, p)) + flicker, 0.02, 1.0);
+      vHoldRoll = (1 - smoothstep(0, 0.65, p)) * Math.sin(p * 11) * 0.28;
+      hTear = (1 - smoothstep(0, 0.8, p)) * 0.45;
+      clickFlash = Math.max(0, Math.sin(p * 31) * 0.25 * (1 - p));
+    } else if (t < 18.2) {
+      // Cartoon playing with organic vintage broadcast character
+      channelFloat = baseChannel + 3;
+      // Occasional tiny RF snow flutter
+      const flutter = Math.pow(Math.max(0, Math.sin(t * 2.3) * Math.sin(t * 7.1)), 6);
+      staticMix = 0.03 + flutter * 0.12;
+      hTear = flutter * 0.16;
+    } else if (t < 19.6) {
+      // Dial turns one more notch, picture breaks up into static
+      dialTurning = true;
+      const p = (t - 18.2) / 1.4;
+      const spring = smoothstep(0.15, 0.55, p);
+      channelFloat = baseChannel + 3 + spring;
+      const clickAge = Math.max(0, p - 0.15);
+      clickFlash = p > 0.15 ? Math.exp(-clickAge * 12) * 0.75 : 0;
+      cabinetShake = p > 0.15 ? Math.exp(-clickAge * 16) * 0.9 : 0;
+      staticMix = smoothstep(0.05, 0.75, p);
+      hTear = 0.25 + clickFlash * 0.7;
+      vHoldRoll = p < 0.75 ? (p * 2.2) % 1 : 0;
+    } else {
+      // Back in static snow until cycle repeats
+      channelFloat = baseChannel + 4;
+      staticMix = 1.0;
+      hTear = 0.08 + 0.04 * Math.sin(t * 13);
+    }
+
+    const cartoonScene = cycleIndex % 2; // 0 = whistling cat lane, 1 = tugboat on ink waves
+    const cartoonTime = Math.max(0, t - 3.3);
+
+    return {
+      t,
+      cycleIndex,
+      channelFloat,
+      staticMix,
+      vHoldRoll,
+      hTear,
+      clickFlash,
+      cabinetShake,
+      dialTurning,
+      cartoonScene,
+      cartoonTime
+    };
+  }
+
+  // =========================================================================
+  // ROOM ENVIRONMENT & DYNAMIC SCREEN GLOW
+  // =========================================================================
+  function glowRGBA(coolness, alpha) {
+    // coolness: 1 = icy analog static blue-white, 0 = warm silver-ivory cartoon phosphor
+    const r = Math.round(lerp(220, 178, coolness));
+    const g = Math.round(lerp(228, 212, coolness));
+    const b = Math.round(lerp(236, 255, coolness));
+    return `rgba(${r},${g},${b},${alpha.toFixed(4)})`;
+  }
+
+  function renderRoom(L, luma, coolness, elapsed, dt) {
+    const s = L.scale;
+
+    // Deep dark night room base
+    ctx.fillStyle = '#07090e';
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle vintage vertical striped wallpaper on back wall
+    const wallBottom = L.tableY + 14 * s;
+    const wallGrad = ctx.createLinearGradient(0, 0, 0, wallBottom);
+    wallGrad.addColorStop(0, '#090b12');
+    wallGrad.addColorStop(0.65, '#0e111a');
+    wallGrad.addColorStop(1, '#090b10');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, 0, W, wallBottom);
+
+    // Faint wallpaper stripes
+    const stripeW = Math.max(18, 36 * s);
+    ctx.fillStyle = `rgba(255,255,255,${(0.012 + luma * 0.014).toFixed(4)})`;
+    for (let x = 0; x < W; x += stripeW * 2) {
+      ctx.fillRect(x, 0, stripeW, wallBottom);
+    }
+
+    // Chair rail molding across the wall
+    const railY = L.tvY + L.tvH * 0.62;
+    ctx.fillStyle = '#0b0c12';
+    ctx.fillRect(0, railY, W, 10 * s);
+    ctx.fillStyle = glowRGBA(coolness, 0.06 + luma * 0.08);
+    ctx.fillRect(0, railY, W, 1.5 * s);
+
+    // Primary ambient screen glow cast onto the back wall & room
+    const wallGlowR = Math.max(W, H) * (0.68 + luma * 0.14);
+    const backGlow = ctx.createRadialGradient(
+      L.scrCx, L.scrCy, L.scrW * 0.12,
+      L.scrCx, L.scrCy, wallGlowR
+    );
+    backGlow.addColorStop(0, glowRGBA(coolness, 0.24 + luma * 0.34));
+    backGlow.addColorStop(0.28, glowRGBA(coolness, 0.12 + luma * 0.20));
+    backGlow.addColorStop(0.62, glowRGBA(coolness, 0.04 + luma * 0.07));
+    backGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = backGlow;
+    ctx.fillRect(0, 0, W, wallBottom);
+
+    // Framed picture on the left wall
+    const picW = 132 * s;
+    const picH = 166 * s;
+    const picX = L.tvX - picW - 95 * s;
+    const picY = L.tvY - 28 * s;
+    if (picX + picW > -20) {
+      // Cast shadow away from TV
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(picX - 10 * s, picY + 8 * s, picW + 4 * s, picH + 6 * s);
+      // Frame
+      ctx.fillStyle = '#1b1410';
+      ctx.fillRect(picX, picY, picW, picH);
+      // Right rim catching TV light
+      ctx.fillStyle = glowRGBA(coolness, 0.14 + luma * 0.22);
+      ctx.fillRect(picX + picW - 3 * s, picY, 3 * s, picH);
+      // Mat & subtle landscape print inside
+      ctx.fillStyle = '#161a22';
+      ctx.fillRect(picX + 10 * s, picY + 10 * s, picW - 20 * s, picH - 20 * s);
+      ctx.fillStyle = '#0d1118';
+      ctx.fillRect(picX + 20 * s, picY + 20 * s, picW - 40 * s, picH - 40 * s);
+      // Subtle horizon & moon inside painting
+      ctx.fillStyle = glowRGBA(coolness, 0.08 + luma * 0.12);
+      ctx.beginPath();
+      ctx.arc(picX + picW * 0.62, picY + picH * 0.36, 10 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(picX + 20 * s, picY + picH - 20 * s);
+      ctx.lineTo(picX + picW * 0.45, picY + picH * 0.56);
+      ctx.lineTo(picX + picW * 0.72, picY + picH * 0.68);
+      ctx.lineTo(picX + picW - 20 * s, picY + picH * 0.52);
+      ctx.lineTo(picX + picW - 20 * s, picY + picH - 20 * s);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(6,8,12,0.85)';
+      ctx.fill();
+      // Glass diagonal sheen
+      const glassG = ctx.createLinearGradient(picX, picY, picX + picW, picY + picH);
+      glassG.addColorStop(0, 'rgba(255,255,255,0)');
+      glassG.addColorStop(0.55, glowRGBA(coolness, 0.04 + luma * 0.08));
+      glassG.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = glassG;
+      ctx.fillRect(picX + 10 * s, picY + 10 * s, picW - 20 * s, picH - 20 * s);
+    }
+
+    // Potted houseplant on the far left of sideboard
+    const plantX = L.tvX - 108 * s;
+    const plantBaseY = L.tableY + 18 * s;
+    if (plantX > -60) {
+      // Soft shadow on wall behind plant
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath();
+      ctx.ellipse(plantX - 24 * s, plantBaseY - 70 * s, 46 * s, 68 * s, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Ceramic pot
+      ctx.fillStyle = '#181414';
+      ctx.beginPath();
+      ctx.moveTo(plantX - 26 * s, plantBaseY - 46 * s);
+      ctx.lineTo(plantX + 26 * s, plantBaseY - 46 * s);
+      ctx.lineTo(plantX + 20 * s, plantBaseY);
+      ctx.lineTo(plantX - 20 * s, plantBaseY);
+      ctx.closePath();
+      ctx.fill();
+      // Rim light on right edge of pot
+      ctx.strokeStyle = glowRGBA(coolness, 0.16 + luma * 0.24);
+      ctx.lineWidth = 2.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(plantX + 25 * s, plantBaseY - 45 * s);
+      ctx.lineTo(plantX + 19 * s, plantBaseY - 2 * s);
+      ctx.stroke();
+
+      // Leaves swaying imperceptibly
+      const sway = Math.sin(elapsed * 0.7) * 0.025;
+      const leaves = [
+        { ang: -0.95 + sway, len: 76, w: 18 },
+        { ang: -0.55 + sway * 0.8, len: 94, w: 22 },
+        { ang: -0.15 + sway, len: 102, w: 20 },
+        { ang: 0.28 + sway * 0.6, len: 88, w: 21 },
+        { ang: 0.68 + sway, len: 68, w: 17 }
+      ];
+      for (const lf of leaves) {
+        ctx.save();
+        ctx.translate(plantX, plantBaseY - 44 * s);
+        ctx.rotate(lf.ang);
+        ctx.fillStyle = '#0c1512';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(-lf.w * s, -lf.len * 0.55 * s, 0, -lf.len * s);
+        ctx.quadraticCurveTo(lf.w * s, -lf.len * 0.55 * s, 0, 0);
+        ctx.fill();
+        // TV light catching the right side of the leaves
+        if (lf.ang > -0.4) {
+          ctx.strokeStyle = glowRGBA(coolness, 0.12 + luma * 0.22);
+          ctx.lineWidth = 1.6 * s;
+          ctx.beginPath();
+          ctx.moveTo(0, -lf.len * s);
+          ctx.quadraticCurveTo(lf.w * s, -lf.len * 0.55 * s, 0, 0);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // Vintage mid-century table lamp on the right (switched off, catching TV glow)
+    const lampX = L.tvX + L.tvW + 120 * s;
+    const lampBaseY = L.tableY + 18 * s;
+    if (lampX < W + 60) {
+      // Base
+      ctx.fillStyle = '#181412';
+      ctx.beginPath();
+      ctx.ellipse(lampX, lampBaseY - 2 * s, 32 * s, 9 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Ceramic body
+      const bodyGrad = ctx.createLinearGradient(lampX - 24 * s, 0, lampX + 24 * s, 0);
+      bodyGrad.addColorStop(0, glowRGBA(coolness, 0.22 + luma * 0.26));
+      bodyGrad.addColorStop(0.28, '#232830');
+      bodyGrad.addColorStop(1, '#0b0c10');
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.moveTo(lampX - 18 * s, lampBaseY - 4 * s);
+      ctx.quadraticCurveTo(lampX - 28 * s, lampBaseY - 46 * s, lampX - 8 * s, lampBaseY - 88 * s);
+      ctx.lineTo(lampX + 8 * s, lampBaseY - 88 * s);
+      ctx.quadraticCurveTo(lampX + 28 * s, lampBaseY - 46 * s, lampX + 18 * s, lampBaseY - 4 * s);
+      ctx.closePath();
+      ctx.fill();
+      // Brass neck
+      ctx.fillStyle = '#3a301e';
+      ctx.fillRect(lampX - 4 * s, lampBaseY - 112 * s, 8 * s, 26 * s);
+      // Fabric drum shade
+      const shadeGrad = ctx.createLinearGradient(lampX - 58 * s, 0, lampX + 58 * s, 0);
+      shadeGrad.addColorStop(0, glowRGBA(coolness, 0.26 + luma * 0.34));
+      shadeGrad.addColorStop(0.32, '#24252a');
+      shadeGrad.addColorStop(0.75, '#131317');
+      shadeGrad.addColorStop(1, '#0a0a0d');
+      ctx.fillStyle = shadeGrad;
+      ctx.beginPath();
+      ctx.moveTo(lampX - 42 * s, lampBaseY - 196 * s);
+      ctx.lineTo(lampX + 42 * s, lampBaseY - 196 * s);
+      ctx.lineTo(lampX + 58 * s, lampBaseY - 108 * s);
+      ctx.lineTo(lampX - 58 * s, lampBaseY - 108 * s);
+      ctx.closePath();
+      ctx.fill();
+      // Shade rim highlight
+      ctx.strokeStyle = glowRGBA(coolness, 0.16 + luma * 0.22);
+      ctx.lineWidth = 1.5 * s;
+      ctx.beginPath();
+      ctx.moveTo(lampX - 42 * s, lampBaseY - 196 * s);
+      ctx.lineTo(lampX - 58 * s, lampBaseY - 108 * s);
+      ctx.stroke();
+    }
+
+    // Wooden sideboard / credenza
+    const topDepth = 34 * s;
+    const topGrad = ctx.createLinearGradient(0, L.tableY, 0, L.tableY + topDepth);
+    topGrad.addColorStop(0, '#140c08');
+    topGrad.addColorStop(0.4, '#24140c');
+    topGrad.addColorStop(1, '#160c07');
+    ctx.fillStyle = topGrad;
+    ctx.fillRect(0, L.tableY, W, topDepth);
+
+    // Glowing reflection pool on the polished wooden tabletop directly in front of the CRT
+    const poolGrad = ctx.createRadialGradient(
+      L.scrCx, L.tableY + 6 * s, 8 * s,
+      L.scrCx, L.tableY + 14 * s, L.scrW * 0.95
+    );
+    poolGrad.addColorStop(0, glowRGBA(coolness, 0.26 + luma * 0.34));
+    poolGrad.addColorStop(0.45, glowRGBA(coolness, 0.11 + luma * 0.16));
+    poolGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = poolGrad;
+    ctx.fillRect(0, L.tableY, W, topDepth);
+
+    // Credenza front edge bevel
+    ctx.fillStyle = '#0e0805';
+    ctx.fillRect(0, L.tableY + topDepth, W, H - (L.tableY + topDepth));
+
+    // Specular edge lip catching screen light
+    const edgeGrad = ctx.createLinearGradient(L.tvX - 180 * s, 0, L.tvX + L.tvW + 180 * s, 0);
+    edgeGrad.addColorStop(0, 'rgba(255,255,255,0.02)');
+    edgeGrad.addColorStop(0.5, glowRGBA(coolness, 0.22 + luma * 0.3));
+    edgeGrad.addColorStop(1, 'rgba(255,255,255,0.02)');
+    ctx.fillStyle = edgeGrad;
+    ctx.fillRect(0, L.tableY + topDepth, W, 2.5 * s);
+
+    // Credenza drawer panels & brass pulls
+    const drawerY = L.tableY + topDepth + 18 * s;
+    const drawerH = Math.min(110 * s, H - drawerY - 16 * s);
+    if (drawerH > 24 * s) {
+      const drawerW = 230 * s;
+      const centers = [W * 0.5 - drawerW - 14 * s, W * 0.5, W * 0.5 + drawerW + 14 * s];
+      for (const cx of centers) {
+        const dx = cx - drawerW * 0.5;
+        ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+        ctx.lineWidth = 1.5 * s;
+        ctx.strokeRect(dx, drawerY, drawerW, drawerH);
+        // Subtle brass handle
+        const handleY = drawerY + drawerH * 0.36;
+        ctx.fillStyle = '#3c2e1c';
+        ctx.fillRect(cx - 24 * s, handleY, 48 * s, 5 * s);
+        ctx.fillStyle = glowRGBA(coolness, 0.16 + luma * 0.22);
+        ctx.fillRect(cx - 24 * s, handleY, 48 * s, 1.5 * s);
+      }
+    }
+  }
+
+  function renderForegroundGlowAndDust(L, luma, coolness, elapsed, dt) {
+    const s = L.scale;
+
+    // Soft atmospheric bloom radiating forward from the CRT glass
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const bloom = ctx.createRadialGradient(
+      L.scrCx, L.scrCy, L.scrW * 0.18,
+      L.scrCx, L.scrCy, L.scrW * 1.15
+    );
+    bloom.addColorStop(0, glowRGBA(coolness, 0.08 + luma * 0.13));
+    bloom.addColorStop(0.5, glowRGBA(coolness, 0.03 + luma * 0.06));
+    bloom.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = bloom;
+    ctx.fillRect(0, 0, W, H);
+
+    // Floating illuminated dust motes drifting through the TV light cone
+    for (const m of dustMotes) {
+      m.x += m.vx * dt + Math.sin(elapsed * 0.6 + m.phase) * 0.002 * dt;
+      m.y += m.vy * dt;
+      if (m.y < -0.04) { m.y = 1.04; m.x = Math.random(); }
+      if (m.x < -0.04) m.x = 1.04;
+      if (m.x > 1.04) m.x = -0.04;
+
+      const px = m.x * W;
+      const py = m.y * H;
+      const dist = Math.hypot(px - L.scrCx, py - L.scrCy);
+      const cone = clamp(1 - dist / (Math.max(W, H) * 0.55), 0, 1);
+      if (cone <= 0.02) continue;
+
+      const twinkle = 0.6 + 0.4 * Math.sin(elapsed * 2.4 + m.phase);
+      const a = cone * cone * m.alpha * twinkle * (0.28 + luma * 0.62);
+      ctx.fillStyle = glowRGBA(coolness, a);
+      ctx.beginPath();
+      ctx.arc(px, py, m.r * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Subtle cinematic room vignette around viewport edges
+    const vig = ctx.createRadialGradient(
+      W * 0.5, H * 0.48, Math.min(W, H) * 0.32,
+      W * 0.5, H * 0.5, Math.max(W, H) * 0.78
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.62)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // =========================================================================
+  // VINTAGE 1950s WOODEN BOX CRT TELEVISION
+  // =========================================================================
+  function roundRectPath(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.lineTo(x + w - r, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.lineTo(x + w, y + h - r);
+    c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    c.lineTo(x + r, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.lineTo(x, y + r);
+    c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+  }
+
+  // Authentic curved CRT tube aperture path (bulging sides like 1950s glass tube)
+  function crtGlassPath(c, x, y, w, h, bulge) {
+    const r = Math.min(w, h) * 0.11;
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.quadraticCurveTo(x + w * 0.5, y - bulge, x + w - r, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.quadraticCurveTo(x + w + bulge, y + h * 0.5, x + w, y + h - r);
+    c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    c.quadraticCurveTo(x + w * 0.5, y + h + bulge, x + r, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.quadraticCurveTo(x - bulge, y + h * 0.5, x, y + r);
+    c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+  }
+
+  let woodPattern = null;
+
+  function renderTV(L, state, luma, coolness, elapsed) {
+    const s = L.scale;
+    if (!woodPattern) {
+      woodPattern = ctx.createPattern(woodCanvas, 'repeat');
+    }
+
+    // Subtle mechanical detent jiggle when the channel dial clicks
+    const shakeX = state.cabinetShake * Math.sin(elapsed * 95) * 1.8 * s;
+    const shakeY = state.cabinetShake * Math.cos(elapsed * 110) * 1.1 * s;
+
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    // 1. Rabbit-ears V-antenna on top of the cabinet
+    const antBaseX = L.tvX + L.tvW * 0.52;
+    const antBaseY = L.tvY + 2 * s;
+    // Antenna base puck
+    ctx.fillStyle = '#191618';
+    ctx.beginPath();
+    ctx.ellipse(antBaseX, antBaseY, 34 * s, 9 * s, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = glowRGBA(coolness, 0.14 + luma * 0.18);
+    ctx.beginPath();
+    ctx.ellipse(antBaseX, antBaseY - 2 * s, 26 * s, 4 * s, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+
+    // Left and right telescoping chrome rods
+    const antSway = state.cabinetShake * Math.sin(elapsed * 50) * 3.5 * s;
+    const rods = [
+      { tx: antBaseX - 108 * s + antSway, ty: antBaseY - 122 * s },
+      { tx: antBaseX + 124 * s + antSway, ty: antBaseY - 114 * s }
+    ];
+    for (const rod of rods) {
+      ctx.strokeStyle = '#3d424c';
+      ctx.lineWidth = 3.2 * s;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(antBaseX, antBaseY - 4 * s);
+      ctx.lineTo(rod.tx, rod.ty);
+      ctx.stroke();
+
+      // Chrome highlight along rod
+      ctx.strokeStyle = glowRGBA(coolness, 0.25 + luma * 0.35);
+      ctx.lineWidth = 1.2 * s;
+      ctx.beginPath();
+      ctx.moveTo(antBaseX, antBaseY - 4 * s);
+      ctx.lineTo(rod.tx, rod.ty);
+      ctx.stroke();
+
+      // Chrome tip ball
+      ctx.fillStyle = '#6c7382';
+      ctx.beginPath();
+      ctx.arc(rod.tx, rod.ty, 4.2 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = glowRGBA(coolness, 0.45 + luma * 0.45);
+      ctx.beginPath();
+      ctx.arc(rod.tx - 1 * s, rod.ty - 1 * s, 1.8 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Contact shadow & short mid-century wooden feet
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.beginPath();
+    ctx.ellipse(L.tvX + L.tvW * 0.5, L.tvY + L.tvH + 4 * s, L.tvW * 0.52, 16 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Short tapered legs
+    const footY = L.tvY + L.tvH - 6 * s;
+    const feetX = [L.tvX + 44 * s, L.tvX + L.tvW - 44 * s];
+    for (const fx of feetX) {
+      ctx.fillStyle = '#1b0f08';
+      ctx.beginPath();
+      ctx.moveTo(fx - 14 * s, footY);
+      ctx.lineTo(fx + 14 * s, footY);
+      ctx.lineTo(fx + 9 * s, footY + 14 * s);
+      ctx.lineTo(fx - 9 * s, footY + 14 * s);
+      ctx.closePath();
+      ctx.fill();
+      // Brass ferrule cap
+      ctx.fillStyle = '#5a4526';
+      ctx.fillRect(fx - 9 * s, footY + 10 * s, 18 * s, 4 * s);
+    }
+
+    // 3. Main Walnut Wood TV Cabinet
+    const cabR = 22 * s;
+    roundRectPath(ctx, L.tvX, L.tvY, L.tvW, L.tvH, cabR);
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = woodPattern;
+    ctx.fillRect(L.tvX, L.tvY, L.tvW, L.tvH);
+
+    // Rich directional shading across wooden cabinet
+    const cabShade = ctx.createLinearGradient(L.tvX, L.tvY, L.tvX, L.tvY + L.tvH);
+    cabShade.addColorStop(0, 'rgba(255,210,165,0.12)');
+    cabShade.addColorStop(0.08, 'rgba(0,0,0,0.08)');
+    cabShade.addColorStop(0.75, 'rgba(0,0,0,0.42)');
+    cabShade.addColorStop(1, 'rgba(0,0,0,0.75)');
+    ctx.fillStyle = cabShade;
+    ctx.fillRect(L.tvX, L.tvY, L.tvW, L.tvH);
+
+    // Screen light spilling onto the front wood face around the bezel
+    const faceGlow = ctx.createRadialGradient(
+      L.scrCx, L.scrCy, L.scrW * 0.35,
+      L.scrCx, L.scrCy, L.tvW * 0.72
+    );
+    faceGlow.addColorStop(0, glowRGBA(coolness, 0.18 + luma * 0.24));
+    faceGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = faceGlow;
+    ctx.fillRect(L.tvX, L.tvY, L.tvW, L.tvH);
+    ctx.restore();
+
+    // Outer cabinet border & subtle brass trim
+    roundRectPath(ctx, L.tvX, L.tvY, L.tvW, L.tvH, cabR);
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.lineWidth = 3 * s;
+    ctx.stroke();
+
+    roundRectPath(ctx, L.tvX + 6 * s, L.tvY + 6 * s, L.tvW - 12 * s, L.tvH - 12 * s, cabR - 4 * s);
+    ctx.strokeStyle = `rgba(180, 145, 86, ${(0.22 + luma * 0.14).toFixed(3)})`;
+    ctx.lineWidth = 1.6 * s;
+    ctx.stroke();
+
+    // 4. Recessed CRT Bezel Frame
+    const bezPad = 10 * s;
+    const bezX = L.scrX - bezPad;
+    const bezY = L.scrY - bezPad;
+    const bezW = L.scrW + bezPad * 2;
+    const bezH = L.scrH + bezPad * 2;
+
+    roundRectPath(ctx, bezX, bezY, bezW, bezH, 24 * s);
+    const bezGrad = ctx.createLinearGradient(bezX, bezY, bezX, bezY + bezH);
+    bezGrad.addColorStop(0, '#121318');
+    bezGrad.addColorStop(0.5, '#1e2027');
+    bezGrad.addColorStop(1, '#101116');
+    ctx.fillStyle = bezGrad;
+    ctx.fill();
+    ctx.strokeStyle = glowRGBA(coolness, 0.18 + luma * 0.24);
+    ctx.lineWidth = 2 * s;
+    ctx.stroke();
+
+    // Inner bezel wall lit by the CRT screen
+    roundRectPath(ctx, L.scrX - 4 * s, L.scrY - 4 * s, L.scrW + 8 * s, L.scrH + 8 * s, 20 * s);
+    ctx.fillStyle = '#07080b';
+    ctx.fill();
+
+    // 5. Curved CRT Glass Screen
+    const bulge = 10 * s;
+    ctx.save();
+    crtGlassPath(ctx, L.scrX, L.scrY, L.scrW, L.scrH, bulge);
+    ctx.clip();
+
+    // Draw the rendered CRT frame buffer into the curved glass aperture
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(
+      crtCanvas,
+      L.scrX - bulge, L.scrY - bulge,
+      L.scrW + bulge * 2, L.scrH + bulge * 2
+    );
+
+    // Scanlines overlay
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+    const lineStep = Math.max(2, 3.2 * s);
+    for (let y = L.scrY - bulge; y < L.scrY + L.scrH + bulge; y += lineStep) {
+      ctx.fillRect(L.scrX - bulge, y, L.scrW + bulge * 2, lineStep * 0.42);
+    }
+
+    // Curved CRT tube edge vignette & glass depth shadow
+    const tubeVig = ctx.createRadialGradient(
+      L.scrCx, L.scrCy, L.scrW * 0.34,
+      L.scrCx, L.scrCy, L.scrW * 0.68
+    );
+    tubeVig.addColorStop(0, 'rgba(0,0,0,0)');
+    tubeVig.addColorStop(0.75, 'rgba(0,0,0,0.22)');
+    tubeVig.addColorStop(1, 'rgba(0,0,0,0.82)');
+    ctx.fillStyle = tubeVig;
+    ctx.fillRect(L.scrX - bulge, L.scrY - bulge, L.scrW + bulge * 2, L.scrH + bulge * 2);
+
+    // Subtle curved glass specular reflection arc at upper-left
+    const specGrad = ctx.createLinearGradient(L.scrX, L.scrY, L.scrX + L.scrW * 0.5, L.scrY + L.scrH * 0.45);
+    specGrad.addColorStop(0, 'rgba(255,255,255,0.13)');
+    specGrad.addColorStop(0.45, 'rgba(255,255,255,0.03)');
+    specGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = specGrad;
+    ctx.beginPath();
+    ctx.ellipse(L.scrX + L.scrW * 0.28, L.scrY + L.scrH * 0.16, L.scrW * 0.36, L.scrH * 0.18, -0.22, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    // Crisp rim highlight on curved glass bevel
+    crtGlassPath(ctx, L.scrX, L.scrY, L.scrW, L.scrH, bulge);
+    ctx.strokeStyle = glowRGBA(coolness, 0.22 + luma * 0.25);
+    ctx.lineWidth = 1.6 * s;
+    ctx.stroke();
+
+    // 6. Right-Hand Control Panel (VHF Dial, UHF Knob, Power Jewel, Speaker Grille)
+    const px = L.panelX;
+    const py = L.panelY - 4 * s;
+    const pw = L.panelW;
+    const ph = L.panelH + 8 * s;
+
+    roundRectPath(ctx, px, py, pw, ph, 10 * s);
+    const panelGrad = ctx.createLinearGradient(px, py, px + pw, py);
+    panelGrad.addColorStop(0, '#2a241d');
+    panelGrad.addColorStop(0.35, '#1e1914');
+    panelGrad.addColorStop(1, '#120f0c');
+    ctx.fillStyle = panelGrad;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(205, 168, 102, 0.25)';
+    ctx.lineWidth = 1.2 * s;
+    ctx.stroke();
+
+    // Left edge of panel catches direct screen glow
+    ctx.fillStyle = glowRGBA(coolness, 0.16 + luma * 0.22);
+    ctx.fillRect(px + 1 * s, py + 10 * s, 2.2 * s, ph - 20 * s);
+
+    // Vintage brand badge ("TELELUX")
+    const badgeY = py + 20 * s;
+    ctx.fillStyle = '#c8a665';
+    ctx.font = `italic bold ${Math.max(8, 11 * s)}px Georgia, serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TELELUX', px + pw * 0.5, badgeY);
+
+    // --- MAIN VHF ROTARY CHANNEL DIAL ---
+    const dialCx = px + pw * 0.5;
+    const dialCy = py + 84 * s;
+    const dialR = 34 * s;
+
+    // Dial backing ring & numbered channel ticks (12 positions)
+    ctx.fillStyle = '#0e0c0a';
+    ctx.beginPath();
+    ctx.arc(dialCx, dialCy, dialR + 9 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(210, 175, 110, 0.38)';
+    ctx.lineWidth = 1.5 * s;
+    ctx.stroke();
+
+    // Channel indicator tick marks around outer ring
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2 - Math.PI * 0.5;
+      const isCurrent = Math.round(state.channelFloat) % 12 === i;
+      const r1 = dialR + 2.5 * s;
+      const r2 = dialR + 7.5 * s;
+      ctx.strokeStyle = isCurrent
+        ? glowRGBA(coolness, 0.85)
+        : 'rgba(215, 195, 150, 0.45)';
+      ctx.lineWidth = (isCurrent ? 2.2 : 1.1) * s;
+      ctx.beginPath();
+      ctx.moveTo(dialCx + Math.cos(a) * r1, dialCy + Math.sin(a) * r1);
+      ctx.lineTo(dialCx + Math.cos(a) * r2, dialCy + Math.sin(a) * r2);
+      ctx.stroke();
+    }
+
+    // Illuminated little channel window at top of dial
+    const chNum = ((Math.round(state.channelFloat) % 12) + 2); // Channels 2..13
+    ctx.fillStyle = '#14191e';
+    roundRectPath(ctx, dialCx - 11 * s, dialCy - dialR - 15 * s, 22 * s, 12 * s, 3 * s);
+    ctx.fill();
+    ctx.fillStyle = glowRGBA(coolness, 0.8 + luma * 0.2);
+    ctx.font = `bold ${Math.max(7, 8.5 * s)}px monospace`;
+    ctx.fillText(String(chNum), dialCx, dialCy - dialR - 8.5 * s);
+
+    // Rotating fluted Bakelite & chrome VHF knob
+    const dialAngle = (state.channelFloat / 12) * Math.PI * 2;
+    ctx.save();
+    ctx.translate(dialCx, dialCy);
+    ctx.rotate(dialAngle);
+
+    // Knob drop shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.beginPath();
+    ctx.arc(2 * s, 3 * s, dialR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer scalloped metallic skirt
+    const knobGrad = ctx.createRadialGradient(-dialR * 0.3, -dialR * 0.3, 2 * s, 0, 0, dialR);
+    knobGrad.addColorStop(0, '#5a5045');
+    knobGrad.addColorStop(0.55, '#2b241e');
+    knobGrad.addColorStop(1, '#120e0b');
+    ctx.fillStyle = knobGrad;
+    ctx.beginPath();
+    ctx.arc(0, 0, dialR * 0.92, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Knurled grip ridges around the knob
+    ctx.strokeStyle = 'rgba(255,235,200,0.16)';
+    ctx.lineWidth = 1.2 * s;
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * dialR * 0.72, Math.sin(a) * dialR * 0.72);
+      ctx.lineTo(Math.cos(a) * dialR * 0.92, Math.sin(a) * dialR * 0.92);
+      ctx.stroke();
+    }
+
+    // Center tactile grip bar (makes rotation super clear & satisfying to watch!)
+    const barW = 10 * s;
+    const barH = dialR * 1.46;
+    roundRectPath(ctx, -barW * 0.5, -barH * 0.5, barW, barH, 4 * s);
+    const barGrad = ctx.createLinearGradient(-barW * 0.5, 0, barW * 0.5, 0);
+    barGrad.addColorStop(0, '#cbb07c');
+    barGrad.addColorStop(0.45, '#594834');
+    barGrad.addColorStop(1, '#1c1510');
+    ctx.fillStyle = barGrad;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,240,210,0.35)';
+    ctx.lineWidth = 1 * s;
+    ctx.stroke();
+
+    // Bright pointer pip at the "top" end of the grip bar
+    ctx.fillStyle = state.dialTurning ? '#fff5d6' : '#e6c88a';
+    ctx.beginPath();
+    ctx.arc(0, -barH * 0.36, 2.6 * s, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    // Subtle gleam halo around the dial while it is turning
+    if (state.dialTurning) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const dg = ctx.createRadialGradient(dialCx, dialCy, dialR * 0.3, dialCx, dialCy, dialR * 1.6);
+      dg.addColorStop(0, 'rgba(255, 232, 185, 0.25)');
+      dg.addColorStop(1, 'rgba(255, 232, 185, 0)');
+      ctx.fillStyle = dg;
+      ctx.beginPath();
+      ctx.arc(dialCx, dialCy, dialR * 1.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // --- SECONDARY VOLUME / TONE KNOB ---
+    const volCy = py + 158 * s;
+    const volR = 19 * s;
+    ctx.fillStyle = '#0e0c0a';
+    ctx.beginPath();
+    ctx.arc(dialCx, volCy, volR + 4 * s, 0, Math.PI * 2);
+    ctx.fill();
+    const volGrad = ctx.createRadialGradient(dialCx - 5 * s, volCy - 5 * s, 2 * s, dialCx, volCy, volR);
+    volGrad.addColorStop(0, '#5a4e40');
+    volGrad.addColorStop(0.6, '#241e18');
+    volGrad.addColorStop(1, '#100d0a');
+    ctx.fillStyle = volGrad;
+    ctx.beginPath();
+    ctx.arc(dialCx, volCy, volR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(220,190,130,0.45)';
+    ctx.lineWidth = 1.6 * s;
+    ctx.beginPath();
+    ctx.moveTo(dialCx, volCy);
+    ctx.lineTo(dialCx + volR * 0.65, volCy - volR * 0.45);
+    ctx.stroke();
+
+    // Warm glowing amber pilot power lamp
+    const ledY = py + 194 * s;
+    const ledPulse = 0.85 + 0.15 * Math.sin(elapsed * 4.5);
+    const ledGlow = ctx.createRadialGradient(dialCx, ledY, 1 * s, dialCx, ledY, 14 * s);
+    ledGlow.addColorStop(0, `rgba(255, 168, 72, ${(0.85 * ledPulse).toFixed(3)})`);
+    ledGlow.addColorStop(0.4, `rgba(255, 110, 30, ${(0.35 * ledPulse).toFixed(3)})`);
+    ledGlow.addColorStop(1, 'rgba(255, 80, 10, 0)');
+    ctx.fillStyle = ledGlow;
+    ctx.beginPath();
+    ctx.arc(dialCx, ledY, 14 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd28a';
+    ctx.beginPath();
+    ctx.arc(dialCx, ledY, 3.2 * s, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- SPEAKER GRILLE SLATS ---
+    const spkTop = py + 216 * s;
+    const spkBot = py + ph - 18 * s;
+    const spkX = px + 14 * s;
+    const spkW = pw - 28 * s;
+    const slatStep = 8.5 * s;
+    for (let y = spkTop; y < spkBot; y += slatStep) {
+      ctx.fillStyle = '#070605';
+      roundRectPath(ctx, spkX, y, spkW, 3.6 * s, 1.8 * s);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(210, 180, 125, 0.16)';
+      ctx.fillRect(spkX + 2 * s, y + 3.6 * s, spkW - 4 * s, 1 * s);
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 1930s RUBBER-HOSE BLACK & WHITE CARTOON ENGINE + CRT COMPOSITOR
+  // =========================================================================
+  const cartoonCanvas = document.createElement('canvas');
+  cartoonCanvas.width = CRT_W;
+  cartoonCanvas.height = CRT_H;
+  const cCtx = cartoonCanvas.getContext('2d');
+
+  // Helper: classic 1930s pie-cut eye
+  function drawPieEye(c, x, y, rx, ry, lookX) {
+    c.save();
+    c.translate(x, y);
+    // White sclera
+    c.fillStyle = '#f5f3ea';
+    c.beginPath();
+    c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = '#121212';
+    c.lineWidth = 1.6;
+    c.stroke();
+
+    // Black pupil with pie-slice notch
+    c.fillStyle = '#101010';
+    c.beginPath();
+    c.moveTo(lookX, 0);
+    c.arc(lookX, 0, rx * 0.58, 0.35, Math.PI * 2 - 0.35);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  // Helper: bouncing musical note
+  function drawMusicNote(c, x, y, sc, doubleNote) {
+    c.save();
+    c.translate(x, y);
+    c.scale(sc, sc);
+    c.fillStyle = '#111';
+    c.strokeStyle = '#111';
+    c.lineWidth = 2.2;
+
+    c.beginPath();
+    c.ellipse(0, 0, 4.5, 3.3, -0.35, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(3.8, 0);
+    c.lineTo(3.8, -15);
+    if (doubleNote) {
+      c.lineTo(14, -18);
+      c.lineTo(14, -3);
+      c.stroke();
+      c.beginPath();
+      c.ellipse(10.5, -3, 4.5, 3.3, -0.35, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      c.quadraticCurveTo(10, -14, 11, -8);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  // SCENE A: Whistling Rubber-Hose Cat strutting down a bouncy 1930s lane
+  function drawCartoonSceneA(c, t) {
+    const beat = t * Math.PI * 4; // 120 BPM bouncy jazz tempo
+    const bounce = Math.abs(Math.sin(beat));
+    const sway = Math.sin(beat);
+
+    // Vintage silver-cream sky
+    const skyG = c.createLinearGradient(0, 0, 0, CRT_H * 0.72);
+    skyG.addColorStop(0, '#c8c7be');
+    skyG.addColorStop(1, '#e8e6dc');
+    c.fillStyle = skyG;
+    c.fillRect(0, 0, CRT_W, CRT_H);
+
+    // Smiling bouncing sun in upper-left
+    const sunX = 66;
+    const sunY = 56 + Math.sin(beat * 0.5) * 4;
+    c.save();
+    c.translate(sunX, sunY);
+    // Rotating sunbeams
+    c.save();
+    c.rotate(t * 0.55);
+    c.strokeStyle = '#1d1d1b';
+    c.lineWidth = 2.2;
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      c.beginPath();
+      c.moveTo(Math.cos(a) * 23, Math.sin(a) * 23);
+      c.lineTo(Math.cos(a) * (31 + (i % 2) * 4), Math.sin(a) * (31 + (i % 2) * 4));
+      c.stroke();
+    }
+    c.restore();
+    // Sun face
+    c.fillStyle = '#f5f3ea';
+    c.beginPath();
+    c.arc(0, 0, 19, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = '#151515';
+    c.lineWidth = 2.2;
+    c.stroke();
+    // Tiny smiling sun eyes & grin
+    c.fillStyle = '#151515';
+    c.beginPath();
+    c.arc(-6, -3, 2.2, 0, Math.PI * 2);
+    c.arc(6, -3, 2.2, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.arc(0, 2, 7, 0.15 * Math.PI, 0.85 * Math.PI);
+    c.stroke();
+    c.restore();
+
+    // Puffy drifting ink clouds
+    for (let i = 0; i < 3; i++) {
+      const cx = ((CRT_W + 90 - ((t * (16 + i * 5) + i * 150) % (CRT_W + 160))));
+      const cy = 40 + i * 24 + Math.sin(beat * 0.5 + i) * 3;
+      c.save();
+      c.translate(cx, cy);
+      c.fillStyle = '#f4f2e9';
+      c.strokeStyle = '#1d1d1b';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(-16, 4, 12, Math.PI * 0.5, Math.PI * 1.5);
+      c.arc(-4, -5, 15, Math.PI, Math.PI * 2);
+      c.arc(14, 0, 13, Math.PI * 1.3, Math.PI * 0.5);
+      c.closePath();
+      c.fill();
+      c.stroke();
+      c.restore();
+    }
+
+    // Far rolling hills (parallax)
+    const farOff = (t * 28) % 180;
+    c.fillStyle = '#8e8e88';
+    c.strokeStyle = '#171715';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.moveTo(-20, CRT_H);
+    for (let x = -180; x <= CRT_W + 180; x += 90) {
+      const hx = x - farOff;
+      c.quadraticCurveTo(hx + 45, 132 - bounce * 4, hx + 90, 166);
+    }
+    c.lineTo(CRT_W + 20, CRT_H);
+    c.closePath();
+    c.fill();
+    c.stroke();
+
+    // Midground bouncing rubber-hose trees & little cottages
+    const midOff = (t * 68) % 240;
+    for (let i = -1; i < 3; i++) {
+      const baseX = i * 240 - midOff + 90;
+      const baseY = 178;
+
+      // Rubber-hose dancing tree
+      const treeLean = Math.sin(beat + i * 1.4) * 9;
+      const treeSquash = 1 + Math.sin(beat * 2 + i) * 0.06;
+      c.save();
+      c.translate(baseX, baseY);
+      c.strokeStyle = '#151513';
+      c.fillStyle = '#252522';
+      c.lineWidth = 7;
+      c.lineCap = 'round';
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.quadraticCurveTo(treeLean * 0.6, -24, treeLean, -46 * treeSquash);
+      c.stroke();
+      // Puffy canopy
+      c.fillStyle = '#4a4a46';
+      c.lineWidth = 2.2;
+      c.beginPath();
+      c.arc(treeLean - 12, -52 * treeSquash, 16, 0, Math.PI * 2);
+      c.arc(treeLean + 12, -50 * treeSquash, 15, 0, Math.PI * 2);
+      c.arc(treeLean, -64 * treeSquash, 18, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.restore();
+
+      // Tiny vintage bobbing cottage between trees
+      const houseX = baseX + 120;
+      const hSquash = 1 + Math.sin(beat * 2) * 0.05;
+      c.save();
+      c.translate(houseX, baseY - 2);
+      c.scale(1 / hSquash, hSquash);
+      c.fillStyle = '#dfddd3';
+      c.strokeStyle = '#151515';
+      c.lineWidth = 2.2;
+      c.fillRect(-18, -26, 36, 26);
+      c.strokeRect(-18, -26, 36, 26);
+      // Roof
+      c.fillStyle = '#222220';
+      c.beginPath();
+      c.moveTo(-24, -24);
+      c.lineTo(0, -44);
+      c.lineTo(24, -24);
+      c.closePath();
+      c.fill();
+      c.stroke();
+      // Little chimney puff
+      c.fillStyle = '#f5f3ea';
+      const puffY = -52 - ((t * 25 + i * 13) % 24);
+      c.beginPath();
+      c.arc(12, puffY, 4.5, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      // Door & windows
+      c.fillStyle = '#151515';
+      c.fillRect(-5, -14, 10, 14);
+      c.fillRect(-14, -21, 6, 6);
+      c.fillRect(8, -21, 6, 6);
+      c.restore();
+    }
+
+    // Foreground bouncy dirt road
+    c.fillStyle = '#cfcdc3';
+    c.fillRect(0, 178, CRT_W, CRT_H - 178);
+    c.strokeStyle = '#151515';
+    c.lineWidth = 2.6;
+    c.beginPath();
+    c.moveTo(0, 178);
+    c.lineTo(CRT_W, 178);
+    c.stroke();
+
+    // Road motion lines & pebbles zipping left
+    const roadOff = (t * 145) % 90;
+    c.strokeStyle = '#40403c';
+    c.lineWidth = 1.8;
+    for (let x = -90; x < CRT_W + 90; x += 45) {
+      const rx = x - roadOff;
+      c.beginPath();
+      c.moveTo(rx, 212);
+      c.lineTo(rx + 18, 212);
+      c.stroke();
+      c.fillStyle = '#222';
+      c.beginPath();
+      c.ellipse(rx + 28, 238 + (x % 3) * 4, 4, 2.2, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // --- LITTLE PIE-EYED MOUSE SCAMPERING AHEAD (RIGHT) ---
+    const mX = 258 + Math.sin(t * 1.4) * 18;
+    const mHop = Math.abs(Math.sin(beat * 1.5)) * 11;
+    const mY = 204 - mHop;
+    // Shadow
+    c.fillStyle = 'rgba(0,0,0,0.3)';
+    c.beginPath();
+    c.ellipse(mX, 214, 14 - mHop * 0.3, 4, 0, 0, Math.PI * 2);
+    c.fill();
+    c.save();
+    c.translate(mX, mY);
+    // Tail
+    c.strokeStyle = '#111';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.moveTo(-10, 0);
+    c.quadraticCurveTo(-22, -6 + Math.sin(beat * 2) * 5, -28, -2);
+    c.stroke();
+    // Body
+    c.fillStyle = '#141414';
+    c.beginPath();
+    c.ellipse(0, 0, 11, 8, 0, 0, Math.PI * 2);
+    c.fill();
+    // Big round ears
+    c.beginPath();
+    c.arc(2, -10, 6.5, 0, Math.PI * 2);
+    c.arc(10, -8, 6, 0, Math.PI * 2);
+    c.fill();
+    // White snout & pie eye
+    c.fillStyle = '#f4f2e9';
+    c.beginPath();
+    c.ellipse(10, -1, 6, 4.5, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = '#111';
+    c.beginPath();
+    c.arc(15, -2, 2.2, 0, Math.PI * 2);
+    c.fill();
+    drawPieEye(c, 8, -4, 3.2, 4, 0.8);
+    c.restore();
+
+    // --- HERO RUBBER-HOSE WHISTLING CAT ---
+    const catX = 148 + Math.sin(t * 0.9) * 10;
+    const catGroundY = 216;
+    const walkBob = bounce * 10;
+    const catY = catGroundY - 54 - walkBob;
+
+    // Ground shadow under cat
+    c.fillStyle = 'rgba(0,0,0,0.34)';
+    c.beginPath();
+    c.ellipse(catX, catGroundY + 2, 32 - walkBob * 0.4, 7, 0, 0, Math.PI * 2);
+    c.fill();
+
+    c.save();
+    c.translate(catX, catY);
+
+    // Expressive curly tail
+    c.strokeStyle = '#111';
+    c.lineWidth = 4.2;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(-14, 14);
+    c.bezierCurveTo(-38, 12, -46, -12 + sway * 10, -34, -22 + sway * 8);
+    c.stroke();
+
+    // Back rubber-hose leg & big cartoon shoe
+    const leg1 = Math.sin(beat);
+    const leg2 = -leg1;
+    function drawLeg(phase, isFront) {
+      const hipX = isFront ? 5 : -5;
+      const footX = hipX + phase * 22;
+      const footY = 44 - Math.max(0, -phase) * 12;
+      const kneeX = (hipX + footX) * 0.5 + 8;
+      const kneeY = 26;
+      c.strokeStyle = '#111';
+      c.lineWidth = 6;
+      c.lineCap = 'round';
+      c.beginPath();
+      c.moveTo(hipX, 16);
+      c.quadraticCurveTo(kneeX, kneeY, footX, footY);
+      c.stroke();
+      // Big rounded shoe
+      c.fillStyle = isFront ? '#f4f2e9' : '#d8d6cc';
+      c.strokeStyle = '#111';
+      c.lineWidth = 2.4;
+      c.beginPath();
+      c.ellipse(footX + 7, footY + 3, 13, 7, phase * 0.15, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+    }
+    drawLeg(leg2, false);
+
+    // Back swinging rubber-hose arm
+    const armBackX = -6 - leg1 * 24;
+    const armBackY = 12 - Math.abs(leg1) * 5;
+    c.strokeStyle = '#111';
+    c.lineWidth = 5;
+    c.beginPath();
+    c.moveTo(-8, -2);
+    c.quadraticCurveTo(-18, 12, armBackX, armBackY);
+    c.stroke();
+    // White gloved hand
+    c.fillStyle = '#f5f3ea';
+    c.strokeStyle = '#111';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(armBackX, armBackY, 6.5, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+
+    // Pear-shaped black body with classic white shorts & two buttons
+    c.fillStyle = '#121212';
+    c.beginPath();
+    c.ellipse(0, 6, 17, 21, 0.08 * sway, 0, Math.PI * 2);
+    c.fill();
+    // Classic 1930s shorts
+    c.fillStyle = '#e5e3d8';
+    c.strokeStyle = '#111';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(0, 12, 16.5, 0, Math.PI);
+    c.closePath();
+    c.fill();
+    c.stroke();
+    // Two little buttons on shorts
+    c.fillStyle = '#111';
+    c.beginPath();
+    c.ellipse(-4, 17, 2.2, 3.2, 0, 0, Math.PI * 2);
+    c.ellipse(5, 17, 2.2, 3.2, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Front leg
+    drawLeg(leg1, true);
+
+    // Front swinging rubber-hose arm
+    const armFrontX = 8 + leg1 * 26;
+    const armFrontY = 10 - Math.abs(leg1) * 7;
+    c.strokeStyle = '#111';
+    c.lineWidth = 5.2;
+    c.beginPath();
+    c.moveTo(6, -3);
+    c.quadraticCurveTo(18, 10, armFrontX, armFrontY);
+    c.stroke();
+    c.fillStyle = '#f5f3ea';
+    c.strokeStyle = '#111';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(armFrontX, armFrontY, 7, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+
+    // Cat Head (bobs & tilts cheerfully)
+    c.save();
+    c.translate(2, -24);
+    c.rotate(sway * 0.09);
+
+    // Pointy cat ears
+    c.fillStyle = '#111';
+    c.beginPath();
+    c.moveTo(-16, -10);
+    c.lineTo(-22, -30);
+    c.lineTo(-4, -18);
+    c.closePath();
+    c.fill();
+    c.beginPath();
+    c.moveTo(4, -18);
+    c.lineTo(18, -31);
+    c.lineTo(16, -10);
+    c.closePath();
+    c.fill();
+
+    // Round black head
+    c.beginPath();
+    c.arc(0, 0, 20, 0, Math.PI * 2);
+    c.fill();
+
+    // Classic white facial mask
+    c.fillStyle = '#f5f3ea';
+    c.beginPath();
+    c.ellipse(5, 4, 14, 13, 0, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.ellipse(15, 7, 10, 7.5, 0.1, 0, Math.PI * 2);
+    c.fill();
+
+    // Pie-cut eyes
+    drawPieEye(c, 2, -3, 5.2, 7.2, 1.4);
+    drawPieEye(c, 12, -3, 4.8, 6.8, 1.2);
+
+    // Shiny button nose
+    c.fillStyle = '#111';
+    c.beginPath();
+    c.ellipse(22, 3, 4.2, 3.2, -0.15, 0, Math.PI * 2);
+    c.fill();
+
+    // Whistling O-mouth
+    c.beginPath();
+    c.ellipse(17, 10, 3.2, 2.8 + bounce * 0.8, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Whiskers
+    c.strokeStyle = '#111';
+    c.lineWidth = 1.4;
+    c.beginPath();
+    c.moveTo(18, 7); c.lineTo(31, 4);
+    c.moveTo(18, 10); c.lineTo(31, 12);
+    c.stroke();
+
+    // Little bowler hat popping up on the beat!
+    const hatPop = Math.pow(bounce, 3) * 7;
+    c.save();
+    c.translate(-2, -19 - hatPop);
+    c.rotate(-0.15 + sway * 0.08);
+    c.fillStyle = '#181818';
+    c.strokeStyle = '#f5f3ea';
+    c.lineWidth = 1.2;
+    c.beginPath();
+    c.ellipse(0, 2, 16, 4.2, 0, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    c.beginPath();
+    c.arc(0, 1, 10, Math.PI, Math.PI * 2);
+    c.fill();
+    c.restore();
+
+    c.restore(); // end head
+    c.restore(); // end cat
+
+    // Floating whistling musical notes drifting up & right from the cat!
+    for (let i = 0; i < 3; i++) {
+      const phase = ((t * 0.85 + i * 0.33) % 1);
+      const nx = catX + 34 + phase * 68;
+      const ny = catY - 20 - phase * 58 + Math.sin(phase * 10 + i) * 7;
+      const na = Math.sin(phase * Math.PI);
+      c.save();
+      c.globalAlpha = na;
+      drawMusicNote(c, nx, ny, 0.72 + phase * 0.32, i % 2 === 0);
+      c.restore();
+    }
+  }
+
+  // SCENE B: 1930s Rubber-Hose Steamboat chugging over wavy ink seas
+  function drawCartoonSceneB(c, t) {
+    const beat = t * Math.PI * 4;
+    const bounce = Math.abs(Math.sin(beat));
+
+    // Vintage bright silver sky
+    const skyG = c.createLinearGradient(0, 0, 0, CRT_H * 0.65);
+    skyG.addColorStop(0, '#c5c5bc');
+    skyG.addColorStop(1, '#eceae0');
+    c.fillStyle = skyG;
+    c.fillRect(0, 0, CRT_W, CRT_H);
+
+    // Smiling crescent moon / sun bobbing in upper-right
+    c.save();
+    c.translate(292, 54 + Math.sin(beat * 0.5) * 4);
+    c.fillStyle = '#f6f4ec';
+    c.strokeStyle = '#141414';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.arc(0, 0, 22, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    drawPieEye(c, -6, -3, 3.6, 4.6, -0.8);
+    drawPieEye(c, 5, -3, 3.6, 4.6, -0.8);
+    c.beginPath();
+    c.arc(0, 4, 8, 0.1 * Math.PI, 0.9 * Math.PI);
+    c.stroke();
+    c.restore();
+
+    // Flapping B&W cartoon seagull flying across sky
+    const gullX = ((CRT_W + 60) - ((t * 62) % (CRT_W + 120)));
+    const gullY = 66 + Math.sin(t * 3.5) * 14;
+    const wing = Math.sin(t * 14) * 11;
+    c.strokeStyle = '#161616';
+    c.lineWidth = 2.6;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(gullX - 14, gullY - wing);
+    c.quadraticCurveTo(gullX - 6, gullY - 4, gullX, gullY);
+    c.quadraticCurveTo(gullX + 6, gullY - 4, gullX + 14, gullY - wing);
+    c.stroke();
+
+    // Distant lighthouse island scrolling past
+    const islX = ((CRT_W + 120) - ((t * 22) % (CRT_W + 240)));
+    c.fillStyle = '#6f6f6a';
+    c.strokeStyle = '#161616';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(islX, 174, 42, Math.PI, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    // Little lighthouse
+    c.fillStyle = '#eeece3';
+    c.beginPath();
+    c.moveTo(islX - 7, 136);
+    c.lineTo(islX + 7, 136);
+    c.lineTo(islX + 4, 102);
+    c.lineTo(islX - 4, 102);
+    c.closePath();
+    c.fill();
+    c.stroke();
+    c.fillStyle = '#181818';
+    c.fillRect(islX - 5, 114, 10, 7);
+    c.fillRect(islX - 6, 98, 12, 5);
+
+    // Back wave layer
+    c.fillStyle = '#5c5c58';
+    c.strokeStyle = '#141414';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.moveTo(0, CRT_H);
+    for (let x = 0; x <= CRT_W; x += 12) {
+      const y = 168 + Math.sin(x * 0.045 + t * 3.6) * 6;
+      c.lineTo(x, y);
+    }
+    c.lineTo(CRT_W, CRT_H);
+    c.closePath();
+    c.fill();
+    c.stroke();
+
+    // --- BOUNCY RUBBER-HOSE STEAMBOAT ---
+    const boatX = 175 + Math.sin(t * 1.1) * 14;
+    const boatY = 178 + Math.sin(t * 3.6 + 1.2) * 5 - bounce * 4;
+    const boatTilt = Math.sin(beat * 0.5) * 0.06;
+
+    // Expanding smoke rings puffing out of twin stacks!
+    for (let i = 0; i < 6; i++) {
+      const p = ((t * 0.9 + i / 6) % 1);
+      const stackIdx = i % 2;
+      const sx = boatX - 18 + stackIdx * 28 - p * 85;
+      const sy = boatY - 82 - p * 64 + Math.sin(p * 8 + i) * 6;
+      const sr = 6 + p * 16;
+      c.save();
+      c.globalAlpha = (1 - p) * 0.92;
+      c.fillStyle = '#f5f3ea';
+      c.strokeStyle = '#181818';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(sx, sy, sr, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.restore();
+    }
+
+    c.save();
+    c.translate(boatX, boatY);
+    c.rotate(boatTilt);
+
+    // Twin rubbery smokestacks alternating stretch on the beat!
+    const s1 = 1 + Math.sin(beat) * 0.14;
+    const s2 = 1 - Math.sin(beat) * 0.14;
+    function drawStack(x, stretch) {
+      c.save();
+      c.translate(x, -42);
+      c.scale(1 / Math.sqrt(stretch), stretch);
+      c.fillStyle = '#181818';
+      c.strokeStyle = '#101010';
+      c.lineWidth = 2;
+      c.fillRect(-9, -38, 18, 38);
+      // White band
+      c.fillStyle = '#f2f0e6';
+      c.fillRect(-9, -28, 18, 8);
+      // Flared lip
+      c.fillStyle = '#181818';
+      c.fillRect(-12, -41, 24, 5);
+      c.restore();
+    }
+    drawStack(-18, s1);
+    drawStack(10, s2);
+
+    // Wheelhouse cabin
+    c.fillStyle = '#eceae0';
+    c.strokeStyle = '#141414';
+    c.lineWidth = 2.4;
+    c.fillRect(-44, -44, 78, 30);
+    c.strokeRect(-44, -44, 78, 30);
+    // Cabin roof
+    c.fillStyle = '#222220';
+    c.fillRect(-50, -49, 90, 7);
+
+    // Wheelhouse window with bobbing pie-eyed captain!
+    c.fillStyle = '#181818';
+    c.fillRect(8, -38, 20, 18);
+    // Captain head peeking out
+    c.fillStyle = '#f5f3ea';
+    c.beginPath();
+    c.arc(18, -28 + bounce * 2, 6, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = '#111';
+    c.beginPath();
+    c.arc(20, -29 + bounce * 2, 1.5, 0, Math.PI * 2);
+    c.fill();
+    // Captain cap
+    c.fillRect(12, -35 + bounce * 2, 12, 3);
+
+    // Boat hull
+    c.fillStyle = '#1c1c1a';
+    c.strokeStyle = '#101010';
+    c.lineWidth = 2.6;
+    c.beginPath();
+    c.moveTo(-66, -14);
+    c.lineTo(74, -14);
+    c.quadraticCurveTo(66, 16, 44, 18);
+    c.lineTo(-48, 18);
+    c.quadraticCurveTo(-64, 14, -66, -14);
+    c.closePath();
+    c.fill();
+    c.stroke();
+
+    // Portholes on hull
+    c.fillStyle = '#f4f2e9';
+    for (let px = -36; px <= 38; px += 24) {
+      c.beginPath();
+      c.arc(px, 0, 5.5, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+    }
+
+    // Spinning stern paddlewheel
+    c.save();
+    c.translate(-60, 2);
+    c.rotate(t * 7);
+    c.fillStyle = '#dcdad0';
+    c.strokeStyle = '#141414';
+    c.lineWidth = 2.2;
+    c.beginPath();
+    c.arc(0, 0, 18, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2;
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.lineTo(Math.cos(a) * 18, Math.sin(a) * 18);
+      c.stroke();
+    }
+    c.restore();
+
+    c.restore(); // end boat
+
+    // Floating musical notes bobbing from the wheelhouse!
+    for (let i = 0; i < 2; i++) {
+      const p = ((t * 0.75 + i * 0.5) % 1);
+      c.save();
+      c.globalAlpha = Math.sin(p * Math.PI);
+      drawMusicNote(c, boatX + 34 + p * 44, boatY - 46 - p * 44, 0.78, i === 0);
+      c.restore();
+    }
+
+    // Foreground dark ink waves rolling over hull bottom
+    c.fillStyle = '#262624';
+    c.strokeStyle = '#0e0e0e';
+    c.lineWidth = 2.4;
+    c.beginPath();
+    c.moveTo(0, CRT_H);
+    for (let x = 0; x <= CRT_W; x += 10) {
+      const y = 192 + Math.sin(x * 0.055 + t * 5.2) * 8;
+      c.lineTo(x, y);
+    }
+    c.lineTo(CRT_W, CRT_H);
+    c.closePath();
+    c.fill();
+    c.stroke();
+
+    // White foam crests
+    c.strokeStyle = '#e5e3da';
+    c.lineWidth = 2;
+    for (let i = 0; i < 5; i++) {
+      const fx = ((CRT_W + 60) - ((t * 95 + i * 88) % (CRT_W + 90)));
+      const fy = 216 + (i % 3) * 18 + Math.sin(fx * 0.06 + t * 4) * 3;
+      c.beginPath();
+      c.moveTo(fx, fy);
+      c.quadraticCurveTo(fx + 12, fy - 4, fx + 24, fy);
+      c.stroke();
+    }
+  }
+
+  // Render authentic 1930s film scratches, dust & exposure flicker onto cartoon buffer
+  function drawFilmArtifacts(c, elapsed) {
+    // Hairline vertical scratches
+    if (Math.sin(elapsed * 13.7) > 0.35) {
+      const sx = ((Math.sin(elapsed * 3.1) * 0.5 + 0.5) * CRT_W) | 0;
+      c.strokeStyle = 'rgba(255,255,255,0.28)';
+      c.lineWidth = 1;
+      c.beginPath();
+      c.moveTo(sx, 0);
+      c.lineTo(sx + (Math.random() - 0.5) * 2, CRT_H);
+      c.stroke();
+    }
+    if (Math.cos(elapsed * 9.3) > 0.55) {
+      const sx = ((Math.cos(elapsed * 2.3) * 0.5 + 0.5) * CRT_W) | 0;
+      c.strokeStyle = 'rgba(0,0,0,0.22)';
+      c.lineWidth = 1;
+      c.beginPath();
+      c.moveTo(sx, 0);
+      c.lineTo(sx, CRT_H);
+      c.stroke();
+    }
+    // Occasional film dust specks
+    for (let i = 0; i < 3; i++) {
+      if (Math.random() < 0.35) {
+        c.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.45)';
+        c.fillRect(Math.random() * CRT_W, Math.random() * CRT_H, 1.8, 1.8);
+      }
+    }
+    // Classic B&W subtle vignette
+    const fv = c.createRadialGradient(CRT_W * 0.5, CRT_H * 0.5, CRT_W * 0.3, CRT_W * 0.5, CRT_H * 0.5, CRT_W * 0.65);
+    fv.addColorStop(0, 'rgba(0,0,0,0)');
+    fv.addColorStop(1, 'rgba(0,0,0,0.38)');
+    c.fillStyle = fv;
+    c.fillRect(0, 0, CRT_W, CRT_H);
+  }
+
+  // Main CRT screen compositor: combines B&W cartoon, vertical roll, h-sync tear, static snow, hum bar
+  function renderCRTScreen(state, elapsed) {
+    // 1. Render cartoon if visible (staticMix < 0.99)
+    if (state.staticMix < 0.99) {
+      cCtx.save();
+      // Subtle projector gate weave
+      const weaveX = (Math.sin(elapsed * 37) * 0.7);
+      const weaveY = (Math.cos(elapsed * 29) * 0.7);
+      cCtx.translate(weaveX, weaveY);
+
+      if (state.cartoonScene === 0) {
+        drawCartoonSceneA(cCtx, state.cartoonTime);
+      } else {
+        drawCartoonSceneB(cCtx, state.cartoonTime);
+      }
+      cCtx.restore();
+      drawFilmArtifacts(cCtx, elapsed);
+    }
+
+    // 2. Clear CRT output buffer
+    crtCtx.fillStyle = '#090b10';
+    crtCtx.fillRect(0, 0, CRT_W, CRT_H);
+
+    // 3. Composite cartoon with vertical hold roll & horizontal sync tear
+    if (state.staticMix < 0.99) {
+      const rollPx = ((state.vHoldRoll % 1) + 1) % 1 * CRT_H;
+
+      crtCtx.save();
+      // Draw wrapped vertical hold image (two passes if rolling)
+      const drawRolled = (srcY, dstY, h, shiftX) => {
+        if (h <= 0) return;
+        crtCtx.drawImage(cartoonCanvas, 0, srcY, CRT_W, h, shiftX, dstY, CRT_W, h);
+      };
+
+      if (state.hTear > 0.05) {
+        // Horizontal tear slices during tuning / interference
+        const sliceH = 14;
+        for (let y = 0; y < CRT_H; y += sliceH) {
+          const h = Math.min(sliceH, CRT_H - y);
+          const tear = (Math.sin(y * 0.21 + elapsed * 65) + Math.sin(y * 0.09 - elapsed * 43)) * state.hTear * 18;
+          const sy = (y + rollPx) % CRT_H;
+          if (sy + h <= CRT_H) {
+            drawRolled(sy, y, h, tear);
+          } else {
+            const firstH = CRT_H - sy;
+            drawRolled(sy, y, firstH, tear);
+            drawRolled(0, y + firstH, h - firstH, tear);
+          }
+        }
+      } else if (rollPx > 0.5) {
+        const firstH = CRT_H - rollPx;
+        drawRolled(rollPx, 0, firstH, 0);
+        drawRolled(0, firstH, rollPx, 0);
+        // Dark vertical blanking bar
+        crtCtx.fillStyle = '#050608';
+        crtCtx.fillRect(0, firstH - 5, CRT_W, 10);
+      } else {
+        crtCtx.drawImage(cartoonCanvas, 0, 0);
+      }
+
+      // Vintage projector exposure flicker
+      const projFlicker = 0.04 * Math.sin(elapsed * 47) + 0.03 * Math.sin(elapsed * 23);
+      if (projFlicker < 0) {
+        crtCtx.fillStyle = `rgba(0,0,0,${(-projFlicker).toFixed(3)})`;
+        crtCtx.fillRect(0, 0, CRT_W, CRT_H);
+      } else {
+        crtCtx.fillStyle = `rgba(255,252,240,${projFlicker.toFixed(3)})`;
+        crtCtx.fillRect(0, 0, CRT_W, CRT_H);
+      }
+      crtCtx.restore();
+    }
+
+    // 4. Composite high-speed analog static snow
+    if (state.staticMix > 0.01) {
+      const idx = Math.floor(elapsed * 30) % NOISE_FRAMES;
+      const nc = noiseCanvases[idx];
+      crtCtx.save();
+      crtCtx.globalAlpha = clamp(state.staticMix, 0, 1);
+      // Randomly flip noise tile X/Y each frame so static never looks tiled or looping
+      const flipX = (Math.floor(elapsed * 60) % 2) ? -1 : 1;
+      const flipY = (Math.floor(elapsed * 45) % 2) ? -1 : 1;
+      crtCtx.translate(flipX < 0 ? CRT_W : 0, flipY < 0 ? CRT_H : 0);
+      crtCtx.scale(flipX, flipY);
+      crtCtx.imageSmoothingEnabled = false;
+      crtCtx.drawImage(nc, 0, 0, CRT_W, CRT_H);
+      crtCtx.restore();
+
+      // Horizontal RF static streaks during snow & dial turning
+      const streakCount = Math.floor(4 + state.staticMix * 8 + state.hTear * 10);
+      for (let i = 0; i < streakCount; i++) {
+        const sy = Math.random() * CRT_H;
+        const sh = 1 + Math.random() * 2.5;
+        const bright = Math.random() > 0.4;
+        crtCtx.fillStyle = bright
+          ? `rgba(235, 245, 255, ${(0.18 * state.staticMix + 0.25 * state.hTear).toFixed(3)})`
+          : `rgba(8, 10, 14, ${(0.28 * state.staticMix).toFixed(3)})`;
+        crtCtx.fillRect(0, sy, CRT_W, sh);
+      }
+    }
+
+    // 5. Rolling 60Hz analog hum bar across CRT
+    const humY = ((elapsed * 42) % (CRT_H + 70)) - 35;
+    const humGrad = crtCtx.createLinearGradient(0, humY - 26, 0, humY + 26);
+    humGrad.addColorStop(0, 'rgba(255,255,255,0)');
+    humGrad.addColorStop(0.5, `rgba(210,230,255,${(0.05 + state.staticMix * 0.09).toFixed(3)})`);
+    humGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    crtCtx.fillStyle = humGrad;
+    crtCtx.fillRect(0, humY - 26, CRT_W, 52);
+
+    // 6. Sharp white discharge flash on dial detent click
+    if (state.clickFlash > 0.01) {
+      crtCtx.fillStyle = `rgba(235, 245, 255, ${(state.clickFlash * 0.72).toFixed(3)})`;
+      crtCtx.fillRect(0, 0, CRT_W, CRT_H);
+      // Bright horizontal collapse line right on the click
+      crtCtx.fillStyle = `rgba(255, 255, 255, ${(state.clickFlash * 0.95).toFixed(3)})`;
+      crtCtx.fillRect(0, CRT_H * 0.5 - 3, CRT_W, 6);
+    }
+
+    // 7. Compute live luminance & color temperature for dynamic room glow
+    const staticJitter = (Math.sin(elapsed * 53) * 0.07 + Math.cos(elapsed * 37) * 0.05) * state.staticMix;
+    const cartoonFlicker = (Math.sin(elapsed * 29) * 0.045 + Math.sin(elapsed * 11) * 0.035) * (1 - state.staticMix);
+    const baseLuma = lerp(0.72, 0.56, state.staticMix);
+    const luma = clamp(baseLuma + staticJitter + cartoonFlicker + state.clickFlash * 0.45, 0.25, 1.0);
+    const coolness = clamp(state.staticMix * 0.85 + 0.15, 0, 1);
+
+    return { luma, coolness };
+  }
+
+  // Main animation loop
+  let startTime = performance.now();
+  let lastTime = startTime;
+  let smoothLuma = 0.55;
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+    const elapsed = (now - startTime) / 1000;
+
+    const L = getLayout();
+    const state = getTimelineState(elapsed);
+
+    // 1. Render CRT internal screen buffer and compute real-time screen brightness & tint
+    const screenTelemetry = renderCRTScreen(state, elapsed);
+    // Smooth luminance slightly so room glow feels like real phosphor + eye adaptation
+    smoothLuma = lerp(smoothLuma, screenTelemetry.luma, clamp(dt * 18, 0.15, 0.65));
+
+    // 2. Render dimly lit mid-century room illuminated by the TV screen
+    renderRoom(L, smoothLuma, screenTelemetry.coolness, elapsed, dt);
+
+    // 3. Render the wooden box CRT TV, curved glass, and animated rotary dial
+    renderTV(L, state, smoothLuma, screenTelemetry.coolness, elapsed);
+
+    // 4. Render atmospheric light cone & illuminated floating dust motes in front of the screen
+    renderForegroundGlowAndDust(L, smoothLuma, screenTelemetry.coolness, elapsed, dt);
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

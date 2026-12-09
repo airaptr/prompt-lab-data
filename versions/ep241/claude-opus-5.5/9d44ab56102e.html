@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kaleidoscope</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas#view{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<script id="vs" type="x-shader">
+attribute vec2 pos;
+void main(){ gl_Position = vec4(pos,0.,1.); }
+</script>
+<script id="fs" type="x-shader">
+precision highp float;
+uniform sampler2D tex;
+uniform vec2 res;
+uniform float t, segA, segB, mixAB, zoom, twist, spin, off;
+vec2 fold(vec2 p, float seg){
+  float r = length(p);
+  float a = atan(p.y, p.x) + spin + twist * r;
+  float w = 6.2831853 / seg;
+  a = mod(a, w);
+  a = abs(a - 0.5 * w);
+  float rr = r * zoom;
+  rr = 1.0 - abs(1.0 - mod(rr, 2.0));          // radial mirror: bloom & fold
+  return vec2(cos(a + off), sin(a + off)) * rr;
+}
+vec3 samp(vec2 p, float seg){
+  vec2 q = fold(p, seg);
+  vec2 uv = 0.5 + q * 0.46;
+  vec2 d = q * 0.006;
+  return vec3(texture2D(tex, uv + d).r, texture2D(tex, uv).g, texture2D(tex, uv - d).b);
+}
+void main(){
+  vec2 p = (gl_FragCoord.xy - 0.5 * res) / min(res.x, res.y);
+  vec3 c = mix(samp(p, segA), samp(p, segB), mixAB);
+  float r = length(p);
+  // soft seam sparkle along mirror lines
+  float a = atan(p.y, p.x) + spin + twist * r;
+  float w = 6.2831853 / segA;
+  float seam = abs(mod(a, w) - 0.5 * w) / (0.5 * w);
+  c += vec3(1.0, 0.95, 0.9) * pow(1.0 - seam, 40.0) * 0.08 * smoothstep(0.0, 0.3, r);
+  c *= 1.15;
+  c = c / (1.0 + c * 0.25);
+  c *= 1.0 - smoothstep(0.25, 1.25, r);              // vignette
+  c += 0.04 * vec3(0.5 + 0.5 * sin(t * 0.3), 0.3, 0.6) * max(0.0, 1.0 - r);
+  gl_FragColor = vec4(pow(max(c, 0.0), vec3(0.92)), 1.0);
+}
+</script>
+<script>
+// ---------- Glass chamber: tumbling colored shards drawn to an offscreen canvas ----------
+const S = 512;
+const src = document.createElement('canvas');
+src.width = src.height = S;
+const g = src.getContext('2d');
+const R = S * 0.5;
+const rand = (a, b) => a + Math.random() * (b - a);
+
+function makePiece(i) {
+  const n = 3 + (Math.random() * 4 | 0);
+  const size = rand(18, 62) * (Math.random() < 0.15 ? 1.6 : 1);
+  const verts = [];
+  for (let k = 0; k < n; k++) {
+    const ang = (k / n) * Math.PI * 2 + rand(-0.4, 0.4);
+    verts.push([Math.cos(ang) * size * rand(0.55, 1), Math.sin(ang) * size * rand(0.55, 1)]);
+  }
+  const ang = Math.random() * Math.PI * 2, rr = Math.sqrt(Math.random()) * R * 0.8;
+  return {
+    x: R + Math.cos(ang) * rr, y: R + Math.sin(ang) * rr,
+    vx: rand(-40, 40), vy: rand(-40, 40),
+    rot: Math.random() * 6.28, vr: rand(-2, 2),
+    verts, size, hueOff: i * 37.7 % 360 + rand(-15, 15),
+    sat: rand(65, 100), light: rand(45, 65), alpha: rand(0.4, 0.72),
+    kind: Math.random() < 0.18 ? 'bead' : 'shard'
+  };
+}
+const pieces = Array.from({ length: 46 }, (_, i) => makePiece(i));
+
+let gravAngle = Math.PI / 2;
+function stepGlass(dt, t) {
+  // the tube slowly rotates, so gravity swings around and the pieces tumble
+  gravAngle += dt * (0.55 + 0.35 * Math.sin(t * 0.13));
+  const gx = Math.cos(gravAngle) * 190, gy = Math.sin(gravAngle) * 190;
+  for (const p of pieces) {
+    p.vx += gx * dt; p.vy += gy * dt;
+    // gentle swirl keeps everything alive even when settled
+    const dx = p.x - R, dy = p.y - R;
+    p.vx += -dy * 0.25 * dt; p.vy += dx * 0.25 * dt;
+    p.vx *= 0.995; p.vy *= 0.995;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.rot += p.vr * dt;
+    const d = Math.hypot(p.x - R, p.y - R), lim = R * 0.98 - p.size * 0.5;
+    if (d > lim) {
+      const nx = (p.x - R) / d, ny = (p.y - R) / d;
+      p.x = R + nx * lim; p.y = R + ny * lim;
+      const vn = p.vx * nx + p.vy * ny;
+      if (vn > 0) {
+        p.vx -= 1.55 * vn * nx; p.vy -= 1.55 * vn * ny;
+        // tangential friction turns into spin: the tumble
+        const vt = -p.vx * ny + p.vy * nx;
+        p.vr += vt * 0.012;
+      }
+    }
+    p.vr = Math.max(-5, Math.min(5, p.vr * 0.995));
+  }
+  // cheap pairwise separation so pieces pile and jostle instead of overlapping into mush
+  for (let i = 0; i < pieces.length; i++) {
+    const a = pieces[i];
+    for (let j = i + 1; j < pieces.length; j++) {
+      const b = pieces[j];
+      const dx = b.x - a.x, dy = b.y - a.y, md = (a.size + b.size) * 0.38;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < md * md && d2 > 0.01) {
+        const d = Math.sqrt(d2), push = (md - d) * 0.5, nx = dx / d, ny = dy / d;
+        a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
+        a.vr += push * 0.01; b.vr -= push * 0.01;
+      }
+    }
+  }
+}
+
+function drawGlass(t) {
+  const baseHue = (t * 6) % 360;
+  g.globalCompositeOperation = 'source-over';
+  const bg = g.createRadialGradient(R, R, 0, R, R, R * 1.1);
+  bg.addColorStop(0, `hsl(${baseHue + 200},40%,9%)`);
+  bg.addColorStop(1, `hsl(${baseHue + 260},45%,3%)`);
+  g.fillStyle = bg; g.fillRect(0, 0, S, S);
+  g.globalCompositeOperation = 'lighter';
+  g.lineJoin = 'round';
+  for (const p of pieces) {
+    const h = (baseHue + p.hueOff) % 360;
+    g.save();
+    g.translate(p.x, p.y); g.rotate(p.rot);
+    g.globalAlpha = p.alpha;
+    if (p.kind === 'bead') {
+      const rr = p.size * 0.45;
+      const gr = g.createRadialGradient(-rr * 0.3, -rr * 0.3, rr * 0.1, 0, 0, rr);
+      gr.addColorStop(0, `hsl(${h},100%,85%)`);
+      gr.addColorStop(0.5, `hsl(${h},${p.sat}%,${p.light}%)`);
+      gr.addColorStop(1, `hsla(${h},${p.sat}%,30%,0)`);
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(0, 0, rr, 0, 6.2832); g.fill();
+    } else {
+      const gr = g.createLinearGradient(-p.size, -p.size, p.size, p.size);
+      gr.addColorStop(0, `hsl(${h},${p.sat}%,${p.light + 15}%)`);
+      gr.addColorStop(1, `hsl(${(h + 40) % 360},${p.sat}%,${p.light - 20}%)`);
+      g.fillStyle = gr;
+      g.beginPath();
+      p.verts.forEach(([x, y], k) => k ? g.lineTo(x, y) : g.moveTo(x, y));
+      g.closePath(); g.fill();
+      g.globalAlpha = p.alpha * 0.9;
+      g.strokeStyle = `hsl(${h},100%,88%)`;
+      g.lineWidth = 1.6; g.stroke();
+    }
+    g.restore();
+  }
+  g.globalAlpha = 1;
+  g.globalCompositeOperation = 'source-over';
+}
+</script>
+<script>
+// ---------- Mirrors: WebGL fold, with a 2D fallback ----------
+const view = document.getElementById('view');
+let DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+const gl = view.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+function resize() {
+  view.width = Math.round(innerWidth * DPR);
+  view.height = Math.round(innerHeight * DPR);
+  if (gl) gl.viewport(0, 0, view.width, view.height);
+}
+addEventListener('resize', resize);
+resize();
+
+let render;
+if (gl) {
+  const sh = (type, id) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, document.getElementById(id).textContent);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'vs'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, 'fs'));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'pos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const U = {};
+  ['tex', 'res', 't', 'segA', 'segB', 'mixAB', 'zoom', 'twist', 'spin', 'off'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+  gl.uniform1i(U.tex, 0);
+  render = (s) => {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.uniform2f(U.res, view.width, view.height);
+    gl.uniform1f(U.t, s.t);
+    gl.uniform1f(U.segA, s.segA);
+    gl.uniform1f(U.segB, s.segB);
+    gl.uniform1f(U.mixAB, s.mix);
+    gl.uniform1f(U.zoom, s.zoom);
+    gl.uniform1f(U.twist, s.twist);
+    gl.uniform1f(U.spin, s.spin);
+    gl.uniform1f(U.off, s.off);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+} else {
+  const c = view.getContext('2d');
+  render = (s) => {
+    const W = view.width, H = view.height, rad = Math.hypot(W, H) * 0.5, n = s.segA, w = Math.PI * 2 / n;
+    c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
+    c.save(); c.translate(W / 2, H / 2); c.rotate(-s.spin);
+    for (let i = 0; i < n; i++) {
+      c.save(); c.rotate(i * w);
+      if (i % 2) c.scale(1, -1);
+      c.beginPath(); c.moveTo(0, 0); c.arc(0, 0, rad, -0.01, w + 0.01); c.closePath(); c.clip();
+      c.rotate(-s.off);
+      const k = rad / S * 2 / s.zoom;
+      c.drawImage(src, -R * k, -R * k, S * k, S * k);
+      c.restore();
+    }
+    c.restore();
+  };
+}
+
+// ---------- Choreography: segment counts crossfade, zoom breathes (bloom), twist folds ----------
+const SEGS = [6, 8, 12, 10, 7, 16, 9];
+let segIdx = 0, segA = SEGS[0], segB = SEGS[1], mixT = 0, holdT = 0;
+const smooth = x => x * x * (3 - 2 * x);
+let last = performance.now(), t0 = last, slowFrames = 0, spin = 0;
+
+// prewarm so the very first frame already looks settled and tumbling
+for (let i = 0; i < 90; i++) stepGlass(1 / 60, i / 60);
+
+function frame(now) {
+  let dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const t = (now - t0) / 1000 + 1.5;
+
+  stepGlass(dt, t);
+  drawGlass(t);
+
+  // hold a symmetry for a while, then crossfade to the next one
+  holdT += dt;
+  let mix = 0;
+  if (holdT > 7) {
+    mixT += dt / 2.5;
+    if (mixT >= 1) { segIdx = (segIdx + 1) % SEGS.length; segA = segB; segB = SEGS[(segIdx + 1) % SEGS.length]; mixT = 0; holdT = 0; }
+    mix = smooth(mixT);
+  }
+
+  const bloom = 0.5 + 0.5 * Math.sin(t * 0.21);
+  const zoom = 1.05 + 0.9 * bloom + 0.25 * Math.sin(t * 0.53);
+  const twist = 0.9 * Math.sin(t * 0.17) * Math.sin(t * 0.07 + 1);
+  spin += dt * (0.08 + 0.06 * Math.sin(t * 0.11));
+
+  // aim the mirror wedge at where the glass is piling as the tube turns
+  const off = gravAngle - 0.3 + 0.35 * Math.sin(t * 0.37);
+  render({ t, segA, segB, mix, zoom, twist, spin, off });
+
+  // adaptive resolution keeps it smooth on modest laptops
+  if (dt > 0.028) { if (++slowFrames > 40 && DPR > 0.6) { DPR *= 0.8; resize(); slowFrames = 0; } }
+  else slowFrames = Math.max(0, slowFrames - 1);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

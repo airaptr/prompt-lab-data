@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kaleidoscope</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #06060a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #05040a;
+  }
+
+  #kaleidoscope-canvas {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="kaleidoscope-canvas"></canvas>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  // --- Deterministic-seeded PRNG (Mulberry32) for instant, well-composed initial state ---
+  function createRNG(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6D2B79F5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const rng = createRNG(20261204);
+  const rand = (min, max) => min + rng() * (max - min);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  // --- Jewel-tone stained glass palettes (HSL) ---
+  // Each palette has rich, luminous stained-glass hues that mix harmoniously when overlapping.
+  const PALETTES = [
+    {
+      name: 'Cathedral Jewel',
+      bg: [232, 48, 8],
+      glow: 'radial-gradient(circle, rgba(215, 70, 145, 0.42), rgba(45, 165, 235, 0.24) 48%, transparent 74%)',
+      colors: [
+        [345, 92, 54], // Ruby
+        [195, 95, 52], // Cobalt/Cyan
+        [42, 98, 56],  // Amber Gold
+        [282, 85, 58], // Amethyst
+        [156, 86, 46], // Emerald
+        [14, 96, 56],  // Tangerine
+        [218, 92, 56]  // Sapphire
+      ]
+    },
+    {
+      name: 'Venetian Lagoon',
+      bg: [204, 52, 7],
+      glow: 'radial-gradient(circle, rgba(35, 205, 190, 0.40), rgba(240, 160, 60, 0.22) 48%, transparent 74%)',
+      colors: [
+        [178, 92, 48], // Turquoise
+        [38, 98, 58],  // Venetian Gold
+        [332, 88, 58], // Coral Rose
+        [212, 92, 54], // Murano Blue
+        [148, 82, 50], // Seafoam Jade
+        [262, 80, 62], // Lavender Glass
+        [18, 95, 58]   // Warm Ochre
+      ]
+    },
+    {
+      name: 'Imperial Opal',
+      bg: [268, 42, 8],
+      glow: 'radial-gradient(circle, rgba(240, 110, 195, 0.42), rgba(95, 110, 255, 0.25) 48%, transparent 74%)',
+      colors: [
+        [312, 90, 58], // Magenta
+        [186, 96, 54], // Opal Cyan
+        [50, 98, 60],  // Champagne Gold
+        [258, 88, 62], // Violet
+        [356, 92, 56], // Garnet
+        [164, 88, 50], // Mint Tourmaline
+        [224, 94, 60]  // Electric Indigo
+      ]
+    }
+  ];
+
+  // Interpolate HSL color between two palettes smoothly
+  function samplePaletteColor(paletteFloat, idx, hueOffset = 0, lumShift = 0) {
+    const count = PALETTES.length;
+    const p0 = ((Math.floor(paletteFloat) % count) + count) % count;
+    const p1 = (p0 + 1) % count;
+    const t = smoothstep(0, 1, paletteFloat - Math.floor(paletteFloat));
+    const c0 = PALETTES[p0].colors[idx % PALETTES[p0].colors.length];
+    const c1 = PALETTES[p1].colors[idx % PALETTES[p1].colors.length];
+
+    // Shortest-path hue interpolation
+    let dh = ((c1[0] - c0[0] + 540) % 360) - 180;
+    const h = (c0[0] + dh * t + hueOffset + 720) % 360;
+    const s = lerp(c0[1], c1[1], t);
+    const l = clamp(lerp(c0[2], c1[2], t) + lumShift, 12, 92);
+    return { h, s, l };
+  }
+
+  function hsla(c, alpha, lShift = 0, sShift = 0) {
+    return `hsla(${c.h.toFixed(1)}, ${clamp(c.s + sShift, 0, 100).toFixed(1)}%, ${clamp(c.l + lShift, 0, 100).toFixed(1)}%, ${alpha})`;
+  }
+
+  // --- Object Chamber Physics & Glass Piece Simulation ---
+  const PIECE_TYPES = ['shard', 'gem', 'millefiori', 'filigree', 'bead'];
+
+  function makePolygonVertices(sides, radius, irregularity, elong) {
+    const verts = [];
+    for (let i = 0; i < sides; i++) {
+      const a = (i / sides) * Math.PI * 2 + rand(-irregularity, irregularity);
+      const r = radius * rand(0.76, 1.12);
+      verts.push({ x: Math.cos(a) * r * elong, y: Math.sin(a) * r });
+    }
+    return verts;
+  }
+
+  function createChamber() {
+    const pieces = [];
+    const specs = [
+      // Large stained-glass shards
+      { type: 'shard', count: 16, rMin: 0.13, rMax: 0.24, mass: 1.35, drag: 0.985, depth: 0 },
+      // Faceted gems & prisms
+      { type: 'gem', count: 14, rMin: 0.08, rMax: 0.15, mass: 1.1, drag: 0.986, depth: 1 },
+      // Venetian millefiori beads
+      { type: 'millefiori', count: 11, rMin: 0.065, rMax: 0.115, mass: 0.95, drag: 0.988, depth: 2 },
+      // Delicate gold filigree curls & crescents
+      { type: 'filigree', count: 10, rMin: 0.10, rMax: 0.18, mass: 0.72, drag: 0.989, depth: 2 },
+      // Luminous seed beads & oil bubbles
+      { type: 'bead', count: 18, rMin: 0.025, rMax: 0.058, mass: 0.45, drag: 0.991, depth: 3 }
+    ];
+
+    let id = 0;
+    for (const sp of specs) {
+      for (let i = 0; i < sp.count; i++) {
+        const radius = rand(sp.rMin, sp.rMax);
+        const angle = rand(0, Math.PI * 2);
+        const dist = Math.sqrt(rand(0.02, 0.82)) * 0.88;
+        const sides = sp.type === 'shard'
+          ? [3, 4, 4, 5, 6][Math.floor(rand(0, 5))]
+          : [5, 6, 8][Math.floor(rand(0, 3))];
+        const elong = sp.type === 'shard' ? rand(0.85, 1.55) : rand(0.92, 1.25);
+
+        pieces.push({
+          id: id++,
+          type: sp.type,
+          x: Math.cos(angle) * dist,
+          y: Math.sin(angle) * dist,
+          vx: rand(-0.18, 0.18),
+          vy: rand(-0.18, 0.18),
+          rot: rand(0, Math.PI * 2),
+          vrot: rand(-0.9, 0.9),
+          r: radius,
+          mass: sp.mass * rand(0.85, 1.18),
+          drag: sp.drag,
+          depth: sp.depth,
+          colorIdx: Math.floor(rand(0, 7)),
+          accentIdx: Math.floor(rand(0, 7)),
+          hueOffset: rand(-14, 14),
+          alpha: sp.type === 'shard' ? rand(0.62, 0.84)
+               : sp.type === 'gem' ? rand(0.76, 0.94)
+               : sp.type === 'millefiori' ? rand(0.84, 0.96)
+               : sp.type === 'filigree' ? rand(0.75, 0.95)
+               : rand(0.55, 0.88),
+          verts: (sp.type === 'shard' || sp.type === 'gem')
+            ? makePolygonVertices(sides, radius, sp.type === 'shard' ? 0.24 : 0.08, elong)
+            : null,
+          petals: sp.type === 'millefiori' ? [6, 8, 10, 12][Math.floor(rand(0, 4))] : 0,
+          arcSpan: sp.type === 'filigree' ? rand(1.4, 3.8) : 0,
+          isBubble: sp.type === 'bead' && rng() < 0.35,
+          shimmerPhase: rand(0, Math.PI * 2),
+          buoyancy: sp.type === 'bead' ? rand(-0.55, 0.35) : rand(0.65, 1.25)
+        });
+      }
+    }
+
+    // Sort by depth layer so larger translucent shards sit behind crisper gems & filigree
+    pieces.sort((a, b) => a.depth - b.depth);
+
+    return {
+      pieces,
+      drumAngle: 0.4,
+      drumVel: 0.34,
+      time: 0,
+      palettePos: 0.12
+    };
+  }
+
+  function stepChamber(chamber, dt) {
+    const step = Math.min(dt, 0.033);
+    chamber.time += step;
+    const t = chamber.time;
+
+    // Smoothly varying drum rotation (continuous turn with gentle swells & occasional reversal)
+    const targetVel = 0.28 + 0.16 * Math.sin(t * 0.23) + 0.11 * Math.cos(t * 0.11 + 1.2);
+    chamber.drumVel = lerp(chamber.drumVel, targetVel, step * 1.4);
+    chamber.drumAngle += chamber.drumVel * step;
+
+    // Slow organic color palette drift through stained-glass moods
+    chamber.palettePos += step * 0.032;
+
+    const pieces = chamber.pieces;
+    const n = pieces.length;
+    const gravMag = 0.42;
+    const gx = Math.sin(chamber.drumAngle) * gravMag;
+    const gy = Math.cos(chamber.drumAngle) * gravMag;
+
+    // Forces, viscous oil drag, subtle swirl, and drum-rim baffle lifting
+    for (let i = 0; i < n; i++) {
+      const p = pieces[i];
+
+      // Gravity scaled by buoyancy (bubbles rise gently, heavy shards tumble down)
+      p.vx += gx * p.buoyancy * step;
+      p.vy += gy * p.buoyancy * step;
+
+      // Gentle convective oil swirl so pieces continuously bloom across the center
+      const r2 = p.x * p.x + p.y * p.y;
+      const dist = Math.sqrt(r2) + 1e-4;
+      const swirl = (0.14 + 0.07 * Math.sin(t * 0.4 + p.shimmerPhase)) * (1.0 - 0.35 * dist);
+      p.vx += (-p.y / dist) * swirl * step;
+      p.vy += (p.x / dist) * swirl * step;
+
+      // Gentle central breathing pulse: draws pieces in and lets them bloom outward
+      const radialPulse = 0.11 * Math.sin(t * 0.55 + p.id * 0.17);
+      p.vx += (p.x / dist) * radialPulse * step;
+      p.vy += (p.y / dist) * radialPulse * step;
+
+      // Viscous oil damping
+      const damp = Math.pow(p.drag, step * 60);
+      p.vx *= damp;
+      p.vy *= damp;
+      p.vrot *= Math.pow(0.984, step * 60);
+
+      // Integrate
+      p.x += p.vx * step;
+      p.y += p.vy * step;
+      p.rot += p.vrot * step;
+
+      // Circular chamber boundary with tumbler-rib lift
+      const maxR = 0.96 - p.r * 0.55;
+      const newDist = Math.hypot(p.x, p.y);
+      if (newDist > maxR && newDist > 1e-4) {
+        const nx = p.x / newDist;
+        const ny = p.y / newDist;
+        p.x = nx * maxR;
+        p.y = ny * maxR;
+
+        // Reflect inward softly
+        const vn = p.vx * nx + p.vy * ny;
+        if (vn > 0) {
+          p.vx -= 1.45 * vn * nx;
+          p.vy -= 1.45 * vn * ny;
+        }
+        // Tangential tumbler rib kick as drum rotates, imparting realistic spin
+        const tx = -ny;
+        const ty = nx;
+        const lift = chamber.drumVel * 0.42;
+        p.vx += tx * lift * step * 18;
+        p.vy += ty * lift * step * 18;
+        p.vrot += (lift * 1.8 - p.vrot * 0.25) * step * 6;
+      }
+    }
+
+    // Soft pairwise separation (allows stained-glass overlap while preventing clumping)
+    for (let i = 0; i < n; i++) {
+      const a = pieces[i];
+      for (let j = i + 1; j < n; j++) {
+        const b = pieces[j];
+        // Allow different depth layers to overlap more freely for rich color mixing
+        const sameLayer = a.depth === b.depth;
+        const minDist = (a.r + b.r) * (sameLayer ? 0.68 : 0.34);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < minDist * minDist && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          const overlap = (minDist - d) / minDist;
+          const nx = dx / d;
+          const ny = dy / d;
+          const push = overlap * (sameLayer ? 0.55 : 0.18) * step;
+          const invMassSum = 1 / (a.mass + b.mass);
+          a.vx -= nx * push * b.mass * invMassSum * 14;
+          a.vy -= ny * push * b.mass * invMassSum * 14;
+          b.vx += nx * push * a.mass * invMassSum * 14;
+          b.vy += ny * push * a.mass * invMassSum * 14;
+
+          // Subtle torque on glancing contact
+          const relV = (b.vx - a.vx) * (-ny) + (b.vy - a.vy) * nx;
+          a.vrot += relV * 0.35 * step;
+          b.vrot -= relV * 0.35 * step;
+        }
+      }
+    }
+  }
+
+  // --- High-DPI Offscreen Object Chamber Renderer ---
+  const CHAMBER_SIZE = 512;
+  const chamberCanvas = document.createElement('canvas');
+  chamberCanvas.width = CHAMBER_SIZE;
+  chamberCanvas.height = CHAMBER_SIZE;
+  const cctx = chamberCanvas.getContext('2d', { alpha: false });
+
+  function renderChamber(chamber) {
+    const S = CHAMBER_SIZE;
+    const half = S * 0.5;
+    const scale = S * 0.48;
+    const t = chamber.time;
+    const pPos = chamber.palettePos;
+
+    // Deep backlit optical chamber base
+    const bgC1 = samplePaletteColor(pPos, 0, -15, -36);
+    const bgC2 = samplePaletteColor(pPos, 1, 10, -40);
+    const bgGrad = cctx.createRadialGradient(
+      half + Math.cos(t * 0.35) * 48,
+      half + Math.sin(t * 0.29) * 48,
+      12,
+      half,
+      half,
+      half * 1.15
+    );
+    bgGrad.addColorStop(0, hsla(bgC1, 1, 8, -10));
+    bgGrad.addColorStop(0.55, hsla(bgC2, 1, -2, -18));
+    bgGrad.addColorStop(1, '#05040b');
+
+    cctx.globalCompositeOperation = 'source-over';
+    cctx.fillStyle = bgGrad;
+    cctx.fillRect(0, 0, S, S);
+
+    // Subtle frosted-glass backlight caustic pools
+    cctx.globalCompositeOperation = 'screen';
+    for (let i = 0; i < 3; i++) {
+      const a = t * (0.22 + i * 0.09) + i * 2.1;
+      const cx = half + Math.cos(a) * S * 0.22;
+      const cy = half + Math.sin(a * 1.3) * S * 0.22;
+      const lc = samplePaletteColor(pPos, i * 2, 0, 8);
+      const rg = cctx.createRadialGradient(cx, cy, 4, cx, cy, S * 0.38);
+      rg.addColorStop(0, hsla(lc, 0.24, 14));
+      rg.addColorStop(0.55, hsla(lc, 0.08, 0));
+      rg.addColorStop(1, 'rgba(0,0,0,0)');
+      cctx.fillStyle = rg;
+      cctx.fillRect(0, 0, S, S);
+    }
+
+    // Draw all tumbling stained-glass pieces
+    const pieces = chamber.pieces;
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i];
+      const px = half + p.x * scale;
+      const py = half + p.y * scale;
+      const pr = p.r * scale;
+
+      const glint = 0.5 + 0.5 * Math.sin(p.rot * 2.0 + t * 1.1 + p.shimmerPhase);
+      const col = samplePaletteColor(pPos, p.colorIdx, p.hueOffset, glint * 7 - 2);
+      const acc = samplePaletteColor(pPos, p.accentIdx, -p.hueOffset * 0.5, 10);
+
+      cctx.save();
+      cctx.translate(px, py);
+      cctx.rotate(p.rot);
+
+      if (p.type === 'shard') {
+        const verts = p.verts;
+        cctx.globalCompositeOperation = 'source-over';
+        cctx.beginPath();
+        cctx.moveTo(verts[0].x * scale, verts[0].y * scale);
+        for (let k = 1; k < verts.length; k++) {
+          cctx.lineTo(verts[k].x * scale, verts[k].y * scale);
+        }
+        cctx.closePath();
+
+        // Translucent jewel body gradient
+        const lg = cctx.createLinearGradient(-pr, -pr, pr, pr);
+        lg.addColorStop(0, hsla(col, p.alpha, 16, 4));
+        lg.addColorStop(0.5, hsla(col, p.alpha * 0.85, 0, 0));
+        lg.addColorStop(1, hsla(acc, p.alpha * 0.92, -12, -4));
+        cctx.fillStyle = lg;
+        cctx.fill();
+
+        // Inner beveled facet (catches light as the shard tumbles)
+        cctx.globalCompositeOperation = 'screen';
+        cctx.beginPath();
+        cctx.moveTo(verts[0].x * scale * 0.62, verts[0].y * scale * 0.62);
+        for (let k = 1; k < verts.length; k++) {
+          cctx.lineTo(verts[k].x * scale * 0.62, verts[k].y * scale * 0.62);
+        }
+        cctx.closePath();
+        cctx.fillStyle = hsla(col, 0.22 + glint * 0.28, 30, -8);
+        cctx.fill();
+
+        // Crisp stained-glass rim & specular edge
+        cctx.globalCompositeOperation = 'source-over';
+        cctx.strokeStyle = hsla(col, 0.72, 28, -5);
+        cctx.lineWidth = 1.6;
+        cctx.beginPath();
+        cctx.moveTo(verts[0].x * scale, verts[0].y * scale);
+        for (let k = 1; k < verts.length; k++) {
+          cctx.lineTo(verts[k].x * scale, verts[k].y * scale);
+        }
+        cctx.closePath();
+        cctx.stroke();
+
+        // Subtle dark leading accent on one side for stained-glass depth
+        cctx.strokeStyle = 'rgba(8, 6, 16, 0.55)';
+        cctx.lineWidth = 1.0;
+        cctx.stroke();
+
+      } else if (p.type === 'gem') {
+        const verts = p.verts;
+        // Soft outer jewel aura
+        cctx.globalCompositeOperation = 'screen';
+        const aura = cctx.createRadialGradient(0, 0, pr * 0.1, 0, 0, pr * 1.35);
+        aura.addColorStop(0, hsla(col, 0.42, 18));
+        aura.addColorStop(1, 'rgba(0,0,0,0)');
+        cctx.fillStyle = aura;
+        cctx.beginPath();
+        cctx.arc(0, 0, pr * 1.35, 0, Math.PI * 2);
+        cctx.fill();
+
+        // Main faceted gem polygon
+        cctx.globalCompositeOperation = 'source-over';
+        cctx.beginPath();
+        cctx.moveTo(verts[0].x * scale, verts[0].y * scale);
+        for (let k = 1; k < verts.length; k++) {
+          cctx.lineTo(verts[k].x * scale, verts[k].y * scale);
+        }
+        cctx.closePath();
+        const gg = cctx.createRadialGradient(-pr * 0.22, -pr * 0.22, pr * 0.05, 0, 0, pr * 1.15);
+        gg.addColorStop(0, hsla(col, p.alpha, 34, -10));
+        gg.addColorStop(0.55, hsla(col, p.alpha, 2, 6));
+        gg.addColorStop(1, hsla(col, p.alpha, -20, 0));
+        cctx.fillStyle = gg;
+        cctx.fill();
+
+        cctx.strokeStyle = hsla(col, 0.9, 32, -10);
+        cctx.lineWidth = 1.4;
+        cctx.stroke();
+
+        // Crown table facet + specular twinkle
+        cctx.globalCompositeOperation = 'lighter';
+        cctx.beginPath();
+        cctx.moveTo(verts[0].x * scale * 0.46, verts[0].y * scale * 0.46);
+        for (let k = 1; k < verts.length; k++) {
+          cctx.lineTo(verts[k].x * scale * 0.46, verts[k].y * scale * 0.46);
+        }
+        cctx.closePath();
+        cctx.fillStyle = `rgba(255, 250, 240, ${(0.18 + glint * 0.42).toFixed(3)})`;
+        cctx.fill();
+
+      } else if (p.type === 'millefiori') {
+        // Classic Venetian glass cane disc
+        cctx.globalCompositeOperation = 'source-over';
+        cctx.beginPath();
+        cctx.arc(0, 0, pr, 0, Math.PI * 2);
+        cctx.fillStyle = hsla(col, p.alpha, -12, 6);
+        cctx.fill();
+        cctx.strokeStyle = hsla(acc, 0.9, 28, -5);
+        cctx.lineWidth = 2.0;
+        cctx.stroke();
+
+        // Petal ring
+        const petals = p.petals;
+        const ringR = pr * 0.58;
+        const dotR = pr * 0.21;
+        cctx.fillStyle = hsla(acc, 0.94, 18, 4);
+        for (let k = 0; k < petals; k++) {
+          const a = (k / petals) * Math.PI * 2;
+          cctx.beginPath();
+          cctx.arc(Math.cos(a) * ringR, Math.sin(a) * ringR, dotR, 0, Math.PI * 2);
+          cctx.fill();
+        }
+
+        // Luminous golden-white center
+        cctx.globalCompositeOperation = 'screen';
+        cctx.beginPath();
+        cctx.arc(0, 0, pr * 0.28, 0, Math.PI * 2);
+        cctx.fillStyle = `rgba(255, 244, 210, ${(0.65 + glint * 0.3).toFixed(3)})`;
+        cctx.fill();
+
+      } else if (p.type === 'filigree') {
+        // Delicate curved gold wire arc with jewel bead ends
+        cctx.globalCompositeOperation = 'screen';
+        const span = p.arcSpan;
+        cctx.beginPath();
+        cctx.arc(0, 0, pr, -span * 0.5, span * 0.5);
+        cctx.strokeStyle = `rgba(255, 214, 130, ${(0.55 + glint * 0.35).toFixed(3)})`;
+        cctx.lineWidth = 2.4;
+        cctx.lineCap = 'round';
+        cctx.stroke();
+
+        // Inner hairline shimmer
+        cctx.beginPath();
+        cctx.arc(0, 0, pr * 0.84, -span * 0.42, span * 0.42);
+        cctx.strokeStyle = hsla(col, 0.65, 24);
+        cctx.lineWidth = 1.2;
+        cctx.stroke();
+
+        // Jewel tips
+        for (const sgn of [-1, 1]) {
+          const a = sgn * span * 0.5;
+          cctx.beginPath();
+          cctx.arc(Math.cos(a) * pr, Math.sin(a) * pr, 3.4, 0, Math.PI * 2);
+          cctx.fillStyle = 'rgba(255, 245, 215, 0.92)';
+          cctx.fill();
+        }
+
+      } else {
+        // Seed beads & translucent oil bubbles
+        cctx.globalCompositeOperation = 'screen';
+        if (p.isBubble) {
+          cctx.beginPath();
+          cctx.arc(0, 0, pr, 0, Math.PI * 2);
+          cctx.strokeStyle = hsla(col, 0.72, 34, -15);
+          cctx.lineWidth = 1.6;
+          cctx.stroke();
+
+          cctx.beginPath();
+          cctx.arc(-pr * 0.28, -pr * 0.28, pr * 0.28, 0, Math.PI * 2);
+          cctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+          cctx.fill();
+        } else {
+          const bg = cctx.createRadialGradient(0, 0, 0.5, 0, 0, pr * 1.4);
+          bg.addColorStop(0, 'rgba(255, 252, 245, 0.95)');
+          bg.addColorStop(0.45, hsla(col, p.alpha, 16));
+          bg.addColorStop(1, 'rgba(0,0,0,0)');
+          cctx.fillStyle = bg;
+          cctx.beginPath();
+          cctx.arc(0, 0, pr * 1.4, 0, Math.PI * 2);
+          cctx.fill();
+        }
+      }
+
+      cctx.restore();
+    }
+
+    cctx.globalCompositeOperation = 'source-over';
+  }
+
+  // --- WebGL Optical Kaleidoscope Renderer (with 2D Canvas fallback) ---
+  const canvas = document.getElementById('kaleidoscope-canvas');
+
+  function hslToRgb01(h, s, l) {
+    s /= 100;
+    l /= 100;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const hp = ((h % 360) + 360) % 360 / 60;
+    const x = c * (1 - Math.abs((hp % 2) - 1));
+    let r = 0, g = 0, b = 0;
+    if (hp < 1) { r = c; g = x; }
+    else if (hp < 2) { r = x; g = c; }
+    else if (hp < 3) { g = c; b = x; }
+    else if (hp < 4) { g = x; b = c; }
+    else if (hp < 5) { r = x; b = c; }
+    else { r = c; b = x; }
+    const m = l - c * 0.5;
+    return [r + m, g + m, b + m];
+  }
+
+  const VERT_SRC = `
+    attribute vec2 aPos;
+    varying vec2 vUv;
+    void main() {
+      vUv = aPos * 0.5 + 0.5;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const FRAG_SRC = `
+    precision highp float;
+    varying vec2 vUv;
+
+    uniform sampler2D uTex;
+    uniform vec2 uResolution;
+    uniform float uTime;
+    uniform float uRotation;
+    uniform float uChamberSpin;
+    uniform float uSegments;
+    uniform vec2 uCenterDrift;
+    uniform vec3 uGlowColor;
+
+    const float PI = 3.14159265359;
+    const float TAU = 6.28318530718;
+
+    // Fold polar coordinates into a single dihedral mirror wedge and sample the chamber texture
+    vec2 foldToChamber(vec2 p, float rScale) {
+      float r = length(p);
+      float a = atan(p.y, p.x) + uRotation;
+
+      // Dihedral mirror folding into [0, segAngle/2]
+      float seg = TAU / uSegments;
+      a = mod(a, seg);
+      if (a < 0.0) a += seg;
+      if (a > seg * 0.5) a = seg - a;
+
+      // Subtle optical lens curvature + gentle breathing bloom
+      float breath = 1.0 + 0.045 * sin(uTime * 0.42);
+      float rOpt = r * (0.90 + 0.16 * r * r) * rScale * breath;
+
+      // Secondary soft fold near the outer rim for intricate mandala petals
+      if (rOpt > 0.78) {
+        rOpt = 0.78 - (rOpt - 0.78) * 0.65;
+      }
+
+      float mappedR = clamp(rOpt * 0.42, 0.0, 0.43);
+      float sampleAngle = a + uChamberSpin;
+      vec2 uv = vec2(0.5, 0.5) + uCenterDrift + vec2(cos(sampleAngle), sin(sampleAngle)) * mappedR;
+      return clamp(uv, 0.015, 0.985);
+    }
+
+    vec3 samplePrismatic(vec2 p, float r) {
+      // Subtle radial chromatic dispersion like cut crystal optics
+      float disp = 0.011 * r * r;
+      vec2 uvR = foldToChamber(p, 1.0 + disp);
+      vec2 uvG = foldToChamber(p, 1.0);
+      vec2 uvB = foldToChamber(p, 1.0 - disp);
+
+      float cr = texture2D(uTex, uvR).r;
+      float cg = texture2D(uTex, uvG).g;
+      float cb = texture2D(uTex, uvB).b;
+      return vec3(cr, cg, cb);
+    }
+
+    void main() {
+      vec2 fragCoord = vUv * uResolution;
+      float minDim = min(uResolution.x, uResolution.y);
+      float radiusPx = minDim * 0.465;
+      vec2 p = (fragCoord - 0.5 * uResolution) / radiusPx;
+      float r = length(p);
+
+      // Deep velvet studio backdrop with soft palette-synced halo around the brass eyepiece
+      vec3 bgBase = mix(vec3(0.028, 0.024, 0.050), vec3(0.010, 0.009, 0.018), smoothstep(0.95, 1.95, r));
+      float halo = exp(-max(r - 1.0, 0.0) * 3.2) * 0.24;
+      vec3 bgCol = bgBase + uGlowColor * halo;
+
+      if (r > 1.055) {
+        gl_FragColor = vec4(bgCol, 1.0);
+        return;
+      }
+
+      // Sample core kaleidoscope image with chromatic dispersion
+      vec3 col = samplePrismatic(p, min(r, 1.0));
+
+      // Lightweight luminous stained-glass bloom (4 diagonal taps)
+      float o = 0.012;
+      vec3 glow =
+        samplePrismatic(p + vec2( o,  o), min(r, 1.0)) +
+        samplePrismatic(p + vec2(-o,  o), min(r, 1.0)) +
+        samplePrismatic(p + vec2( o, -o), min(r, 1.0)) +
+        samplePrismatic(p + vec2(-o, -o), min(r, 1.0));
+      glow *= 0.25;
+      vec3 bright = max(glow - vec3(0.28), vec3(0.0));
+      col += bright * 0.58;
+
+      // Subtle central jewel radiance
+      col += vec3(0.10, 0.08, 0.14) * exp(-r * r * 6.5);
+
+      // Rich stained-glass contrast & gentle filmic highlight rolloff
+      col = pow(max(col, 0.0), vec3(1.06));
+      col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+
+      // Subtle eyepiece optical vignette & curved glass lens sheen
+      float innerVig = smoothstep(1.005, 0.80, r);
+      col *= (0.48 + 0.52 * innerVig);
+
+      // Delicate upper-left glass reflection crescent on the eyepiece lens
+      float lensSpec = smoothstep(0.76, 0.96, r) * smoothstep(1.0, 0.93, r)
+                     * smoothstep(-0.2, 0.85, dot(normalize(p + 1e-5), normalize(vec2(-0.65, 0.76))));
+      col += vec3(0.85, 0.90, 1.0) * lensSpec * 0.11;
+
+      // Handcrafted dark-brass eyepiece bezel (r from 0.992 to 1.036)
+      float bezelAngle = atan(p.y, p.x);
+      float metallic = 0.5 + 0.5 * cos(bezelAngle * 2.0 + 1.15);
+      float rimProfile = sin(clamp((r - 0.992) / 0.044, 0.0, 1.0) * PI);
+      vec3 brassDark = vec3(0.13, 0.10, 0.065);
+      vec3 brassLight = vec3(0.56, 0.45, 0.26);
+      vec3 bezelCol = mix(brassDark, brassLight, metallic * 0.72 + 0.18) * (0.45 + 0.65 * rimProfile);
+      // Inner shadow lip where glass meets brass
+      float innerLip = smoothstep(0.985, 0.996, r) * (1.0 - smoothstep(0.996, 1.006, r));
+      bezelCol *= (1.0 - 0.55 * innerLip);
+
+      // Composite: lens interior -> brass bezel -> ambient backdrop
+      float insideLens = 1.0 - smoothstep(0.990, 0.998, r);
+      float outsideBezel = smoothstep(1.034, 1.048, r);
+      vec3 finalCol = mix(bezelCol, col, insideLens);
+      finalCol = mix(finalCol, bgCol, outsideBezel);
+
+      gl_FragColor = vec4(finalCol, 1.0);
+    }
+  `;
+
+  function createWebGLRenderer(canvasEl) {
+    const gl = canvasEl.getContext('webgl', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance'
+    });
+    if (!gl) return null;
+
+    function compile(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        console.error(gl.getShaderInfoLog(sh));
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    }
+
+    const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) return null;
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(prog));
+      return null;
+    }
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1,  1, -1, -1,  1,
+      -1,  1,  1, -1,  1,  1
+    ]), gl.STATIC_DRAW);
+
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    const u = {
+      tex: gl.getUniformLocation(prog, 'uTex'),
+      res: gl.getUniformLocation(prog, 'uResolution'),
+      time: gl.getUniformLocation(prog, 'uTime'),
+      rot: gl.getUniformLocation(prog, 'uRotation'),
+      spin: gl.getUniformLocation(prog, 'uChamberSpin'),
+      segs: gl.getUniformLocation(prog, 'uSegments'),
+      drift: gl.getUniformLocation(prog, 'uCenterDrift'),
+      glow: gl.getUniformLocation(prog, 'uGlowColor')
+    };
+
+    gl.useProgram(prog);
+    gl.uniform1i(u.tex, 0);
+
+    return {
+      resize(w, h) {
+        gl.viewport(0, 0, w, h);
+      },
+      render(srcCanvas, state) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
+
+        gl.uniform2f(u.res, canvasEl.width, canvasEl.height);
+        gl.uniform1f(u.time, state.time);
+        gl.uniform1f(u.rot, state.viewRot);
+        gl.uniform1f(u.spin, state.chamberSpin);
+        gl.uniform1f(u.segs, state.segments);
+        gl.uniform2f(u.drift, state.driftX, state.driftY);
+        gl.uniform3f(u.glow, state.glowRgb[0], state.glowRgb[1], state.glowRgb[2]);
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    };
+  }
+
+  // Fallback 2D Canvas kaleidoscope renderer if WebGL is unavailable
+  function createFallback2DRenderer(canvasEl) {
+    const ctx = canvasEl.getContext('2d', { alpha: false });
+    return {
+      resize() {},
+      render(srcCanvas, state) {
+        const w = canvasEl.width;
+        const h = canvasEl.height;
+        const cx = w * 0.5;
+        const cy = h * 0.5;
+        const radius = Math.min(w, h) * 0.465;
+        const segs = state.segments;
+        const wedge = (Math.PI * 2) / segs;
+
+        ctx.fillStyle = '#07060d';
+        ctx.fillRect(0, 0, w, h);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.clip();
+
+        for (let i = 0; i < segs; i++) {
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(i * wedge - state.viewRot);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.arc(0, 0, radius + 2, 0, wedge + 0.015);
+          ctx.closePath();
+          ctx.clip();
+
+          if (i % 2 === 1) {
+            ctx.rotate(wedge);
+            ctx.scale(1, -1);
+          }
+          ctx.rotate(state.chamberSpin);
+          ctx.drawImage(srcCanvas, -radius, -radius, radius * 2, radius * 2);
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // Brass rim
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius + 4, 0, Math.PI * 2);
+        ctx.strokeStyle = '#705834';
+        ctx.lineWidth = 8;
+        ctx.stroke();
+      }
+    };
+  }
+
+  // --- Main Loop & Instant Pre-Warmed Initialization ---
+  const chamber = createChamber();
+
+  // Pre-warm physics so frame 0 is already lush, naturally tumbled, and balanced
+  for (let i = 0; i < 90; i++) {
+    stepChamber(chamber, 1 / 60);
+  }
+
+  const renderer = createWebGLRenderer(canvas) || createFallback2DRenderer(canvas);
+
+  function handleResize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      renderer.resize(w, h);
+    }
+  }
+
+  window.addEventListener('resize', handleResize);
+  handleResize();
+
+  let lastTime = performance.now();
+
+  function buildRenderState() {
+    const t = chamber.time;
+    const glowHsl = samplePaletteColor(chamber.palettePos, 0, 0, 0);
+    return {
+      time: t,
+      viewRot: t * 0.085 + 0.18 * Math.sin(t * 0.16),
+      chamberSpin: chamber.drumAngle * 0.45,
+      segments: 10,
+      driftX: Math.cos(t * 0.31) * 0.055,
+      driftY: Math.sin(t * 0.27) * 0.055,
+      glowRgb: hslToRgb01(glowHsl.h, glowHsl.s, glowHsl.l)
+    };
+  }
+
+  function drawFrame(now) {
+    const dt = clamp((now - lastTime) * 0.001, 0.001, 0.05);
+    lastTime = now;
+
+    stepChamber(chamber, dt);
+    renderChamber(chamber);
+    renderer.render(chamberCanvas, buildRenderState());
+
+    requestAnimationFrame(drawFrame);
+  }
+
+  // Render first frame synchronously before scheduling rAF so it looks finished immediately
+  renderChamber(chamber);
+  renderer.render(chamberCanvas, buildRenderState());
+  requestAnimationFrame(drawFrame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Karesansui — Living Zen Garden</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1b1815;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  #garden-wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(ellipse at 30% 25%, #2a241e 0%, #171411 100%);
+  }
+
+  #garden-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  }
+</style>
+</head>
+<body>
+<div id="garden-wrap">
+  <canvas id="garden-canvas"></canvas>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('garden-canvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Garden coordinate system (internal sand heightfield resolution)
+  const SIM_W = 960;
+  const SIM_H = 600;
+  const FRAME_PAD = 26; // Cedar timber border thickness in sim units
+
+  // Offscreen canvas holding the normal-mapped sand pixels
+  const sandCanvas = document.createElement('canvas');
+  sandCanvas.width = SIM_W;
+  sandCanvas.height = SIM_H;
+  const sandCtx = sandCanvas.getContext('2d');
+
+  // Offscreen canvas for static cedar frame + soft inner shadow
+  const frameCanvas = document.createElement('canvas');
+  frameCanvas.width = SIM_W;
+  frameCanvas.height = SIM_H;
+  const frameCtx = frameCanvas.getContext('2d');
+
+  // Offscreen canvas for pre-rendered sculpted mossy stones + shadows
+  const stonesCanvas = document.createElement('canvas');
+  stonesCanvas.width = SIM_W;
+  stonesCanvas.height = SIM_H;
+  const stonesCtx = stonesCanvas.getContext('2d');
+
+  // Deterministic PRNG for harmonious stone placement & granite texture
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const rand = mulberry32(20260412);
+
+  // ---------------------------------------------------------------------------
+  // SECTION: SAND_ENGINE
+  // ---------------------------------------------------------------------------
+  const RAKE_TINES = 5;
+  const TINE_SPACING = 8.4; // Distance between adjacent wooden tines
+  const RAKE_WIDTH = TINE_SPACING * RAKE_TINES; // 42px total head width
+  const RAKE_HALF_W = RAKE_WIDTH * 0.5;
+
+  // Harmonious asymmetric stone layout (san-zon-seki + companion)
+  const STONES = [
+    {
+      x: 295, y: 242, rx: 48, ry: 36, rot: -0.22,
+      seed: 11, mossAngle: 2.35, baseHue: 36,
+      h1: 0.08, p1: 0.4, h2: 0.055, p2: 1.9, h3: 0.03, p3: 4.1
+    },
+    {
+      x: 668, y: 348, rx: 42, ry: 31, rot: 0.26,
+      seed: 29, mossAngle: 2.05, baseHue: 32,
+      h1: 0.075, p1: 1.3, h2: 0.05, p2: 3.4, h3: 0.025, p3: 0.8
+    },
+    {
+      x: 208, y: 412, rx: 25, ry: 19, rot: 0.44,
+      seed: 47, mossAngle: 2.5, baseHue: 34,
+      h1: 0.07, p1: 2.2, h2: 0.045, p2: 0.7, h3: 0.025, p3: 3.1
+    },
+    {
+      x: 726, y: 176, rx: 23, ry: 17, rot: -0.36,
+      seed: 63, mossAngle: 2.15, baseHue: 38,
+      h1: 0.065, p1: 0.9, h2: 0.04, p2: 2.8, h3: 0.02, p3: 5.0
+    }
+  ];
+
+  // Organic contour radius multiplier for a stone at local angle theta
+  function stoneContourFactor(s, theta) {
+    return 1
+      + s.h1 * Math.cos(2 * theta + s.p1)
+      + s.h2 * Math.cos(3 * theta + s.p2)
+      + s.h3 * Math.cos(5 * theta + s.p3);
+  }
+
+  // Approximate max bounding radius of a stone (for rake clearance & flow)
+  for (const s of STONES) {
+    s.maxR = Math.max(s.rx, s.ry) * (1 + s.h1 + s.h2 + s.h3);
+    s.cosR = Math.cos(s.rot);
+    s.sinR = Math.sin(s.rot);
+  }
+
+  // Signed-ish distance factor from stone surface (<= 1.0 means inside stone)
+  function stoneNormDist(s, px, py) {
+    const dx = px - s.x;
+    const dy = py - s.y;
+    const lx = dx * s.cosR + dy * s.sinR;
+    const ly = -dx * s.sinR + dy * s.cosR;
+    const theta = Math.atan2(ly / s.ry, lx / s.rx);
+    const f = stoneContourFactor(s, theta);
+    const nx = lx / (s.rx * f);
+    const ny = ly / (s.ry * f);
+    return Math.hypot(nx, ny);
+  }
+
+  // Heightfield & static Shirakawa granite grain buffers
+  const heightField = new Float32Array(SIM_W * SIM_H);
+  const grainField = new Float32Array(SIM_W * SIM_H);
+  const micaField = new Float32Array(SIM_W * SIM_H);
+  const stoneMask = new Uint8Array(SIM_W * SIM_H);
+
+  const sandImg = sandCtx.createImageData(SIM_W, SIM_H);
+  const sandPixels = sandImg.data;
+
+  // Directional sunlight vector (warm morning light from upper-left)
+  const L_LEN = Math.hypot(-0.62, -0.70, 0.44);
+  const LX = -0.62 / L_LEN;
+  const LY = -0.70 / L_LEN;
+  const LZ = 0.44 / L_LEN;
+
+  // Initialize granite grain, gentle base sand undulation, and stone exclusion mask
+  function initSandField() {
+    for (let y = 0; y < SIM_H; y++) {
+      const row = y * SIM_W;
+      for (let x = 0; x < SIM_W; x++) {
+        const idx = row + x;
+        // Subtle fine granite grain + occasional darker biotite/mica fleck
+        const r1 = rand();
+        let g = (r1 - 0.5) * 14;
+        let mica = 0;
+        if (r1 > 0.965) {
+          g -= 22 * (r1 - 0.965) / 0.035; // Tiny dark granite mineral speck
+        } else if (r1 < 0.045) {
+          mica = (0.045 - r1) / 0.045; // Tiny bright quartz sparkle
+          g += 10 * mica;
+        }
+        grainField[idx] = g;
+        micaField[idx] = mica;
+
+        // Very gentle initial macro undulation so unraked sand feels natural
+        const macro =
+          Math.sin(x * 0.017 + y * 0.011) * 0.04 +
+          Math.cos(x * 0.029 - y * 0.023) * 0.025 +
+          (rand() - 0.5) * 0.05;
+        heightField[idx] = macro;
+
+        // Mark pixels inside stones so rake never stamps under rocks
+        let inside = 0;
+        for (let i = 0; i < STONES.length; i++) {
+          const s = STONES[i];
+          const dx = x - s.x;
+          const dy = y - s.y;
+          if (dx * dx + dy * dy < (s.maxR + 4) * (s.maxR + 4)) {
+            if (stoneNormDist(s, x, y) < 1.03) {
+              inside = 1;
+              break;
+            }
+          }
+        }
+        stoneMask[idx] = inside;
+      }
+    }
+  }
+
+  // Shade a rectangular region of the heightfield into sandCanvas
+  function shadeSandRect(x0, y0, x1, y1) {
+    const minX = Math.max(1, x0 | 0);
+    const minY = Math.max(1, y0 | 0);
+    const maxX = Math.min(SIM_W - 2, (x1 | 0) + 1);
+    const maxY = Math.min(SIM_H - 2, (y1 | 0) + 1);
+    if (minX >= maxX || minY >= maxY) return;
+
+    const bumpScale = 1.95;
+
+    for (let y = minY; y < maxY; y++) {
+      const row = y * SIM_W;
+      for (let x = minX; x < maxX; x++) {
+        const idx = row + x;
+        const h = heightField[idx];
+        const gx = (heightField[idx + 1] - heightField[idx - 1]) * bumpScale;
+        const gy = (heightField[idx + SIM_W] - heightField[idx - SIM_W]) * bumpScale;
+
+        // Surface normal N = normalize(-gx, -gy, 1)
+        const invLen = 1 / Math.sqrt(gx * gx + gy * gy + 1.0);
+        const nx = -gx * invLen;
+        const ny = -gy * invLen;
+        const nz = invLen;
+
+        // Diffuse Lambertian lighting + soft wrap
+        const ndotl = nx * LX + ny * LY + nz * LZ;
+        const light = 0.62 + 0.56 * Math.max(-0.35, ndotl);
+
+        // Subtle ambient occlusion in deep troughs + ridge highlight
+        const ao = 1.0 + h * 0.048;
+
+        // Subtle warm sunlit crest vs cool taupe shadow tint
+        const shade = light * ao;
+        const grain = grainField[idx];
+        const sparkle = micaField[idx] > 0 ? micaField[idx] * Math.max(0, ndotl) * 16 : 0;
+
+        // Base Shirakawa white granite palette
+        let r = 236 * shade + grain + sparkle + (ndotl > 0.35 ? (ndotl - 0.35) * 10 : 0);
+        let g = 231 * shade + grain * 0.96 + sparkle;
+        let b = 221 * shade + grain * 0.90 + sparkle * 0.9 + (ndotl < 0.15 ? (0.15 - ndotl) * 6 : 0);
+
+        // Soft vignette darkening near the wooden border edges
+        const edgeX = Math.min(x - FRAME_PAD, SIM_W - FRAME_PAD - x);
+        const edgeY = Math.min(y - FRAME_PAD, SIM_H - FRAME_PAD - y);
+        const edge = Math.min(edgeX, edgeY);
+        if (edge < 22) {
+          const t = Math.max(0, edge / 22);
+          const v = 0.87 + 0.13 * t * t;
+          r *= v;
+          g *= v;
+          b *= v;
+        }
+
+        const p = idx << 2;
+        sandPixels[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+        sandPixels[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        sandPixels[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        sandPixels[p + 3] = 255;
+      }
+    }
+
+    sandCtx.putImageData(sandImg, 0, 0, minX, minY, maxX - minX, maxY - minY);
+  }
+
+  // Dirty bounding box accumulator for current frame
+  let dirtyMinX = SIM_W, dirtyMinY = SIM_H, dirtyMaxX = 0, dirtyMaxY = 0;
+
+  function resetDirty() {
+    dirtyMinX = SIM_W;
+    dirtyMinY = SIM_H;
+    dirtyMaxX = 0;
+    dirtyMaxY = 0;
+  }
+
+  function flushDirtySand() {
+    if (dirtyMinX < dirtyMaxX && dirtyMinY < dirtyMaxY) {
+      shadeSandRect(dirtyMinX - 3, dirtyMinY - 3, dirtyMaxX + 3, dirtyMaxY + 3);
+      resetDirty();
+    }
+  }
+
+  // Stamp the 5-tine wooden rake comb at (x, y) oriented along tangent (tx, ty)
+  function stampRakeAt(x, y, tx, ty, pressure) {
+    if (pressure <= 0.01) return;
+
+    // Perpendicular vector across the rake head
+    const nx = -ty;
+    const ny = tx;
+
+    const pad = RAKE_HALF_W + TINE_SPACING * 0.7;
+    const minX = Math.max(FRAME_PAD, (x - pad) | 0);
+    const maxX = Math.min(SIM_W - FRAME_PAD - 1, (x + pad + 1) | 0);
+    const minY = Math.max(FRAME_PAD, (y - pad) | 0);
+    const maxY = Math.min(SIM_H - FRAME_PAD - 1, (y + pad + 1) | 0);
+
+    if (minX < dirtyMinX) dirtyMinX = minX;
+    if (minY < dirtyMinY) dirtyMinY = minY;
+    if (maxX > dirtyMaxX) dirtyMaxX = maxX;
+    if (maxY > dirtyMaxY) dirtyMaxY = maxY;
+
+    const invSpacing = (Math.PI * 2) / TINE_SPACING;
+    const halfLimit = RAKE_HALF_W + TINE_SPACING * 0.45;
+    const taperStart = RAKE_HALF_W - TINE_SPACING * 0.35;
+    const invTaperW = 1 / (halfLimit - taperStart);
+    const longSigma2 = 2 * 2.1 * 2.1; // Longitudinal footprint thickness
+
+    for (let py = minY; py <= maxY; py++) {
+      const row = py * SIM_W;
+      const dy = py - y;
+      for (let px = minX; px <= maxX; px++) {
+        const idx = row + px;
+        if (stoneMask[idx]) continue;
+
+        const dx = px - x;
+        const along = dx * tx + dy * ty;
+        if (along < -5.5 || along > 5.5) continue;
+
+        const across = dx * nx + dy * ny;
+        const absAcross = across < 0 ? -across : across;
+        if (absAcross > halfLimit) continue;
+
+        // Smooth edge taper so adjacent passes merge organically
+        let edgeW = 1.0;
+        if (absAcross > taperStart) {
+          const t = (absAcross - taperStart) * invTaperW;
+          edgeW = 0.5 * (1 + Math.cos(t * Math.PI));
+        }
+
+        const longW = Math.exp(-(along * along) / longSigma2);
+
+        // Comb wave: troughs directly under the 5 tines, peaked sand ridges between
+        const c = Math.cos(across * invSpacing);
+        // Slightly widen troughs and sharpen crests like real displaced white sand
+        const targetH = (-c + 0.16 * (c * c - 0.5)) * 1.05 * edgeW;
+
+        const alpha = Math.min(0.88, 0.42 * pressure * longW * (0.35 + 0.65 * edgeW));
+        heightField[idx] += (targetH - heightField[idx]) * alpha;
+      }
+    }
+  }
+
+  // Smoothly interpolate rake stamps along a motion segment
+  function rakeSegment(x0, y0, x1, y1, tx, ty, pressure) {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.max(1, Math.ceil(dist / 1.6));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      stampRakeAt(x0 + dx * t, y0 + dy * t, tx, ty, pressure);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // SECTION: SCENERY_RENDERER
+  // ---------------------------------------------------------------------------
+  function traceStonePath(c, s, scale = 1, offsetX = 0, offsetY = 0) {
+    const steps = 64;
+    c.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const theta = (i / steps) * Math.PI * 2;
+      const f = stoneContourFactor(s, theta) * scale;
+      const lx = Math.cos(theta) * s.rx * f;
+      const ly = Math.sin(theta) * s.ry * f;
+      const wx = s.x + offsetX + lx * s.cosR - ly * s.sinR;
+      const wy = s.y + offsetY + lx * s.sinR + ly * s.cosR;
+      if (i === 0) c.moveTo(wx, wy);
+      else c.lineTo(wx, wy);
+    }
+    c.closePath();
+  }
+
+  function renderStones() {
+    stonesCtx.clearRect(0, 0, SIM_W, SIM_H);
+
+    for (const s of STONES) {
+      const sRand = mulberry32(s.seed * 997 + 13);
+
+      // 1. Soft directional cast shadow onto the sand (sun from upper-left)
+      stonesCtx.save();
+      stonesCtx.filter = 'blur(8px)';
+      traceStonePath(stonesCtx, s, 1.03, s.rx * 0.24, s.ry * 0.30);
+      stonesCtx.fillStyle = 'rgba(42, 36, 28, 0.36)';
+      stonesCtx.fill();
+      stonesCtx.restore();
+
+      // 2. Tight contact ambient occlusion shadow where stone meets sand
+      stonesCtx.save();
+      stonesCtx.filter = 'blur(2.5px)';
+      traceStonePath(stonesCtx, s, 1.03, 2, 2.5);
+      stonesCtx.fillStyle = 'rgba(34, 29, 23, 0.42)';
+      stonesCtx.fill();
+      stonesCtx.restore();
+
+      // 3. Sculpted volcanic/granite rock body
+      stonesCtx.save();
+      traceStonePath(stonesCtx, s, 1.0, 0, 0);
+      stonesCtx.clip();
+
+      // Primary 3D directional rock shading
+      const grad = stonesCtx.createRadialGradient(
+        s.x - s.rx * 0.36, s.y - s.ry * 0.38, s.ry * 0.08,
+        s.x + s.rx * 0.1, s.y + s.ry * 0.12, s.maxR * 1.15
+      );
+      grad.addColorStop(0, '#969086');
+      grad.addColorStop(0.28, '#736d64');
+      grad.addColorStop(0.62, '#4c4842');
+      grad.addColorStop(0.88, '#322f2b');
+      grad.addColorStop(1, '#252320');
+      stonesCtx.fillStyle = grad;
+      stonesCtx.fillRect(s.x - s.maxR - 8, s.y - s.maxR - 8, s.maxR * 2 + 16, s.maxR * 2 + 16);
+
+      // Subtle weathered rock facets & ridge highlights
+      for (let i = 0; i < 14; i++) {
+        const fx = s.x + (sRand() - 0.52) * s.rx * 1.3;
+        const fy = s.y + (sRand() - 0.52) * s.ry * 1.3;
+        const fr = (0.18 + sRand() * 0.34) * s.ry;
+        const lightFacet = fx < s.x && fy < s.y;
+        const fGrad = stonesCtx.createRadialGradient(fx, fy, 0, fx, fy, fr);
+        fGrad.addColorStop(0, lightFacet ? 'rgba(210, 204, 192, 0.15)' : 'rgba(20, 18, 16, 0.22)');
+        fGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        stonesCtx.fillStyle = fGrad;
+        stonesCtx.beginPath();
+        stonesCtx.arc(fx, fy, fr, 0, Math.PI * 2);
+        stonesCtx.fill();
+      }
+
+      // Natural mineral strata / fine weathered fissures
+      stonesCtx.strokeStyle = 'rgba(24, 22, 19, 0.28)';
+      stonesCtx.lineWidth = 1.1;
+      for (let i = 0; i < 4; i++) {
+        const a0 = s.rot + (sRand() - 0.5) * 0.7;
+        const yOff = (i - 1.5) * s.ry * 0.36;
+        stonesCtx.beginPath();
+        const x1 = s.x - Math.cos(a0) * s.rx * 0.85 - Math.sin(a0) * yOff;
+        const y1 = s.y - Math.sin(a0) * s.rx * 0.85 + Math.cos(a0) * yOff;
+        const x2 = s.x + Math.cos(a0) * s.rx * 0.85 - Math.sin(a0) * yOff;
+        const y2 = s.y + Math.sin(a0) * s.rx * 0.85 + Math.cos(a0) * yOff;
+        const cx = (x1 + x2) * 0.5 + (sRand() - 0.5) * 10;
+        const cy = (y1 + y2) * 0.5 + (sRand() - 0.5) * 10;
+        stonesCtx.moveTo(x1, y1);
+        stonesCtx.quadraticCurveTo(cx, cy, x2, y2);
+        stonesCtx.stroke();
+      }
+
+      // Fine mineral speckle across stone surface
+      const speckCount = Math.floor(s.rx * s.ry * 0.22);
+      for (let i = 0; i < speckCount; i++) {
+        const sx = s.x + (sRand() - 0.5) * s.maxR * 2;
+        const sy = s.y + (sRand() - 0.5) * s.maxR * 2;
+        const bright = sRand() > 0.55;
+        stonesCtx.fillStyle = bright
+          ? `rgba(225, 220, 208, ${0.08 + sRand() * 0.14})`
+          : `rgba(18, 16, 14, ${0.12 + sRand() * 0.18})`;
+        stonesCtx.fillRect(sx, sy, 1.3, 1.3);
+      }
+
+      // 4. Velvety Japanese moss (koke) along damp shoulder & base
+      const mossClusters = Math.max(12, Math.floor(s.rx * 0.55));
+      for (let i = 0; i < mossClusters; i++) {
+        const ang = s.mossAngle + (sRand() - 0.5) * 1.9;
+        const distFrac = 0.56 + sRand() * 0.42;
+        const f = stoneContourFactor(s, ang);
+        const lx = Math.cos(ang) * s.rx * f * distFrac;
+        const ly = Math.sin(ang) * s.ry * f * distFrac;
+        const mx = s.x + lx * s.cosR - ly * s.sinR;
+        const my = s.y + lx * s.sinR + ly * s.cosR;
+        const mr = 3.5 + sRand() * (s.ry * 0.22);
+
+        const mGrad = stonesCtx.createRadialGradient(mx - mr * 0.25, my - mr * 0.25, 0.5, mx, my, mr);
+        const lit = Math.cos(ang + 2.3) > 0;
+        mGrad.addColorStop(0, lit ? 'rgba(128, 152, 74, 0.88)' : 'rgba(84, 108, 52, 0.88)');
+        mGrad.addColorStop(0.65, 'rgba(62, 82, 38, 0.72)');
+        mGrad.addColorStop(1, 'rgba(42, 58, 26, 0)');
+        stonesCtx.fillStyle = mGrad;
+        stonesCtx.beginPath();
+        stonesCtx.arc(mx, my, mr, 0, Math.PI * 2);
+        stonesCtx.fill();
+      }
+
+      // Soft warm sunlit rim on top-left edge
+      stonesCtx.restore();
+      stonesCtx.save();
+      traceStonePath(stonesCtx, s, 0.995, 0, 0);
+      stonesCtx.strokeStyle = 'rgba(232, 226, 212, 0.20)';
+      stonesCtx.lineWidth = 1.1;
+      stonesCtx.stroke();
+      stonesCtx.restore();
+    }
+  }
+
+  function renderCedarFrame() {
+    frameCtx.clearRect(0, 0, SIM_W, SIM_H);
+    const fRand = mulberry32(88421);
+    const p = FRAME_PAD;
+
+    // Soft cast shadow from top & left cedar beams onto the white sand
+    frameCtx.save();
+    const topShadow = frameCtx.createLinearGradient(0, p, 0, p + 18);
+    topShadow.addColorStop(0, 'rgba(28, 22, 16, 0.36)');
+    topShadow.addColorStop(1, 'rgba(28, 22, 16, 0)');
+    frameCtx.fillStyle = topShadow;
+    frameCtx.fillRect(p, p, SIM_W - p * 2, 18);
+
+    const leftShadow = frameCtx.createLinearGradient(p, 0, p + 16, 0);
+    leftShadow.addColorStop(0, 'rgba(28, 22, 16, 0.30)');
+    leftShadow.addColorStop(1, 'rgba(28, 22, 16, 0)');
+    frameCtx.fillStyle = leftShadow;
+    frameCtx.fillRect(p, p, 16, SIM_H - p * 2);
+    frameCtx.restore();
+
+    // Helper to draw a cedar timber plank with fine wood grain
+    function drawPlank(x, y, w, h, horizontal) {
+      frameCtx.save();
+      frameCtx.beginPath();
+      frameCtx.rect(x, y, w, h);
+      frameCtx.clip();
+
+      const g = horizontal
+        ? frameCtx.createLinearGradient(x, y, x, y + h)
+        : frameCtx.createLinearGradient(x, y, x + w, y);
+      g.addColorStop(0, '#4f3a29');
+      g.addColorStop(0.35, '#3e2d20');
+      g.addColorStop(0.75, '#332419');
+      g.addColorStop(1, '#271b13');
+      frameCtx.fillStyle = g;
+      frameCtx.fillRect(x, y, w, h);
+
+      // Wood grain fibers
+      const lines = horizontal ? 24 : 24;
+      for (let i = 0; i < lines; i++) {
+        frameCtx.strokeStyle = i % 2 === 0
+          ? `rgba(22, 14, 8, ${0.14 + fRand() * 0.16})`
+          : `rgba(116, 86, 58, ${0.08 + fRand() * 0.10})`;
+        frameCtx.lineWidth = 0.7 + fRand() * 1.1;
+        frameCtx.beginPath();
+        if (horizontal) {
+          const ly = y + (i / lines) * h + (fRand() - 0.5) * 2;
+          frameCtx.moveTo(x, ly);
+          frameCtx.bezierCurveTo(
+            x + w * 0.33, ly + (fRand() - 0.5) * 4,
+            x + w * 0.66, ly + (fRand() - 0.5) * 4,
+            x + w, ly + (fRand() - 0.5) * 2
+          );
+        } else {
+          const lx = x + (i / lines) * w + (fRand() - 0.5) * 2;
+          frameCtx.moveTo(lx, y);
+          frameCtx.bezierCurveTo(
+            lx + (fRand() - 0.5) * 4, y + h * 0.33,
+            lx + (fRand() - 0.5) * 4, y + h * 0.66,
+            lx + (fRand() - 0.5) * 2, y + h
+          );
+        }
+        frameCtx.stroke();
+      }
+      frameCtx.restore();
+    }
+
+    // Four timber rails
+    drawPlank(0, 0, SIM_W, p, true);
+    drawPlank(0, SIM_H - p, SIM_W, p, true);
+    drawPlank(0, p, p, SIM_H - p * 2, false);
+    drawPlank(SIM_W - p, p, p, SIM_H - p * 2, false);
+
+    // Mitered corner join lines
+    frameCtx.strokeStyle = 'rgba(18, 12, 8, 0.55)';
+    frameCtx.lineWidth = 1.2;
+    frameCtx.beginPath();
+    frameCtx.moveTo(0, 0); frameCtx.lineTo(p, p);
+    frameCtx.moveTo(SIM_W, 0); frameCtx.lineTo(SIM_W - p, p);
+    frameCtx.moveTo(0, SIM_H); frameCtx.lineTo(p, SIM_H - p);
+    frameCtx.moveTo(SIM_W, SIM_H); frameCtx.lineTo(SIM_W - p, SIM_H - p);
+    frameCtx.stroke();
+
+    // Inner bevel & crisp sunlit catch-light on bottom/right inner edges
+    frameCtx.strokeStyle = 'rgba(18, 12, 8, 0.72)';
+    frameCtx.lineWidth = 1.5;
+    frameCtx.strokeRect(p - 0.5, p - 0.5, SIM_W - p * 2 + 1, SIM_H - p * 2 + 1);
+
+    frameCtx.strokeStyle = 'rgba(168, 134, 96, 0.32)';
+    frameCtx.lineWidth = 1;
+    frameCtx.beginPath();
+    frameCtx.moveTo(p, SIM_H - p + 1);
+    frameCtx.lineTo(SIM_W - p + 1, SIM_H - p + 1);
+    frameCtx.lineTo(SIM_W - p + 1, p);
+    frameCtx.stroke();
+  }
+
+  // Subtle ambient dappled sunlight + gently swaying maple branch shadow
+  function drawAmbientSunlight(targetCtx, timeSec) {
+    targetCtx.save();
+    // Clip to sand interior
+    targetCtx.beginPath();
+    targetCtx.rect(FRAME_PAD, FRAME_PAD, SIM_W - FRAME_PAD * 2, SIM_H - FRAME_PAD * 2);
+    targetCtx.clip();
+
+    // Very soft warm morning sun glow from upper-left
+    const sunGlow = targetCtx.createRadialGradient(
+      FRAME_PAD + 40, FRAME_PAD + 20, 10,
+      FRAME_PAD + 140, FRAME_PAD + 90, 520
+    );
+    sunGlow.addColorStop(0, 'rgba(255, 248, 228, 0.09)');
+    sunGlow.addColorStop(0.55, 'rgba(255, 244, 218, 0.03)');
+    sunGlow.addColorStop(1, 'rgba(255, 244, 218, 0)');
+    targetCtx.fillStyle = sunGlow;
+    targetCtx.fillRect(FRAME_PAD, FRAME_PAD, SIM_W - FRAME_PAD * 2, SIM_H - FRAME_PAD * 2);
+
+    // Gentle swaying dappled bamboo/maple shadow in the upper-left corner
+    const sway1 = Math.sin(timeSec * 0.48) * 10;
+    const sway2 = Math.cos(timeSec * 0.34 + 1.1) * 7;
+    targetCtx.fillStyle = 'rgba(38, 34, 28, 0.042)';
+    for (let i = 0; i < 6; i++) {
+      const bx = FRAME_PAD + 25 + i * 28 + sway1 * (0.5 + i * 0.12);
+      const by = FRAME_PAD + 18 + (i % 3) * 26 + sway2 * (0.4 + i * 0.1);
+      const angle = 0.55 + i * 0.16 + Math.sin(timeSec * 0.6 + i) * 0.04;
+      targetCtx.save();
+      targetCtx.translate(bx, by);
+      targetCtx.rotate(angle);
+      targetCtx.beginPath();
+      targetCtx.ellipse(0, 0, 38 + (i % 2) * 14, 7.5 + (i % 3) * 2, 0, 0, Math.PI * 2);
+      targetCtx.fill();
+      targetCtx.restore();
+    }
+
+    targetCtx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // SECTION: PATTERN_CHOREOGRAPHER
+  // ---------------------------------------------------------------------------
+  // Resample a polyline to uniform arc-length spacing with smooth unit tangents
+  function resampleStroke(rawPts, stepDist = 2.0) {
+    if (rawPts.length < 2) return [];
+    const cumLen = [0];
+    for (let i = 1; i < rawPts.length; i++) {
+      const d = Math.hypot(rawPts[i].x - rawPts[i - 1].x, rawPts[i].y - rawPts[i - 1].y);
+      cumLen.push(cumLen[i - 1] + d);
+    }
+    const total = cumLen[cumLen.length - 1];
+    if (total < 12) return [];
+
+    const count = Math.max(8, Math.floor(total / stepDist));
+    const pts = [];
+    let seg = 0;
+    for (let i = 0; i <= count; i++) {
+      const target = (i / count) * total;
+      while (seg < cumLen.length - 2 && cumLen[seg + 1] < target) seg++;
+      const segLen = cumLen[seg + 1] - cumLen[seg] || 1;
+      const t = (target - cumLen[seg]) / segLen;
+      pts.push({
+        x: rawPts[seg].x + (rawPts[seg + 1].x - rawPts[seg].x) * t,
+        y: rawPts[seg].y + (rawPts[seg + 1].y - rawPts[seg].y) * t,
+        tx: 1,
+        ty: 0
+      });
+    }
+
+    // Compute smooth tangents using a small window
+    for (let i = 0; i < pts.length; i++) {
+      const i0 = Math.max(0, i - 2);
+      const i1 = Math.min(pts.length - 1, i + 2);
+      const dx = pts[i1].x - pts[i0].x;
+      const dy = pts[i1].y - pts[i0].y;
+      const len = Math.hypot(dx, dy) || 1;
+      pts[i].tx = dx / len;
+      pts[i].ty = dy / len;
+    }
+    return pts;
+  }
+
+  // Concentric ripple ring around a stone
+  function makeStoneRingStroke(stone, ringIndex, clockwise = true) {
+    const clearance = RAKE_HALF_W + 7 + ringIndex * (RAKE_WIDTH * 0.92);
+    const contourBlend = ringIndex === 0 ? 0.72 : 0.42;
+    const steps = 96;
+    const raw = [];
+    const startAngle = -Math.PI * 0.75;
+    const totalAngle = Math.PI * 2 + 0.16; // Slight overlap for seamless closure
+    const dir = clockwise ? 1 : -1;
+
+    for (let i = 0; i <= steps; i++) {
+      const theta = startAngle + dir * (i / steps) * totalAngle;
+      const f = 1 + (stoneContourFactor(stone, theta) - 1) * contourBlend;
+      const rx = stone.rx * f + clearance;
+      const ry = stone.ry * f + clearance;
+      const lx = Math.cos(theta) * rx;
+      const ly = Math.sin(theta) * ry;
+      const wx = stone.x + lx * stone.cosR - ly * stone.sinR;
+      const wy = stone.y + lx * stone.sinR + ly * stone.cosR;
+      // Keep safely inside the wooden frame
+      const margin = FRAME_PAD + RAKE_HALF_W + 2;
+      if (wx >= margin && wx <= SIM_W - margin && wy >= margin && wy <= SIM_H - margin) {
+        raw.push({ x: wx, y: wy });
+      }
+    }
+    return resampleStroke(raw, 2.0);
+  }
+
+  // Hydrodynamic potential-flow velocity field that smoothly parts around every stone
+  function flowVelocityAt(x, y, baseDx, baseDy, waveAmp, waveFreq, wavePhase) {
+    const along = x * baseDx + y * baseDy;
+    const waveAng = waveAmp * Math.cos(along * waveFreq + wavePhase);
+    const cw = Math.cos(waveAng);
+    const sw = Math.sin(waveAng);
+    const ux = baseDx * cw - baseDy * sw;
+    const uy = baseDx * sw + baseDy * cw;
+
+    let vx = ux;
+    let vy = uy;
+
+    for (let i = 0; i < STONES.length; i++) {
+      const s = STONES[i];
+      const R = s.maxR + RAKE_HALF_W + 10;
+      const dx = x - s.x;
+      const dy = y - s.y;
+      const r2 = dx * dx + dy * dy;
+      if (r2 > R * R * 18) continue;
+
+      const safeR2 = Math.max(r2, R * R * 0.85);
+      const R2_over_r2 = (R * R) / safeR2;
+      const uDotD = (ux * dx + uy * dy) / safeR2;
+
+      // Classical 2D potential-flow dipole around cylinder
+      vx += R2_over_r2 * (ux - 2 * uDotD * dx);
+      vy += R2_over_r2 * (uy - 2 * uDotD * dy);
+
+      // Gentle safety cushion if a line approaches near stagnation or close to boundary
+      const r = Math.sqrt(r2);
+      if (r < R * 1.06) {
+        const push = ((R * 1.06 - r) / (R * 0.25)) * 1.4;
+        const invR = 1 / (r || 1);
+        vx += dx * invR * push;
+        vy += dy * invR * push;
+      }
+    }
+
+    // Prevent stagnation directly upstream of a stone
+    const speed = Math.hypot(vx, vy);
+    if (speed < 0.15) {
+      vx += -uy * 0.35 + ux * 0.15;
+      vy += ux * 0.35 + uy * 0.15;
+    }
+    const len = Math.hypot(vx, vy) || 1;
+    return { vx: vx / len, vy: vy / len };
+  }
+
+  // Integrate a smooth streamline across the garden
+  function makeFlowStreamline(startX, startY, dirX, dirY, waveAmp, waveFreq, wavePhase) {
+    const raw = [];
+    let x = startX;
+    let y = startY;
+    const step = 4.0;
+    const minX = FRAME_PAD + 6;
+    const maxX = SIM_W - FRAME_PAD - 6;
+    const minY = FRAME_PAD + 6;
+    const maxY = SIM_H - FRAME_PAD - 6;
+
+    for (let i = 0; i < 420; i++) {
+      if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+        raw.push({ x, y });
+      } else if (raw.length > 8) {
+        break;
+      }
+
+      // RK2 midpoint integration for silky curvature
+      const v1 = flowVelocityAt(x, y, dirX, dirY, waveAmp, waveFreq, wavePhase);
+      const mx = x + v1.vx * step * 0.5;
+      const my = y + v1.vy * step * 0.5;
+      const v2 = flowVelocityAt(mx, my, dirX, dirY, waveAmp, waveFreq, wavePhase);
+      x += v2.vx * step;
+      y += v2.vy * step;
+
+      if (x < -40 || x > SIM_W + 40 || y < -40 || y > SIM_H + 40) break;
+    }
+
+    return resampleStroke(raw, 2.0);
+  }
+
+  // Crisp perimeter border frame inside the cedar timbers
+  function makeBorderStroke() {
+    const m = FRAME_PAD + RAKE_HALF_W + 4;
+    const r = 18; // Softly rounded inner corners
+    const raw = [];
+
+    function addArc(cx, cy, a0, a1) {
+      for (let i = 0; i <= 10; i++) {
+        const a = a0 + (a1 - a0) * (i / 10);
+        raw.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
+      }
+    }
+
+    // Start top-left, trace clockwise around the garden border
+    raw.push({ x: m + r, y: m });
+    raw.push({ x: SIM_W - m - r, y: m });
+    addArc(SIM_W - m - r, m + r, -Math.PI / 2, 0);
+    raw.push({ x: SIM_W - m, y: SIM_H - m - r });
+    addArc(SIM_W - m - r, SIM_H - m - r, 0, Math.PI / 2);
+    raw.push({ x: m + r, y: SIM_H - m });
+    addArc(m + r, SIM_H - m - r, Math.PI / 2, Math.PI);
+    raw.push({ x: m, y: m + r });
+    addArc(m + r, m + r, Math.PI, Math.PI * 1.5);
+    raw.push({ x: m + r + 14, y: m });
+
+    return resampleStroke(raw, 2.0);
+  }
+
+  // Build a complete choreographed cycle of Zen garden strokes
+  function buildPatternCycle(cycleIndex) {
+    const strokes = [];
+    const mode = cycleIndex % 3;
+    const phaseShift = cycleIndex * 1.15;
+    const laneStep = RAKE_WIDTH * 0.94; // Seamless adjacent passes
+
+    if (mode === 0) {
+      // 1. Inner concentric ripples around the stones
+      strokes.push(makeStoneRingStroke(STONES[0], 0, true));
+      strokes.push(makeStoneRingStroke(STONES[2], 0, false));
+
+      // 2. Sweeping horizontal ocean-wave streamlines spreading top-to-bottom
+      const yStart = FRAME_PAD + RAKE_HALF_W + 6;
+      const yEnd = SIM_H - FRAME_PAD - RAKE_HALF_W - 6;
+      const count = Math.round((yEnd - yStart) / laneStep);
+      for (let i = 0; i <= count; i++) {
+        const y0 = yStart + (i / count) * (yEnd - yStart);
+        const ltr = i % 2 === 0;
+        const s = makeFlowStreamline(
+          ltr ? FRAME_PAD + 8 : SIM_W - FRAME_PAD - 8,
+          y0,
+          ltr ? 1 : -1,
+          0,
+          0.20,
+          0.0095,
+          phaseShift
+        );
+        if (s.length > 20) strokes.push(s);
+      }
+
+      // 3. Finish with crisp ripples around the right-side stones & second halo on anchor
+      strokes.push(makeStoneRingStroke(STONES[1], 0, true));
+      strokes.push(makeStoneRingStroke(STONES[3], 0, false));
+      strokes.push(makeStoneRingStroke(STONES[0], 1, true));
+      strokes.push(makeStoneRingStroke(STONES[1], 1, false));
+      strokes.push(makeBorderStroke());
+    } else if (mode === 1) {
+      // Gentle diagonal current sweeping across the garden
+      const ang = 0.28; // ~16 deg diagonal
+      const dx = Math.cos(ang);
+      const dy = Math.sin(ang);
+      const nx = -dy;
+      const ny = dx;
+
+      for (let k = -8; k <= 9; k++) {
+        const offset = k * laneStep;
+        const cx = SIM_W * 0.5 + nx * offset;
+        const cy = SIM_H * 0.5 + ny * offset;
+        const ltr = (k + 8) % 2 === 0;
+        const sx = cx - (ltr ? 1 : -1) * dx * 560;
+        const sy = cy - (ltr ? 1 : -1) * dy * 560;
+        const s = makeFlowStreamline(
+          sx, sy,
+          ltr ? dx : -dx,
+          ltr ? dy : -dy,
+          0.16,
+          0.0085,
+          phaseShift + 0.6
+        );
+        if (s.length > 25) strokes.push(s);
+      }
+
+      for (let i = 0; i < STONES.length; i++) {
+        strokes.push(makeStoneRingStroke(STONES[i], 0, i % 2 === 0));
+      }
+      strokes.push(makeBorderStroke());
+    } else {
+      // Counter-phase Sazanami (fine lyrical wave currents) sweeping bottom-to-top
+      const yStart = SIM_H - FRAME_PAD - RAKE_HALF_W - 6;
+      const yEnd = FRAME_PAD + RAKE_HALF_W + 6;
+      const count = Math.round(Math.abs(yStart - yEnd) / laneStep);
+      for (let i = 0; i <= count; i++) {
+        const y0 = yStart + (i / count) * (yEnd - yStart);
+        const ltr = i % 2 === 1;
+        const s = makeFlowStreamline(
+          ltr ? FRAME_PAD + 8 : SIM_W - FRAME_PAD - 8,
+          y0,
+          ltr ? 1 : -1,
+          0,
+          0.27,
+          0.0125,
+          phaseShift + Math.PI * 0.5
+        );
+        if (s.length > 20) strokes.push(s);
+      }
+
+      strokes.push(makeStoneRingStroke(STONES[1], 0, true));
+      strokes.push(makeStoneRingStroke(STONES[0], 0, false));
+      strokes.push(makeStoneRingStroke(STONES[3], 0, true));
+      strokes.push(makeStoneRingStroke(STONES[2], 0, false));
+      strokes.push(makeBorderStroke());
+    }
+
+    return strokes.filter(s => s && s.length > 10);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SECTION: RAKE_AND_LOOP
+  // ---------------------------------------------------------------------------
+  // Tiny sand granules kicked up subtly at the rake tines
+  const particles = [];
+  const MAX_PARTICLES = 60;
+
+  function spawnSandGrains(x, y, tx, ty) {
+    if (particles.length >= MAX_PARTICLES) return;
+    const nx = -ty;
+    const ny = tx;
+    const side = (Math.random() - 0.5) * 2 * RAKE_HALF_W;
+    particles.push({
+      x: x + nx * side + (Math.random() - 0.5) * 3,
+      y: y + ny * side + (Math.random() - 0.5) * 3,
+      vx: (-tx * 8 + nx * (side > 0 ? 1 : -1) * 10) * (0.4 + Math.random() * 0.6),
+      vy: (-ty * 8 + ny * (side > 0 ? 1 : -1) * 10) * (0.4 + Math.random() * 0.6),
+      life: 0,
+      maxLife: 0.25 + Math.random() * 0.22,
+      size: 1.0 + Math.random() * 1.1
+    });
+  }
+
+  function updateAndDrawParticles(targetCtx, dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 0.90;
+      p.vy *= 0.90;
+      const alpha = (1 - p.life / p.maxLife) * 0.65;
+      targetCtx.fillStyle = `rgba(248, 244, 234, ${alpha.toFixed(3)})`;
+      targetCtx.beginPath();
+      targetCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      targetCtx.fill();
+    }
+  }
+
+  // Draw the wooden Zen garden rake (kumade) in tactile 2.5D perspective
+  function drawWoodenRake(targetCtx, x, y, angle, lift) {
+    const scale = 1 + lift * 0.085;
+    const shadowOffX = 8 + lift * 18;
+    const shadowOffY = 10 + lift * 22;
+    const shadowAlpha = 0.28 - lift * 0.11;
+
+    // 1. Soft directional shadow projected onto the white sand (GPU-friendly)
+    targetCtx.save();
+    targetCtx.translate(x + shadowOffX, y + shadowOffY);
+    targetCtx.rotate(angle);
+    targetCtx.scale(scale, scale);
+    targetCtx.shadowColor = `rgba(34, 28, 20, ${shadowAlpha.toFixed(3)})`;
+    targetCtx.shadowBlur = 6 + lift * 10;
+    targetCtx.fillStyle = `rgba(34, 28, 20, ${(shadowAlpha * 0.72).toFixed(3)})`;
+    targetCtx.strokeStyle = `rgba(34, 28, 20, ${(shadowAlpha * 0.72).toFixed(3)})`;
+
+    // Shadow of crossbar
+    targetCtx.fillRect(-5, -RAKE_HALF_W - 3, 10, RAKE_WIDTH + 6);
+    // Shadow of handle
+    targetCtx.lineWidth = 6;
+    targetCtx.lineCap = 'round';
+    targetCtx.beginPath();
+    targetCtx.moveTo(-2, 0);
+    targetCtx.lineTo(-195, 0);
+    targetCtx.stroke();
+    // Shadow of diagonal braces
+    targetCtx.lineWidth = 3;
+    targetCtx.beginPath();
+    targetCtx.moveTo(-36, 0);
+    targetCtx.lineTo(-3, -RAKE_HALF_W * 0.65);
+    targetCtx.moveTo(-36, 0);
+    targetCtx.lineTo(-3, RAKE_HALF_W * 0.65);
+    targetCtx.stroke();
+    targetCtx.restore();
+
+    // 2. Wooden rake body (tines, crossbar, V-braces, bamboo/cedar handle)
+    targetCtx.save();
+    targetCtx.translate(x, y);
+    targetCtx.rotate(angle);
+    targetCtx.scale(scale, scale);
+
+    // Subtle lift elevation shift toward upper-left viewer perspective
+    targetCtx.translate(-lift * 3, -lift * 5);
+
+    // 5 wooden tines protruding slightly forward/underneath the crossbar
+    for (let i = 0; i < RAKE_TINES; i++) {
+      const ty = -RAKE_HALF_W + TINE_SPACING * (i + 0.5);
+      const tineGrad = targetCtx.createLinearGradient(-4, ty - 2, 7, ty + 2);
+      tineGrad.addColorStop(0, '#7c5534');
+      tineGrad.addColorStop(0.6, '#b38353');
+      tineGrad.addColorStop(1, '#cfa472');
+      targetCtx.fillStyle = tineGrad;
+      targetCtx.beginPath();
+      targetCtx.roundRect(-2, ty - 2.1, 8.5, 4.2, 1.8);
+      targetCtx.fill();
+
+      // Tiny dark underside rim at tip of each wooden tooth
+      targetCtx.fillStyle = 'rgba(42, 26, 14, 0.35)';
+      targetCtx.fillRect(4.8, ty - 1.6, 1.5, 3.2);
+    }
+
+    // Diagonal cedar V-braces joining handle to crossbar
+    targetCtx.strokeStyle = '#9c6f44';
+    targetCtx.lineWidth = 3.2;
+    targetCtx.lineCap = 'round';
+    targetCtx.beginPath();
+    targetCtx.moveTo(-38, 0);
+    targetCtx.lineTo(-2, -RAKE_HALF_W * 0.68);
+    targetCtx.moveTo(-38, 0);
+    targetCtx.lineTo(-2, RAKE_HALF_W * 0.68);
+    targetCtx.stroke();
+
+    // Brace highlight
+    targetCtx.strokeStyle = 'rgba(235, 206, 165, 0.42)';
+    targetCtx.lineWidth = 1.0;
+    targetCtx.beginPath();
+    targetCtx.moveTo(-38, -0.7);
+    targetCtx.lineTo(-2, -RAKE_HALF_W * 0.68 - 0.7);
+    targetCtx.moveTo(-38, -0.7);
+    targetCtx.lineTo(-2, RAKE_HALF_W * 0.68 - 0.7);
+    targetCtx.stroke();
+
+    // Long slender tapered wooden handle extending backward (fades softly at far end)
+    const handleLen = 215;
+    const hGrad = targetCtx.createLinearGradient(0, -3.5, 0, 3.5);
+    hGrad.addColorStop(0, '#d6b07f');
+    hGrad.addColorStop(0.38, '#b68655');
+    hGrad.addColorStop(0.75, '#865b35');
+    hGrad.addColorStop(1, '#5e3d21');
+
+    targetCtx.save();
+    targetCtx.beginPath();
+    targetCtx.moveTo(0, -2.9);
+    targetCtx.lineTo(-handleLen, -4.4);
+    targetCtx.lineTo(-handleLen, 4.4);
+    targetCtx.lineTo(0, 2.9);
+    targetCtx.closePath();
+    targetCtx.fillStyle = hGrad;
+    targetCtx.fill();
+
+    // Bamboo/cedar handle node rings for authentic Japanese craft
+    targetCtx.strokeStyle = 'rgba(72, 46, 24, 0.45)';
+    targetCtx.lineWidth = 1.2;
+    for (const nodeX of [-62, -124, -182]) {
+      targetCtx.beginPath();
+      targetCtx.moveTo(nodeX, -3.6);
+      targetCtx.lineTo(nodeX, 3.6);
+      targetCtx.stroke();
+    }
+    targetCtx.restore();
+
+    // Main wooden crossbar (head) with warm honey-cedar grain & bevel
+    const barGrad = targetCtx.createLinearGradient(-5, -RAKE_HALF_W, 5, RAKE_HALF_W);
+    barGrad.addColorStop(0, '#c89b6a');
+    barGrad.addColorStop(0.25, '#b28252');
+    barGrad.addColorStop(0.55, '#c49665');
+    barGrad.addColorStop(0.85, '#9d6e41');
+    barGrad.addColorStop(1, '#845932');
+
+    targetCtx.fillStyle = barGrad;
+    targetCtx.beginPath();
+    targetCtx.roundRect(-5.5, -RAKE_HALF_W - 3.5, 10.5, RAKE_WIDTH + 7, 2.5);
+    targetCtx.fill();
+
+    // Crisp sunlit top bevel on crossbar
+    targetCtx.strokeStyle = 'rgba(248, 226, 192, 0.55)';
+    targetCtx.lineWidth = 1.1;
+    targetCtx.beginPath();
+    targetCtx.moveTo(-4.4, -RAKE_HALF_W - 2.5);
+    targetCtx.lineTo(-4.4, RAKE_HALF_W + 2.5);
+    targetCtx.stroke();
+
+    // Subtle wooden peg dowels along the top of the crossbar
+    targetCtx.fillStyle = '#5c3b1e';
+    for (let i = 0; i < RAKE_TINES; i++) {
+      const ty = -RAKE_HALF_W + TINE_SPACING * (i + 0.5);
+      targetCtx.beginPath();
+      targetCtx.arc(0, ty, 1.15, 0, Math.PI * 2);
+      targetCtx.fill();
+    }
+
+    // Center mortise tenon joint where handle meets crossbar
+    targetCtx.fillStyle = '#6f4826';
+    targetCtx.beginPath();
+    targetCtx.roundRect(-3.5, -3.5, 7, 7, 1.5);
+    targetCtx.fill();
+
+    targetCtx.restore();
+  }
+
+  // Shortest-arc angular interpolation
+  function lerpAngle(a, b, t) {
+    let diff = b - a;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    return a + diff * t;
+  }
+
+  function smoothstep(t) {
+    const c = t < 0 ? 0 : t > 1 ? 1 : t;
+    return c * c * (3 - 2 * c);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Autonomous Rake State Machine
+  // ---------------------------------------------------------------------------
+  let cycleIndex = 0;
+  let strokeQueue = [];
+  let strokeIdx = 0;
+
+  // Rake animation state
+  const rake = {
+    mode: 'raking', // 'raking' | 'lifting' | 'gliding' | 'lowering'
+    x: 0,
+    y: 0,
+    angle: 0,
+    lift: 0,
+    ptCursor: 0,
+    glideT: 0,
+    glideDur: 0.9,
+    fromX: 0,
+    fromY: 0,
+    fromAngle: 0,
+    toX: 0,
+    toY: 0,
+    toAngle: 0
+  };
+
+  function getNextStroke() {
+    strokeIdx++;
+    if (strokeIdx >= strokeQueue.length) {
+      cycleIndex++;
+      strokeQueue = buildPatternCycle(cycleIndex);
+      strokeIdx = 0;
+    }
+    return strokeQueue[strokeIdx];
+  }
+
+  function beginGlideToStroke(stroke) {
+    const first = stroke[0];
+    rake.mode = 'lifting';
+    rake.glideT = 0;
+    rake.fromX = rake.x;
+    rake.fromY = rake.y;
+    rake.fromAngle = rake.angle;
+    rake.toX = first.x;
+    rake.toY = first.y;
+    rake.toAngle = Math.atan2(first.ty, first.tx);
+    const dist = Math.hypot(rake.toX - rake.fromX, rake.toY - rake.fromY);
+    rake.glideDur = Math.max(0.45, Math.min(1.45, dist / 280));
+  }
+
+  function updateRake(dt) {
+    const stroke = strokeQueue[strokeIdx];
+    if (!stroke || stroke.length < 2) return;
+
+    if (rake.mode === 'raking') {
+      // Serene, steady raking speed (~108 px/sec => 54 sample points/sec)
+      const speedPtsPerSec = 54;
+      const prevCursor = rake.ptCursor;
+      rake.ptCursor = Math.min(stroke.length - 1, rake.ptCursor + speedPtsPerSec * dt);
+
+      const i0 = Math.floor(prevCursor);
+      const i1 = Math.floor(rake.ptCursor);
+      const frac = rake.ptCursor - i1;
+      const pA = stroke[i1];
+      const pB = stroke[Math.min(stroke.length - 1, i1 + 1)];
+      const newX = pA.x + (pB.x - pA.x) * frac;
+      const newY = pA.y + (pB.y - pA.y) * frac;
+      const targetAngle = Math.atan2(pA.ty, pA.tx);
+
+      // Gentle pressure ramp at very start & end of stroke
+      const prog = rake.ptCursor / (stroke.length - 1);
+      const edgePressure = Math.min(1, Math.min(prog * 18, (1 - prog) * 18));
+      const pressure = 0.25 + 0.75 * edgePressure;
+
+      // Stamp every intermediate point smoothly so there are zero gaps
+      let sx = rake.x;
+      let sy = rake.y;
+      for (let i = i0 + 1; i <= i1; i++) {
+        const pt = stroke[i];
+        rakeSegment(sx, sy, pt.x, pt.y, pt.tx, pt.ty, pressure);
+        sx = pt.x;
+        sy = pt.y;
+      }
+      rakeSegment(sx, sy, newX, newY, pA.tx, pA.ty, pressure);
+
+      rake.x = newX;
+      rake.y = newY;
+      rake.angle = lerpAngle(rake.angle, targetAngle, Math.min(1, dt * 16));
+      rake.lift = Math.max(0, rake.lift - dt * 5);
+
+      if (Math.random() < dt * 28) {
+        spawnSandGrains(rake.x, rake.y, pA.tx, pA.ty);
+      }
+
+      if (rake.ptCursor >= stroke.length - 1) {
+        const next = getNextStroke();
+        beginGlideToStroke(next);
+      }
+    } else if (rake.mode === 'lifting') {
+      rake.lift = Math.min(1, rake.lift + dt * 3.8);
+      if (rake.lift >= 1) {
+        rake.mode = 'gliding';
+        rake.glideT = 0;
+      }
+    } else if (rake.mode === 'gliding') {
+      rake.glideT += dt / rake.glideDur;
+      const t = smoothstep(rake.glideT);
+      // Slight graceful arc while gliding over the garden
+      const arcLift = Math.sin(t * Math.PI) * 16;
+      rake.x = rake.fromX + (rake.toX - rake.fromX) * t;
+      rake.y = rake.fromY + (rake.toY - rake.fromY) * t - arcLift * 0.35;
+      rake.angle = lerpAngle(rake.fromAngle, rake.toAngle, t);
+      if (rake.glideT >= 1) {
+        rake.x = rake.toX;
+        rake.y = rake.toY;
+        rake.angle = rake.toAngle;
+        rake.mode = 'lowering';
+      }
+    } else if (rake.mode === 'lowering') {
+      rake.lift = Math.max(0, rake.lift - dt * 3.8);
+      if (rake.lift <= 0) {
+        rake.lift = 0;
+        rake.ptCursor = 0;
+        rake.mode = 'raking';
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Responsive Canvas Sizing & Initialization
+  // ---------------------------------------------------------------------------
+  let viewScale = 1;
+  let viewOffX = 0;
+  let viewOffY = 0;
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+
+    // Fit the framed garden cleanly with a small breathing margin
+    const padRatio = 0.96;
+    const scaleX = (vw * padRatio) / SIM_W;
+    const scaleY = (vh * padRatio) / SIM_H;
+    viewScale = Math.min(scaleX, scaleY) * dpr;
+    viewOffX = (canvas.width - SIM_W * viewScale) * 0.5;
+    viewOffY = (canvas.height - SIM_H * viewScale) * 0.5;
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+
+  // Instant startup bootstrap: pre-rake initial pattern so garden looks finished at t=0
+  function initGarden() {
+    resizeCanvas();
+    initSandField();
+    renderCedarFrame();
+    renderStones();
+
+    strokeQueue = buildPatternCycle(0);
+
+    // Pre-rake first 5 strokes (inner stone rings + first 3 flowing waves) instantly
+    const preSeedCount = Math.min(5, strokeQueue.length - 1);
+    for (let s = 0; s < preSeedCount; s++) {
+      const st = strokeQueue[s];
+      for (let i = 1; i < st.length; i++) {
+        const p0 = st[i - 1];
+        const p1 = st[i];
+        rakeSegment(p0.x, p0.y, p1.x, p1.y, p1.tx, p1.ty, 1.0);
+      }
+    }
+    resetDirty();
+
+    // Full initial normal-map shade of the entire sand field (~15ms once)
+    shadeSandRect(0, 0, SIM_W, SIM_H);
+
+    // Start the live wooden rake mid-pattern on the next sweeping wave!
+    strokeIdx = preSeedCount;
+    const active = strokeQueue[strokeIdx];
+    const startPtIdx = Math.min(18, active.length - 2);
+    for (let i = 1; i <= startPtIdx; i++) {
+      const p0 = active[i - 1];
+      const p1 = active[i];
+      rakeSegment(p0.x, p0.y, p1.x, p1.y, p1.tx, p1.ty, 1.0);
+    }
+    flushDirtySand();
+
+    const cur = active[startPtIdx];
+    rake.mode = 'raking';
+    rake.ptCursor = startPtIdx;
+    rake.x = cur.x;
+    rake.y = cur.y;
+    rake.angle = Math.atan2(cur.ty, cur.tx);
+    rake.lift = 0;
+  }
+
+  // Main 60fps render loop
+  let lastTime = 0;
+  function frame(now) {
+    if (!lastTime) lastTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    updateRake(dt);
+    flushDirtySand();
+
+    // Clear outer dark background
+    ctx.fillStyle = '#181512';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.translate(viewOffX, viewOffY);
+    ctx.scale(viewScale, viewScale);
+
+    // Subtle outer elevation drop shadow around the cedar garden frame
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 12;
+    ctx.fillStyle = '#2b1f16';
+    ctx.fillRect(0, 0, SIM_W, SIM_H);
+    ctx.restore();
+
+    // 1. Tactile normal-mapped white sand
+    ctx.drawImage(sandCanvas, 0, 0);
+
+    // 2. Sculpted mossy Zen stones + soft cast shadows
+    ctx.drawImage(stonesCanvas, 0, 0);
+
+    // 3. Displaced white sand granules around tines
+    updateAndDrawParticles(ctx, dt);
+
+    // 4. Living dappled morning sunlight & swaying foliage shadow
+    drawAmbientSunlight(ctx, now * 0.001);
+
+    // 5. Cedar timber border frame (engawa)
+    ctx.drawImage(frameCanvas, 0, 0);
+
+    // 6. Wooden rake (kumade) hovering & drawing across the garden
+    drawWoodenRake(ctx, rake.x, rake.y, rake.angle, rake.lift);
+
+    ctx.restore();
+
+    requestAnimationFrame(frame);
+  }
+
+  initGarden();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

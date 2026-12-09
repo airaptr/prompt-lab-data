@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Karesansui — Raked Sand Garden</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1d231b}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%}
+  #vig{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at 50% 45%,rgba(0,0,0,0) 55%,rgba(10,12,8,.5) 100%)}
+</style>
+</head>
+<body>
+<canvas id="fb"></canvas>
+<div id="vig"></div>
+<script>
+"use strict";
+/* ================= Sand simulation (height map + rake paths) ================= */
+const W = 1280, H = 896, PPU = 64;          // height map pixels, pixels per world unit
+const WX = W / PPU, WZ = H / PPU;           // sand size in world units (20 x 14)
+const RW = 58, TINES = 6, FLAT = 200;       // rake width (px), tine count, flat sand height
+
+const STONES = [
+  { x: 330,  y: 300, r: 80, rings: 2, hf: 0.85 },
+  { x: 900,  y: 560, r: 95, rings: 2, hf: 0.68 },
+  { x: 1085, y: 190, r: 46, rings: 1, hf: 0.95 },
+  { x: 560,  y: 720, r: 40, rings: 1, hf: 0.8 },
+];
+STONES.forEach(s => s.zone = s.r + 12 + s.rings * RW);
+
+const hc = document.createElement('canvas');
+hc.width = W; hc.height = H;
+const hx = hc.getContext('2d');
+
+// Cross-section of one rake pass: ridges at both edges, TINES grooves between.
+const stripe = document.createElement('canvas');
+stripe.width = 4; stripe.height = RW * 2;
+{
+  const c = stripe.getContext('2d');
+  for (let y = 0; y < stripe.height; y++) {
+    const t = (y + 0.5) / stripe.height;
+    const v = Math.pow(0.5 + 0.5 * Math.cos(2 * Math.PI * TINES * t), 0.75);
+    const g = Math.round(92 + (230 - 92) * v);
+    c.fillStyle = `rgb(${g},${g},${g})`;
+    c.fillRect(0, y, 4, 1);
+  }
+}
+const grain = document.createElement('canvas');
+grain.width = grain.height = 128;
+{
+  const c = grain.getContext('2d'), d = c.createImageData(128, 128);
+  for (let i = 0; i < d.data.length; i += 4) {
+    const g = 128 + (Math.random() - 0.5) * 44;
+    d.data[i] = d.data[i + 1] = d.data[i + 2] = g; d.data[i + 3] = 255;
+  }
+  c.putImageData(d, 0, 0);
+}
+const grainPat = hx.createPattern(grain, 'repeat');
+
+function stamp(x0, y0, x1, y1, withGrain) {
+  const dx = x1 - x0, dy = y1 - y0, L = Math.hypot(dx, dy);
+  if (L < 0.05) return;
+  const c = dx / L, s = dy / L;
+  hx.setTransform(c, s, -s, c, x0, y0);
+  hx.drawImage(stripe, -1.5, -RW / 2, L + 1.5, RW);
+  if (withGrain) {
+    hx.globalCompositeOperation = 'overlay'; hx.globalAlpha = 0.35;
+    hx.fillStyle = grainPat; hx.fillRect(-1.5, -RW / 2, L + 1.5, RW);
+    hx.globalCompositeOperation = 'source-over'; hx.globalAlpha = 1;
+  }
+}
+
+// Clipping keeps the field pattern out of the stone rings (and rings off the stones).
+let clipKey = null;
+function circ(x, y, r) { hx.moveTo(x + r, y); hx.arc(x, y, r, 0, Math.PI * 2); }
+function applyClip(key) {
+  if (key === clipKey) return;
+  releaseClip();
+  hx.save(); hx.setTransform(1, 0, 0, 1, 0, 0); hx.beginPath();
+  if (key.startsWith('ring')) {
+    const s = STONES[+key.slice(4)];
+    circ(s.x, s.y, s.zone); circ(s.x, s.y, s.r + 8);
+  } else {
+    hx.rect(0, 0, W, H);
+    for (const s of STONES) circ(s.x, s.y, s.zone);
+  }
+  hx.clip('evenodd');
+  clipKey = key;
+}
+function releaseClip() { if (clipKey !== null) { hx.restore(); clipKey = null; } }
+
+function insideZone(x, y, ignore) {
+  for (let k = 0; k < STONES.length; k++) {
+    if (ignore && ignore.includes(k)) continue;
+    const s = STONES[k];
+    if ((x - s.x) ** 2 + (y - s.y) ** 2 < s.zone * s.zone) return k;
+  }
+  return -1;
+}
+// Turn raw points into rake points; where the path would cross a stone's rings,
+// the rake lifts and walks around the outside of the ring zone instead.
+function mkPts(raw, ignore) {
+  const out = [], n = raw.length;
+  let i = 0;
+  while (i < n) {
+    const k = insideZone(raw[i][0], raw[i][1], ignore);
+    if (k < 0) { out.push({ x: raw[i][0], y: raw[i][1], d: true }); i++; continue; }
+    let j = i;
+    while (j < n && insideZone(raw[j][0], raw[j][1], ignore) === k) j++;
+    const s = STONES[k], R = s.zone + 3;
+    const a1 = Math.atan2(raw[i][1] - s.y, raw[i][0] - s.x);
+    const a2 = Math.atan2(raw[j - 1][1] - s.y, raw[j - 1][0] - s.x);
+    let da = a2 - a1;
+    while (da > Math.PI) da -= 2 * Math.PI;
+    while (da < -Math.PI) da += 2 * Math.PI;
+    const m = Math.max(1, Math.ceil(Math.abs(da) * R / 4));
+    for (let q = 0; q <= m; q++) {
+      const a = a1 + da * q / m;
+      out.push({ x: s.x + R * Math.cos(a), y: s.y + R * Math.sin(a), d: false });
+    }
+    i = j;
+  }
+  return out;
+}
+// Split a path into strokes that stay near the sand; lift the rake off the frame.
+function finalize(pts, clip, out) {
+  const M = 70;
+  let cur = [];
+  const flush = () => {
+    if (cur.length > 2) {
+      for (let i = 0; i < cur.length; i++) {
+        const a = cur[Math.max(0, i - 1)], b = cur[Math.min(cur.length - 1, i + 1)];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+        const mx = 6 + RW / 2 * Math.abs(dy), my = 6 + RW / 2 * Math.abs(dx), p = cur[i];
+        if (p.x < -mx || p.x > W + mx || p.y < -my || p.y > H + my) p.d = false;
+      }
+      out.push({ pts: cur, clip });
+    }
+    cur = [];
+  };
+  for (const p of pts) {
+    if (p.x > -M && p.x < W + M && p.y > -M && p.y < H + M) cur.push(p); else flush();
+  }
+  flush();
+}
+
+function ringStrokes(k, out) {
+  const s = STONES[k];
+  let a0 = Math.random() * Math.PI * 2;
+  for (let q = 0; q < s.rings; q++) {
+    const R = s.r + 12 + RW / 2 + q * RW, span = Math.PI * 2 + 0.3;
+    const m = Math.ceil(span * R / 3), pts = [];
+    for (let i = 0; i <= m; i++) {
+      const a = a0 + span * i / m;
+      pts.push({ x: s.x + R * Math.cos(a), y: s.y + R * Math.sin(a), d: true });
+    }
+    out.push({ pts, clip: 'ring' + k });
+    a0 += 0.5;
+  }
+}
+
+function fieldStrokes(type, out) {
+  if (type === 'rowsH' || type === 'rowsV') {
+    const hor = type === 'rowsH';
+    const A = 22 + Math.random() * 26, lam = 380 + Math.random() * 260, ph = Math.random() * 6.283;
+    const span = hor ? W : H, across = hor ? H : W;
+    let rev = Math.random() < 0.5;
+    for (let c = RW / 2 - A; c < across + A; c += RW) {
+      const raw = [];
+      for (let u = -90; u <= span + 90; u += 3) {
+        const v = c + A * Math.sin(2 * Math.PI * u / lam + ph);
+        raw.push(hor ? [u, v] : [v, u]);
+      }
+      if (rev) raw.reverse();
+      rev = !rev;
+      finalize(mkPts(raw), 'field', out);
+    }
+    return;
+  }
+  let cx, cy, r0;
+  if (type === 'ripple') {
+    const s = STONES[rippleStone];
+    cx = s.x; cy = s.y; r0 = s.zone + RW / 2;
+  } else {
+    const corners = [[-170, -170], [W + 170, -170], [-170, H + 170], [W + 170, H + 170]];
+    [cx, cy] = corners[Math.floor(Math.random() * 4)];
+    r0 = Math.hypot(170, 170) - RW / 2;
+  }
+  const rMax = Math.max(...[[0, 0], [W, 0], [0, H], [W, H]].map(([x, y]) => Math.hypot(x - cx, y - cy))) + RW;
+  const a0 = Math.atan2(cy - H / 2, cx - W / 2);
+  let rev = false;
+  for (let R = r0; R < rMax; R += RW) {
+    const span = Math.PI * 2 + 0.3, m = Math.ceil(span * R / 3), raw = [];
+    for (let i = 0; i <= m; i++) {
+      const a = rev ? a0 - span * i / m : a0 + span * i / m;
+      raw.push([cx + R * Math.cos(a), cy + R * Math.sin(a)]);
+    }
+    rev = !rev;
+    finalize(mkPts(raw), 'field', out);
+  }
+}
+
+const TYPES = ['rowsH', 'ripple', 'rowsV', 'shore'];
+let typeIdx = Math.floor(Math.random() * 4), rippleStone = 1;
+function buildCycle() {
+  const type = TYPES[typeIdx++ % TYPES.length];
+  if (type === 'ripple') rippleStone = rippleStone === 1 ? 0 : 1;
+  const out = [];
+  const order = STONES.map((_, k) => k).sort(() => Math.random() - 0.5);
+  for (const k of order) ringStrokes(k, out);
+  fieldStrokes(type, out);
+  return out;
+}
+
+// Pre-rake a complete garden so it looks finished immediately.
+hx.fillStyle = `rgb(${FLAT},${FLAT},${FLAT})`;
+hx.fillRect(0, 0, W, H);
+for (const st of buildCycle()) {
+  applyClip(st.clip);
+  const p = st.pts;
+  for (let i = 0; i < p.length - 1; i++) if (p[i].d && p[i + 1].d) stamp(p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, false);
+}
+releaseClip();
+hx.setTransform(1, 0, 0, 1, 0, 0);
+hx.globalCompositeOperation = 'overlay'; hx.globalAlpha = 0.35;
+hx.fillStyle = grainPat; hx.fillRect(0, 0, W, H);
+hx.globalCompositeOperation = 'source-over'; hx.globalAlpha = 1;
+
+/* ================= Rake motion ================= */
+const rake = { x: 0, y: 0, dir: 0, head: 0, down: false, lift: 1, speed: 120 };
+let queue = buildCycle(), pending = null, cur = null, ci = 0, cf = 0;
+rake.x = queue[0].pts[0].x - 40; rake.y = queue[0].pts[0].y;
+
+function nextStroke() {
+  ci = 0; cf = 0;
+  if (pending) { cur = pending; pending = null; return; }
+  if (!queue.length) queue = buildCycle();
+  const st = queue.shift(), p0 = st.pts[0], p1 = st.pts[Math.min(3, st.pts.length - 1)];
+  let dx = p1.x - p0.x, dy = p1.y - p0.y;
+  const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+  const D = Math.hypot(p0.x - rake.x, p0.y - rake.y), k = Math.min(90, D * 0.45) + 25;
+  const P = [[rake.x, rake.y], [rake.x + Math.cos(rake.dir) * k, rake.y + Math.sin(rake.dir) * k],
+             [p0.x - dx * k, p0.y - dy * k], [p0.x, p0.y]];
+  const n = Math.max(4, Math.ceil((D + 2 * k) / 5)), raw = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, u = 1 - t, b = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+    raw.push([b[0] * P[0][0] + b[1] * P[1][0] + b[2] * P[2][0] + b[3] * P[3][0],
+              b[0] * P[0][1] + b[1] * P[1][1] + b[2] * P[2][1] + b[3] * P[3][1]]);
+  }
+  const ignore = [insideZone(rake.x, rake.y), insideZone(p0.x, p0.y)];
+  const tp = mkPts(raw, ignore);
+  tp.forEach(p => p.d = false);
+  cur = { pts: tp, transit: true };
+  pending = st;
+}
+
+function step(dt) {
+  if (!cur) nextStroke();
+  const target = cur.transit ? 340 : (rake.down ? 150 : 250);
+  rake.speed += (target - rake.speed) * Math.min(1, dt * 2.5);
+  let dist = rake.speed * dt, stamped = false, guard = 0;
+  while (dist > 1e-6 && guard++ < 5000) {
+    const P = cur.pts;
+    if (ci >= P.length - 1) { nextStroke(); continue; }
+    const a = P[ci], b = P[ci + 1], sl = Math.hypot(b.x - a.x, b.y - a.y);
+    if (sl < 1e-6) { ci++; cf = 0; continue; }
+    const take = Math.min(sl * (1 - cf), dist), nf = cf + take / sl;
+    const down = !cur.transit && a.d && b.d;
+    if (down) {
+      applyClip(cur.clip);
+      stamp(a.x + (b.x - a.x) * cf, a.y + (b.y - a.y) * cf, a.x + (b.x - a.x) * nf, a.y + (b.y - a.y) * nf, true);
+      stamped = true;
+    }
+    cf = nf; dist -= take;
+    rake.x = a.x + (b.x - a.x) * cf; rake.y = a.y + (b.y - a.y) * cf;
+    rake.dir = Math.atan2(b.y - a.y, b.x - a.x); rake.down = down;
+    if (cf >= 1 - 1e-9) { ci++; cf = 0; }
+  }
+  releaseClip();
+  let dh = rake.dir - rake.head;
+  while (dh > Math.PI) dh -= 2 * Math.PI;
+  while (dh < -Math.PI) dh += 2 * Math.PI;
+  rake.head += dh * Math.min(1, dt * (rake.down ? 14 : 6));
+  rake.lift += ((rake.down ? 0 : 1) - rake.lift) * Math.min(1, dt * 9);
+  return stamped;
+}
+
+/* ================= 2D fallback (shown until / unless three.js loads) ================= */
+const fb = document.getElementById('fb'), fx = fb.getContext('2d');
+function render2D() {
+  const cw = innerWidth, ch = innerHeight;
+  if (fb.width !== cw || fb.height !== ch) { fb.width = cw; fb.height = ch; }
+  fx.setTransform(1, 0, 0, 1, 0, 0);
+  fx.fillStyle = '#1f261c'; fx.fillRect(0, 0, cw, ch);
+  const s = Math.min(cw / (W + 90), ch / (H + 90)), ox = (cw - W * s) / 2, oy = (ch - H * s) / 2;
+  fx.fillStyle = '#5b3d22'; fx.fillRect(ox - 18 * s, oy - 18 * s, (W + 36) * s, (H + 36) * s);
+  fx.drawImage(hc, ox, oy, W * s, H * s);
+  fx.globalCompositeOperation = 'multiply';
+  fx.fillStyle = '#fff3dc'; fx.fillRect(ox, oy, W * s, H * s);
+  fx.globalCompositeOperation = 'source-over';
+  for (const st of STONES) {
+    const g = fx.createRadialGradient(ox + (st.x - st.r * 0.3) * s, oy + (st.y - st.r * 0.3) * s, 2,
+                                      ox + st.x * s, oy + st.y * s, st.r * s);
+    g.addColorStop(0, '#9a968c'); g.addColorStop(1, '#3d3b36');
+    fx.fillStyle = g; fx.beginPath(); fx.arc(ox + st.x * s, oy + st.y * s, st.r * s, 0, 7); fx.fill();
+  }
+  const c = Math.cos(rake.head), sn = Math.sin(rake.head), px = ox + rake.x * s, py = oy + rake.y * s;
+  fx.strokeStyle = '#7a4f2a'; fx.lineCap = 'round';
+  fx.lineWidth = 6 * s; fx.beginPath();
+  fx.moveTo(px + sn * RW * 0.55 * s, py - c * RW * 0.55 * s); fx.lineTo(px - sn * RW * 0.55 * s, py + c * RW * 0.55 * s); fx.stroke();
+  fx.lineWidth = 4 * s; fx.beginPath(); fx.moveTo(px, py); fx.lineTo(px + c * 200 * s, py + sn * 200 * s); fx.stroke();
+}
+
+/* ================= Main loop ================= */
+let view3D = null, last = performance.now(), T = 0;
+function loop(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now; T += dt;
+  const stamped = step(dt);
+  if (view3D) view3D(dt, T, stamped); else render2D();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ================= three.js scene ================= */
+function hash3(x, y, z) { const h = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return h - Math.floor(h); }
+function vnoise(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const xf = x - xi, yf = y - yi, zf = z - zi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+  const L = (a, b, t) => a + (b - a) * t;
+  const c = (i, j, k) => hash3(xi + i, yi + j, zi + k);
+  return L(L(L(c(0,0,0), c(1,0,0), u), L(c(0,1,0), c(1,1,0), u), v),
+           L(L(c(0,0,1), c(1,0,1), u), L(c(0,1,1), c(1,1,1), u), v), w);
+}
+function fbm(x, y, z) { return vnoise(x, y, z) * 0.55 + vnoise(x * 2.1, y * 2.1, z * 2.1) * 0.28 + vnoise(x * 4.3, y * 4.3, z * 4.3) * 0.17; }
+
+function init3D(THREE) {
+  const R = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  R.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5));
+  R.setSize(innerWidth, innerHeight);
+  R.toneMapping = THREE.ACESFilmicToneMapping;
+  R.toneMappingExposure = 1.0;
+  R.shadowMap.enabled = true;
+  R.shadowMap.type = THREE.PCFSoftShadowMap;
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x1d231b);
+  scene.fog = new THREE.Fog(0x1d231b, 30, 70);
+  const cam = new THREE.PerspectiveCamera(36, innerWidth / innerHeight, 0.1, 200);
+
+  scene.add(new THREE.HemisphereLight(0xe4ecff, 0x4a3c28, 0.85));
+  const sun = new THREE.DirectionalLight(0xfff0d8, 2.7);
+  sun.position.set(-13, 10, -7);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -16, right: 16, top: 13, bottom: -13, near: 1, far: 50 });
+  sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03; sun.shadow.radius = 3;
+  scene.add(sun, sun.target);
+
+  const canvasTex = (w, h, fn, srgb = true) => {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    fn(c.getContext('2d'), w, h);
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = R.capabilities.getMaxAnisotropy();
+    return t;
+  };
+  const noiseFill = (g, w, h, base, amp, specks) => {
+    const d = g.createImageData(w, h);
+    for (let i = 0; i < d.data.length; i += 4) {
+      let n = (Math.random() - 0.5) * amp;
+      if (Math.random() < specks) n -= 40 * Math.random();
+      d.data[i] = base[0] + n; d.data[i + 1] = base[1] + n; d.data[i + 2] = base[2] + n; d.data[i + 3] = 255;
+    }
+    g.putImageData(d, 0, 0);
+  };
+
+  // --- sand ---
+  const sandTex = canvasTex(256, 256, (g, w, h) => noiseFill(g, w, h, [238, 232, 218], 18, 0.01));
+  sandTex.repeat.set(5, 3.5);
+  const heightTex = new THREE.CanvasTexture(hc);
+  heightTex.colorSpace = THREE.NoColorSpace;
+  heightTex.anisotropy = R.capabilities.getMaxAnisotropy();
+  const sandMat = new THREE.MeshStandardMaterial({ color: 0xf4efe4, map: sandTex, bumpMap: heightTex, bumpScale: 3.5, roughness: 1, metalness: 0 });
+  sandMat.onBeforeCompile = sh => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>',
+      '#include <map_fragment>\n float hgt = texture2D(bumpMap, vBumpMapUv).x;\n diffuseColor.rgb *= mix(0.8, 1.04, smoothstep(0.3, 0.92, hgt));');
+  };
+  const sandGeo = new THREE.PlaneGeometry(WX, WZ); sandGeo.rotateX(-Math.PI / 2);
+  const sand = new THREE.Mesh(sandGeo, sandMat);
+  sand.receiveShadow = true;
+  scene.add(sand);
+
+  // --- wooden frame ---
+  const woodTex = canvasTex(512, 64, (g, w, h) => {
+    g.fillStyle = '#7a5332'; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 70; i++) {
+      const y = Math.random() * h, a = 0.05 + Math.random() * 0.12;
+      g.strokeStyle = Math.random() < 0.5 ? `rgba(40,22,10,${a})` : `rgba(190,140,90,${a})`;
+      g.lineWidth = 0.5 + Math.random() * 2;
+      g.beginPath(); g.moveTo(0, y);
+      for (let x = 0; x <= w; x += 16) g.lineTo(x, y + Math.sin(x * 0.02 + i) * 2.5);
+      g.stroke();
+    }
+  });
+  const frameMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.75, color: 0xb08a68 });
+  const T_ = 0.45, FH = 0.4;
+  const board = (len, x, z, rot) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(len, FH, T_), frameMat);
+    m.position.set(x, FH / 2 - 0.15, z); m.rotation.y = rot;
+    m.castShadow = m.receiveShadow = true; scene.add(m);
+  };
+  board(WX + 2 * T_, 0, -WZ / 2 - T_ / 2, 0);
+  board(WX + 2 * T_, 0, WZ / 2 + T_ / 2, 0);
+  board(WZ, -WX / 2 - T_ / 2, 0, Math.PI / 2);
+  board(WZ, WX / 2 + T_ / 2, 0, Math.PI / 2);
+
+  // --- surrounding ground (moss and gravel) ---
+  const groundTex = canvasTex(256, 256, (g, w, h) => {
+    noiseFill(g, w, h, [58, 66, 44], 30, 0.05);
+    for (let i = 0; i < 300; i++) {
+      g.fillStyle = `rgba(${90 + Math.random() * 40},${100 + Math.random() * 40},${60 + Math.random() * 20},0.35)`;
+      g.beginPath(); g.arc(Math.random() * w, Math.random() * h, 1 + Math.random() * 4, 0, 7); g.fill();
+    }
+  });
+  groundTex.repeat.set(36, 36);
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(140, 140), new THREE.MeshStandardMaterial({ map: groundTex, roughness: 1 }));
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.15; ground.receiveShadow = true;
+  scene.add(ground);
+
+  // --- stones ---
+  const indexed = geo => {
+    const p = geo.attributes.position, map = new Map(), verts = [], idx = [];
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      const key = `${x.toFixed(4)},${y.toFixed(4)},${z.toFixed(4)}`;
+      let k = map.get(key);
+      if (k === undefined) { k = verts.length / 3; map.set(key, k); verts.push(x, y, z); }
+      idx.push(k);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    g.setIndex(idx);
+    return g;
+  };
+  const stoneBases = [0x8d8a82, 0x6f6c66, 0x7f786d, 0x66625c];
+  const stoneTops = [];
+  STONES.forEach((s, i) => {
+    const rw = s.r / PPU, off = i * 13.7 + 3.1;
+    const geo = indexed(new THREE.IcosahedronGeometry(1, 14));
+    const pos = geo.attributes.position, col = new Float32Array(pos.count * 3);
+    const base = new THREE.Color(stoneBases[i % 4]), lichen = new THREE.Color(0x8a9160), c = new THREE.Color();
+    let top = 0;
+    for (let v = 0; v < pos.count; v++) {
+      let x = pos.getX(v), y = pos.getY(v), z = pos.getZ(v);
+      const n = fbm(x * 1.5 + off, y * 1.5, z * 1.5 - off);
+      const k = 0.84 + 0.28 * n;
+      x *= k; y *= k; z *= k;
+      if (y < 0) y *= 0.3;
+      x *= rw / 1.12; z *= rw * 0.86 / 1.12; y *= rw * s.hf;
+      pos.setXYZ(v, x, y, z);
+      top = Math.max(top, y);
+      const m = fbm(x * 3 + 9, y * 3, z * 3 + off);
+      c.copy(base).multiplyScalar(0.62 + 0.6 * m + 0.12 * y / rw);
+      const l = fbm(x * 2.2 - off, y * 2.2 + 4, z * 2.2);
+      if (l > 0.6 && y > 0.05) c.lerp(lichen, Math.min(0.55, (l - 0.6) * 4));
+      col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88 }));
+    mesh.position.set((s.x - W / 2) / PPU, -0.04, (s.y - H / 2) / PPU);
+    mesh.rotation.y = i * 1.7 + 0.4;
+    mesh.castShadow = mesh.receiveShadow = true;
+    scene.add(mesh);
+    stoneTops.push(top);
+
+    const mg = indexed(new THREE.IcosahedronGeometry(1, 8)), mp = mg.attributes.position;
+    for (let v = 0; v < mp.count; v++) {
+      const x = mp.getX(v), y = mp.getY(v), z = mp.getZ(v);
+      const k = 1 + 0.06 * (fbm(x * 3 + off, y * 3, z * 3) - 0.5);
+      mp.setXYZ(v, x * rw * 1.03 * k / 1.0, Math.max(y, -0.2) * 0.13, z * rw * 0.9 * k);
+    }
+    mg.computeVertexNormals();
+    const moss = new THREE.Mesh(mg, new THREE.MeshStandardMaterial({ color: 0x4d6a2a, roughness: 1 }));
+    moss.position.copy(mesh.position).setY(0);
+    moss.rotation.y = mesh.rotation.y;
+    moss.receiveShadow = true;
+    scene.add(moss);
+  });
+
+  // --- the rake ---
+  const rakeMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xd4a77a, roughness: 0.65 });
+  const rakeG = new THREE.Group(), rw = RW / PPU;
+  const add = (geo, x, y, z) => { const m = new THREE.Mesh(geo, rakeMat); m.position.set(x, y, z); m.castShadow = true; rakeG.add(m); return m; };
+  add(new THREE.BoxGeometry(0.1, 0.09, rw + 0.14), 0, 0.22, 0);
+  for (let k = 0; k < TINES; k++) add(new THREE.CylinderGeometry(0.022, 0.013, 0.22, 6), 0, 0.1, ((k + 0.5) / TINES - 0.5) * rw);
+  const between = (a, b, r) => {
+    const d = new THREE.Vector3().subVectors(b, a), m = add(new THREE.CylinderGeometry(r, r, d.length(), 8), 0, 0, 0);
+    m.position.copy(a).addScaledVector(d, 0.5);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  };
+  const el = 0.6, HL = 4.3, hb = new THREE.Vector3(0, 0.22, 0), hdir = new THREE.Vector3(Math.cos(el), Math.sin(el), 0);
+  between(hb, hb.clone().addScaledVector(hdir, HL), 0.036);
+  const brace = hb.clone().addScaledVector(hdir, 0.55);
+  between(new THREE.Vector3(0, 0.24, rw * 0.36), brace, 0.016);
+  between(new THREE.Vector3(0, 0.24, -rw * 0.36), brace, 0.016);
+  scene.add(rakeG);
+
+  // --- shrubs around the garden ---
+  const leafCols = [0x2f4a22, 0x3b5a28, 0x27401d, 0x46642c];
+  const shrub = (x, z, s) => {
+    for (let i = 0; i < 7; i++) {
+      const m = new THREE.Mesh(new THREE.IcosahedronGeometry(s * (0.5 + Math.random() * 0.5), 1),
+        new THREE.MeshStandardMaterial({ color: leafCols[i % 4], roughness: 0.95, flatShading: true }));
+      m.position.set(x + (Math.random() - 0.5) * s * 1.6, s * (0.3 + Math.random() * 0.5), z + (Math.random() - 0.5) * s * 1.6);
+      m.scale.y = 0.75; m.castShadow = m.receiveShadow = true; scene.add(m);
+    }
+  };
+  shrub(-12.4, -8.6, 1.5); shrub(12.6, -8.2, 1.2); shrub(-12.8, 6.5, 1.1); shrub(13.2, 8.4, 1.6); shrub(2, -9.6, 1.0);
+
+  // --- drifting maple leaves keep the air alive ---
+  const NL = 26, leafGeo = new THREE.PlaneGeometry(0.16, 0.12);
+  const leaves = new THREE.InstancedMesh(leafGeo, new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 0.8 }), NL);
+  const lf = [], dummy = new THREE.Object3D(), lc = new THREE.Color();
+  const spawn = (l, init) => {
+    l.x = (Math.random() - 0.5) * 26 - 3; l.z = (Math.random() - 0.5) * 18;
+    l.y = init ? Math.random() * 7 : 6 + Math.random() * 2; l.rest = 0;
+    l.vx = 0.25 + Math.random() * 0.3; l.ph = Math.random() * 6.28; l.spin = 1 + Math.random() * 2;
+  };
+  for (let i = 0; i < NL; i++) {
+    const l = {}; spawn(l, true); lf.push(l);
+    leaves.setColorAt(i, lc.setHSL(0.02 + Math.random() * 0.08, 0.75, 0.38 + Math.random() * 0.15));
+  }
+  leaves.castShadow = true;
+  scene.add(leaves);
+
+  // --- camera & per-frame update ---
+  const look = new THREE.Vector3(0, 0, 0.4), tgt = new THREE.Vector3();
+  const resize = () => { R.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); };
+  addEventListener('resize', resize);
+
+  let uploadSkip = 0;
+  view3D = (dt, t, stamped) => {
+    if (stamped && ++uploadSkip >= 1) { heightTex.needsUpdate = true; uploadSkip = 0; }
+
+    const wx = (rake.x - W / 2) / PPU, wz = (rake.y - H / 2) / PPU;
+    let clear = 0.3;
+    STONES.forEach((s, i) => {
+      const d = Math.hypot(rake.x - s.x, rake.y - s.y);
+      if (d < s.r + 45) clear = Math.max(clear, stoneTops[i] + 0.3);
+    });
+    const onSand = rake.x > 0 && rake.x < W && rake.y > 0 && rake.y < H;
+    rakeG.position.set(wx, (onSand ? -0.02 : 0.12) + rake.lift * clear, wz);
+    rakeG.rotation.y = -rake.head;
+    rakeG.rotation.z = rake.lift * 0.06 - 0.02;
+
+    for (let i = 0; i < NL; i++) {
+      const l = lf[i];
+      if (l.y > 0.02) {
+        l.y -= dt * (0.35 + 0.15 * Math.sin(t * 1.3 + l.ph));
+        l.x += dt * (l.vx + 0.3 * Math.sin(t * 0.7 + l.ph));
+        l.z += dt * 0.25 * Math.cos(t * 0.5 + l.ph);
+      } else if ((l.rest += dt) > 5) spawn(l, false);
+      const fall = l.y > 0.02;
+      dummy.position.set(l.x, Math.max(l.y, 0.02), l.z);
+      dummy.rotation.set(fall ? Math.sin(t * l.spin + l.ph) * 1.2 : -Math.PI / 2, t * 0.4 * l.spin * (fall ? 1 : 0) + l.ph, fall ? Math.cos(t * l.spin) * 0.8 : 0);
+      const fade = fall ? 1 : Math.max(0, 1 - Math.max(0, l.rest - 4));
+      dummy.scale.setScalar(fade);
+      dummy.updateMatrix();
+      leaves.setMatrixAt(i, dummy.matrix);
+    }
+    leaves.instanceMatrix.needsUpdate = true;
+
+    const vf = cam.fov * Math.PI / 180, hf = 2 * Math.atan(Math.tan(vf / 2) * cam.aspect);
+    const dist = Math.max(13.8 / (2 * Math.tan(vf / 2)), 19.5 / (2 * Math.tan(hf / 2))) * (1 + 0.05 * Math.sin(t * 0.07));
+    const az = Math.sin(t * 0.031) * 0.3, elv = 0.98 + 0.07 * Math.sin(t * 0.047 + 1);
+    tgt.set(wx * 0.15, 0, 0.4 + wz * 0.12);
+    look.lerp(tgt, Math.min(1, dt * 0.6));
+    cam.position.set(look.x + dist * Math.cos(elv) * Math.sin(az), dist * Math.sin(elv), look.z + dist * Math.cos(elv) * Math.cos(az));
+    cam.lookAt(look);
+    R.render(scene, cam);
+  };
+  resize();
+  document.body.insertBefore(R.domElement, fb);
+  fb.style.display = 'none';
+}
+
+const CDNS = ['https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
+              'https://unpkg.com/three@0.160.0/build/three.module.js'];
+(async () => {
+  for (const url of CDNS) {
+    try { init3D(await import(url)); return; }
+    catch (e) { console.warn('three.js load failed from', url, e); }
+  }
+})();
+</script>
+</body>
+</html>

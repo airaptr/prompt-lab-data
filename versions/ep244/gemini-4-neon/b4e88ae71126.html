@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Crystal Growth in a Glass Jar</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, #182038 0%, #0b0e1a 58%, #05060c 100%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #hud {
+      position: fixed;
+      left: 20px;
+      bottom: 18px;
+      color: rgba(220, 232, 255, 0.55);
+      font-size: 11px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      pointer-events: none;
+      user-select: none;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">Supersaturated Solution &middot; Crystal Growth</div>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- Renderer & Scene ---
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.22;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x090d1a, 0.048);
+
+    const camera = new THREE.PerspectiveCamera(
+      38,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100
+    );
+    camera.position.set(0, 2.5, 8.2);
+
+    // --- Deterministic PRNG for reproducible, balanced crystal composition ---
+    function createRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rand = createRng(42071);
+
+    // --- Procedural Studio Environment Map (crisp reflections for glass & crystal facets) ---
+    function buildStudioEnvMap() {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+
+      const envScene = new THREE.Scene();
+      envScene.background = new THREE.Color(0x0b1020);
+
+      // Soft studio dome gradient
+      const domeGeo = new THREE.SphereGeometry(28, 32, 24);
+      const domeMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        uniforms: {},
+        vertexShader: `
+          varying vec3 vPos;
+          void main() {
+            vPos = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vPos;
+          void main() {
+            float h = vPos.y * 0.5 + 0.5;
+            vec3 bottom = vec3(0.03, 0.04, 0.08);
+            vec3 mid = vec3(0.08, 0.12, 0.24);
+            vec3 top = vec3(0.18, 0.24, 0.42);
+            vec3 col = mix(bottom, mid, smoothstep(0.0, 0.48, h));
+            col = mix(col, top, smoothstep(0.48, 1.0, h));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+      envScene.add(new THREE.Mesh(domeGeo, domeMat));
+
+      // Bright softbox strips & pinpoint specular sources for sharp crystal facet flashes
+      const panels = [
+        { pos: [10, 8, 9], scale: [4.5, 9.0, 1], color: 0xfff8ef, intensity: 5.5 },
+        { pos: [-11, 6, 6], scale: [3.2, 10.0, 1], color: 0x99e6ff, intensity: 4.8 },
+        { pos: [2, 12, -10], scale: [9.0, 3.0, 1], color: 0xd4b3ff, intensity: 4.2 },
+        { pos: [-8, 3, -11], scale: [2.8, 7.0, 1], color: 0xffd2a6, intensity: 3.4 },
+        { pos: [11, 2, -6], scale: [2.2, 6.5, 1], color: 0x70d6ff, intensity: 3.8 },
+        // Small ultra-bright studio pinpoints for diamond-like facet glints
+        { pos: [6, 11, 6], scale: [1.1, 1.1, 1], color: 0xffffff, intensity: 12.0 },
+        { pos: [-6, 10, -4], scale: [1.0, 1.0, 1], color: 0xe6f9ff, intensity: 11.0 },
+        { pos: [0, 14, 2], scale: [2.5, 2.5, 1], color: 0xffffff, intensity: 7.5 }
+      ];
+
+      const panelGeo = new THREE.PlaneGeometry(1, 1);
+      for (const p of panels) {
+        const mat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(p.color).multiplyScalar(p.intensity),
+          side: THREE.DoubleSide
+        });
+        const mesh = new THREE.Mesh(panelGeo, mat);
+        mesh.position.set(...p.pos);
+        mesh.scale.set(...p.scale);
+        mesh.lookAt(0, 0, 0);
+        envScene.add(mesh);
+      }
+
+      const envRT = pmrem.fromScene(envScene, 0.02);
+      pmrem.dispose();
+      return envRT.texture;
+    }
+
+    const envMap = buildStudioEnvMap();
+    scene.environment = envMap;
+
+    // --- Lights ---
+    const ambientLight = new THREE.AmbientLight(0x3a4a72, 0.65);
+    scene.add(ambientLight);
+
+    const keyLight = new THREE.DirectionalLight(0xfff5e8, 2.4);
+    keyLight.position.set(5.5, 9.5, 6.5);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.near = 1;
+    keyLight.shadow.camera.far = 25;
+    keyLight.shadow.camera.left = -5;
+    keyLight.shadow.camera.right = 5;
+    keyLight.shadow.camera.top = 6;
+    keyLight.shadow.camera.bottom = -4;
+    keyLight.shadow.bias = -0.0005;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x7ae5ff, 1.8);
+    rimLight.position.set(-7.0, 5.0, -4.5);
+    scene.add(rimLight);
+
+    const accentLight = new THREE.DirectionalLight(0xc78bff, 1.35);
+    accentLight.position.set(3.0, 3.5, -7.5);
+    scene.add(accentLight);
+
+    // Internal jewel glow light inside the jar
+    const innerGlowLight = new THREE.PointLight(0x7cc8ff, 1.6, 8, 1.6);
+    innerGlowLight.position.set(0, 1.7, 0);
+    scene.add(innerGlowLight);
+
+    // --- Tabletop with Animated Prismatic Caustics ---
+    const tableGroup = new THREE.Group();
+    scene.add(tableGroup);
+
+    const tableGeo = new THREE.CircleGeometry(14, 72);
+    const tableMat = new THREE.MeshStandardMaterial({
+      color: 0x0e1320,
+      roughness: 0.24,
+      metalness: 0.25,
+      envMapIntensity: 0.85
+    });
+    const tableMesh = new THREE.Mesh(tableGeo, tableMat);
+    tableMesh.rotation.x = -Math.PI / 2;
+    tableMesh.receiveShadow = true;
+    tableGroup.add(tableMesh);
+
+    // Subtle procedural caustic light pool cast around the jar base
+    const causticUniforms = {
+      uTime: { value: 0 },
+      uIntensity: { value: 0.72 }
+    };
+    const causticMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: causticUniforms,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uIntensity;
+        varying vec2 vUv;
+
+        float causticPattern(vec2 p, float t) {
+          float v = 0.0;
+          for (int i = 0; i < 4; i++) {
+            float fi = float(i) + 1.0;
+            float a = t * (0.18 + fi * 0.07) + fi * 1.4;
+            vec2 dir = vec2(cos(a), sin(a));
+            v += sin(dot(p, dir) * (5.5 + fi * 2.1) + t * 0.6 + fi);
+          }
+          return pow(abs(v * 0.25), 2.2);
+        }
+
+        void main() {
+          vec2 p = (vUv - 0.5) * 2.0;
+          float r = length(p);
+          float angle = atan(p.y, p.x);
+
+          // Ring & refracted petal lobes outside and beneath the glass base
+          float ring = smoothstep(0.18, 0.42, r) * (1.0 - smoothstep(0.45, 0.96, r));
+          float core = (1.0 - smoothstep(0.0, 0.44, r)) * 0.55;
+
+          float c1 = causticPattern(p * 1.8, uTime);
+          float c2 = causticPattern(p * 1.85 + vec2(0.06, -0.05), uTime * 1.05 + 0.5);
+          float spokes = 0.65 + 0.35 * sin(angle * 7.0 + uTime * 0.35) * cos(angle * 5.0 - uTime * 0.25);
+
+          vec3 colA = vec3(0.32, 0.80, 1.0) * c1;
+          vec3 colB = vec3(0.68, 0.42, 1.0) * c2;
+          vec3 colC = vec3(0.95, 0.98, 1.0) * pow(c1 * c2, 1.1) * 1.6;
+
+          vec3 color = (colA + colB + colC) * (ring * spokes + core) * uIntensity;
+          float alpha = clamp(length(color), 0.0, 0.85);
+          gl_FragColor = vec4(color, alpha);
+        }
+      `
+    });
+    const causticMesh = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 7.2), causticMat);
+    causticMesh.rotation.x = -Math.PI / 2;
+    causticMesh.position.y = 0.004;
+    tableGroup.add(causticMesh);
+
+    // --- Glass Jar Assembly ---
+    const jarGroup = new THREE.Group();
+    scene.add(jarGroup);
+
+    const JAR_RADIUS = 1.48;
+    const JAR_HEIGHT = 3.85;
+    const LIQUID_HEIGHT = 3.12;
+
+    // Lathe profile for a classic apothecary / mason jar
+    const outerPoints = [
+      new THREE.Vector2(0.0, 0.02),
+      new THREE.Vector2(1.18, 0.02),
+      new THREE.Vector2(1.38, 0.08),
+      new THREE.Vector2(1.48, 0.24),
+      new THREE.Vector2(1.49, 2.85),
+      new THREE.Vector2(1.46, 3.12),
+      new THREE.Vector2(1.26, 3.36),
+      new THREE.Vector2(1.14, 3.50),
+      new THREE.Vector2(1.14, 3.74),
+      new THREE.Vector2(1.20, 3.78),
+      new THREE.Vector2(1.20, 3.86),
+      new THREE.Vector2(1.10, 3.88),
+      new THREE.Vector2(1.06, 3.82)
+    ];
+
+    const jarOuterGeo = new THREE.LatheGeometry(outerPoints, 64);
+
+    // Inner glass surface (slightly inset for subtle double-wall refraction look)
+    const innerPoints = [
+      new THREE.Vector2(0.0, 0.18),
+      new THREE.Vector2(1.12, 0.18),
+      new THREE.Vector2(1.32, 0.24),
+      new THREE.Vector2(1.39, 0.36),
+      new THREE.Vector2(1.40, 2.84),
+      new THREE.Vector2(1.37, 3.08),
+      new THREE.Vector2(1.18, 3.32),
+      new THREE.Vector2(1.06, 3.48),
+      new THREE.Vector2(1.06, 3.82)
+    ];
+    const jarInnerGeo = new THREE.LatheGeometry(innerPoints, 64);
+
+    const glassOuterMat = new THREE.MeshPhysicalMaterial({
+      color: 0xdff4ff,
+      transparent: true,
+      opacity: 0.16,
+      roughness: 0.035,
+      metalness: 0.06,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.02,
+      reflectivity: 1.0,
+      ior: 1.52,
+      envMapIntensity: 2.35,
+      depthWrite: false,
+      side: THREE.FrontSide
+    });
+
+    const glassInnerMat = new THREE.MeshPhysicalMaterial({
+      color: 0xcbe8ff,
+      transparent: true,
+      opacity: 0.08,
+      roughness: 0.06,
+      metalness: 0.04,
+      envMapIntensity: 1.4,
+      depthWrite: false,
+      side: THREE.BackSide
+    });
+
+    const jarOuterMesh = new THREE.Mesh(jarOuterGeo, glassOuterMat);
+    jarOuterMesh.renderOrder = 30;
+    jarGroup.add(jarOuterMesh);
+
+    const jarInnerMesh = new THREE.Mesh(jarInnerGeo, glassInnerMat);
+    jarInnerMesh.renderOrder = 22;
+    jarGroup.add(jarInnerMesh);
+
+    // Thick glass base disc (adds realistic luminous glass bottom)
+    const baseGlassGeo = new THREE.CylinderGeometry(1.36, 1.32, 0.16, 56);
+    const baseGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0xbfe7ff,
+      transparent: true,
+      opacity: 0.26,
+      roughness: 0.08,
+      metalness: 0.08,
+      clearcoat: 1.0,
+      envMapIntensity: 2.2,
+      depthWrite: false
+    });
+    const baseGlassMesh = new THREE.Mesh(baseGlassGeo, baseGlassMat);
+    baseGlassMesh.position.y = 0.095;
+    baseGlassMesh.renderOrder = 18;
+    jarGroup.add(baseGlassMesh);
+
+    // Threaded neck glass rings for mason-jar realism
+    const threadMat = new THREE.MeshPhysicalMaterial({
+      color: 0xe8f7ff,
+      transparent: true,
+      opacity: 0.25,
+      roughness: 0.05,
+      clearcoat: 1.0,
+      envMapIntensity: 2.5,
+      depthWrite: false
+    });
+    for (let i = 0; i < 2; i++) {
+      const threadGeo = new THREE.TorusGeometry(1.16, 0.024, 12, 56);
+      const threadMesh = new THREE.Mesh(threadGeo, threadMat);
+      threadMesh.rotation.x = Math.PI / 2 + 0.035;
+      threadMesh.position.y = 3.58 + i * 0.11;
+      threadMesh.renderOrder = 31;
+      jarGroup.add(threadMesh);
+    }
+
+    // Crisp specular rim lip highlight at jar opening
+    const lipGeo = new THREE.TorusGeometry(1.13, 0.036, 16, 64);
+    const lipMesh = new THREE.Mesh(lipGeo, threadMat);
+    lipMesh.rotation.x = Math.PI / 2;
+    lipMesh.position.y = 3.85;
+    lipMesh.renderOrder = 32;
+    jarGroup.add(lipMesh);
+
+    // --- Supersaturated Liquid & Curved Meniscus ---
+    const liquidGeo = new THREE.CylinderGeometry(1.375, 1.375, LIQUID_HEIGHT - 0.18, 56, 1, true);
+    const liquidMat = new THREE.MeshPhysicalMaterial({
+      color: 0x3b86c9,
+      transparent: true,
+      opacity: 0.12,
+      roughness: 0.08,
+      metalness: 0.02,
+      envMapIntensity: 1.2,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const liquidMesh = new THREE.Mesh(liquidGeo, liquidMat);
+    liquidMesh.position.y = 0.18 + (LIQUID_HEIGHT - 0.18) / 2;
+    liquidMesh.renderOrder = 16;
+    jarGroup.add(liquidMesh);
+
+    // Liquid top surface disc
+    const surfaceGeo = new THREE.CircleGeometry(1.375, 56);
+    const surfaceMat = new THREE.MeshPhysicalMaterial({
+      color: 0x7ac7ff,
+      transparent: true,
+      opacity: 0.22,
+      roughness: 0.04,
+      metalness: 0.1,
+      clearcoat: 1.0,
+      envMapIntensity: 2.4,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const surfaceMesh = new THREE.Mesh(surfaceGeo, surfaceMat);
+    surfaceMesh.rotation.x = -Math.PI / 2;
+    surfaceMesh.position.y = LIQUID_HEIGHT;
+    surfaceMesh.renderOrder = 19;
+    jarGroup.add(surfaceMesh);
+
+    // Bright meniscus ring where liquid curves up against the glass wall
+    const meniscusGeo = new THREE.TorusGeometry(1.355, 0.032, 14, 64);
+    const meniscusMat = new THREE.MeshPhysicalMaterial({
+      color: 0xc2ecff,
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.04,
+      clearcoat: 1.0,
+      envMapIntensity: 2.8,
+      depthWrite: false
+    });
+    const meniscusMesh = new THREE.Mesh(meniscusGeo, meniscusMat);
+    meniscusMesh.rotation.x = Math.PI / 2;
+    meniscusMesh.position.y = LIQUID_HEIGHT + 0.015;
+    meniscusMesh.renderOrder = 25;
+    jarGroup.add(meniscusMesh);
+
+    // --- Wooden Craft Stick Resting Across the Jar Rim ---
+    const stickGeo = new THREE.BoxGeometry(3.25, 0.11, 0.28);
+    // Subtle wood grain procedural texture
+    const woodCanvas = document.createElement('canvas');
+    woodCanvas.width = 256;
+    woodCanvas.height = 64;
+    const wctx = woodCanvas.getContext('2d');
+    wctx.fillStyle = '#b98956';
+    wctx.fillRect(0, 0, 256, 64);
+    for (let y = 0; y < 64; y++) {
+      const shade = 155 + Math.floor(Math.sin(y * 0.45) * 16 + (rand() - 0.5) * 14);
+      wctx.fillStyle = `rgb(${shade + 25}, ${shade - 10}, ${shade - 52})`;
+      wctx.fillRect(0, y, 256, 1.5);
+    }
+    const woodTex = new THREE.CanvasTexture(woodCanvas);
+    woodTex.colorSpace = THREE.SRGBColorSpace;
+
+    const stickMat = new THREE.MeshStandardMaterial({
+      map: woodTex,
+      roughness: 0.72,
+      metalness: 0.04
+    });
+    const stickMesh = new THREE.Mesh(stickGeo, stickMat);
+    stickMesh.position.set(0, 3.94, 0);
+    stickMesh.rotation.y = 0.25;
+    stickMesh.castShadow = true;
+    stickMesh.receiveShadow = true;
+    jarGroup.add(stickMesh);
+
+    // --- Twisted Cotton Twine String ---
+    const stringTopY = 3.94;
+    const stringBottomY = 0.62;
+    const stringCurvePoints = [];
+    const stringSegs = 28;
+    for (let i = 0; i <= stringSegs; i++) {
+      const f = i / stringSegs;
+      const y = THREE.MathUtils.lerp(stringTopY, stringBottomY, f);
+      // Gentle natural organic sway in the twine
+      const swayX = Math.sin(f * Math.PI * 2.0) * 0.022 * Math.sin(f * Math.PI);
+      const swayZ = Math.cos(f * Math.PI * 1.5) * 0.018 * Math.sin(f * Math.PI);
+      stringCurvePoints.push(new THREE.Vector3(swayX, y, swayZ));
+    }
+    const stringCurve = new THREE.CatmullRomCurve3(stringCurvePoints);
+    const stringGeo = new THREE.TubeGeometry(stringCurve, 48, 0.022, 8, false);
+    const stringMat = new THREE.MeshStandardMaterial({
+      color: 0xe8dec8,
+      roughness: 0.92,
+      metalness: 0.0
+    });
+    const stringMesh = new THREE.Mesh(stringGeo, stringMat);
+    stringMesh.castShadow = true;
+    jarGroup.add(stringMesh);
+
+    // Twine knot wrapped around the wooden stick
+    const knotMat = stringMat;
+    for (let i = -1; i <= 1; i++) {
+      const wrapGeo = new THREE.TorusGeometry(0.155, 0.024, 8, 20);
+      const wrap = new THREE.Mesh(wrapGeo, knotMat);
+      wrap.position.set(i * 0.036, 3.94, 0);
+      wrap.rotation.y = Math.PI / 2 + 0.25;
+      wrap.scale.set(1.0, 0.56, 1.0);
+      jarGroup.add(wrap);
+    }
+
+    // Tiny brass seed-weight ring tied at the bottom end of the string
+    const weightGeo = new THREE.TorusGeometry(0.085, 0.026, 10, 24);
+    const weightMat = new THREE.MeshStandardMaterial({
+      color: 0xd4a957,
+      roughness: 0.32,
+      metalness: 0.85
+    });
+    const weightMesh = new THREE.Mesh(weightGeo, weightMat);
+    weightMesh.position.set(0, stringBottomY - 0.05, 0);
+    weightMesh.rotation.y = 0.6;
+    jarGroup.add(weightMesh);
+
+    // --- Sharp-Faceted Crystal Geometry Generator ---
+    function createCrystalGeometry(sides, baseR, topR, bodyH, tipH, tipSkewX, tipSkewZ) {
+      const positions = [];
+      const baseVerts = [];
+      const shoulderVerts = [];
+
+      // Slight natural crystallographic irregularity in facet widths (still flat & clean)
+      const angles = [];
+      let totalWeight = 0;
+      const weights = [];
+      for (let i = 0; i < sides; i++) {
+        const w = 0.82 + rand() * 0.36;
+        weights.push(w);
+        totalWeight += w;
+      }
+      let acc = 0;
+      for (let i = 0; i < sides; i++) {
+        angles.push((acc / totalWeight) * Math.PI * 2);
+        acc += weights[i];
+      }
+
+      for (let i = 0; i < sides; i++) {
+        const a = angles[i];
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        baseVerts.push(new THREE.Vector3(ca * baseR, 0, sa * baseR));
+        // Slight stepped shoulder height variation for natural quartz termination
+        const shY = bodyH * (0.94 + (i % 2) * 0.06);
+        shoulderVerts.push(new THREE.Vector3(ca * topR, shY, sa * topR));
+      }
+
+      const apex = new THREE.Vector3(tipSkewX, bodyH + tipH, tipSkewZ);
+      const baseCenter = new THREE.Vector3(0, 0, 0);
+
+      function pushTri(a, b, c) {
+        positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+      }
+
+      for (let i = 0; i < sides; i++) {
+        const next = (i + 1) % sides;
+        const b0 = baseVerts[i];
+        const b1 = baseVerts[next];
+        const s0 = shoulderVerts[i];
+        const s1 = shoulderVerts[next];
+
+        // Prism side face (outward-facing CCW winding)
+        pushTri(b0, s1, b1);
+        pushTri(b0, s0, s1);
+
+        // Pyramid termination face (outward-facing CCW winding)
+        pushTri(s0, apex, s1);
+
+        // Base cap (outward-facing downward)
+        pushTri(baseCenter, b0, b1);
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.computeVertexNormals();
+      geo.userData.tipY = bodyH + tipH;
+      return geo;
+    }
+
+    // Pre-generate a diverse library of crisp faceted crystal geometries
+    const crystalGeometries = [];
+    for (let i = 0; i < 14; i++) {
+      const sides = i % 5 === 0 ? 5 : 6;
+      const baseR = 0.14 + (i % 4) * 0.035;
+      const topR = baseR * (0.78 + rand() * 0.18);
+      const bodyH = 0.55 + rand() * 0.55;
+      const tipH = 0.24 + rand() * 0.26;
+      const skewX = (rand() - 0.5) * 0.04;
+      const skewZ = (rand() - 0.5) * 0.04;
+      crystalGeometries.push(createCrystalGeometry(sides, baseR, topR, bodyH, tipH, skewX, skewZ));
+    }
+
+    // Jewel-tone crystal materials with razor-sharp flat faces & iridescence
+    const crystalPalettes = [
+      { color: 0x5be3ff, emissive: 0x0b3a59, iridescence: 0.90, roughness: 0.03 }, // Aquamarine
+      { color: 0x3a9cff, emissive: 0x092452, iridescence: 0.85, roughness: 0.035 }, // Sapphire
+      { color: 0x9b6bff, emissive: 0x240f52, iridescence: 0.92, roughness: 0.03 }, // Amethyst
+      { color: 0x7df5ff, emissive: 0x10445c, iridescence: 0.95, roughness: 0.025 }, // Ice Diamond
+      { color: 0xc28cff, emissive: 0x2a124a, iridescence: 0.88, roughness: 0.035 }, // Lavender Quartz
+      { color: 0x2fd1e8, emissive: 0x073447, iridescence: 0.82, roughness: 0.04 }  // Deep Cyan
+    ];
+
+    const crystalMaterials = crystalPalettes.map((p) =>
+      new THREE.MeshPhysicalMaterial({
+        color: p.color,
+        emissive: p.emissive,
+        emissiveIntensity: 0.52,
+        roughness: p.roughness,
+        metalness: 0.10,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.015,
+        reflectivity: 1.0,
+        ior: 1.62,
+        iridescence: p.iridescence,
+        iridescenceIOR: 1.48,
+        iridescenceThicknessRange: [180, 520],
+        envMapIntensity: 2.65,
+        flatShading: true
+      })
+    );
+
+    // --- Populate Crystal Clusters Along the String & Jar Floor ---
+    const crystalGroup = new THREE.Group();
+    jarGroup.add(crystalGroup);
+
+    const crystals = []; // { mesh, targetScale, initialFrac, delay, duration, tipLocal, normalLocal, isSparkleHost }
+    const upVec = new THREE.Vector3(0, 1, 0);
+
+    function addCrystal({
+      pos,
+      dir,
+      scaleR,
+      scaleH,
+      initialFrac,
+      delay,
+      duration,
+      matIdx,
+      isSparkleHost
+    }) {
+      const geo = crystalGeometries[Math.floor(rand() * crystalGeometries.length)];
+      const mat = crystalMaterials[matIdx !== undefined ? matIdx : Math.floor(rand() * crystalMaterials.length)];
+      const tipY = geo.userData.tipY || 1.0;
+
+      // Ensure mature crystals stay cleanly inside the glass jar walls and below the liquid surface
+      const normDir = dir.clone().normalize();
+      const horizReach = Math.hypot(normDir.x, normDir.z);
+      const startR = Math.hypot(pos.x, pos.z);
+      let clampedH = scaleH;
+      if (horizReach > 0.05) {
+        const maxRadialLen = Math.max(0.18, (1.16 - startR) / horizReach);
+        clampedH = Math.min(clampedH, maxRadialLen / (tipY * 1.15));
+      }
+      if (normDir.y > 0.05) {
+        const maxUpLen = Math.max(0.18, (LIQUID_HEIGHT - 0.10 - pos.y) / normDir.y);
+        clampedH = Math.min(clampedH, maxUpLen / (tipY * 1.15));
+      }
+      if (normDir.y < -0.05) {
+        const maxDownLen = Math.max(0.18, (pos.y - 0.22) / (-normDir.y));
+        clampedH = Math.min(clampedH, maxDownLen / (tipY * 1.15));
+      }
+
+      const mesh = new THREE.Mesh(geo, mat);
+
+      mesh.position.copy(pos);
+      const q = new THREE.Quaternion().setFromUnitVectors(upVec, normDir);
+      // Random spin around crystal axis so facets catch light at diverse angles
+      const spin = new THREE.Quaternion().setFromAxisAngle(upVec, rand() * Math.PI * 2);
+      mesh.quaternion.copy(q).multiply(spin);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+
+      // Start immediately at initialFrac so the scene looks lush & finished on frame 1
+      const initR = Math.max(0.001, scaleR * (0.35 + 0.65 * initialFrac));
+      const initH = Math.max(0.001, clampedH * initialFrac);
+      mesh.scale.set(initR, initH, initR);
+
+      crystalGroup.add(mesh);
+
+      crystals.push({
+        mesh,
+        scaleR,
+        scaleH: clampedH,
+        initialFrac,
+        delay,
+        duration,
+        isSparkleHost: !!isSparkleHost,
+        facetNormalLocal: new THREE.Vector3(Math.cos(rand() * 6.28), 0.35, Math.sin(rand() * 6.28)).normalize(),
+        tipYLocal: tipY
+      });
+    }
+
+    // Helper: sample point along the string in the submerged zone
+    function sampleStringPos(tNorm) {
+      // Submerged string runs roughly from t=0.25 (near liquid top) to t=0.98 (near weight)
+      const curveT = THREE.MathUtils.lerp(0.28, 0.97, tNorm);
+      return stringCurve.getPoint(curveT);
+    }
+
+    // Layer 1: 62 Bold Primary Hexagonal Prisms (already ~58-72% grown at t=0, growing large & sharp)
+    for (let i = 0; i < 62; i++) {
+      const tNorm = rand();
+      // Fuller silhouette in the middle-lower section of the string
+      const profile = Math.sin(tNorm * Math.PI * 0.88 + 0.18);
+      const basePos = sampleStringPos(tNorm);
+
+      const theta = rand() * Math.PI * 2;
+      const radialOffset = 0.015 + rand() * 0.04;
+      const pos = basePos.clone().add(new THREE.Vector3(
+        Math.cos(theta) * radialOffset,
+        (rand() - 0.5) * 0.05,
+        Math.sin(theta) * radialOffset
+      ));
+
+      // Radiate outward with varied upward/downward crystallographic tilt
+      const tiltY = (rand() - 0.42) * 0.95;
+      const dir = new THREE.Vector3(Math.cos(theta), tiltY, Math.sin(theta)).normalize();
+
+      const sizeBoost = 0.58 + profile * 0.62;
+      const scaleR = (0.48 + rand() * 0.48) * sizeBoost;
+      const scaleH = (0.46 + rand() * 0.56) * sizeBoost;
+
+      addCrystal({
+        pos,
+        dir,
+        scaleR,
+        scaleH,
+        initialFrac: 0.54 + rand() * 0.18,
+        delay: 0,
+        duration: 24 + rand() * 14,
+        matIdx: Math.floor(rand() * crystalMaterials.length),
+        isSparkleHost: i % 2 === 0
+      });
+    }
+
+    // Layer 2: 96 Secondary Radiating Cluster Prisms (start ~26-44%, visibly sprouting & growing immediately)
+    for (let i = 0; i < 96; i++) {
+      const tNorm = rand();
+      const profile = Math.sin(tNorm * Math.PI * 0.92 + 0.12);
+      const basePos = sampleStringPos(tNorm);
+
+      const theta = rand() * Math.PI * 2;
+      const radialOffset = 0.04 + rand() * 0.14 * profile;
+      const pos = basePos.clone().add(new THREE.Vector3(
+        Math.cos(theta) * radialOffset,
+        (rand() - 0.5) * 0.08,
+        Math.sin(theta) * radialOffset
+      ));
+
+      const tiltY = (rand() - 0.46) * 1.15;
+      const dir = new THREE.Vector3(Math.cos(theta), tiltY, Math.sin(theta)).normalize();
+
+      const scaleR = (0.28 + rand() * 0.34) * (0.55 + profile * 0.55);
+      const scaleH = (0.38 + rand() * 0.52) * (0.55 + profile * 0.55);
+
+      addCrystal({
+        pos,
+        dir,
+        scaleR,
+        scaleH,
+        initialFrac: 0.26 + rand() * 0.20,
+        delay: rand() * 3.5,
+        duration: 18 + rand() * 16,
+        matIdx: Math.floor(rand() * crystalMaterials.length),
+        isSparkleHost: i % 3 === 0
+      });
+    }
+
+    // Layer 3: 84 Slender Sparkling Needles & Druzy Points (continuous nucleation & elongation)
+    for (let i = 0; i < 84; i++) {
+      const tNorm = rand();
+      const profile = Math.sin(tNorm * Math.PI * 0.95 + 0.08);
+      const basePos = sampleStringPos(tNorm);
+
+      const theta = rand() * Math.PI * 2;
+      const radialOffset = 0.03 + rand() * 0.18 * profile;
+      const pos = basePos.clone().add(new THREE.Vector3(
+        Math.cos(theta) * radialOffset,
+        (rand() - 0.5) * 0.09,
+        Math.sin(theta) * radialOffset
+      ));
+
+      const tiltY = (rand() - 0.38) * 1.3;
+      const dir = new THREE.Vector3(Math.cos(theta), tiltY, Math.sin(theta)).normalize();
+
+      const scaleR = 0.14 + rand() * 0.18;
+      const scaleH = 0.35 + rand() * 0.55;
+
+      addCrystal({
+        pos,
+        dir,
+        scaleR,
+        scaleH,
+        initialFrac: rand() < 0.45 ? (0.14 + rand() * 0.16) : 0.02,
+        delay: rand() * 14.0,
+        duration: 14 + rand() * 18,
+        matIdx: rand() < 0.55 ? 3 : Math.floor(rand() * crystalMaterials.length),
+        isSparkleHost: i % 4 === 0
+      });
+    }
+
+    // Bottom Bed: 28 Faceted Crystals Forming on the Jar Floor
+    for (let i = 0; i < 28; i++) {
+      const r = Math.sqrt(rand()) * 0.92;
+      const theta = rand() * Math.PI * 2;
+      const pos = new THREE.Vector3(Math.cos(theta) * r, 0.17, Math.sin(theta) * r);
+      const dir = new THREE.Vector3((rand() - 0.5) * 0.7, 1.0, (rand() - 0.5) * 0.7).normalize();
+      const scaleR = 0.24 + rand() * 0.32;
+      const scaleH = 0.22 + rand() * 0.34;
+
+      addCrystal({
+        pos,
+        dir,
+        scaleR,
+        scaleH,
+        initialFrac: 0.48 + rand() * 0.24,
+        delay: rand() * 4.0,
+        duration: 24 + rand() * 14,
+        matIdx: Math.floor(rand() * crystalMaterials.length),
+        isSparkleHost: i % 4 === 0
+      });
+    }
+
+    // --- Crisp 4-Point Diamond Star Glint Texture ---
+    function createStarGlintTexture() {
+      const size = 128;
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      const cx = size / 2;
+      const cy = size / 2;
+
+      ctx.clearRect(0, 0, size, size);
+
+      // Soft outer halo
+      const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.48);
+      halo.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+      halo.addColorStop(0.14, 'rgba(200, 240, 255, 0.72)');
+      halo.addColorStop(0.38, 'rgba(140, 185, 255, 0.18)');
+      halo.addColorStop(1.0, 'rgba(100, 140, 255, 0.0)');
+      ctx.fillStyle = halo;
+      ctx.fillRect(0, 0, size, size);
+
+      // Four sharp diffraction spikes
+      function drawSpike(angle, length, width, alpha) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        const grad = ctx.createLinearGradient(-length, 0, length, 0);
+        grad.addColorStop(0.0, 'rgba(255,255,255,0)');
+        grad.addColorStop(0.45, `rgba(220,248,255,${alpha * 0.65})`);
+        grad.addColorStop(0.5, `rgba(255,255,255,${alpha})`);
+        grad.addColorStop(0.55, `rgba(220,248,255,${alpha * 0.65})`);
+        grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, length, width, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      drawSpike(0, size * 0.48, 1.6, 0.98);
+      drawSpike(Math.PI / 2, size * 0.48, 1.6, 0.98);
+      drawSpike(Math.PI / 4, size * 0.26, 1.0, 0.55);
+      drawSpike(-Math.PI / 4, size * 0.26, 1.0, 0.55);
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const starTex = createStarGlintTexture();
+
+    // Create facet-aligned glint sprites for sparkle-host crystals
+    const glintItems = [];
+    const glintColors = [0xffffff, 0xc7f4ff, 0xe8d4ff, 0xfff4d6];
+
+    for (let i = 0; i < crystals.length; i++) {
+      const c = crystals[i];
+      if (!c.isSparkleHost) continue;
+      const mat = new THREE.SpriteMaterial({
+        map: starTex,
+        color: glintColors[i % glintColors.length],
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.renderOrder = 35;
+      jarGroup.add(sprite);
+      glintItems.push({
+        crystal: c,
+        sprite,
+        phase: rand() * Math.PI * 2,
+        speed: 1.4 + rand() * 2.2,
+        baseSize: 0.24 + rand() * 0.26
+      });
+    }
+
+    // --- Suspended Supersaturated Micro-Crystal Motes Inside the Solution ---
+    const MOTE_COUNT = 220;
+    const motePositions = new Float32Array(MOTE_COUNT * 3);
+    const moteData = [];
+    for (let i = 0; i < MOTE_COUNT; i++) {
+      const r = 0.16 + Math.sqrt(rand()) * 1.14;
+      const angle = rand() * Math.PI * 2;
+      const y = 0.24 + rand() * (LIQUID_HEIGHT - 0.34);
+      motePositions[i * 3] = Math.cos(angle) * r;
+      motePositions[i * 3 + 1] = y;
+      motePositions[i * 3 + 2] = Math.sin(angle) * r;
+      moteData.push({
+        r,
+        angle,
+        y,
+        angularSpeed: (0.04 + rand() * 0.08) * (rand() < 0.5 ? 1 : -1),
+        riseSpeed: 0.015 + rand() * 0.03,
+        wobblePhase: rand() * Math.PI * 2
+      });
+    }
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
+    const moteMat = new THREE.PointsMaterial({
+      map: starTex,
+      color: 0xbceeff,
+      size: 0.11,
+      transparent: true,
+      opacity: 0.68,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true
+    });
+    const motePoints = new THREE.Points(moteGeo, moteMat);
+    motePoints.renderOrder = 24;
+    jarGroup.add(motePoints);
+
+    // --- Reusable Math Vectors for Smooth 60fps Loop ---
+    const keyLightDir = keyLight.position.clone().normalize();
+    const rimLightDir = rimLight.position.clone().normalize();
+    const tmpTip = new THREE.Vector3();
+    const tmpNormal = new THREE.Vector3();
+    const tmpView = new THREE.Vector3();
+    const tmpHalfKey = new THREE.Vector3();
+    const tmpHalfRim = new THREE.Vector3();
+    const lookTarget = new THREE.Vector3(0, 1.86, 0);
+
+    // --- Animation Loop (Starts Immediately, Continuous Motion & Growth) ---
+    const clock = new THREE.Clock();
+    let t = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const dt = Math.min(clock.getDelta(), 0.05);
+      t += dt;
+
+      // 1. Smooth continuous cinematic camera orbit around the jar
+      const orbitAngle = 0.45 + t * 0.27;
+      const orbitRadius = 7.35 + Math.cos(t * 0.19) * 0.42;
+      const orbitY = 2.28 + Math.sin(t * 0.23) * 0.58;
+      camera.position.set(
+        Math.cos(orbitAngle) * orbitRadius,
+        orbitY,
+        Math.sin(orbitAngle) * orbitRadius
+      );
+      camera.lookAt(lookTarget);
+
+      // 2. Smooth organic crystal growth (visibly growing right from frame 1, never snapping)
+      const longTailBoost = 1.0 + 0.14 * (1.0 - Math.exp(-t / 55.0));
+      for (let i = 0; i < crystals.length; i++) {
+        const c = crystals[i];
+        const localT = Math.max(0, t - c.delay);
+        const progress = Math.min(1, localT / c.duration);
+        // Smooth cubic ease-out so growth is lively early and gracefully settles
+        const eased = 1.0 - Math.pow(1.0 - progress, 2.4);
+        const frac = THREE.MathUtils.lerp(c.initialFrac, 1.0, eased) * longTailBoost;
+
+        const rScale = Math.max(0.001, c.scaleR * (0.35 + 0.65 * frac));
+        const hScale = Math.max(0.001, c.scaleH * frac);
+        c.mesh.scale.set(rScale, hScale, rScale);
+      }
+
+      // 3. Facet-aligned diamond star sparkles reacting to the orbiting camera
+      for (let i = 0; i < glintItems.length; i++) {
+        const g = glintItems[i];
+        const c = g.crystal;
+
+        // Current tip world position
+        tmpTip.set(0, c.tipYLocal * c.mesh.scale.y, 0)
+          .applyQuaternion(c.mesh.quaternion)
+          .add(c.mesh.position);
+        g.sprite.position.copy(tmpTip);
+
+        // Current facet normal in world space
+        tmpNormal.copy(c.facetNormalLocal).applyQuaternion(c.mesh.quaternion).normalize();
+        tmpView.copy(camera.position).sub(tmpTip).normalize();
+
+        tmpHalfKey.copy(keyLightDir).add(tmpView).normalize();
+        tmpHalfRim.copy(rimLightDir).add(tmpView).normalize();
+
+        const specKey = Math.pow(Math.max(0, tmpNormal.dot(tmpHalfKey)), 22);
+        const specRim = Math.pow(Math.max(0, tmpNormal.dot(tmpHalfRim)), 18);
+        const twinkle = 0.55 + 0.45 * Math.sin(t * g.speed + g.phase);
+
+        const visibility = THREE.MathUtils.smoothstep(c.mesh.scale.y / c.scaleH, 0.25, 0.65);
+        const intensity = Math.min(1.0, (specKey * 1.45 + specRim * 1.15) * twinkle * visibility);
+
+        g.sprite.material.opacity = intensity * 0.95;
+        const s = g.baseSize * (0.45 + intensity * 1.35);
+        g.sprite.scale.set(s, s, 1);
+      }
+
+      // 4. Gently rising & swirling suspended solution micro-crystals
+      const posAttr = moteGeo.attributes.position;
+      for (let i = 0; i < MOTE_COUNT; i++) {
+        const m = moteData[i];
+        m.angle += m.angularSpeed * dt;
+        m.y += m.riseSpeed * dt;
+        if (m.y > LIQUID_HEIGHT - 0.08) {
+          m.y = 0.24;
+        }
+        const wobbleR = m.r + Math.sin(t * 0.7 + m.wobblePhase) * 0.03;
+        posAttr.setXYZ(
+          i,
+          Math.cos(m.angle) * wobbleR,
+          m.y,
+          Math.sin(m.angle) * wobbleR
+        );
+      }
+      posAttr.needsUpdate = true;
+
+      // 5. Subtle shimmering of internal jewel light & tabletop caustics
+      causticUniforms.uTime.value = t;
+      causticUniforms.uIntensity.value = 0.68 + 0.14 * Math.sin(t * 0.9) + 0.12 * Math.min(1, t / 25);
+      innerGlowLight.intensity = 1.55 + 0.35 * Math.sin(t * 1.35) + 0.4 * Math.min(1, t / 30);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    // --- Responsive Resize ---
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>

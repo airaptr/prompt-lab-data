@@ -1,0 +1,1196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sand Mandala</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0d0b0a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #stage {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  .ambient-vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(
+      circle at 50% 48%,
+      rgba(255, 232, 195, 0.03) 0%,
+      rgba(12, 9, 8, 0.0) 52%,
+      rgba(6, 4, 3, 0.68) 100%
+    );
+  }
+  .hud {
+    position: fixed;
+    left: 24px;
+    bottom: 20px;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: rgba(235, 220, 196, 0.55);
+    font-size: 11px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    transition: opacity 0.8s ease;
+  }
+  .hud-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #d9a441;
+    box-shadow: 0 0 8px rgba(217, 164, 65, 0.7);
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div class="ambient-vignette"></div>
+<div class="hud" id="hud">
+  <span class="hud-dot" id="hudDot"></span>
+  <span id="hudLabel">Pouring Sand</span>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const hudLabel = document.getElementById('hudLabel');
+  const hudDot = document.getElementById('hudDot');
+
+  // Curated mineral pigment palettes (RGB tuples)
+  const PALETTES = [
+    {
+      name: 'Kalachakra Jewel',
+      dot: '#e0a93b',
+      bg: [22, 19, 18],
+      deep: [24, 38, 76],       // Lapis Lazuli
+      primary: [204, 52, 42],   // Cinnabar / Vermilion
+      secondary: [232, 168, 44],// Saffron Gold
+      accent: [34, 152, 156],   // Himalayan Turquoise
+      emerald: [38, 126, 86],   // Malachite Green
+      ivory: [242, 232, 210],   // Bone / Chalk White
+      ochre: [218, 114, 42],    // Burnt Ochre
+      plum: [112, 36, 74]       // Deep Maroon
+    },
+    {
+      name: 'Saffron & Lapis',
+      dot: '#3ca3b5',
+      bg: [19, 20, 24],
+      deep: [18, 42, 92],       // Ultramarine
+      primary: [228, 134, 38],  // Marigold
+      secondary: [240, 196, 72],// Imperial Gold
+      accent: [56, 166, 184],   // Sky Turquoise
+      emerald: [42, 116, 108],  // Viridian
+      ivory: [246, 238, 222],   // Pearl
+      ochre: [194, 58, 48],     // Terracotta Red
+      plum: [76, 42, 102]       // Amethyst
+    },
+    {
+      name: 'Jade & Cinnabar',
+      dot: '#cf4838',
+      bg: [20, 21, 18],
+      deep: [22, 56, 54],       // Deep Jade
+      primary: [198, 46, 44],   // Carmine
+      secondary: [224, 174, 68],// Burnished Gold
+      accent: [64, 168, 126],   // Celadon Jade
+      emerald: [32, 108, 132],  // Peacock Teal
+      ivory: [240, 233, 216],   // Warm Ivory
+      ochre: [222, 126, 52],    // Amber
+      plum: [128, 38, 52]       // Garnet
+    }
+  ];
+
+  // Offscreen buffers
+  const tableCanvas = document.createElement('canvas');
+  const tableCtx = tableCanvas.getContext('2d');
+
+  // Mandala working square (fixed crisp resolution for fast ImageData & sand stamping)
+  const BUF_SIZE = 900;
+  const BUF_HALF = BUF_SIZE * 0.5;
+  const MANDALA_R = BUF_SIZE * 0.465;
+
+  const sandCanvas = document.createElement('canvas');
+  sandCanvas.width = BUF_SIZE;
+  sandCanvas.height = BUF_SIZE;
+  const sandCtx = sandCanvas.getContext('2d');
+
+  const dynCanvas = document.createElement('canvas');
+  dynCanvas.width = BUF_SIZE;
+  dynCanvas.height = BUF_SIZE;
+  const dynCtx = dynCanvas.getContext('2d');
+  const dynImgData = dynCtx.createImageData(BUF_SIZE, BUF_SIZE);
+  const dynBuf32 = new Uint32Array(dynImgData.data.buffer);
+
+  // Viewport geometry
+  let W = 0, H = 0, DPR = 1;
+  let boardCX = 0, boardCY = 0, boardSize = 0, boardScale = 1;
+
+  // Deterministic fast PRNG for texture & grain jitter
+  let rngState = 133791;
+  function rand() {
+    rngState = (rngState * 1664525 + 1013904223) >>> 0;
+    return rngState / 4294967296;
+  }
+
+  // Render the dark temple slate/wood table + faint sacred chalk geometry
+  function renderTableSurface(palette) {
+    tableCanvas.width = Math.max(1, Math.floor(W * DPR));
+    tableCanvas.height = Math.max(1, Math.floor(H * DPR));
+    tableCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    const [br, bg, bb] = palette.bg;
+    // Warm overhead temple lamp radial gradient
+    const grad = tableCtx.createRadialGradient(
+      boardCX - boardSize * 0.12, boardCY - boardSize * 0.14, boardSize * 0.05,
+      boardCX, boardCY, Math.max(W, H) * 0.78
+    );
+    grad.addColorStop(0, `rgb(${br + 18}, ${bg + 16}, ${bb + 14})`);
+    grad.addColorStop(0.55, `rgb(${br + 4}, ${bg + 3}, ${bb + 3})`);
+    grad.addColorStop(1, `rgb(${Math.max(4, br - 12)}, ${Math.max(4, bg - 11)}, ${Math.max(4, bb - 10)})`);
+    tableCtx.fillStyle = grad;
+    tableCtx.fillRect(0, 0, W, H);
+
+    // Subtle organic matte mineral/slate grain on the table
+    tableCtx.save();
+    for (let i = 0; i < 4500; i++) {
+      const gx = rand() * W;
+      const gy = rand() * H;
+      const alpha = 0.015 + rand() * 0.025;
+      tableCtx.fillStyle = rand() > 0.5
+        ? `rgba(255,245,230,${alpha})`
+        : `rgba(0,0,0,${alpha * 1.4})`;
+      tableCtx.fillRect(gx, gy, 1.5, 1.5);
+    }
+    tableCtx.restore();
+
+    // Raised wooden/brass mandala platform subtle outer bevel
+    const R = MANDALA_R * boardScale;
+    tableCtx.save();
+    tableCtx.translate(boardCX, boardCY);
+
+    // Soft ambient shadow under the circular slate plate
+    tableCtx.beginPath();
+    tableCtx.arc(0, 0, R * 1.055, 0, Math.PI * 2);
+    tableCtx.fillStyle = 'rgba(0, 0, 0, 0.34)';
+    tableCtx.fill();
+
+    // Inner matte slate disk
+    const diskGrad = tableCtx.createRadialGradient(-R * 0.2, -R * 0.2, R * 0.05, 0, 0, R * 1.05);
+    diskGrad.addColorStop(0, `rgb(${br + 14}, ${bg + 13}, ${bb + 12})`);
+    diskGrad.addColorStop(0.85, `rgb(${br + 2}, ${bg + 2}, ${bb + 2})`);
+    diskGrad.addColorStop(1, `rgb(${Math.max(5, br - 8)}, ${Math.max(5, bg - 8)}, ${Math.max(5, bb - 7)})`);
+    tableCtx.beginPath();
+    tableCtx.arc(0, 0, R * 1.035, 0, Math.PI * 2);
+    tableCtx.fillStyle = diskGrad;
+    tableCtx.fill();
+
+    // Subtle inlaid antique brass rim
+    tableCtx.beginPath();
+    tableCtx.arc(0, 0, R * 1.035, 0, Math.PI * 2);
+    tableCtx.strokeStyle = 'rgba(196, 158, 92, 0.22)';
+    tableCtx.lineWidth = 1.5;
+    tableCtx.stroke();
+
+    // Faint hand-drawn chalk compass guide lines (traditional Tibetan underdrawing)
+    tableCtx.strokeStyle = 'rgba(232, 222, 200, 0.075)';
+    tableCtx.lineWidth = 1;
+    const guideRadii = [0.09, 0.22, 0.36, 0.56, 0.74, 0.90, 0.98];
+    for (const frac of guideRadii) {
+      tableCtx.beginPath();
+      tableCtx.arc(0, 0, R * frac, 0, Math.PI * 2);
+      tableCtx.stroke();
+    }
+
+    // 16 radial compass axes
+    for (let i = 0; i < 16; i++) {
+      const a = (i * Math.PI) / 8;
+      tableCtx.beginPath();
+      tableCtx.moveTo(Math.cos(a) * R * 0.04, Math.sin(a) * R * 0.04);
+      tableCtx.lineTo(Math.cos(a) * R * 1.0, Math.sin(a) * R * 1.0);
+      tableCtx.strokeStyle = i % 2 === 0
+        ? 'rgba(232, 222, 200, 0.085)'
+        : 'rgba(232, 222, 200, 0.045)';
+      tableCtx.stroke();
+    }
+
+    // Faint inner palace square guide
+    const sq = R * 0.255;
+    tableCtx.strokeStyle = 'rgba(232, 222, 200, 0.07)';
+    tableCtx.strokeRect(-sq, -sq, sq * 2, sq * 2);
+    tableCtx.save();
+    tableCtx.rotate(Math.PI / 4);
+    tableCtx.strokeRect(-sq, -sq, sq * 2, sq * 2);
+    tableCtx.restore();
+
+    tableCtx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. MANDALA GEOMETRY & MINERAL COLOR EVALUATOR
+  // ---------------------------------------------------------------------------
+  const TWO_PI = Math.PI * 2;
+
+  function clamp255(v) {
+    return v < 0 ? 0 : (v > 255 ? 255 : v | 0);
+  }
+
+  function mixRGB(c1, c2, t) {
+    return [
+      c1[0] + (c2[0] - c1[0]) * t,
+      c1[1] + (c2[1] - c1[1]) * t,
+      c1[2] + (c2[2] - c1[2]) * t
+    ];
+  }
+
+  function packABGR(r, g, b, a = 255) {
+    return ((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255);
+  }
+
+  // Evaluate exact mineral pigment RGB at normalized radius nr (0..1) and angle theta
+  function sampleMandalaColor(nr, theta, pal) {
+    if (nr > 0.99) return null;
+    const tNorm = ((theta % TWO_PI) + TWO_PI) % TWO_PI;
+    const u = tNorm / TWO_PI; // 0..1
+
+    // Zone 1: Central Bindu & 8-Pointed Jewel (0 .. 0.090)
+    if (nr < 0.090) {
+      if (nr < 0.025) {
+        return mixRGB(pal.ivory, pal.secondary, nr / 0.025 * 0.65);
+      }
+      if (nr < 0.072) {
+        const star = Math.abs(Math.sin(tNorm * 4));
+        const rStar = 0.044 + 0.025 * Math.pow(star, 0.7);
+        if (nr < rStar) {
+          const k = (nr - 0.025) / (rStar - 0.025);
+          return k > 0.82 ? pal.ivory : mixRGB(pal.primary, pal.secondary, k);
+        }
+        return pal.deep;
+      }
+      // Braided pearl border (16 pearls)
+      const pAng = (u * 16) % 1;
+      const d = Math.hypot((pAng - 0.5) * 0.032, nr - 0.081);
+      return d < 0.0075 ? pal.ivory : pal.deep;
+    }
+
+    // Zone 2: Inner 8-Petal Lotus (0.090 .. 0.238)
+    if (nr < 0.238) {
+      if (nr > 0.222) {
+        const pAng = (u * 32) % 1;
+        const d = Math.hypot((pAng - 0.5) * 0.042, nr - 0.230);
+        return d < 0.0068 ? pal.ivory : pal.deep;
+      }
+      const localR = (nr - 0.090) / 0.132; // 0..1
+      const phase = (u * 8) % 1;
+      const distMid = Math.abs(phase - 0.5) * 2; // 0 at petal center, 1 at edge
+      const petalProfile = Math.pow(Math.max(0, 1 - distMid * distMid), 0.62);
+
+      if (localR < petalProfile * 0.96) {
+        const edgeDist = petalProfile * 0.96 - localR;
+        if (edgeDist < 0.075) return pal.ivory;
+        if (distMid < 0.06 && localR > 0.15 && localR < 0.78) return pal.secondary;
+        const baseCol = Math.floor(u * 8) % 2 === 0 ? pal.primary : pal.plum;
+        const tipCol = Math.floor(u * 8) % 2 === 0 ? pal.secondary : pal.ochre;
+        return mixRGB(baseCol, tipCol, Math.min(1, localR * 1.05));
+      }
+      // Back layer 8 turquoise petals offset by half petal
+      const phaseB = (u * 8 + 0.5) % 1;
+      const distB = Math.abs(phaseB - 0.5) * 2;
+      const backProfile = Math.pow(Math.max(0, 1 - distB * distB), 0.7);
+      if (localR < backProfile * 0.95) {
+        return localR > backProfile * 0.84 ? pal.ivory : mixRGB(pal.emerald, pal.accent, localR);
+      }
+      return pal.deep;
+    }
+
+    // Zone 3: Sacred Palace / 8-Pointed Star Geometry (0.238 .. 0.382)
+    if (nr < 0.382) {
+      if (nr > 0.366) {
+        return nr > 0.377 ? pal.deep : pal.secondary;
+      }
+      // Two rotated squares -> 8-pointed star
+      const c0 = Math.abs(Math.cos(tNorm));
+      const s0 = Math.abs(Math.sin(tNorm));
+      const sq1 = 0.285 / Math.max(c0, s0);
+
+      const t45 = tNorm + Math.PI * 0.25;
+      const c1 = Math.abs(Math.cos(t45));
+      const s1 = Math.abs(Math.sin(t45));
+      const sq2 = 0.285 / Math.max(c1, s1);
+
+      const starEdge = Math.max(sq1, sq2);
+      const innerSq = Math.min(sq1, sq2);
+
+      if (nr < starEdge) {
+        // Crisp palace wall outlines
+        if (Math.abs(nr - starEdge) < 0.008 || Math.abs(nr - innerSq) < 0.006) {
+          return pal.ivory;
+        }
+        if (Math.abs(nr - starEdge) < 0.015) {
+          return pal.deep;
+        }
+        // Four directional quadrants with stepped palace chambers
+        const quad = Math.floor(((tNorm + Math.PI * 0.25) % TWO_PI) / (Math.PI * 0.5));
+        const quadCols = [pal.primary, pal.emerald, pal.accent, pal.ochre];
+        const band = Math.floor((nr - 0.238) / 0.028) % 2;
+        if (nr < innerSq) {
+          return band === 0 ? quadCols[quad] : mixRGB(quadCols[quad], pal.secondary, 0.45);
+        }
+        return band === 0 ? pal.secondary : pal.primary;
+      }
+      // Spandrel pockets outside the star points
+      const spPhase = (u * 16) % 1;
+      const dDot = Math.hypot((spPhase - 0.5) * 0.065, nr - 0.342);
+      if (dDot < 0.012) return pal.accent;
+      if (dDot < 0.017) return pal.ivory;
+      return pal.plum;
+    }
+
+    // Zone 4: Grand 16-Petal Blossom Ring (0.382 .. 0.580)
+    if (nr < 0.580) {
+      if (nr > 0.562) {
+        const pAng = (u * 48) % 1;
+        const d = Math.hypot((pAng - 0.5) * 0.055, nr - 0.571);
+        if (d < 0.0068) return Math.floor(u * 48) % 2 === 0 ? pal.ivory : pal.secondary;
+        return pal.deep;
+      }
+      const localR = (nr - 0.382) / 0.180;
+      const idx = Math.floor(u * 16);
+      const phase = (u * 16) % 1;
+      const distMid = Math.abs(phase - 0.5) * 2;
+      const profile = Math.pow(Math.max(0, 1 - distMid * distMid), 0.58);
+
+      if (localR < profile * 0.96) {
+        const edge = profile * 0.96 - localR;
+        if (edge < 0.06) return pal.ivory;
+        if (edge < 0.105) return pal.deep;
+        // Inner golden arch filigree inside each petal
+        if (Math.abs(localR - profile * 0.55) < 0.055 && distMid < 0.58) {
+          return pal.secondary;
+        }
+        const cA = idx % 2 === 0 ? pal.primary : pal.accent;
+        const cB = idx % 2 === 0 ? pal.ochre : pal.emerald;
+        return mixRGB(cA, cB, localR * 0.85);
+      }
+      // Secondary peeking petals behind
+      const phaseB = (u * 16 + 0.5) % 1;
+      const distB = Math.abs(phaseB - 0.5) * 2;
+      const backP = Math.pow(Math.max(0, 1 - distB * distB), 0.65);
+      if (localR < backP * 0.97) {
+        if (backP * 0.97 - localR < 0.065) return pal.secondary;
+        return mixRGB(pal.plum, pal.ochre, localR);
+      }
+      return pal.deep;
+    }
+
+    // Zone 5: 24-Fold Vajra & Diamond Lattice (0.580 .. 0.752)
+    if (nr < 0.752) {
+      if (nr > 0.735) {
+        return nr > 0.744 ? pal.ivory : pal.primary;
+      }
+      const localR = (nr - 0.580) / 0.155; // 0..1
+      const seg = Math.floor(u * 24);
+      const p = (u * 24) % 1;
+      // Diamond Manhattan distance from cell center (0.5, 0.5)
+      const dx = Math.abs(p - 0.5) * 2;
+      const dy = Math.abs(localR - 0.5) * 2;
+      const manhattan = dx + dy;
+
+      if (manhattan < 0.34) {
+        return seg % 2 === 0 ? pal.secondary : pal.accent;
+      }
+      if (manhattan < 0.44) return pal.ivory;
+      if (manhattan < 0.74) {
+        return seg % 2 === 0 ? pal.primary : pal.emerald;
+      }
+      if (manhattan < 0.84) return pal.deep;
+      if (manhattan < 0.94) return pal.secondary;
+      // Corner triangles
+      return localR > 0.5 ? pal.plum : pal.deep;
+    }
+
+    // Zone 6: 32-Petal Wisdom Flame & Scroll Ring (0.752 .. 0.905)
+    if (nr < 0.905) {
+      const localR = (nr - 0.752) / 0.153; // 0..1
+      // Graceful Tibetan flame curl
+      const curledU = (u + 0.0085 * Math.sin(localR * Math.PI * 1.4)) % 1;
+      const phase = ((curledU * 32) % 1 + 1) % 1;
+      const distMid = Math.abs(phase - 0.5) * 2;
+      const flameH = Math.pow(Math.max(0, 1 - distMid * distMid), 0.55);
+
+      // Base turquoise beads
+      if (localR < 0.22 && distMid < 0.36) {
+        return distMid < 0.22 ? pal.accent : pal.ivory;
+      }
+      if (localR < flameH * 0.94) {
+        const edge = flameH * 0.94 - localR;
+        if (edge < 0.07) return pal.secondary;
+        if (localR < 0.45) return mixRGB(pal.plum, pal.primary, localR / 0.45);
+        return mixRGB(pal.primary, pal.ochre, (localR - 0.45) / 0.55);
+      }
+      return pal.deep;
+    }
+
+    // Zone 7: Outer Protective Rings & 48-Scallop Lace Rim (0.905 .. 0.990)
+    if (nr < 0.920) return pal.ivory;
+    if (nr < 0.946) {
+      const p = (u * 64) % 1;
+      const d = Math.hypot((p - 0.5) * 0.068, nr - 0.933);
+      if (d < 0.0082) return Math.floor(u * 64) % 2 === 0 ? pal.accent : pal.secondary;
+      return pal.deep;
+    }
+    if (nr < 0.962) return pal.primary;
+
+    // Scalloped outer border (48 delicate arcs)
+    const scPhase = (u * 48) % 1;
+    const scEdge = 0.962 + 0.026 * Math.sin(scPhase * Math.PI);
+    if (nr <= scEdge) {
+      return scEdge - nr < 0.0065 ? pal.ivory : pal.secondary;
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. SAND GRAIN POOL & TACTILE GRAIN STAMPING
+  // ---------------------------------------------------------------------------
+  const MAX_GRAINS = 36000;
+  const gX = new Float32Array(MAX_GRAINS);
+  const gY = new Float32Array(MAX_GRAINS);
+  const gVX = new Float32Array(MAX_GRAINS);
+  const gVY = new Float32Array(MAX_GRAINS);
+  const gCol = new Uint32Array(MAX_GRAINS);
+  const gHiCol = new Uint32Array(MAX_GRAINS);
+  const gState = new Uint8Array(MAX_GRAINS); // 0 = static, 1 = active swirling
+  const gSize = new Uint8Array(MAX_GRAINS);
+  let gCount = 0;
+
+  // Stamp a tactile sand grain cluster onto sandCanvas (with directional top-left relief)
+  function stampSandCluster(bx, by, rgb, recordPool) {
+    const jitter = (rand() - 0.5) * 26;
+    const r = clamp255(rgb[0] + jitter);
+    const g = clamp255(rgb[1] + jitter);
+    const b = clamp255(rgb[2] + jitter);
+
+    // Subtle bottom-right micro-shadow for tactile raised height
+    const sr = clamp255(r * 0.48);
+    const sg = clamp255(g * 0.48);
+    const sb = clamp255(b * 0.48);
+    sandCtx.fillStyle = `rgb(${sr},${sg},${sb})`;
+    sandCtx.fillRect(bx + 0.9, by + 0.9, 2.3, 2.3);
+
+    // Main mineral grain body
+    sandCtx.fillStyle = `rgb(${r},${g},${b})`;
+    sandCtx.fillRect(bx - 0.7, by - 0.7, 2.3, 2.3);
+
+    // Occasional top-left sparkling mica highlight
+    if (rand() < 0.38) {
+      const hr = clamp255(r + 48);
+      const hg = clamp255(g + 46);
+      const hb = clamp255(b + 42);
+      sandCtx.fillStyle = `rgb(${hr},${hg},${hb})`;
+      sandCtx.fillRect(bx - 0.8, by - 0.8, 1.1, 1.1);
+    }
+
+    if (recordPool && gCount < MAX_GRAINS) {
+      const idx = gCount++;
+      gX[idx] = bx;
+      gY[idx] = by;
+      gVX[idx] = 0;
+      gVY[idx] = 0;
+      gCol[idx] = packABGR(r, g, b, 255);
+      gHiCol[idx] = packABGR(clamp255(r + 38), clamp255(g + 36), clamp255(b + 32), 255);
+      gState[idx] = 0;
+      gSize[idx] = rand() < 0.65 ? 2 : 1;
+    }
+  }
+
+  // Falling sand particles pouring from above onto the active mandala deposit points
+  const FALL_POOL = 420;
+  const fX = new Float32Array(FALL_POOL);
+  const fY = new Float32Array(FALL_POOL);
+  const fZ = new Float32Array(FALL_POOL); // height above table (0..180)
+  const fVZ = new Float32Array(FALL_POOL);
+  const fVX = new Float32Array(FALL_POOL);
+  const fVY = new Float32Array(FALL_POOL);
+  const fR = new Uint8Array(FALL_POOL);
+  const fG = new Uint8Array(FALL_POOL);
+  const fB = new Uint8Array(FALL_POOL);
+  const fAlive = new Uint8Array(FALL_POOL);
+  let fCursor = 0;
+
+  function spawnFallingGrain(tx, ty, rgb) {
+    const i = fCursor;
+    fCursor = (fCursor + 1) % FALL_POOL;
+    const h = 115 + rand() * 55;
+    // Slight overhead perspective offset so streams visibly pour from above
+    fX[i] = tx + (rand() - 0.5) * 3.5;
+    fY[i] = ty + (rand() - 0.5) * 3.5;
+    fZ[i] = h;
+    fVZ[i] = 280 + rand() * 140;
+    fVX[i] = (rand() - 0.5) * 14;
+    fVY[i] = (rand() - 0.5) * 14;
+    const j = (rand() - 0.5) * 24;
+    fR[i] = clamp255(rgb[0] + j);
+    fG[i] = clamp255(rgb[1] + j);
+    fB[i] = clamp255(rgb[2] + j);
+    fAlive[i] = 1;
+  }
+
+  function updateAndDrawFallingSand(dt) {
+    ctx.save();
+    for (let i = 0; i < FALL_POOL; i++) {
+      if (!fAlive[i]) continue;
+      fVZ[i] += 620 * dt; // gravity
+      fZ[i] -= fVZ[i] * dt;
+      fX[i] += fVX[i] * dt;
+      fY[i] += fVY[i] * dt;
+
+      if (fZ[i] <= 0) {
+        fAlive[i] = 0;
+        continue;
+      }
+
+      // Project from buffer space (bx, by, z) to screen space
+      const sx = boardCX + (fX[i] - BUF_HALF) * boardScale;
+      const sy = boardCY + (fY[i] - BUF_HALF) * boardScale - fZ[i] * boardScale * 1.15;
+      const alpha = Math.min(1, 0.35 + (1 - fZ[i] / 180) * 0.65);
+      const sz = (1.6 + (fZ[i] / 180) * 1.1) * boardScale;
+
+      ctx.fillStyle = `rgba(${fR[i]},${fG[i]},${fB[i]},${alpha.toFixed(2)})`;
+      ctx.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz * 1.65);
+    }
+    ctx.restore();
+  }
+
+  // Draw subtle brass chak-pur (traditional sand-pouring cone) hovering above primary deposit point
+  function drawPouringFunnel(bx, by, rgb, fadeAlpha) {
+    if (fadeAlpha <= 0.01) return;
+    const sx = boardCX + (bx - BUF_HALF) * boardScale;
+    const sy = boardCY + (by - BUF_HALF) * boardScale;
+    const tipY = sy - 108 * boardScale;
+
+    ctx.save();
+    ctx.globalAlpha = fadeAlpha;
+
+    // Soft cast shadow on the mandala below
+    ctx.beginPath();
+    ctx.ellipse(sx + 26 * boardScale, sy + 18 * boardScale, 14 * boardScale, 6 * boardScale, -0.35, 0, TWO_PI);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+    ctx.fill();
+
+    // Glowing slender stream of colored sand from tip to mandala
+    const streamGrad = ctx.createLinearGradient(sx, tipY, sx, sy);
+    streamGrad.addColorStop(0, `rgba(${rgb[0]|0},${rgb[1]|0},${rgb[2]|0},0.92)`);
+    streamGrad.addColorStop(0.7, `rgba(${rgb[0]|0},${rgb[1]|0},${rgb[2]|0},0.72)`);
+    streamGrad.addColorStop(1, `rgba(${rgb[0]|0},${rgb[1]|0},${rgb[2]|0},0.18)`);
+    ctx.strokeStyle = streamGrad;
+    ctx.lineWidth = Math.max(1.5, 2.6 * boardScale);
+    ctx.beginPath();
+    ctx.moveTo(sx, tipY);
+    ctx.lineTo(sx, sy);
+    ctx.stroke();
+
+    // Brass conical chak-pur angled gracefully from top-right
+    ctx.translate(sx, tipY);
+    ctx.rotate(-0.48);
+
+    const len = 135 * boardScale;
+    const wTip = 2.2 * boardScale;
+    const wBase = 11.5 * boardScale;
+
+    const brassGrad = ctx.createLinearGradient(0, -wBase, 0, wBase);
+    brassGrad.addColorStop(0, '#6e5124');
+    brassGrad.addColorStop(0.35, '#e8c47a');
+    brassGrad.addColorStop(0.6, '#b8893b');
+    brassGrad.addColorStop(1, '#4a3515');
+
+    ctx.beginPath();
+    ctx.moveTo(0, -wTip * 0.5);
+    ctx.lineTo(len, -wBase * 0.5);
+    ctx.lineTo(len, wBase * 0.5);
+    ctx.lineTo(0, wTip * 0.5);
+    ctx.closePath();
+    ctx.fillStyle = brassGrad;
+    ctx.fill();
+
+    // Subtle decorative brass ridges along the chak-pur
+    ctx.strokeStyle = 'rgba(60, 40, 12, 0.45)';
+    ctx.lineWidth = Math.max(1, 1.2 * boardScale);
+    for (let k = 18; k < len - 10; k += 8 * boardScale) {
+      const t = k / len;
+      const hw = (wTip + (wBase - wTip) * t) * 0.46;
+      ctx.beginPath();
+      ctx.moveTo(k, -hw);
+      ctx.lineTo(k, hw);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. CEREMONIAL BRUSH & SPIRAL SWEEP PHYSICS
+  // ---------------------------------------------------------------------------
+  const BRUSH_WIDTH_BUF = 124; // Bristle span in buffer pixels
+  const BRUSH_HALF_W = BRUSH_WIDTH_BUF * 0.5;
+
+  let brushX = BUF_HALF + MANDALA_R * 1.15;
+  let brushY = BUF_HALF;
+  let brushAngle = Math.PI * 0.5; // Travel direction (tangent)
+  let brushAlpha = 0;
+  let brushDustRGB = [225, 165, 60];
+
+  // Clear static sandCanvas under the sweeping bristle head
+  function eraseStaticSandUnderBrush(bx, by, prevX, prevY, angle) {
+    const dist = Math.hypot(bx - prevX, by - prevY);
+    const steps = Math.max(1, Math.ceil(dist / 5));
+    sandCtx.save();
+    sandCtx.globalCompositeOperation = 'destination-out';
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const cx = prevX + (bx - prevX) * t;
+      const cy = prevY + (by - prevY) * t;
+      sandCtx.save();
+      sandCtx.translate(cx, cy);
+      sandCtx.rotate(angle);
+      // Soft wide bristle swath
+      const grad = sandCtx.createLinearGradient(0, -BRUSH_HALF_W, 0, BRUSH_HALF_W);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(0.14, 'rgba(0,0,0,0.92)');
+      grad.addColorStop(0.86, 'rgba(0,0,0,0.92)');
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      sandCtx.fillStyle = grad;
+      sandCtx.fillRect(-16, -BRUSH_HALF_W, 34, BRUSH_WIDTH_BUF);
+      sandCtx.restore();
+    }
+    sandCtx.restore();
+  }
+
+  // Wake up & swirl sand grains along the brush's spiral trajectory
+  function applyBrushForces(bx, by, velX, velY, dt, swirlStrength) {
+    const speed = Math.hypot(velX, velY) || 1;
+    const dirX = velX / speed;
+    const dirY = velY / speed;
+    const radInfl = BRUSH_HALF_W * 1.16;
+    const radInflSq = radInfl * radInfl;
+
+    for (let i = 0; i < gCount; i++) {
+      const gx = gX[i];
+      const gy = gY[i];
+      const dx = gx - bx;
+      const dy = gy - by;
+      const dSq = dx * dx + dy * dy;
+
+      if (dSq < radInflSq) {
+        gState[i] = 1;
+        const d = Math.sqrt(dSq) + 0.001;
+        const falloff = 1 - d / radInfl;
+        const f = falloff * falloff;
+
+        // Forward push along brush travel + inward spiral curling
+        const toCenterX = BUF_HALF - gx;
+        const toCenterY = BUF_HALF - gy;
+        const distC = Math.hypot(toCenterX, toCenterY) + 1;
+        const inX = toCenterX / distC;
+        const inY = toCenterY / distC;
+
+        // Subtle bristle-tine ribboning (creates gorgeous marbled color streaks)
+        const cross = dx * (-dirY) + dy * dirX;
+        const bristleWave = Math.sin(cross * 0.42) * 0.35;
+
+        const push = (260 + speed * 0.68) * f * dt * swirlStrength;
+        gVX[i] += (dirX * (1.0 + bristleWave) + inX * 0.48) * push + (rand() - 0.5) * 45 * f * dt;
+        gVY[i] += (dirY * (1.0 + bristleWave) + inY * 0.48) * push + (rand() - 0.5) * 45 * f * dt;
+      }
+    }
+  }
+
+  // Update swirling grains and rasterize them directly into dynBuf32 (Uint32Array)
+  function updateAndRasterizeSwirlGrains(dt, vortexPull, globalFade) {
+    dynBuf32.fill(0);
+    const drag = Math.pow(0.065, dt); // Smooth sand-on-slate friction
+    let anyActive = false;
+
+    for (let i = 0; i < gCount; i++) {
+      if (gState[i] === 0) continue;
+      anyActive = true;
+
+      let x = gX[i];
+      let y = gY[i];
+      let vx = gVX[i];
+      let vy = gVY[i];
+
+      // Optional gentle spiral vortex pull during final settle/dissolve
+      if (vortexPull > 0) {
+        const dx = BUF_HALF - x;
+        const dy = BUF_HALF - y;
+        const dist = Math.hypot(dx, dy) + 1;
+        const nx = dx / dist;
+        const ny = dy / dist;
+        // Tangential CCW swirl + inward pull
+        const tx = -ny;
+        const ty = nx;
+        const pull = vortexPull * (0.4 + Math.min(1.2, dist / 260)) * dt;
+        vx += (tx * 1.35 + nx * 0.65) * pull;
+        vy += (ty * 1.35 + ny * 0.65) * pull;
+      }
+
+      vx *= drag;
+      vy *= drag;
+      x += vx * dt;
+      y += vy * dt;
+
+      // Soft circular plate boundary
+      const cdx = x - BUF_HALF;
+      const cdy = y - BUF_HALF;
+      const cd = Math.hypot(cdx, cdy);
+      const maxR = MANDALA_R * 1.03;
+      if (cd > maxR) {
+        const sc = maxR / cd;
+        x = BUF_HALF + cdx * sc;
+        y = BUF_HALF + cdy * sc;
+        vx *= -0.3;
+        vy *= -0.3;
+      }
+
+      gX[i] = x;
+      gY[i] = y;
+      gVX[i] = vx;
+      gVY[i] = vy;
+
+      const ix = x | 0;
+      const iy = y | 0;
+      if (ix >= 1 && ix < BUF_SIZE - 2 && iy >= 1 && iy < BUF_SIZE - 2) {
+        const base = iy * BUF_SIZE + ix;
+        const col = gCol[i];
+        const hi = gHiCol[i];
+        dynBuf32[base] = hi;
+        dynBuf32[base + 1] = col;
+        if (gSize[i] === 2) {
+          dynBuf32[base + BUF_SIZE] = col;
+          dynBuf32[base + BUF_SIZE + 1] = col;
+        }
+      }
+    }
+
+    if (anyActive) {
+      dynCtx.putImageData(dynImgData, 0, 0);
+      ctx.save();
+      ctx.globalAlpha = globalFade;
+      ctx.drawImage(
+        dynCanvas,
+        boardCX - boardSize * 0.5,
+        boardCY - boardSize * 0.5,
+        boardSize,
+        boardSize
+      );
+      ctx.restore();
+    }
+  }
+
+  // Draw the ceremonial wooden-handled bristle brush sweeping the mandala
+  function drawBrush(bx, by, travelAngle, alpha, dustRGB) {
+    if (alpha <= 0.01) return;
+    const sx = boardCX + (bx - BUF_HALF) * boardScale;
+    const sy = boardCY + (by - BUF_HALF) * boardScale;
+    const w = BRUSH_WIDTH_BUF * boardScale;
+    const hw = w * 0.5;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(sx, sy);
+    // Align bristle width perpendicular to travel direction; handle trails slightly behind/outward
+    ctx.rotate(travelAngle);
+
+    // Cast shadow on table
+    ctx.save();
+    ctx.translate(16 * boardScale, 18 * boardScale);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+    ctx.beginPath();
+    ctx.roundRect(-22 * boardScale, -hw * 0.95, 48 * boardScale, w * 0.95, 8 * boardScale);
+    ctx.fill();
+    ctx.restore();
+
+    // Bristles (sweeping edge facing +X, slightly bent back toward -X)
+    const brLen = 34 * boardScale;
+    const brGrad = ctx.createLinearGradient(12 * boardScale, 0, -brLen, 0);
+    brGrad.addColorStop(0, `rgb(${dustRGB[0]|0},${dustRGB[1]|0},${dustRGB[2]|0})`);
+    brGrad.addColorStop(0.22, '#d8c5a3');
+    brGrad.addColorStop(0.75, '#bfa57d');
+    brGrad.addColorStop(1, '#7a6343');
+
+    ctx.beginPath();
+    ctx.moveTo(14 * boardScale, -hw);
+    ctx.quadraticCurveTo(20 * boardScale, 0, 14 * boardScale, hw);
+    ctx.lineTo(-brLen * 0.65, hw * 0.88);
+    ctx.lineTo(-brLen * 0.65, -hw * 0.88);
+    ctx.closePath();
+    ctx.fillStyle = brGrad;
+    ctx.fill();
+
+    // Individual fine bristle strands
+    ctx.strokeStyle = 'rgba(65, 48, 28, 0.32)';
+    ctx.lineWidth = Math.max(0.8, 1.0 * boardScale);
+    for (let y = -hw + 3 * boardScale; y < hw - 2 * boardScale; y += 3.6 * boardScale) {
+      ctx.beginPath();
+      ctx.moveTo(-brLen * 0.62, y * 0.88);
+      ctx.lineTo(15 * boardScale, y);
+      ctx.stroke();
+    }
+
+    // Antique brass ferrule clamping the bristles
+    const ferX = -brLen * 0.65 - 16 * boardScale;
+    const ferW = 18 * boardScale;
+    const ferGrad = ctx.createLinearGradient(0, -hw * 0.9, 0, hw * 0.9);
+    ferGrad.addColorStop(0, '#5e451e');
+    ferGrad.addColorStop(0.28, '#eccb82');
+    ferGrad.addColorStop(0.55, '#b8893c');
+    ferGrad.addColorStop(1, '#473314');
+    ctx.fillStyle = ferGrad;
+    ctx.beginPath();
+    ctx.roundRect(ferX, -hw * 0.89, ferW, w * 0.89, 3 * boardScale);
+    ctx.fill();
+
+    // Wooden brush block & handle extending backward (-X)
+    const blkX = ferX - 24 * boardScale;
+    const woodGrad = ctx.createLinearGradient(0, -hw * 0.9, 0, hw * 0.9);
+    woodGrad.addColorStop(0, '#2e1911');
+    woodGrad.addColorStop(0.32, '#6c3c26');
+    woodGrad.addColorStop(0.65, '#4b2718');
+    woodGrad.addColorStop(1, '#1f100b');
+    ctx.fillStyle = woodGrad;
+    ctx.beginPath();
+    ctx.roundRect(blkX, -hw * 0.86, 26 * boardScale, w * 0.86, [10 * boardScale, 3 * boardScale, 3 * boardScale, 10 * boardScale]);
+    ctx.fill();
+
+    // Turned rosewood handle
+    const hLen = 135 * boardScale;
+    const hW = 15 * boardScale;
+    const hGrad = ctx.createLinearGradient(0, -hW, 0, hW);
+    hGrad.addColorStop(0, '#29150e');
+    hGrad.addColorStop(0.35, '#7a452c');
+    hGrad.addColorStop(0.7, '#4c2819');
+    hGrad.addColorStop(1, '#1d0e09');
+    ctx.fillStyle = hGrad;
+    ctx.beginPath();
+    ctx.roundRect(blkX - hLen + 6 * boardScale, -hW * 0.5, hLen, hW, hW * 0.5);
+    ctx.fill();
+
+    // Brass end-cap ring on handle
+    ctx.fillStyle = '#cfa252';
+    ctx.fillRect(blkX - hLen + 20 * boardScale, -hW * 0.48, 4 * boardScale, hW * 0.96);
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. AMBIENT TEMPLE DUST MOTES
+  // ---------------------------------------------------------------------------
+  const MOTES = 36;
+  const motes = [];
+  for (let i = 0; i < MOTES; i++) {
+    motes.push({
+      x: Math.random(),
+      y: Math.random(),
+      vx: (Math.random() - 0.5) * 0.008,
+      vy: -0.004 - Math.random() * 0.006,
+      r: 0.9 + Math.random() * 1.6,
+      phase: Math.random() * TWO_PI
+    });
+  }
+
+  function drawMotes(time, dt) {
+    ctx.save();
+    for (let i = 0; i < MOTES; i++) {
+      const m = motes[i];
+      m.x = (m.x + m.vx * dt + 1) % 1;
+      m.y = (m.y + m.vy * dt + 1) % 1;
+      const twinkle = 0.12 + 0.16 * Math.sin(time * 1.4 + m.phase);
+      ctx.fillStyle = `rgba(248, 224, 178, ${twinkle.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(m.x * W, m.y * H, m.r, 0, TWO_PI);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. AUTONOMOUS LIFECYCLE STATE MACHINE
+  // ---------------------------------------------------------------------------
+  const STATE_POUR = 0;
+  const STATE_ADMIRE = 1;
+  const STATE_SWEEP = 2;
+  const STATE_SETTLE = 3;
+
+  let paletteIdx = 0;
+  let palette = PALETTES[0];
+  let state = STATE_POUR;
+  let stateTime = 0;
+
+  // Center-outward spiral pouring cursors (4-fold rotational symmetry)
+  let pourR = 1.0;
+  let pourTheta = 0;
+  let pourStepCounter = 0;
+  let primaryHeadX = BUF_HALF;
+  let primaryHeadY = BUF_HALF;
+  let primaryHeadRGB = [232, 168, 44];
+
+  function setHud(label, dotColor) {
+    hudLabel.textContent = label;
+    if (dotColor) {
+      hudDot.style.background = dotColor;
+      hudDot.style.boxShadow = `0 0 8px ${dotColor}`;
+    }
+  }
+
+  // Pour a batch of concentric outward spiral steps synchronously or per frame
+  function pourStepBatch(maxSteps, spawnVisualFalling) {
+    const pal = palette;
+    const quarterPi2 = Math.PI * 0.5;
+    let stepsDone = 0;
+
+    while (stepsDone < maxSteps && pourR <= MANDALA_R) {
+      const arcStep = 1.65;
+      const dTheta = Math.min(0.18, arcStep / Math.max(8, pourR));
+      // Radial growth per quarter-turn = 1.65px so rings overlap cleanly with zero gaps
+      const dr = (1.65 / quarterPi2) * dTheta;
+
+      const nr = pourR / MANDALA_R;
+      pourStepCounter++;
+      const recordThis = (pourStepCounter % 6 === 0);
+
+      for (let sym = 0; sym < 4; sym++) {
+        const ang = pourTheta + sym * quarterPi2;
+        const rgb = sampleMandalaColor(nr, ang, pal);
+        if (rgb) {
+          const jx = (rand() - 0.5) * 1.1;
+          const jy = (rand() - 0.5) * 1.1;
+          const bx = BUF_HALF + Math.cos(ang) * pourR + jx;
+          const by = BUF_HALF + Math.sin(ang) * pourR + jy;
+          stampSandCluster(bx, by, rgb, recordThis);
+
+          if (sym === 0) {
+            primaryHeadX = bx;
+            primaryHeadY = by;
+            primaryHeadRGB = rgb;
+          }
+          if (spawnVisualFalling && rand() < 0.28) {
+            spawnFallingGrain(bx, by, rgb);
+          }
+        }
+      }
+
+      pourTheta += dTheta;
+      pourR += dr;
+      stepsDone++;
+    }
+  }
+
+  function startNewMandala(preSeedInnerCore) {
+    palette = PALETTES[paletteIdx % PALETTES.length];
+    sandCtx.clearRect(0, 0, BUF_SIZE, BUF_SIZE);
+    dynCtx.clearRect(0, 0, BUF_SIZE, BUF_SIZE);
+    dynBuf32.fill(0);
+    fAlive.fill(0);
+
+    gCount = 0;
+    pourR = 1.2;
+    pourTheta = 0;
+    pourStepCounter = 0;
+    brushAlpha = 0;
+    state = STATE_POUR;
+    stateTime = 0;
+
+    renderTableSurface(palette);
+    setHud(`Pouring · ${palette.name}`, palette.dot);
+
+    // On initial load, immediately pre-populate the inner 40% core (Bindu + 8-Petal Lotus + Sacred Palace)
+    // so the scene looks lush, intricate, and finished within < 2 seconds of opening!
+    if (preSeedInnerCore) {
+      const targetR = MANDALA_R * 0.42;
+      while (pourR < targetR) {
+        pourStepBatch(400, false);
+      }
+      // Seed a few mid-air falling grains right away so motion is visible on frame 1
+      for (let k = 0; k < 48; k++) {
+        const ang = pourTheta + (k % 4) * (Math.PI * 0.5);
+        const bx = BUF_HALF + Math.cos(ang) * pourR;
+        const by = BUF_HALF + Math.sin(ang) * pourR;
+        spawnFallingGrain(bx, by, primaryHeadRGB);
+        fZ[(fCursor - 1 + FALL_POOL) % FALL_POOL] = rand() * 140;
+      }
+    }
+  }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.max(1, Math.floor(W * DPR));
+    canvas.height = Math.max(1, Math.floor(H * DPR));
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+
+    boardCX = W * 0.5;
+    boardCY = H * 0.5;
+    boardSize = Math.min(W, H) * 0.90;
+    boardScale = boardSize / BUF_SIZE;
+
+    renderTableSurface(palette);
+  }
+
+  window.addEventListener('resize', resize);
+
+  // Boot immediately with no click required
+  resize();
+  startNewMandala(true);
+
+  let lastTS = performance.now();
+  let totalTime = 0;
+
+  function frame(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTS) * 0.001));
+    lastTS = ts;
+    totalTime += dt;
+    stateTime += dt;
+
+    // 1. Draw pre-rendered temple slate table & chalk compass lines
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.drawImage(tableCanvas, 0, 0, W, H);
+
+    // 2. Update lifecycle state
+    if (state === STATE_POUR) {
+      // Pace pouring so outer rings complete smoothly in ~10-12 seconds
+      const stepsPerSec = 4200 + (pourR / MANDALA_R) * 1400;
+      pourStepBatch(Math.ceil(stepsPerSec * dt), true);
+
+      if (pourR > MANDALA_R) {
+        state = STATE_ADMIRE;
+        stateTime = 0;
+        setHud(`Complete · ${palette.name}`, palette.dot);
+      }
+    } else if (state === STATE_ADMIRE) {
+      if (stateTime > 2.4) {
+        state = STATE_SWEEP;
+        stateTime = 0;
+        brushX = BUF_HALF + MANDALA_R * 1.06;
+        brushY = BUF_HALF;
+        brushAngle = Math.PI * 0.5;
+        brushDustRGB = palette.secondary;
+        setHud('Sweeping into Spiral', '#d8c5a3');
+      }
+    } else if (state === STATE_SWEEP) {
+      const SWEEP_DUR = 7.4;
+      const p = Math.min(1, stateTime / SWEEP_DUR);
+      // Smooth ease-in-out progress
+      const easeP = p < 0.12
+        ? (p / 0.12) * (p / 0.12) * 0.12
+        : p;
+
+      // Archimedean spiral from outer rim inward to center (4.25 revolutions -> full overlapping coverage)
+      const totalRevs = 4.25 * TWO_PI;
+      const spiralTheta = easeP * totalRevs;
+      const spiralR = MANDALA_R * 1.04 * Math.pow(1 - easeP, 0.92);
+
+      const prevX = brushX;
+      const prevY = brushY;
+      brushX = BUF_HALF + Math.cos(spiralTheta) * spiralR;
+      brushY = BUF_HALF + Math.sin(spiralTheta) * spiralR;
+
+      const velX = (brushX - prevX) / dt;
+      const velY = (brushY - prevY) / dt;
+      if (Math.hypot(velX, velY) > 1) {
+        brushAngle = Math.atan2(velY, velX);
+      }
+
+      // Fade brush smoothly in at start and lift smoothly at center
+      brushAlpha = p < 0.08 ? p / 0.08 : (p > 0.92 ? (1 - p) / 0.08 : 1);
+
+      // Tint brush tips gently with current palette colors
+      const colMix = (Math.sin(spiralTheta * 1.7) + 1) * 0.5;
+      brushDustRGB = mixRGB(palette.primary, palette.accent, colMix);
+
+      eraseStaticSandUnderBrush(brushX, brushY, prevX, prevY, brushAngle);
+      applyBrushForces(brushX, brushY, velX, velY, dt, 1.0);
+
+      if (p >= 1) {
+        // Clear any tiny remaining static specks at the very center
+        sandCtx.clearRect(0, 0, BUF_SIZE, BUF_SIZE);
+        state = STATE_SETTLE;
+        stateTime = 0;
+        brushAlpha = 0;
+        setHud('Impermanence', '#a89a88');
+      }
+    } else if (state === STATE_SETTLE) {
+      if (stateTime > 3.6) {
+        paletteIdx = (paletteIdx + 1) % PALETTES.length;
+        startNewMandala(false);
+      }
+    }
+
+    // 3. Draw static poured mandala sand buffer
+    const staticAlpha = state === STATE_SETTLE ? 0 : 1;
+    if (staticAlpha > 0) {
+      ctx.save();
+      ctx.drawImage(
+        sandCanvas,
+        boardCX - boardSize * 0.5,
+        boardCY - boardSize * 0.5,
+        boardSize,
+        boardSize
+      );
+      ctx.restore();
+    }
+
+    // 4. Draw swirling dynamic sand grains during sweep & spiral settle
+    if (state === STATE_SWEEP || state === STATE_SETTLE) {
+      const vortexPull = state === STATE_SETTLE
+        ? (stateTime < 1.6 ? 48 : 135)
+        : 0;
+      const fadeOut = state === STATE_SETTLE && stateTime > 2.2
+        ? Math.max(0, 1 - (stateTime - 2.2) / 1.35)
+        : 1;
+      updateAndRasterizeSwirlGrains(dt, vortexPull, fadeOut);
+    }
+
+    // 5. Draw falling sand streams & brass chak-pur funnel during pouring
+    updateAndDrawFallingSand(dt);
+    if (state === STATE_POUR) {
+      const funnelFade = pourR > MANDALA_R * 0.96
+        ? Math.max(0, (MANDALA_R - pourR) / (MANDALA_R * 0.04))
+        : 1;
+      drawPouringFunnel(primaryHeadX, primaryHeadY, primaryHeadRGB, funnelFade);
+    }
+
+    // 6. Draw ceremonial brush during sweep
+    if (state === STATE_SWEEP) {
+      drawBrush(brushX, brushY, brushAngle, brushAlpha, brushDustRGB);
+    }
+
+    // 7. Ambient floating warm temple dust motes
+    drawMotes(totalTime, dt);
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

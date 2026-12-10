@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Emperor Huddle — Blizzard</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#c8d5e2;font-family:"Avenir Next",system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d2a38}
+  canvas.gl{display:block;position:fixed;inset:0}
+  #whiteout{position:fixed;inset:0;pointer-events:none;opacity:.55;
+    background:radial-gradient(ellipse 75% 70% at 50% 50%,rgba(240,246,252,0) 35%,rgba(232,240,248,.75) 85%,rgba(238,244,250,.95) 100%)}
+  .panel{position:fixed;pointer-events:none;background:rgba(244,248,252,.62);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+    border:1px solid rgba(255,255,255,.7);border-radius:14px;box-shadow:0 8px 30px rgba(40,60,90,.18)}
+  #title{top:18px;left:18px;padding:14px 18px 12px}
+  #title h1{margin:0;font-size:19px;letter-spacing:.04em;font-weight:650}
+  #title p{margin:4px 0 0;font-size:12.5px;opacity:.75}
+  #title .stats{margin-top:9px;display:flex;gap:16px;font-size:12px}
+  #title .stats b{display:block;font-size:15px;font-variant-numeric:tabular-nums}
+  .warm{color:#c4561a}.cold{color:#2b6aa8}
+  #card{left:18px;bottom:18px;padding:13px 16px;width:250px}
+  #card .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.12em;opacity:.6}
+  #card .name{font-size:15px;font-weight:650;margin:2px 0 6px;display:flex;align-items:center;gap:8px}
+  #card .dot{width:10px;height:10px;border-radius:50%;background:#ffab3d;box-shadow:0 0 8px #ffab3d}
+  #state{font-size:13px;min-height:18px}
+  .bar{height:8px;border-radius:5px;background:rgba(40,70,110,.15);margin:8px 0 5px;overflow:hidden}
+  .bar i{display:block;height:100%;width:50%;border-radius:5px;background:linear-gradient(90deg,#3d7fc4,#f0a040,#ffd36a);transition:width .3s}
+  #card .row{display:flex;justify-content:space-between;font-size:12px;opacity:.8;font-variant-numeric:tabular-nums}
+  #mapwrap{right:18px;bottom:18px;padding:10px 10px 8px;text-align:center}
+  #mapwrap .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.12em;opacity:.6;margin-top:4px}
+  #map{display:block;width:170px;height:170px}
+  @media (max-width:640px){#mapwrap{display:none}#title .stats{display:none}#card{width:200px}}
+</style>
+</head>
+<body>
+<div id="whiteout"></div>
+<div id="title" class="panel">
+  <h1>Emperor Huddle</h1>
+  <p>Antarctic winter blizzard · seen from above</p>
+  <div class="stats">
+    <div>Air<b class="cold" id="sAir">−42 °C</b></div>
+    <div>Wind<b id="sWind">110 km/h</b></div>
+    <div>Core<b class="warm" id="sCore">+35 °C</b></div>
+    <div>Edge<b class="cold" id="sEdge">−10 °C</b></div>
+  </div>
+</div>
+<div id="card" class="panel">
+  <div class="lbl">Following one penguin</div>
+  <div class="name"><span class="dot"></span><span id="pname">Emperor #000</span></div>
+  <div id="state">Settling into the huddle</div>
+  <div class="bar"><i id="warmbar"></i></div>
+  <div class="row"><span id="ptemp">Warmth 50%</span><span id="pturns">Turns outside: 0</span></div>
+</div>
+<div id="mapwrap" class="panel">
+  <canvas id="map" width="340" height="340"></canvas>
+  <div class="lbl">Thermal view · arrow = wind</div>
+</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* ---------- renderer / scene ---------- */
+const N = 420, SP = 0.78;
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.domElement.className = 'gl';
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BG = new THREE.Color(0xc8d5e2);
+scene.background = BG;
+scene.fog = new THREE.Fog(BG, 30, 78);
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.5, 200);
+scene.add(new THREE.HemisphereLight(0xdde8f5, 0xaebccb, 1.45));
+const sun = new THREE.DirectionalLight(0xfff2e4, 1.55);
+sun.position.set(-15, 30, 10);
+scene.add(sun);
+
+/* ---------- textures ---------- */
+function canvasTex(size, draw) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  draw(c.getContext('2d'), size);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const snowTex = canvasTex(256, (g, s) => {
+  g.fillStyle = '#e8eef5'; g.fillRect(0, 0, s, s);
+  for (let i = 0; i < 2600; i++) {
+    const x = Math.random() * s, y = Math.random() * s, r = Math.random() * 2.2 + 0.3, v = 212 + Math.random() * 40 | 0;
+    g.fillStyle = `rgba(${v - 14},${v - 5},${Math.min(255, v + 8)},${0.2 + Math.random() * 0.35})`;
+    g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  }
+  for (let i = 0; i < 80; i++) {          // sastrugi: wind ripples running along +x
+    const y = Math.random() * s, x = Math.random() * s, l = 25 + Math.random() * 70, b = (Math.random() - 0.5) * 8;
+    g.strokeStyle = `rgba(160,180,205,${0.08 + Math.random() * 0.14})`; g.lineWidth = 1 + Math.random() * 2.5;
+    for (const ox of [0, -s]) { g.beginPath(); g.moveTo(x + ox, y); g.quadraticCurveTo(x + ox + l / 2, y + b, x + ox + l, y); g.stroke(); }
+  }
+});
+snowTex.wrapS = snowTex.wrapT = THREE.RepeatWrapping;
+snowTex.repeat.set(30, 30);
+snowTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const radialTex = (stops) => canvasTex(128, (g, s) => {
+  const gr = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  stops.forEach(([o, c]) => gr.addColorStop(o, c)); g.fillStyle = gr; g.fillRect(0, 0, s, s);
+});
+const blobTex = radialTex([[0, 'rgba(0,0,0,1)'], [0.45, 'rgba(0,0,0,.55)'], [1, 'rgba(0,0,0,0)']]);
+const dotTex = radialTex([[0, 'rgba(255,255,255,1)'], [0.35, 'rgba(255,255,255,.6)'], [1, 'rgba(255,255,255,0)']]);
+const glowTex = radialTex([[0, 'rgba(255,170,80,1)'], [0.5, 'rgba(255,140,60,.45)'], [1, 'rgba(255,120,40,0)']]);
+
+/* ---------- ground ---------- */
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(300, 300).rotateX(-Math.PI / 2),
+  new THREE.MeshStandardMaterial({ map: snowTex, roughness: 0.95 }));
+scene.add(ground);
+const huddleShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: blobTex, color: 0x3a4a62, transparent: true, opacity: 0.32, depthWrite: false }));
+huddleShadow.position.y = 0.01; scene.add(huddleShadow);
+
+/* ---------- emperor penguin model (one merged geometry, vertex coloured) ---------- */
+function part(geo, color, sx, sy, sz, x, y, z, rx = 0, ry = 0, rz = 0) {
+  geo.scale(sx, sy, sz); geo.rotateX(rx); geo.rotateY(ry); geo.rotateZ(rz); geo.translate(x, y, z);
+  const n = geo.attributes.position.count, col = new Float32Array(n * 3), c = new THREE.Color(color);
+  for (let i = 0; i < n; i++) { col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+const S = (a, b) => new THREE.SphereGeometry(1, a, b);
+const pGeo = mergeGeometries([
+  part(S(16, 12), 0x171a21, .34, .5, .31, 0, .5, -.01),                 // body / back
+  part(S(12, 10), 0xf0f1ee, .28, .43, .2, 0, .47, .12),                 // white belly
+  part(S(12, 10), 0x111317, .165, .155, .17, 0, .97, .05),              // head
+  part(S(8, 6), 0xf3b23a, .05, .085, .06, .125, .9, .08, 0, 0, .3),     // ear patches
+  part(S(8, 6), 0xf3b23a, .05, .085, .06, -.125, .9, .08, 0, 0, -.3),
+  part(S(10, 6), 0xf6d77a, .17, .1, .1, 0, .79, .18),                   // golden chest wash
+  part(new THREE.ConeGeometry(.035, .17, 6), 0x2b2420, 1, 1, 1, 0, .94, .25, Math.PI / 2 + .35), // beak
+  part(new THREE.ConeGeometry(.022, .08, 5), 0xe0782a, 1, 1, 1, 0, .925, .24, Math.PI / 2 + .35), // orange plate
+  part(S(8, 6), 0x15181d, .05, .28, .12, .32, .55, 0, 0, 0, .22),       // flippers
+  part(S(8, 6), 0x15181d, .05, .28, .12, -.32, .55, 0, 0, 0, -.22),
+]);
+const frostAttr = new THREE.InstancedBufferAttribute(new Float32Array(N), 1);
+frostAttr.setUsage(THREE.DynamicDrawUsage);
+pGeo.setAttribute('aFrost', frostAttr);
+const pMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 });
+pMat.onBeforeCompile = (sh) => {      // snow settles on upward-facing feathers of cold penguins
+  sh.vertexShader = 'attribute float aFrost;\nvarying float vFrost;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+    '#include <begin_vertex>\n  vFrost = aFrost * smoothstep(-0.15, 0.75, normal.y);');
+  sh.fragmentShader = 'varying float vFrost;\n' + sh.fragmentShader.replace('#include <color_fragment>',
+    '#include <color_fragment>\n  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.87,0.92,0.98), vFrost);');
+};
+const penguins = new THREE.InstancedMesh(pGeo, pMat, N);
+penguins.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+penguins.frustumCulled = false;
+scene.add(penguins);
+const blobs = new THREE.InstancedMesh(new THREE.PlaneGeometry(1.05, 0.95).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: blobTex, color: 0x34455e, transparent: true, opacity: 0.5, depthWrite: false }), N);
+blobs.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+blobs.frustumCulled = false; blobs.renderOrder = 1;
+scene.add(blobs);
+const warmGlow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: glowTex, transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false }));
+warmGlow.position.y = 1.3; warmGlow.renderOrder = 3; scene.add(warmGlow);
+
+/* tracked penguin marker + trail */
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.4, 0.5, 40).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffab3d, transparent: true, opacity: 0.9, depthWrite: false }));
+ring.renderOrder = 4; scene.add(ring);
+const TRAIL = 260;
+const trailGeo = new THREE.BufferGeometry();
+trailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL * 3), 3).setUsage(THREE.DynamicDrawUsage));
+const trailCol = new Float32Array(TRAIL * 4);
+for (let i = 0; i < TRAIL; i++) { const a = i / (TRAIL - 1); trailCol.set([1, 0.62 + 0.15 * a, 0.25, a * a * 0.85], i * 4); }
+trailGeo.setAttribute('color', new THREE.BufferAttribute(trailCol, 4));
+const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false }));
+trail.frustumCulled = false; trail.renderOrder = 4; scene.add(trail);
+
+/* ---------- huddle simulation (2D on x/z) ---------- */
+const px = new Float32Array(N), pz = new Float32Array(N), vx = new Float32Array(N), vz = new Float32Array(N);
+const T = new Float32Array(N), head = new Float32Array(N), seed = new Float32Array(N), scl = new Float32Array(N);
+const mode = new Uint8Array(N), wdir = new Int8Array(N), turns = new Uint16Array(N);
+const nCnt = new Uint8Array(N), isB = new Uint8Array(N), windw = new Float32Array(N);
+const sepX = new Float32Array(N), sepZ = new Float32Array(N), spd = new Float32Array(N), phase = new Float32Array(N), frost = new Float32Array(N);
+const W = { x: 1, z: 0 };            // direction the wind blows toward
+const C = { x: 0, z: 0 }; let R = 8, gust = 1, simT = 0;
+const WALK = 1.05, MAXWALK = Math.round(N * 0.085);
+
+{
+  const pts = [];
+  for (let r = -32; r <= 32; r++) for (let q = -32; q <= 32; q++) {
+    const x = (q + r * 0.5) * SP, z = r * SP * 0.866; pts.push([x, z, x * x + z * z]);
+  }
+  pts.sort((a, b) => a[2] - b[2]);
+  const R0 = Math.sqrt(pts[N - 1][2]);
+  for (let i = 0; i < N; i++) {
+    px[i] = pts[i][0] + (Math.random() - .5) * .1; pz[i] = pts[i][1] + (Math.random() - .5) * .1;
+    const d = Math.sqrt(pts[i][2]) / R0;
+    T[i] = Math.min(1, 0.4 + 0.6 * (1 - d * d) + Math.random() * 0.25);
+    seed[i] = Math.random(); scl[i] = 0.9 + Math.random() * 0.17;
+    head[i] = Math.PI / 2 + (Math.random() - .5) * .8; phase[i] = Math.random() * 6;
+    frost[i] = Math.max(0, 0.55 - T[i]) * 2;
+  }
+}
+
+const G = 72, CELL = 1.1, cellHead = new Int32Array(G * G), nextI = new Int32Array(N);
+const clampI = (v) => v < 0 ? 0 : v >= G ? G - 1 : v;
+
+function step(dt) {
+  simT += dt;
+  // wind slowly veers, gusts come and go
+  const wa = 0.22 * Math.sin(simT * 0.021) + 0.1 * Math.sin(simT * 0.057 + 1);
+  W.x = Math.cos(wa); W.z = Math.sin(wa);
+  gust = 0.85 + 0.22 * Math.sin(simT * 0.37) + 0.13 * Math.sin(simT * 1.31 + 2) + 0.08 * Math.sin(simT * 2.9);
+
+  let cx = 0, cz = 0, n0 = 0, walkers = 0;
+  for (let i = 0; i < N; i++) { if (mode[i] === 0) { cx += px[i]; cz += pz[i]; n0++; } else walkers++; }
+  cx /= n0; cz /= n0;
+  let s2 = 0;
+  for (let i = 0; i < N; i++) if (mode[i] === 0) { const dx = px[i] - cx, dz = pz[i] - cz; s2 += dx * dx + dz * dz; }
+  C.x = cx; C.z = cz; R = Math.sqrt(s2 / n0) * 1.414 + SP * 0.3;
+
+  // spatial grid centred on the huddle
+  cellHead.fill(-1);
+  const ox = cx - G * CELL / 2, oz = cz - G * CELL / 2;
+  for (let i = 0; i < N; i++) {
+    const c = clampI(Math.floor((px[i] - ox) / CELL)) + clampI(Math.floor((pz[i] - oz) / CELL)) * G;
+    nextI[i] = cellHead[c]; cellHead[c] = i;
+  }
+  const r2 = 1.1 * 1.1;
+  for (let i = 0; i < N; i++) {
+    const gx = clampI(Math.floor((px[i] - ox) / CELL)), gz = clampI(Math.floor((pz[i] - oz) / CELL));
+    let cnt = 0, sx = 0, sz = 0, fx = 0, fz = 0;
+    for (let a = -1; a <= 1; a++) { const zz = gz + a; if (zz < 0 || zz >= G) continue;
+      for (let b = -1; b <= 1; b++) { const xx = gx + b; if (xx < 0 || xx >= G) continue;
+        for (let j = cellHead[xx + zz * G]; j !== -1; j = nextI[j]) {
+          if (j === i) continue;
+          const dx = px[j] - px[i], dz = pz[j] - pz[i], d2 = dx * dx + dz * dz;
+          if (d2 > r2) continue;
+          const d = Math.sqrt(d2) + 1e-5;
+          cnt++; sx += dx; sz += dz;
+          if (d < SP) { const o = (SP - d) / d * 0.5; fx -= dx * o; fz -= dz * o; }
+        }
+      }
+    }
+    sepX[i] = fx; sepZ[i] = fz; nCnt[i] = cnt;
+    const rx = px[i] - cx, rz = pz[i] - cz, rd = Math.hypot(rx, rz) + 1e-5;
+    const sl = Math.hypot(sx, sz);
+    const b = cnt <= 4 || (cnt > 0 && sl / cnt > 0.22);
+    isB[i] = b ? 1 : 0;
+    let opx = rx / rd, opz = rz / rd;
+    if (cnt > 0 && sl > 1e-3) { opx = -sx / sl; opz = -sz / sl; }
+    windw[i] = b ? Math.max(0, -(opx * W.x + opz * W.z)) : 0;
+
+    // heat: deep penguins warm up, the windward rim bleeds heat into the gale
+    const depth = Math.min(1, rd / R);
+    const target = 1 - 0.55 * depth * depth;
+    if (mode[i] === 0) {
+      if (b) T[i] += ((target * 0.75) - T[i]) * dt * 0.05 - dt * 0.065 * (0.04 + 0.96 * windw[i]) * gust;
+      else T[i] += (target - T[i]) * dt * 0.12;
+    } else T[i] -= dt * (mode[i] === 1 ? 0.018 : 0.01) * gust;
+    T[i] = T[i] < 0 ? 0 : T[i] > 1 ? 1 : T[i];
+
+    // behaviour
+    let dvx = 0, dvz = 0;
+    if (mode[i] === 0) {
+      const tx = cx + W.x * 0.3 - px[i], tz = cz + W.z * 0.3 - pz[i], td = Math.hypot(tx, tz) + 1e-5;
+      const pull = Math.min(0.5, td * 0.075);
+      dvx = tx / td * pull + Math.sin(simT * 0.7 + seed[i] * 40) * 0.05;
+      dvz = tz / td * pull + Math.cos(simT * 0.53 + seed[i] * 31) * 0.05;
+      const facingWind = -(rx * W.x + rz * W.z) / rd;
+      if (b && windw[i] > 0.3 && facingWind > 0.15 && T[i] < 0.3 && walkers < MAXWALK) {
+        mode[i] = 1; walkers++; turns[i]++;
+        const cr = W.x * rz - W.z * rx;
+        wdir[i] = Math.abs(cr) < 0.3 ? (Math.random() < .5 ? 1 : -1) : (cr > 0 ? -1 : 1);
+      } else if (cnt < 2 && rd > R + 1.2) mode[i] = 2;
+    } else if (mode[i] === 1) {
+      const tnx = -rz / rd * wdir[i], tnz = rx / rd * wdir[i], err = (R + 0.6) - rd;
+      dvx = tnx * WALK + rx / rd * err * 1.3;
+      dvz = tnz * WALK + rz / rd * err * 1.3;
+      if ((rx * W.x + rz * W.z) / rd > 0.82) mode[i] = 2;
+    } else {
+      dvx = -rx / rd * 0.85; dvz = -rz / rd * 0.85;
+      if (cnt >= 4 || rd < R * 0.8) mode[i] = 0;
+    }
+    const k = Math.min(1, dt * 3);
+    vx[i] += (dvx - vx[i]) * k; vz[i] += (dvz - vz[i]) * k;
+  }
+  for (let i = 0; i < N; i++) {
+    const w = mode[i] === 1 ? 0.25 : 0.45;   // walkers shoulder past the rim
+    const mx = vx[i] * dt + sepX[i] * w, mz = vz[i] * dt + sepZ[i] * w;
+    px[i] += mx; pz[i] += mz;
+    spd[i] += (Math.hypot(mx, mz) / dt - spd[i]) * Math.min(1, dt * 4);
+  }
+}
+
+/* ---------- blizzard ---------- */
+const HX = 40, HY = 26;
+const FL = 4500, flakePos = new Float32Array(FL * 3), flakeF = new Float32Array(FL);
+for (let i = 0; i < FL; i++) {
+  flakePos[i * 3] = (Math.random() * 2 - 1) * HX; flakePos[i * 3 + 1] = Math.random() * HY;
+  flakePos[i * 3 + 2] = (Math.random() * 2 - 1) * HX; flakeF[i] = 0.6 + Math.random() * 0.8;
+}
+const flakeGeo = new THREE.BufferGeometry();
+flakeGeo.setAttribute('position', new THREE.BufferAttribute(flakePos, 3).setUsage(THREE.DynamicDrawUsage));
+const flakes = new THREE.Points(flakeGeo, new THREE.PointsMaterial({ size: 0.2, map: dotTex, transparent: true, opacity: 0.9, depthWrite: false }));
+flakes.frustumCulled = false; flakes.renderOrder = 5; scene.add(flakes);
+
+const LS = 2600, sHead = new Float32Array(LS * 3), sF = new Float32Array(LS), streakPos = new Float32Array(LS * 6);
+for (let i = 0; i < LS; i++) {
+  sHead[i * 3] = (Math.random() * 2 - 1) * HX; sHead[i * 3 + 1] = Math.pow(Math.random(), 2.2) * HY;
+  sHead[i * 3 + 2] = (Math.random() * 2 - 1) * HX; sF[i] = 0.7 + Math.random() * 0.8;
+}
+const streakGeo = new THREE.BufferGeometry();
+streakGeo.setAttribute('position', new THREE.BufferAttribute(streakPos, 3).setUsage(THREE.DynamicDrawUsage));
+const streaks = new THREE.LineSegments(streakGeo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, depthWrite: false }));
+streaks.frustumCulled = false; streaks.renderOrder = 5; scene.add(streaks);
+
+function wrap(v, c, h) { const d = v - c; return d > h ? v - 2 * h : d < -h ? v + 2 * h : v; }
+function updateSnow(dt, cx, cz) {
+  const ws = 15 * gust, wx = W.x * ws, wz = W.z * ws;
+  for (let i = 0; i < FL; i++) {
+    const f = flakeF[i], o = i * 3;
+    flakePos[o] = wrap(flakePos[o] + wx * f * dt, cx, HX);
+    flakePos[o + 2] = wrap(flakePos[o + 2] + (wz * f + Math.sin(simT * 2 + i) * 1.5) * dt, cz, HX);
+    let y = flakePos[o + 1] - (2.2 + f) * dt; if (y < 0) y += HY; flakePos[o + 1] = y;
+  }
+  flakeGeo.attributes.position.needsUpdate = true;
+  for (let i = 0; i < LS; i++) {
+    const f = sF[i], o = i * 3, q = i * 6;
+    const x = sHead[o] = wrap(sHead[o] + wx * f * 1.25 * dt, cx, HX);
+    const z = sHead[o + 2] = wrap(sHead[o + 2] + wz * f * 1.25 * dt, cz, HX);
+    let y = sHead[o + 1] - 1.2 * dt; if (y < 0) y += HY * 0.6; sHead[o + 1] = y;
+    const L = 0.055 * f;
+    streakPos[q] = x; streakPos[q + 1] = y; streakPos[q + 2] = z;
+    streakPos[q + 3] = x - wx * L; streakPos[q + 4] = y + 0.02; streakPos[q + 5] = z - wz * L;
+  }
+  streakGeo.attributes.position.needsUpdate = true;
+}
+
+/* ---------- HUD ---------- */
+const $ = (id) => document.getElementById(id);
+const mapCtx = $('map').getContext('2d');
+const whiteout = $('whiteout');
+let tracked = 0, coreTime = 0, trailTimer = 0;
+const trailArr = trailGeo.attributes.position.array;
+function pickTracked() {
+  let best = -1, bt = 9;
+  for (let i = 0; i < N; i++) if (mode[i] === 0 && isB[i] && windw[i] > 0.4 && T[i] < bt) { bt = T[i]; best = i; }
+  tracked = best < 0 ? (Math.random() * N | 0) : best; coreTime = 0;
+  for (let k = 0; k < TRAIL; k++) trailArr.set([px[tracked], 1.32, pz[tracked]], k * 3);
+  trailGeo.attributes.position.needsUpdate = true;
+  $('pname').textContent = 'Emperor #' + String(tracked + 1).padStart(3, '0');
+}
+const heatCol = (t) => {
+  const r = t < .5 ? 60 + t * 2 * 180 : 240 + (t - .5) * 30;
+  const g = t < .5 ? 120 + t * 2 * 30 : 150 + (t - .5) * 2 * 90;
+  const b = t < .5 ? 200 - t * 2 * 140 : 60 + (t - .5) * 2 * 40;
+  return `rgb(${r | 0},${g | 0},${b | 0})`;
+};
+const degC = (t) => Math.round(-42 + t * 79);
+let hudTimer = 0;
+function updateHUD(dt) {
+  const i = tracked, rd = Math.hypot(px[i] - C.x, pz[i] - C.z);
+  let st;
+  if (mode[i] === 1) st = '❄ Walking round to the sheltered side';
+  else if (mode[i] === 2) st = '↘ Squeezing in on the lee side';
+  else if (rd < R * 0.4) st = '🔥 Basking in the warm core';
+  else if (isB[i] && windw[i] > 0.3) st = '🌬 Taking the brunt on the windward edge';
+  else if (isB[i]) st = 'On the sheltered rim, slowly being buried';
+  else st = rd < R * 0.7 ? 'Shuffling inward through the middle' : 'Packed in the outer ring';
+  if (mode[i] === 0 && rd < R * 0.4) coreTime += dt; 
+  if (coreTime > 18) pickTracked();
+  hudTimer -= dt; if (hudTimer > 0) return; hudTimer = 0.2;
+  $('state').textContent = st;
+  $('warmbar').style.width = (T[i] * 100).toFixed(0) + '%';
+  $('ptemp').textContent = `Feather surface ${degC(T[i]) > 0 ? '+' : ''}${degC(T[i])} °C`;
+  $('pturns').textContent = 'Turns outside: ' + turns[i];
+  let cs = 0, cn = 0, es = 0, en = 0;
+  for (let k = 0; k < N; k++) {
+    if (mode[k] !== 0) continue;
+    const d = Math.hypot(px[k] - C.x, pz[k] - C.z);
+    if (d < R * 0.35) { cs += T[k]; cn++; } else if (isB[k] && windw[k] > 0.3) { es += T[k]; en++; }
+  }
+  $('sCore').textContent = '+' + degC(cn ? cs / cn : 1) + ' °C';
+  $('sEdge').textContent = degC(en ? es / en : 0.3) + ' °C';
+  $('sWind').textContent = Math.round(85 + gust * 30) + ' km/h';
+}
+function drawMap() {
+  const s = 340, g = mapCtx, sc = s / 2 / (R + 3.5);
+  g.clearRect(0, 0, s, s);
+  g.fillStyle = 'rgba(18,30,48,.88)'; g.beginPath(); g.arc(s / 2, s / 2, s / 2 - 2, 0, 7); g.fill();
+  g.save(); g.beginPath(); g.arc(s / 2, s / 2, s / 2 - 2, 0, 7); g.clip();
+  for (let i = 0; i < N; i++) {
+    const x = s / 2 + (px[i] - C.x) * sc, y = s / 2 + (pz[i] - C.z) * sc;
+    g.fillStyle = heatCol(T[i]); g.beginPath(); g.arc(x, y, SP * sc * 0.46, 0, 7); g.fill();
+  }
+  const x = s / 2 + (px[tracked] - C.x) * sc, y = s / 2 + (pz[tracked] - C.z) * sc;
+  g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(x, y, SP * sc * 0.9, 0, 7); g.stroke();
+  // wind arrow
+  g.translate(s / 2, s / 2); g.rotate(Math.atan2(W.z, W.x));
+  g.strokeStyle = 'rgba(200,225,255,.75)'; g.fillStyle = 'rgba(200,225,255,.75)'; g.lineWidth = 4;
+  g.beginPath(); g.moveTo(-30, -140); g.lineTo(20, -140); g.stroke();
+  g.beginPath(); g.moveTo(32, -140); g.lineTo(17, -149); g.lineTo(17, -131); g.fill();
+  g.restore();
+}
+
+/* ---------- per-frame penguin transforms ---------- */
+const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), E = new THREE.Euler(0, 0, 0, 'YXZ'), P = new THREE.Vector3(), SV = new THREE.Vector3();
+const QI = new THREE.Quaternion();
+function updatePenguins(dt, t) {
+  const downwind = Math.atan2(W.x, W.z);
+  for (let i = 0; i < N; i++) {
+    const s = spd[i], moving = s > 0.18, m = Math.min(1, s);
+    let th;
+    if (moving || mode[i] !== 0) th = Math.atan2(vx[i], vz[i]);
+    else th = downwind + Math.sin(seed[i] * 50) * 0.45;
+    let d = th - head[i]; d = Math.atan2(Math.sin(d), Math.cos(d));
+    head[i] += d * Math.min(1, dt * (moving ? 3 : 0.8));
+    let roll, pitch, bob = 0;
+    if (moving) { phase[i] += dt * (6 + s * 7); roll = Math.sin(phase[i]) * 0.15 * m; bob = Math.abs(Math.sin(phase[i])) * 0.035 * m; pitch = 0.1 + 0.08 * m; }
+    else { roll = Math.sin(t * 1.1 + seed[i] * 7) * 0.03; pitch = 0.1 + Math.sin(t * 0.6 + seed[i] * 9) * 0.03; }
+    E.set(pitch, head[i], roll); Q.setFromEuler(E);
+    const sc = scl[i];
+    P.set(px[i], bob, pz[i]); SV.set(sc, sc * (1 - bob * 0.6), sc);
+    M.compose(P, Q, SV); penguins.setMatrixAt(i, M);
+    P.set(px[i] + 0.14, 0.015, pz[i] - 0.08); SV.set(sc, 1, sc);
+    M.compose(P, QI.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, head[i]), SV); blobs.setMatrixAt(i, M);
+    const ft = Math.min(0.85, Math.max(0, (0.55 - T[i]) * 2.2));
+    frost[i] += (ft - frost[i]) * Math.min(1, dt * 0.4);
+    frostAttr.array[i] = frost[i];
+  }
+  penguins.instanceMatrix.needsUpdate = true; blobs.instanceMatrix.needsUpdate = true; frostAttr.needsUpdate = true;
+}
+
+/* ---------- warm-up so the first frame already shows a living huddle ---------- */
+for (let k = 0; k < 260; k++) step(1 / 30);
+pickTracked();
+const camT = new THREE.Vector3(C.x, 0, C.z);
+
+/* ---------- loop ---------- */
+const SIM = 1.5;
+let last = performance.now(), acc = 0, t = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; t += dt;
+  acc += dt * SIM;
+  let n = 0; while (acc >= 1 / 60 && n < 4) { step(1 / 60); acc -= 1 / 60; n++; }
+  if (n === 4) acc = 0;
+
+  updatePenguins(dt * SIM, t);
+  camT.x += (C.x - camT.x) * Math.min(1, dt * 0.8); camT.z += (C.z - camT.z) * Math.min(1, dt * 0.8);
+  const aspectK = Math.max(1, 1.25 / camera.aspect);
+  const ang = t * 0.025 - 2.2, H = 33 * aspectK, off = 13 * aspectK;
+  const shake = (gust - 0.85) * 0.06;
+  camera.position.set(camT.x + Math.sin(ang) * off + Math.sin(t * 13) * shake, H, camT.z + Math.cos(ang) * off + Math.cos(t * 11) * shake);
+  camera.lookAt(camT.x, 0, camT.z);
+
+  ground.position.set(Math.round(camT.x / 10) * 10, 0, Math.round(camT.z / 10) * 10);
+  huddleShadow.position.set(C.x + 0.3, 0.01, C.z - 0.2); huddleShadow.scale.setScalar(R * 2.6);
+  warmGlow.position.set(C.x, 1.3, C.z); warmGlow.scale.setScalar(R * 1.5);
+  warmGlow.material.opacity = 0.13 + 0.03 * Math.sin(t * 0.8);
+
+  // tracked marker & trail
+  ring.position.set(px[tracked], 1.36, pz[tracked]);
+  ring.scale.setScalar(1 + 0.12 * Math.sin(t * 4));
+  trailTimer += dt * SIM;
+  if (trailTimer > 0.2) {
+    trailTimer = 0; trailArr.copyWithin(0, 3);
+    trailArr.set([px[tracked], 1.32, pz[tracked]], (TRAIL - 1) * 3);
+    trailGeo.attributes.position.needsUpdate = true;
+  }
+
+  updateSnow(dt, camT.x, camT.z);
+  whiteout.style.opacity = (0.35 + (gust - 0.85) * 0.8).toFixed(3);
+  updateHUD(dt * SIM);
+  drawMap();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

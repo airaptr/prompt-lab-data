@@ -1,0 +1,1369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Emperor Penguin Huddle — Antarctic Blizzard</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #9db6d0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas#scene {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    .hud {
+      position: fixed;
+      left: 18px;
+      bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      background: rgba(12, 22, 36, 0.42);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(215, 232, 250, 0.18);
+      color: rgba(235, 244, 255, 0.9);
+      font-size: 12px;
+      letter-spacing: 0.02em;
+      pointer-events: auto;
+      z-index: 10;
+      transition: background 0.25s ease;
+    }
+    .hud:hover {
+      background: rgba(12, 22, 36, 0.62);
+    }
+    .hud .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #f5b654;
+      box-shadow: 0 0 8px rgba(245, 182, 84, 0.75);
+      flex-shrink: 0;
+    }
+    .hud .stat {
+      opacity: 0.88;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .hud .sep {
+      opacity: 0.3;
+    }
+    .hud button {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: rgba(240, 248, 255, 0.92);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+    }
+    .hud button:hover {
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .hud button.active {
+      background: rgba(245, 166, 66, 0.28);
+      border-color: rgba(245, 182, 84, 0.65);
+      color: #ffe3b0;
+    }
+    .thermal-legend {
+      position: fixed;
+      right: 18px;
+      bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      background: rgba(12, 22, 36, 0.5);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(215, 232, 250, 0.18);
+      color: rgba(235, 244, 255, 0.88);
+      font-size: 11px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.35s ease;
+      z-index: 10;
+    }
+    .thermal-legend.visible {
+      opacity: 1;
+    }
+    .thermal-bar {
+      width: 78px;
+      height: 7px;
+      border-radius: 4px;
+      background: linear-gradient(90deg, #3b82d6 0%, #6bc4e8 28%, #f2cf66 65%, #f26c38 100%);
+    }
+    @media (max-width: 600px) {
+      .hud {
+        left: 10px;
+        bottom: 10px;
+        font-size: 11px;
+        gap: 7px;
+        padding: 6px 10px;
+      }
+      .hud .hide-sm {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="hud" aria-label="Colony telemetry">
+    <span class="dot"></span>
+    <span class="stat" id="hud-count">420 penguins</span>
+    <span class="sep">·</span>
+    <span class="stat" id="hud-temp">-44°C</span>
+    <span class="sep hide-sm">·</span>
+    <span class="stat hide-sm" id="hud-wind">74 km/h</span>
+    <span class="sep">·</span>
+    <button id="btn-thermal" type="button" title="Toggle thermal warmth view (T)">Thermal</button>
+  </div>
+
+  <div class="thermal-legend" id="thermal-legend">
+    <span>Exposed</span>
+    <div class="thermal-bar"></div>
+    <span>Warm core</span>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    // =========================================================================
+    // 1. CONFIGURATION & MATH UTILITIES
+    // =========================================================================
+    const CONFIG = {
+      penguinCount: 420,
+      penguinRadius: 11.2,      // Personal space radius in world pixels
+      packingDist: 21.8,        // Tight shoulder-to-shoulder spacing
+      neighborDist: 36.0,       // Neighborhood sensing radius
+      windBaseAngle: 0.48,      // Blowing from upper-left to lower-right (~27.5 deg)
+      baseTempC: -44,
+      baseWindKmh: 74,
+      snowCount: 540,
+      spindriftCount: 64,
+      steamCount: 42,
+      trailMaxPoints: 480
+    };
+
+    const TAU = Math.PI * 2;
+    const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const smoothstep = (e0, e1, x) => {
+      const t = clamp((x - e0) / (e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    };
+
+    // Deterministic fast pseudo-random for procedural snow textures
+    function hash2(x, y) {
+      let n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    }
+
+    function valueNoise2D(x, y) {
+      const xi = Math.floor(x);
+      const yi = Math.floor(y);
+      const xf = x - xi;
+      const yf = y - yi;
+      const u = xf * xf * (3 - 2 * xf);
+      const v = yf * yf * (3 - 2 * yf);
+      const a = hash2(xi, yi);
+      const b = hash2(xi + 1, yi);
+      const c = hash2(xi, yi + 1);
+      const d = hash2(xi + 1, yi + 1);
+      return lerp(lerp(a, b, u), lerp(c, d, u), v);
+    }
+
+    function fbm2D(x, y, octaves = 3) {
+      let sum = 0;
+      let amp = 0.5;
+      let freq = 1;
+      for (let i = 0; i < octaves; i++) {
+        sum += amp * valueNoise2D(x * freq, y * freq);
+        freq *= 2.03;
+        amp *= 0.5;
+      }
+      return sum;
+    }
+
+    function wrapAngle(a) {
+      while (a > Math.PI) a -= TAU;
+      while (a < -Math.PI) a += TAU;
+      return a;
+    }
+
+    function lerpAngle(a, b, t) {
+      return a + wrapAngle(b - a) * t;
+    }
+
+    // =========================================================================
+    // 2. CANVAS & WEATHER STATE
+    // =========================================================================
+    const canvas = document.getElementById('scene');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    const hudTemp = document.getElementById('hud-temp');
+    const hudWind = document.getElementById('hud-wind');
+    const hudCount = document.getElementById('hud-count');
+    const btnThermal = document.getElementById('btn-thermal');
+    const thermalLegend = document.getElementById('thermal-legend');
+
+    const state = {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      dpr: Math.min(window.devicePixelRatio || 1, 2),
+      time: 0,
+      thermalBlend: 0,
+      thermalTarget: 0,
+      // Camera tracks the slowly migrating huddle centroid in world space
+      camX: 0,
+      camY: 0,
+      camZoom: 1,
+      shakeX: 0,
+      shakeY: 0,
+      // Wind dynamics
+      windAngle: CONFIG.windBaseAngle,
+      windDirX: Math.cos(CONFIG.windBaseAngle),
+      windDirY: Math.sin(CONFIG.windBaseAngle),
+      windStrength: 1.0,  // 0.65 (lull) to 1.65 (fierce gust)
+      gustPhase: 0.4,
+      // Huddle aggregate metrics
+      centerX: 0,
+      centerY: 0,
+      huddleRadiusX: 210,
+      huddleRadiusY: 165,
+      // Traveling compression wave state
+      waveActive: false,
+      waveOriginX: 0,
+      waveOriginY: 0,
+      waveRadius: 0,
+      waveTimer: 2.2,
+      hudTimer: 0
+    };
+
+    function updateWeather(dt) {
+      state.time += dt;
+      // Layered organic Antarctic katabatic wind gusts
+      const t = state.time;
+      const slowWave = Math.sin(t * 0.21 + 0.6) * 0.28 + Math.sin(t * 0.085) * 0.16;
+      const gustBurst = Math.pow(Math.max(0, Math.sin(t * 0.37 + Math.sin(t * 0.13) * 1.4)), 3) * 0.55;
+      state.windStrength = clamp(0.88 + slowWave + gustBurst, 0.55, 1.75);
+
+      // Gentle wind direction drift (+/- 6 degrees)
+      state.windAngle = CONFIG.windBaseAngle + Math.sin(t * 0.07) * 0.08 + Math.sin(t * 0.19) * 0.03;
+      state.windDirX = Math.cos(state.windAngle);
+      state.windDirY = Math.sin(state.windAngle);
+
+      // Subtle camera tremor during strong gusts
+      const gustShake = Math.max(0, state.windStrength - 1.15) * 1.5;
+      state.shakeX = (Math.sin(t * 23.1) * 0.6 + Math.cos(t * 37.7) * 0.4) * gustShake;
+      state.shakeY = (Math.cos(t * 19.3) * 0.6 + Math.sin(t * 31.9) * 0.4) * gustShake;
+
+      // Smoothly interpolate thermal vision mode
+      state.thermalBlend = lerp(state.thermalBlend, state.thermalTarget, Math.min(1, dt * 5.0));
+
+      // Update HUD text at ~2Hz
+      state.hudTimer += dt;
+      if (state.hudTimer >= 0.5) {
+        state.hudTimer = 0;
+        const kmh = Math.round(CONFIG.baseWindKmh * state.windStrength);
+        const temp = Math.round(CONFIG.baseTempC - (state.windStrength - 0.9) * 6);
+        hudWind.textContent = `${kmh} km/h`;
+        hudTemp.textContent = `${temp}°C`;
+      }
+    }
+
+    // =========================================================================
+    // 3. PROCEDURAL ANTARCTIC ICE & SNOW TERRAIN + MIGRATION TRAIL
+    // =========================================================================
+    const TILE_SIZE = 512;
+    let snowTileCanvas = null;
+
+    function buildSnowTile() {
+      const c = document.createElement('canvas');
+      c.width = TILE_SIZE;
+      c.height = TILE_SIZE;
+      const tctx = c.getContext('2d');
+
+      const img = tctx.createImageData(TILE_SIZE, TILE_SIZE);
+      const data = img.data;
+
+      // Wind-aligned basis vectors for seamless sastrugi (wind-carved snow ridges)
+      const cosW = Math.cos(CONFIG.windBaseAngle);
+      const sinW = Math.sin(CONFIG.windBaseAngle);
+
+      // Periodic 2D noise helper so the 512x512 tile wraps seamlessly
+      const period = 8;
+      function tileNoise(nx, ny, freq) {
+        const p = period * freq;
+        const x = nx * p;
+        const y = ny * p;
+        const xi = Math.floor(x);
+        const yi = Math.floor(y);
+        const xf = x - xi;
+        const yf = y - yi;
+        const u = xf * xf * (3 - 2 * xf);
+        const v = yf * yf * (3 - 2 * yf);
+        const x0 = ((xi % p) + p) % p;
+        const y0 = ((yi % p) + p) % p;
+        const x1 = (x0 + 1) % p;
+        const y1 = (y0 + 1) % p;
+        const a = hash2(x0 + freq * 13.7, y0 + freq * 7.3);
+        const b = hash2(x1 + freq * 13.7, y0 + freq * 7.3);
+        const c0 = hash2(x0 + freq * 13.7, y1 + freq * 7.3);
+        const d = hash2(x1 + freq * 13.7, y1 + freq * 7.3);
+        return lerp(lerp(a, b, u), lerp(c0, d, u), v);
+      }
+
+      for (let py = 0; py < TILE_SIZE; py++) {
+        const ny = py / TILE_SIZE;
+        for (let px = 0; px < TILE_SIZE; px++) {
+          const nx = px / TILE_SIZE;
+
+          // Anisotropic wind-sculpted drifts (elongated along wind)
+          const uCoord = (nx * cosW + ny * sinW);
+          const vCoord = (-nx * sinW + ny * cosW);
+
+          const broadDrift = tileNoise(nx, ny, 1) * 0.55 + tileNoise(nx, ny, 2) * 0.3 + tileNoise(nx, ny, 4) * 0.15;
+          const ridgeWave = Math.sin(vCoord * TAU * 6 + broadDrift * 4.5 + Math.sin(uCoord * TAU * 2) * 1.4);
+          const sastrugi = smoothstep(-0.6, 0.85, ridgeWave) * 0.55 + broadDrift * 0.45;
+          const fineGrain = hash2(px * 0.73, py * 0.91) * 0.045;
+
+          // Directional shadow on leeward side of snow ridges
+          const shade = clamp(sastrugi + fineGrain, 0, 1);
+
+          // Cold overcast polar snow palette: soft glacier-blue shadows to crisp pale snow highlights
+          const r = Math.round(lerp(168, 224, shade));
+          const g = Math.round(lerp(190, 236, shade));
+          const b = Math.round(lerp(214, 248, shade));
+
+          const idx = (py * TILE_SIZE + px) * 4;
+          data[idx] = r;
+          data[idx + 1] = g;
+          data[idx + 2] = b;
+          data[idx + 3] = 255;
+        }
+      }
+      tctx.putImageData(img, 0, 0);
+
+      // Subtle wind-scoured snow streaks across the tile
+      tctx.save();
+      tctx.strokeStyle = 'rgba(245, 251, 255, 0.18)';
+      tctx.lineWidth = 1.5;
+      for (let i = 0; i < 48; i++) {
+        const sx = hash2(i, 1.3) * TILE_SIZE;
+        const sy = hash2(i, 4.7) * TILE_SIZE;
+        const len = 35 + hash2(i, 9.1) * 80;
+        tctx.beginPath();
+        tctx.moveTo(sx, sy);
+        tctx.lineTo(sx + cosW * len, sy + sinW * len);
+        tctx.stroke();
+      }
+      tctx.restore();
+
+      snowTileCanvas = c;
+    }
+
+    // Compacted snow trail marks left behind as the huddle slowly migrates downwind
+    const trailMarks = [];
+    let trailTimer = 0;
+
+    function addTrailMark(x, y, rx, ry, alpha = 0.22) {
+      trailMarks.push({ x, y, rx, ry, alpha });
+      if (trailMarks.length > CONFIG.trailMaxPoints) {
+        trailMarks.shift();
+      }
+    }
+
+    // =========================================================================
+    // 4. SPATIAL HASH GRID FOR FAST O(N) NEIGHBOR QUERIES
+    // =========================================================================
+    class SpatialGrid {
+      constructor(cellSize) {
+        this.cellSize = cellSize;
+        this.invCell = 1 / cellSize;
+        this.map = new Map();
+      }
+      clear() {
+        this.map.clear();
+      }
+      insert(p) {
+        const cx = Math.floor(p.x * this.invCell);
+        const cy = Math.floor(p.y * this.invCell);
+        const key = (cx + 32768) * 65536 + (cy + 32768);
+        let bucket = this.map.get(key);
+        if (!bucket) {
+          bucket = [];
+          this.map.set(key, bucket);
+        }
+        bucket.push(p);
+      }
+      query(x, y, radius, out) {
+        out.length = 0;
+        const minX = Math.floor((x - radius) * this.invCell);
+        const maxX = Math.floor((x + radius) * this.invCell);
+        const minY = Math.floor((y - radius) * this.invCell);
+        const maxY = Math.floor((y + radius) * this.invCell);
+        for (let cy = minY; cy <= maxY; cy++) {
+          for (let cx = minX; cx <= maxX; cx++) {
+            const key = (cx + 32768) * 65536 + (cy + 32768);
+            const bucket = this.map.get(key);
+            if (bucket) {
+              for (let i = 0; i < bucket.length; i++) {
+                out.push(bucket[i]);
+              }
+            }
+          }
+        }
+        return out;
+      }
+    }
+
+    const grid = new SpatialGrid(CONFIG.neighborDist);
+    const neighborBuf = [];
+
+    // =========================================================================
+    // 5. EMPEROR PENGUIN COLONY SIMULATION
+    // =========================================================================
+    const penguins = [];
+
+    function initColony() {
+      penguins.length = 0;
+      trailMarks.length = 0;
+
+      const count = CONFIG.penguinCount;
+      const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+      const cosW = state.windDirX;
+      const sinW = state.windDirY;
+
+      // Arrange penguins in a realistic pre-formed, tightly packed organic teardrop huddle
+      for (let i = 0; i < count; i++) {
+        const frac = (i + 0.5) / count;
+        const r = Math.sqrt(frac) * 196;
+        const theta = i * goldenAngle;
+
+        // Slightly elongated along wind axis, gently tapered on leeward side
+        let localU = Math.cos(theta) * r * 1.14;
+        let localV = Math.sin(theta) * r * 0.90;
+        if (localU > 0) {
+          localV *= 1 - (localU / 280) * 0.16;
+        }
+        // Organic edge irregularity
+        const jitter = (hash2(i * 3.1, 7.7) - 0.5) * 9;
+        localU += jitter;
+        localV += (hash2(i * 5.3, 2.1) - 0.5) * 9;
+
+        const x = localU * cosW - localV * sinW;
+        const y = localU * sinW + localV * cosW;
+
+        // Pre-seed warmth gradient: cold on windward edge (-U), warm in core & leeward shelter
+        const radialNorm = clamp(Math.sqrt(frac), 0, 1);
+        const windwardFactor = clamp((-localU / 210 + 0.35), 0, 1);
+        const initialWarmth = clamp(
+          0.95 - radialNorm * 0.45 - windwardFactor * radialNorm * 0.55 + (Math.random() - 0.5) * 0.12,
+          0.08,
+          0.98
+        );
+
+        const sizeScale = 0.91 + Math.random() * 0.18;
+        const heading = state.windAngle + (Math.random() - 0.5) * 0.55;
+
+        penguins.push({
+          id: i,
+          x,
+          y,
+          vx: 0,
+          vy: 0,
+          heading,
+          warmth: initialWarmth,
+          frost: clamp((0.52 - initialWarmth) * 1.65, 0, 1),
+          windExposure: clamp(windwardFactor * radialNorm, 0, 1),
+          role: 'huddle',       // 'huddle' | 'peel' | 'tuck'
+          flankSide: localV >= 0 ? 1 : -1,
+          peelTimer: 0,
+          tuckTimer: 0,
+          waddlePhase: Math.random() * TAU,
+          breathPhase: Math.random() * TAU,
+          size: sizeScale,
+          earTint: Math.random(), // subtle golden-amber variation
+          wavePulse: 0,
+          shiverPhase: Math.random() * TAU
+        });
+      }
+
+      // Immediately put ~18 cold windward penguins into active flank-peel shuffling
+      // so the colony is visibly rotating on frame 1
+      let seededPeelers = 0;
+      for (let i = penguins.length - 1; i >= 0 && seededPeelers < 18; i--) {
+        const p = penguins[i];
+        const u = p.x * cosW + p.y * sinW;
+        const v = -p.x * sinW + p.y * cosW;
+        const dist = Math.hypot(p.x, p.y);
+        if (dist > 155 && u < 70) {
+          p.role = 'peel';
+          p.flankSide = v >= 0 ? 1 : -1;
+          p.warmth = clamp(p.warmth * 0.65, 0.08, 0.32);
+          p.frost = clamp(0.6 + Math.random() * 0.38, 0, 1);
+          p.peelTimer = 1 + Math.random() * 6;
+          // Nudge slightly onto outer rim for clean flank flow
+          const nx = p.x / (dist || 1);
+          const ny = p.y / (dist || 1);
+          p.x += nx * 10;
+          p.y += ny * 10;
+          seededPeelers++;
+        }
+      }
+
+      // Pre-seed a faint upwind trail showing the colony's recent slow migration
+      for (let step = 12; step >= 1; step--) {
+        const distBack = step * 18;
+        const tx = -cosW * distBack + (Math.random() - 0.5) * 14;
+        const ty = -sinW * distBack + (Math.random() - 0.5) * 14;
+        addTrailMark(tx, ty, 175 - step * 3, 138 - step * 2, 0.14 * (1 - step / 14));
+      }
+
+      state.centerX = 0;
+      state.centerY = 0;
+      state.camX = 0;
+      state.camY = 0;
+      hudCount.textContent = `${count} penguins`;
+    }
+
+    function updateColony(dt) {
+      const n = penguins.length;
+      const wx = state.windDirX;
+      const wy = state.windDirY;
+      // Perpendicular to wind (left/right flanks)
+      const pxAxis = -wy;
+      const pyAxis = wx;
+
+      // 1. Rebuild spatial hash & compute huddle centroid (of packed penguins)
+      grid.clear();
+      let sumX = 0;
+      let sumY = 0;
+      let huddleCount = 0;
+      let activePeelers = 0;
+
+      for (let i = 0; i < n; i++) {
+        const p = penguins[i];
+        grid.insert(p);
+        if (p.role !== 'peel') {
+          sumX += p.x;
+          sumY += p.y;
+          huddleCount++;
+        } else {
+          activePeelers++;
+        }
+      }
+
+      if (huddleCount > 0) {
+        state.centerX = sumX / huddleCount;
+        state.centerY = sumY / huddleCount;
+      }
+
+      // 2. Compute huddle bounding extent along wind & cross-wind axes
+      let maxU = 120;
+      let maxV = 120;
+      for (let i = 0; i < n; i++) {
+        const p = penguins[i];
+        if (p.role === 'peel') continue;
+        const dx = p.x - state.centerX;
+        const dy = p.y - state.centerY;
+        const u = Math.abs(dx * wx + dy * wy);
+        const v = Math.abs(dx * pxAxis + dy * pyAxis);
+        if (u > maxU) maxU = u;
+        if (v > maxV) maxV = v;
+      }
+      state.huddleRadiusX = lerp(state.huddleRadiusX, maxU, dt * 1.5);
+      state.huddleRadiusY = lerp(state.huddleRadiusY, maxV, dt * 1.5);
+
+      // 3. Traveling compression wave (coordinated micro-shuffle ripple)
+      state.waveTimer -= dt;
+      if (!state.waveActive && state.waveTimer <= 0) {
+        state.waveActive = true;
+        // Start wave on windward-flank side to close gaps left by peeling penguins
+        const side = Math.random() < 0.5 ? 1 : -1;
+        state.waveOriginX = state.centerX - wx * state.huddleRadiusX * 0.75 + pxAxis * side * state.huddleRadiusY * 0.45;
+        state.waveOriginY = state.centerY - wy * state.huddleRadiusX * 0.75 + pyAxis * side * state.huddleRadiusY * 0.45;
+        state.waveRadius = 0;
+      }
+      if (state.waveActive) {
+        state.waveRadius += 135 * dt;
+        if (state.waveRadius > (state.huddleRadiusX + state.huddleRadiusY) * 1.45) {
+          state.waveActive = false;
+          state.waveTimer = 4.2 + Math.random() * 4.5;
+        }
+      }
+
+      // 4. Update each penguin's thermal state, role transitions, and forces
+      const packDist = CONFIG.packingDist;
+      const neighDist = CONFIG.neighborDist;
+      const maxPeelers = Math.round(n * 0.068); // ~28 penguins actively rotating around flanks
+      const windStr = state.windStrength;
+
+      for (let i = 0; i < n; i++) {
+        const p = penguins[i];
+        const neighbors = grid.query(p.x, p.y, neighDist, neighborBuf);
+
+        let fx = 0;
+        let fy = 0;
+        let closeNeighbors = 0;
+        let upwindBlock = 0;
+        let avgNeighborWarmth = 0;
+        let warmthCount = 0;
+
+        for (let j = 0; j < neighbors.length; j++) {
+          const other = neighbors[j];
+          if (other === p) continue;
+          const dx = p.x - other.x;
+          const dy = p.y - other.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < 0.001 || d2 > neighDist * neighDist) continue;
+          const d = Math.sqrt(d2);
+
+          // Check if `other` is upwind of `p` (sheltering `p` from the blizzard)
+          // Vector from p to other is (-dx/d, -dy/d). Upwind direction is (-wx, -wy).
+          const toOtherDotUpwind = ((-dx * -wx) + (-dy * -wy)) / d; // = (dx*wx + dy*wy)/d
+          if (toOtherDotUpwind > 0.18 && d < neighDist * 0.96) {
+            upwindBlock += toOtherDotUpwind * (1 - d / neighDist);
+          }
+
+          if (d < packDist * 1.38) {
+            closeNeighbors++;
+            avgNeighborWarmth += other.warmth;
+            warmthCount++;
+          }
+
+          // Soft shoulder-to-shoulder repulsion
+          const minSep = packDist * ((p.size + other.size) * 0.5);
+          if (d < minSep) {
+            const overlap = (minSep - d) / minSep;
+            const push = overlap * (p.role === 'peel' && other.role !== 'peel' ? 92 : 125);
+            fx += (dx / d) * push;
+            fy += (dy / d) * push;
+          } else if (p.role === 'huddle' && other.role === 'huddle' && d < packDist * 1.42) {
+            // Gentle cohesive huddling attraction to close small gaps
+            const pull = (d - minSep) * 0.55;
+            fx -= (dx / d) * pull;
+            fy -= (dy / d) * pull;
+          }
+        }
+
+        // Compute wind exposure (0 = deeply sheltered, 1 = fully blasted on windward wall)
+        const rawExposure = clamp(1 - upwindBlock * 1.15, 0, 1);
+        p.windExposure = lerp(p.windExposure, rawExposure, Math.min(1, dt * 3.5));
+
+        // Thermal update: exposed windward penguins chill; surrounded core penguins warm up
+        const shelterFactor = clamp(closeNeighbors / 5.5, 0, 1) * (1 - p.windExposure * 0.85);
+        const coolingRate = (0.048 * p.windExposure * windStr) + (p.role === 'peel' ? 0.018 * windStr : 0);
+        const warmingRate = 0.056 * shelterFactor;
+        p.warmth = clamp(p.warmth + (warmingRate - coolingRate) * dt, 0.03, 1.0);
+
+        if (warmthCount > 0) {
+          p.warmth = lerp(p.warmth, avgNeighborWarmth / warmthCount, dt * 0.08);
+        }
+
+        // Frost accumulation on cold, exposed backs; melts when warm in core
+        const frostTarget = p.windExposure > 0.35
+          ? clamp((0.62 - p.warmth) * 1.6 * p.windExposure, 0, 1)
+          : clamp((0.35 - p.warmth) * 0.9, 0, 0.65);
+        const frostRate = frostTarget > p.frost ? 0.22 * windStr : 0.32;
+        p.frost = lerp(p.frost, frostTarget, Math.min(1, dt * frostRate));
+
+        // Position relative to huddle centroid in wind coordinates
+        const relX = p.x - state.centerX;
+        const relY = p.y - state.centerY;
+        const uPos = relX * wx + relY * wy;        // negative = windward front, positive = leeward tail
+        const vPos = relX * pxAxis + relY * pyAxis; // cross-wind flank offset
+        const distFromCenter = Math.hypot(relX, relY) || 1;
+
+        // Traveling compression wave impulse
+        let waveImpulse = 0;
+        if (state.waveActive && p.role === 'huddle') {
+          const wd = Math.hypot(p.x - state.waveOriginX, p.y - state.waveOriginY);
+          const diff = Math.abs(wd - state.waveRadius);
+          if (diff < 28) {
+            waveImpulse = (1 - diff / 28);
+            p.wavePulse = Math.max(p.wavePulse, waveImpulse);
+          }
+        }
+        p.wavePulse = Math.max(0, p.wavePulse - dt * 2.4);
+
+        // Role state machine
+        if (p.role === 'huddle') {
+          // Gentle gravity toward huddle center (slightly biased leeward so colony creeps downwind)
+          const targetX = state.centerX + wx * 10;
+          const targetY = state.centerY + wy * 10;
+          const toCX = targetX - p.x;
+          const toCY = targetY - p.y;
+          const toCD = Math.hypot(toCX, toCY) || 1;
+
+          const corePull = 14 + waveImpulse * 34;
+          fx += (toCX / toCD) * corePull;
+          fy += (toCY / toCD) * corePull;
+
+          // Subtle wind pressure nudging exposed windward penguins slightly downwind
+          if (p.windExposure > 0.45) {
+            fx += wx * p.windExposure * 7.5 * windStr;
+            fy += wy * p.windExposure * 7.5 * windStr;
+          }
+
+          // Check if this cold windward rim penguin should peel off & shuffle around the flank
+          const isWindwardRim = uPos < state.huddleRadiusX * 0.25 && p.windExposure > 0.50 && closeNeighbors <= 5;
+          if (isWindwardRim && p.warmth < 0.38 && activePeelers < maxPeelers) {
+            const peelChance = (0.42 - p.warmth) * p.windExposure * 2.6 * dt;
+            if (Math.random() < peelChance) {
+              p.role = 'peel';
+              p.peelTimer = 0;
+              // Pick the flank side they are already closer to (with slight randomness near centerline)
+              p.flankSide = Math.abs(vPos) > 16 ? (vPos >= 0 ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+              activePeelers++;
+            }
+          }
+        } else if (p.role === 'peel') {
+          p.peelTimer += dt;
+
+          // Desired elliptical perimeter hugging the outside of the huddle
+          const rx = state.huddleRadiusX + 16;
+          const ry = state.huddleRadiusY + 14;
+          const angle = Math.atan2(vPos / ry, uPos / rx);
+
+          // Move toward the leeward pole (angle = 0):
+          // If flankSide > 0 (v > 0), decrease angle toward 0; if flankSide < 0 (v < 0), increase angle toward 0.
+          const stepSign = p.flankSide > 0 ? -1 : 1;
+          const lookAheadAngle = angle + stepSign * 0.26;
+          const targetU = Math.cos(lookAheadAngle) * rx;
+          const targetV = Math.sin(lookAheadAngle) * ry;
+          const targetX = state.centerX + targetU * wx + targetV * pxAxis;
+          const targetY = state.centerY + targetU * wy + targetV * pyAxis;
+
+          const toTX = targetX - p.x;
+          const toTY = targetY - p.y;
+          const toTD = Math.hypot(toTX, toTY) || 1;
+
+          // Steady waddling speed around the perimeter
+          const waddleDrive = 84;
+          fx += (toTX / toTD) * waddleDrive;
+          fy += (toTY / toTD) * waddleDrive;
+
+          // Reached the sheltered leeward rear? Tuck into the warm pack!
+          const reachedLeeward = uPos > state.huddleRadiusX * 0.56 && Math.abs(vPos) < state.huddleRadiusY * 0.62;
+          if (reachedLeeward || p.peelTimer > 20) {
+            p.role = 'tuck';
+            p.tuckTimer = 2.2 + Math.random() * 1.2;
+          }
+        } else if (p.role === 'tuck') {
+          p.tuckTimer -= dt;
+          // Press snugly inward into the leeward edge of the huddle
+          const toCX = (state.centerX + wx * 28) - p.x;
+          const toCY = (state.centerY + wy * 28) - p.y;
+          const toCD = Math.hypot(toCX, toCY) || 1;
+          fx += (toCX / toCD) * 52;
+          fy += (toCY / toCD) * 52;
+
+          if (p.tuckTimer <= 0 || (closeNeighbors >= 4 && p.windExposure < 0.35)) {
+            p.role = 'huddle';
+          }
+        }
+
+        // Integrate velocity with realistic snow-waddling damping
+        const damping = p.role === 'peel' ? 0.85 : 0.72;
+        p.vx = (p.vx + fx * dt) * damping;
+        p.vy = (p.vy + fy * dt) * damping;
+
+        const speed = Math.hypot(p.vx, p.vy);
+        const maxSpeed = p.role === 'peel' ? 38 : (p.role === 'tuck' ? 24 : 13 + waveImpulse * 11);
+        if (speed > maxSpeed) {
+          p.vx = (p.vx / speed) * maxSpeed;
+          p.vy = (p.vy / speed) * maxSpeed;
+        }
+
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+
+        // Heading: moving penguins face their walking direction; huddled penguins face leeward/inward
+        if (p.role === 'peel' && speed > 4.5) {
+          const moveHeading = Math.atan2(p.vy, p.vx);
+          p.heading = lerpAngle(p.heading, moveHeading, Math.min(1, dt * 4.5));
+        } else {
+          // Turn back to the biting wind (face leeward, gently angled toward the warm center)
+          const inwardAngle = Math.atan2(state.centerY - p.y, state.centerX - p.x);
+          const leewardBlend = clamp(p.windExposure * 0.85 + 0.35, 0.35, 0.95);
+          const desiredHeading = lerpAngle(inwardAngle, state.windAngle, leewardBlend);
+          p.heading = lerpAngle(p.heading, desiredHeading, Math.min(1, dt * 1.4));
+        }
+
+        // Animation phases: waddle sway while walking, breathing/shivering while huddled
+        const gaitRate = p.role === 'peel' ? 5.8 + speed * 0.14 : 1.1 + speed * 0.25 + p.wavePulse * 4.2;
+        p.waddlePhase = (p.waddlePhase + dt * gaitRate) % TAU;
+        p.breathPhase = (p.breathPhase + dt * (1.3 + (1 - p.warmth) * 0.8)) % TAU;
+        p.shiverPhase = (p.shiverPhase + dt * (14 + p.windExposure * 10)) % TAU;
+      }
+
+      // 5. Periodically stamp subtle compacted snow trail beneath the migrating huddle
+      trailTimer += dt;
+      if (trailTimer >= 1.1) {
+        trailTimer = 0;
+        addTrailMark(
+          state.centerX - wx * 18,
+          state.centerY - wy * 18,
+          state.huddleRadiusX * 0.96,
+          state.huddleRadiusY * 0.94,
+          0.16
+        );
+      }
+      for (let i = trailMarks.length - 1; i >= 0; i--) {
+        trailMarks[i].alpha -= dt * 0.0045 * state.windStrength;
+        if (trailMarks[i].alpha <= 0.005) {
+          trailMarks.splice(i, 1);
+        }
+      }
+    }
+
+    // =========================================================================
+    // 6. BLIZZARD ATMOSPHERE: STEAM, AERODYNAMIC SPINDRIFT & SNOWFALL
+    // =========================================================================
+    const steamPuffs = [];
+    const spindrifts = [];
+    const snowflakes = [];
+
+    function initAtmosphere() {
+      steamPuffs.length = 0;
+      spindrifts.length = 0;
+      snowflakes.length = 0;
+
+      // Rising warm vapor from the huddle core
+      for (let i = 0; i < CONFIG.steamCount; i++) {
+        steamPuffs.push(spawnSteamPuff(Math.random()));
+      }
+
+      // Low-altitude ground spindrift ribbons in world-relative screen space
+      for (let i = 0; i < CONFIG.spindriftCount; i++) {
+        spindrifts.push({
+          x: (Math.random() - 0.5) * 1600,
+          y: (Math.random() - 0.5) * 1100,
+          len: 70 + Math.random() * 140,
+          width: 10 + Math.random() * 24,
+          speed: 220 + Math.random() * 240,
+          alpha: 0.06 + Math.random() * 0.13,
+          wobble: Math.random() * TAU
+        });
+      }
+
+      // Multi-depth parallax snowflakes across viewport
+      for (let i = 0; i < CONFIG.snowCount; i++) {
+        const depth = Math.random(); // 0 = near ground, 1 = close to overhead camera
+        snowflakes.push({
+          x: Math.random() * state.width,
+          y: Math.random() * state.height,
+          depth,
+          radius: lerp(1.0, 3.1, depth * depth),
+          speed: lerp(160, 620, depth),
+          alpha: lerp(0.28, 0.85, depth),
+          phase: Math.random() * TAU
+        });
+      }
+    }
+
+    function spawnSteamPuff(initialLife = 0) {
+      // Pick a warm core location near the huddle center
+      const angle = Math.random() * TAU;
+      const r = Math.sqrt(Math.random()) * Math.min(state.huddleRadiusX, state.huddleRadiusY) * 0.58;
+      return {
+        x: state.centerX + Math.cos(angle) * r,
+        y: state.centerY + Math.sin(angle) * r,
+        life: initialLife,
+        maxLife: 2.8 + Math.random() * 2.4,
+        radius: 14 + Math.random() * 22,
+        drift: (Math.random() - 0.5) * 16
+      };
+    }
+
+    function updateAtmosphere(dt) {
+      const wx = state.windDirX;
+      const wy = state.windDirY;
+      const px = -wy;
+      const py = wx;
+      const wStr = state.windStrength;
+
+      // Update warm core steam puffs
+      for (let i = 0; i < steamPuffs.length; i++) {
+        const s = steamPuffs[i];
+        s.life += dt / s.maxLife;
+        if (s.life >= 1) {
+          steamPuffs[i] = spawnSteamPuff(0);
+          continue;
+        }
+        const speed = (38 + s.life * 75) * wStr;
+        s.x += (wx * speed + px * s.drift) * dt;
+        s.y += (wy * speed + py * s.drift) * dt;
+      }
+
+      // Update ground spindrift ribbons (in world coordinates around camera)
+      const halfW = (state.width / state.camZoom) * 0.68;
+      const halfH = (state.height / state.camZoom) * 0.68;
+      for (let i = 0; i < spindrifts.length; i++) {
+        const d = spindrifts[i];
+        d.wobble += dt * 3.2;
+        const v = d.speed * wStr;
+        d.x += (wx * v + px * Math.sin(d.wobble) * 18) * dt;
+        d.y += (wy * v + py * Math.sin(d.wobble) * 18) * dt;
+
+        // Aerodynamic deflection around the huddle mass
+        const relX = d.x - state.centerX;
+        const relY = d.y - state.centerY;
+        const dist = Math.hypot(relX, relY);
+        const deflectR = Math.max(state.huddleRadiusX, state.huddleRadiusY) * 1.15;
+        if (dist < deflectR && dist > 1) {
+          const cross = relX * px + relY * py;
+          const pushSign = cross >= 0 ? 1 : -1;
+          const deflect = (1 - dist / deflectR) * 150 * dt;
+          d.x += px * pushSign * deflect;
+          d.y += py * pushSign * deflect;
+        }
+
+        // Wrap around camera view box
+        const cx = d.x - state.camX;
+        const cy = d.y - state.camY;
+        if (cx > halfW) d.x -= halfW * 2;
+        else if (cx < -halfW) d.x += halfW * 2;
+        if (cy > halfH) d.y -= halfH * 2;
+        else if (cy < -halfH) d.y += halfH * 2;
+      }
+
+      // Update screen-space multi-depth snowflakes
+      const sw = state.width;
+      const sh = state.height;
+      const margin = 40;
+      for (let i = 0; i < snowflakes.length; i++) {
+        const f = snowflakes[i];
+        f.phase += dt * (2.5 + f.depth * 3.0);
+        const spd = f.speed * wStr;
+        const flutter = Math.sin(f.phase) * (14 + f.depth * 24);
+        f.x += (wx * spd + px * flutter) * dt;
+        f.y += (wy * spd + py * flutter) * dt;
+
+        if (f.x > sw + margin) f.x -= sw + margin * 2;
+        else if (f.x < -margin) f.x += sw + margin * 2;
+        if (f.y > sh + margin) f.y -= sh + margin * 2;
+        else if (f.y < -margin) f.y += sh + margin * 2;
+      }
+    }
+
+    // =========================================================================
+    // 7. RENDERING PIPELINE
+    // =========================================================================
+    function thermalColor(warmth) {
+      // Smooth infrared ramp: icy blue -> cyan -> warm yellow -> ember orange
+      const w = clamp(warmth, 0, 1);
+      let r, g, b;
+      if (w < 0.35) {
+        const t = w / 0.35;
+        r = lerp(42, 76, t);
+        g = lerp(110, 192, t);
+        b = lerp(218, 232, t);
+      } else if (w < 0.72) {
+        const t = (w - 0.35) / 0.37;
+        r = lerp(76, 245, t);
+        g = lerp(192, 206, t);
+        b = lerp(232, 92, t);
+      } else {
+        const t = (w - 0.72) / 0.28;
+        r = lerp(245, 242, t);
+        g = lerp(206, 94, t);
+        b = lerp(92, 48, t);
+      }
+      return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
+    }
+
+    function drawSnowGround() {
+      const zoom = state.camZoom;
+      const halfW = state.width / (2 * zoom) + TILE_SIZE;
+      const halfH = state.height / (2 * zoom) + TILE_SIZE;
+
+      const startX = Math.floor((state.camX - halfW) / TILE_SIZE) * TILE_SIZE;
+      const endX = Math.ceil((state.camX + halfW) / TILE_SIZE) * TILE_SIZE;
+      const startY = Math.floor((state.camY - halfH) / TILE_SIZE) * TILE_SIZE;
+      const endY = Math.ceil((state.camY + halfH) / TILE_SIZE) * TILE_SIZE;
+
+      for (let ty = startY; ty <= endY; ty += TILE_SIZE) {
+        for (let tx = startX; tx <= endX; tx += TILE_SIZE) {
+          ctx.drawImage(snowTileCanvas, tx, ty);
+        }
+      }
+
+      // Draw compacted snow trail left behind by the migrating huddle
+      ctx.save();
+      for (let i = 0; i < trailMarks.length; i++) {
+        const m = trailMarks[i];
+        ctx.save();
+        ctx.translate(m.x, m.y);
+        ctx.rotate(state.windAngle);
+        ctx.fillStyle = `rgba(130, 156, 186, ${m.alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, m.rx, m.ry, 0, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    function drawHuddleBaseShadow() {
+      // Soft ambient occlusion & downwind cast shadow beneath the entire colony
+      const wx = state.windDirX;
+      const wy = state.windDirY;
+      ctx.save();
+      ctx.translate(state.centerX + wx * 16, state.centerY + wy * 16);
+      ctx.rotate(state.windAngle);
+
+      const rx = state.huddleRadiusX * 1.16;
+      const ry = state.huddleRadiusY * 1.14;
+      const grad = ctx.createRadialGradient(0, 0, Math.min(rx, ry) * 0.35, 0, 0, Math.max(rx, ry));
+      grad.addColorStop(0, 'rgba(26, 44, 68, 0.38)');
+      grad.addColorStop(0.72, 'rgba(42, 66, 98, 0.24)');
+      grad.addColorStop(1, 'rgba(72, 102, 138, 0)');
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawPenguin(p, thermalBlend) {
+      const s = p.size;
+      const isPeel = p.role === 'peel';
+      const waddleAmt = isPeel ? 0.22 : (0.04 + p.wavePulse * 0.12);
+      const sway = Math.sin(p.waddlePhase) * waddleAmt;
+      const breath = 1 + Math.sin(p.breathPhase) * 0.022;
+      const shiver = p.windExposure > 0.5 && p.warmth < 0.35
+        ? Math.sin(p.shiverPhase) * 0.65 * (0.38 - p.warmth)
+        : 0;
+
+      ctx.save();
+      ctx.translate(p.x + shiver, p.y + shiver * 0.6);
+
+      // Individual soft downwind cast shadow on the snow
+      ctx.fillStyle = 'rgba(28, 46, 72, 0.26)';
+      ctx.beginPath();
+      ctx.ellipse(state.windDirX * 5.2 * s, state.windDirY * 5.2 * s + 2.0, 9.6 * s, 8.6 * s, state.windAngle, 0, TAU);
+      ctx.fill();
+
+      ctx.rotate(p.heading + sway);
+      ctx.scale(s * breath, s / breath);
+
+      // Flippers tucked at sides (slightly splayed when waddling around the flank)
+      const flipSpread = isPeel ? 1.7 + Math.abs(Math.sin(p.waddlePhase)) * 1.6 : 0.4;
+      ctx.fillStyle = '#182332';
+      ctx.beginPath();
+      ctx.ellipse(-1.2, -9.2 - flipSpread * 0.45, 5.4, 2.1, 0.24, 0, TAU);
+      ctx.ellipse(-1.2, 9.2 + flipSpread * 0.45, 5.4, 2.1, -0.24, 0, TAU);
+      ctx.fill();
+
+      // Plump Emperor penguin torso seen from high oblique overhead
+      // Subtle white belly rim peeking slightly along the front edge
+      ctx.fillStyle = '#e7eff7';
+      ctx.beginPath();
+      ctx.ellipse(2.6, 0, 8.2, 8.2, 0, 0, TAU);
+      ctx.fill();
+
+      // Main slate-blue-black back plumage
+      ctx.fillStyle = '#202e40';
+      ctx.beginPath();
+      ctx.ellipse(-0.6, 0, 9.4, 8.9, 0, 0, TAU);
+      ctx.fill();
+
+      // Subtle cool overcast sheen on upper back
+      ctx.fillStyle = 'rgba(130, 165, 204, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(-2.2, -1.2, 6.2, 5.2, -0.2, 0, TAU);
+      ctx.fill();
+
+      // Frost / blowing snow accumulation on exposed cold backs
+      if (p.frost > 0.06 && thermalBlend < 0.95) {
+        const fAlpha = clamp(p.frost * 0.78 * (1 - thermalBlend), 0, 0.82);
+        ctx.fillStyle = `rgba(232, 243, 255, ${fAlpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(-3.2, 0, 6.6 * (0.65 + p.frost * 0.35), 6.4 * (0.65 + p.frost * 0.35), 0, 0, TAU);
+        ctx.fill();
+
+        // Crisp snow highlight flecks on the windward shoulder
+        ctx.fillStyle = `rgba(250, 253, 255, ${(fAlpha * 0.65).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(-4.6, -1.4, 3.2, 2.6, 0.3, 0, TAU);
+        ctx.fill();
+      }
+
+      // Thermal vision overlay when enabled
+      if (thermalBlend > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = thermalBlend * 0.86;
+        ctx.fillStyle = thermalColor(p.warmth);
+        ctx.beginPath();
+        ctx.ellipse(-0.4, 0, 9.3, 8.8, 0, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Rounded glossy black head offset slightly forward
+      ctx.fillStyle = '#0e151f';
+      ctx.beginPath();
+      ctx.ellipse(4.1, 0, 5.1, 4.7, 0, 0, TAU);
+      ctx.fill();
+
+      // Iconic Emperor penguin golden-amber ear / neck patches
+      const earColor = p.earTint > 0.5 ? '#f4b03e' : '#e8992e';
+      ctx.fillStyle = earColor;
+      ctx.beginPath();
+      ctx.ellipse(2.9, -4.1, 2.3, 1.35, -0.45, 0, TAU);
+      ctx.ellipse(2.9, 4.1, 2.3, 1.35, 0.45, 0, TAU);
+      ctx.fill();
+
+      // Tiny dark-orange beak tucked forward/downward
+      ctx.fillStyle = '#cf6d34';
+      ctx.beginPath();
+      ctx.moveTo(8.3, -1.1);
+      ctx.lineTo(11.3, 0);
+      ctx.lineTo(8.3, 1.1);
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle glossy highlight on crown of head
+      ctx.fillStyle = 'rgba(185, 212, 240, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(3.6, -1.1, 2.0, 1.3, -0.3, 0, TAU);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawWarmCoreSteam() {
+      ctx.save();
+      for (let i = 0; i < steamPuffs.length; i++) {
+        const s = steamPuffs[i];
+        const fade = Math.sin(s.life * Math.PI);
+        const r = s.radius * (0.75 + s.life * 1.65);
+        const alpha = fade * (0.085 + state.thermalBlend * 0.08);
+        if (alpha <= 0.004) continue;
+
+        const grad = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, r);
+        if (state.thermalBlend > 0.3) {
+          grad.addColorStop(0, `rgba(255, 198, 128, ${alpha.toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(255, 198, 128, 0)');
+        } else {
+          grad.addColorStop(0, `rgba(246, 249, 255, ${alpha.toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(232, 242, 255, 0)');
+        }
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, r, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawSpindrift() {
+      const wx = state.windDirX;
+      const wy = state.windDirY;
+      const wStr = state.windStrength;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let i = 0; i < spindrifts.length; i++) {
+        const d = spindrifts[i];
+        const len = d.len * (0.8 + wStr * 0.45);
+        const x1 = d.x - wx * len * 0.5;
+        const y1 = d.y - wy * len * 0.5;
+        const x2 = d.x + wx * len * 0.5;
+        const y2 = d.y + wy * len * 0.5;
+
+        const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+        const a = clamp(d.alpha * (0.65 + wStr * 0.55), 0, 0.34);
+        grad.addColorStop(0, 'rgba(240, 248, 255, 0)');
+        grad.addColorStop(0.5, `rgba(240, 248, 255, ${a.toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(240, 248, 255, 0)');
+
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = d.width;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawBlizzardOverlay() {
+      const wx = state.windDirX;
+      const wy = state.windDirY;
+      const wStr = state.windStrength;
+
+      // Subtle blowing whiteout mist veil that surges during heavy wind gusts
+      const gustVeil = clamp((wStr - 0.85) * 0.14, 0, 0.15);
+      if (gustVeil > 0.005) {
+        ctx.fillStyle = `rgba(226, 239, 252, ${gustVeil.toFixed(3)})`;
+        ctx.fillRect(0, 0, state.width, state.height);
+      }
+
+      // Multi-depth motion-streaked snowflakes (batched into 3 depth buckets for 60fps performance)
+      ctx.save();
+      ctx.lineCap = 'round';
+      const buckets = [
+        { minD: 0, maxD: 0.38, width: 1.25, alpha: clamp(0.36 * (0.8 + wStr * 0.2), 0, 0.75) },
+        { minD: 0.38, maxD: 0.74, width: 1.95, alpha: clamp(0.58 * (0.8 + wStr * 0.2), 0, 0.85) },
+        { minD: 0.74, maxD: 1.01, width: 2.85, alpha: clamp(0.82 * (0.8 + wStr * 0.2), 0, 0.94) }
+      ];
+      for (let b = 0; b < 3; b++) {
+        const bk = buckets[b];
+        ctx.strokeStyle = `rgba(246, 251, 255, ${bk.alpha.toFixed(3)})`;
+        ctx.lineWidth = bk.width;
+        ctx.beginPath();
+        for (let i = 0; i < snowflakes.length; i++) {
+          const f = snowflakes[i];
+          if (f.depth >= bk.minD && f.depth < bk.maxD) {
+            const streak = (4 + f.depth * 18) * wStr;
+            ctx.moveTo(f.x - wx * streak, f.y - wy * streak);
+            ctx.lineTo(f.x, f.y);
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Cool polar cinematic vignette framing the colony
+      const cx = state.width * 0.5;
+      const cy = state.height * 0.5;
+      const outerR = Math.hypot(cx, cy);
+      const vig = ctx.createRadialGradient(cx, cy, outerR * 0.42, cx, cy, outerR);
+      vig.addColorStop(0, 'rgba(18, 32, 52, 0)');
+      vig.addColorStop(0.75, 'rgba(24, 42, 68, 0.12)');
+      vig.addColorStop(1, 'rgba(14, 28, 48, 0.38)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, state.width, state.height);
+    }
+
+    // =========================================================================
+    // 8. CAMERA, CONTROLS & MAIN LOOP
+    // =========================================================================
+    const sortedPenguins = [];
+
+    function resize() {
+      state.width = window.innerWidth;
+      state.height = window.innerHeight;
+      state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      canvas.width = Math.round(state.width * state.dpr);
+      canvas.height = Math.round(state.height * state.dpr);
+      ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+
+      // Fit the ~440px-wide huddle comfortably with breathing room for the blizzard
+      const minDim = Math.min(state.width, state.height);
+      state.camZoom = clamp(minDim / 640, 0.58, 1.55);
+    }
+
+    function toggleThermal() {
+      state.thermalTarget = state.thermalTarget > 0.5 ? 0 : 1;
+      const active = state.thermalTarget > 0.5;
+      btnThermal.classList.toggle('active', active);
+      thermalLegend.classList.toggle('visible', active);
+    }
+
+    btnThermal.addEventListener('click', toggleThermal);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 't' || e.key === 'T') {
+        toggleThermal();
+      }
+    });
+    window.addEventListener('resize', resize);
+
+    function render() {
+      ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+
+      // World-space camera transform
+      ctx.save();
+      ctx.translate(state.width * 0.5 + state.shakeX, state.height * 0.5 + state.shakeY);
+      ctx.scale(state.camZoom, state.camZoom);
+      ctx.translate(-state.camX, -state.camY);
+
+      drawSnowGround();
+      drawHuddleBaseShadow();
+
+      // Sort penguins by Y for subtle oblique overhead depth overlap
+      sortedPenguins.length = penguins.length;
+      for (let i = 0; i < penguins.length; i++) {
+        sortedPenguins[i] = penguins[i];
+      }
+      sortedPenguins.sort((a, b) => a.y - b.y);
+
+      const tBlend = state.thermalBlend;
+      for (let i = 0; i < sortedPenguins.length; i++) {
+        drawPenguin(sortedPenguins[i], tBlend);
+      }
+
+      drawWarmCoreSteam();
+      drawSpindrift();
+
+      ctx.restore();
+
+      // Screen-space foreground blizzard & atmospheric vignette
+      drawBlizzardOverlay();
+    }
+
+    let lastTime = performance.now();
+
+    function frame(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      updateWeather(dt);
+      updateColony(dt);
+      updateAtmosphere(dt);
+
+      // Gently track the slowly migrating colony centroid
+      state.camX = lerp(state.camX, state.centerX, Math.min(1, dt * 1.4));
+      state.camY = lerp(state.camY, state.centerY, Math.min(1, dt * 1.4));
+
+      render();
+      requestAnimationFrame(frame);
+    }
+
+    // =========================================================================
+    // 9. BOOTSTRAP (INSTANT FINISHED STATE ON FRAME 1)
+    // =========================================================================
+    resize();
+    buildSnowTile();
+    initColony();
+    initAtmosphere();
+
+    // Run a brief 18-step settle pass (<5ms) so initial spacing & flank flow look organic immediately
+    for (let i = 0; i < 18; i++) {
+      updateColony(0.05);
+    }
+    state.camX = state.centerX;
+    state.camY = state.centerY;
+
+    render();
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>

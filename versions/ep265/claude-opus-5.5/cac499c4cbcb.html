@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tornado over the Plains</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1d2128}
+  canvas{display:block}
+  #cap{position:fixed;left:24px;bottom:20px;font:500 13px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;
+    letter-spacing:.18em;text-transform:uppercase;color:rgba(255,255,255,.72);text-shadow:0 1px 4px rgba(0,0,0,.6);
+    transition:opacity .8s;pointer-events:none}
+  #cap small{display:block;letter-spacing:.08em;text-transform:none;opacity:.6;font-weight:400}
+</style>
+</head>
+<body>
+<div id="cap">Supercell forming<small>Kansas plains · live</small></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const renderer = new THREE.WebGLRenderer({antialias:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x3a4048, 0.0045);
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.5, 3000);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const rand = (a=0,b=1) => a + Math.random()*(b-a);
+const smooth = (a,b,x) => { const t = Math.min(1, Math.max(0, (x-a)/(b-a))); return t*t*(3-2*t); };
+const lerp = (a,b,t) => a + (b-a)*t;
+
+// ---------- Sky dome ----------
+const skyU = {
+  uTop:{value:new THREE.Color(0x23272e)}, uBot:{value:new THREE.Color(0x5b6168)}, uFlash:{value:0}
+};
+const sky = new THREE.Mesh(new THREE.SphereGeometry(1500, 32, 16), new THREE.ShaderMaterial({
+  uniforms: skyU, side: THREE.BackSide, depthWrite:false, fog:false,
+  vertexShader:`varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0);} `,
+  fragmentShader:`uniform vec3 uTop,uBot; uniform float uFlash; varying vec3 vP;
+    void main(){ float h = clamp(vP.y*1.6+0.05,0.0,1.0);
+      vec3 c = mix(uBot,uTop,pow(h,0.7)) + vec3(0.75,0.8,1.0)*uFlash*(0.4+0.6*h);
+      gl_FragColor = vec4(c,1.0);
+      #include <colorspace_fragment>
+    }`
+}));
+scene.add(sky);
+
+// ---------- Lights ----------
+const hemi = new THREE.HemisphereLight(0x9aa3ad, 0x3b3524, 0.9);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff1dc, 0.4);
+sun.position.set(-200, 260, 120);
+scene.add(sun);
+
+// ---------- Farmland ground ----------
+function fieldTexture(){
+  const S = 2048, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  g.fillStyle = '#5b5a36'; g.fillRect(0,0,S,S);
+  const pal = ['#6f7a35','#8a8b3e','#a39547','#5e6e2e','#7b6a3f','#93874a','#4f6129','#b0a058','#6b5a38'];
+  const cells = 14, cs = S/cells;
+  for(let i=0;i<cells;i++) for(let j=0;j<cells;j++){
+    const x=i*cs, y=j*cs, w = cs*(Math.random()<.2?2:1), col = pal[(Math.random()*pal.length)|0];
+    g.fillStyle = col; g.fillRect(x+2,y+2,w-4,cs-4);
+    g.save(); g.beginPath(); g.rect(x+2,y+2,w-4,cs-4); g.clip();
+    g.strokeStyle = 'rgba(0,0,0,0.13)'; g.lineWidth = 2;
+    const vert = Math.random()<.5, step = 5+Math.random()*4;
+    for(let k=0;k<cs*2;k+=step){ g.beginPath();
+      if(vert){ g.moveTo(x+k,y); g.lineTo(x+k,y+cs);} else { g.moveTo(x,y+k); g.lineTo(x+w,y+k);} g.stroke(); }
+    if(Math.random()<.25){ // center-pivot circle
+      g.fillStyle='rgba(60,90,30,0.55)'; g.beginPath(); g.arc(x+cs/2,y+cs/2,cs*0.46,0,7); g.fill(); }
+    g.restore();
+  }
+  g.strokeStyle = '#8f7f62'; g.lineWidth = 6;
+  for(let k=0;k<=cells;k+=4){ g.beginPath(); g.moveTo(k*cs,0); g.lineTo(k*cs,S); g.stroke();
+    g.beginPath(); g.moveTo(0,k*cs+cs*2); g.lineTo(S,k*cs+cs*2); g.stroke(); }
+  for(let n=0;n<9000;n++){ g.fillStyle=`rgba(${Math.random()<.5?0:255},${Math.random()<.5?0:240},0,0.04)`;
+    g.fillRect(Math.random()*S,Math.random()*S,3+Math.random()*6,3+Math.random()*6); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t;
+}
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1600,1600),
+  new THREE.MeshLambertMaterial({map: fieldTexture()}));
+ground.rotation.x = -Math.PI/2; scene.add(ground);
+
+// ---------- Farm props ----------
+function addFarm(x,z,rot){
+  const f = new THREE.Group();
+  const red = new THREE.MeshLambertMaterial({color:0x8e2b22});
+  const barn = new THREE.Mesh(new THREE.BoxGeometry(10,6,14), red); barn.position.y = 3; f.add(barn);
+  const roofShape = new THREE.Shape(); roofShape.moveTo(-5.6,0); roofShape.lineTo(0,4); roofShape.lineTo(5.6,0);
+  const roof = new THREE.Mesh(new THREE.ExtrudeGeometry(roofShape,{depth:14.6,bevelEnabled:false}),
+    new THREE.MeshLambertMaterial({color:0x3d3a38}));
+  roof.position.set(0,6,-7.3); f.add(roof);
+  const silo = new THREE.Mesh(new THREE.CylinderGeometry(2.4,2.4,14,16), new THREE.MeshLambertMaterial({color:0x9aa0a4}));
+  silo.position.set(8,7,2); f.add(silo);
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(2.4,16,8,0,Math.PI*2,0,Math.PI/2), silo.material);
+  dome.position.set(8,14,2); f.add(dome);
+  const house = new THREE.Mesh(new THREE.BoxGeometry(7,5,6), new THREE.MeshLambertMaterial({color:0xd8d2c0}));
+  house.position.set(-12,2.5,6); f.add(house);
+  f.position.set(x,0,z); f.rotation.y = rot; scene.add(f);
+}
+addFarm(55, 25, 0.4);
+addFarm(-120, -60, -0.8);
+
+// trees (instanced)
+{
+  const N = 220;
+  const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.3,0.4,2,5), new THREE.MeshLambertMaterial({color:0x3b2d1f}), N);
+  const crown = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(2.2,0), new THREE.MeshLambertMaterial({color:0x2f4a22, flatShading:true}), N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  for(let i=0;i<N;i++){
+    let x,z;
+    if(i<120){ // windbreak rows
+      const row = i%3; x = -300 + (i/3|0)*15 + rand(-2,2); z = [-120,90,-260][row] + rand(-2,2);
+    } else { do { x = rand(-400,400); z = rand(-400,200); } while(Math.hypot(x,z)<70); }
+    const k = rand(0.8,1.6);
+    p.set(x,1*k,z); s.set(k,k,k); m.compose(p,q,s); trunk.setMatrixAt(i,m);
+    p.set(x,3.2*k,z); s.set(k,k*1.2,k); m.compose(p,q,s); crown.setMatrixAt(i,m);
+  }
+  scene.add(trunk, crown);
+}
+// fence + power poles along road
+{
+  const N = 40;
+  const poles = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.2,0.25,9,5), new THREE.MeshLambertMaterial({color:0x3a2f25}), N);
+  const m = new THREE.Matrix4();
+  const pts = [];
+  for(let i=0;i<N;i++){ const x = -400 + i*22, z = 60; m.makeTranslation(x,4.5,z); poles.setMatrixAt(i,m); pts.push(new THREE.Vector3(x,8.6,z)); }
+  scene.add(poles);
+  const wire = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({color:0x222222}));
+  scene.add(wire);
+}
+
+// ---------- Storm cloud (sprites) ----------
+function puffTexture(){
+  const S=128, c=document.createElement('canvas'); c.width=c.height=S; const g=c.getContext('2d');
+  for(let i=0;i<14;i++){
+    const x=S/2+rand(-22,22), y=S/2+rand(-18,18), r=rand(18,40);
+    const gr=g.createRadialGradient(x,y,0,x,y,r);
+    gr.addColorStop(0,'rgba(255,255,255,0.35)'); gr.addColorStop(1,'rgba(255,255,255,0)');
+    g.fillStyle=gr; g.beginPath(); g.arc(x,y,r,0,7); g.fill();
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const puff = puffTexture();
+const CLOUD_TOP = 62;
+const cloudMats = [0x2a2e35,0x353a42,0x444a52,0x232629].map(c => new THREE.SpriteMaterial({
+  map:puff, color:c, transparent:true, depthWrite:false, opacity:0.95, fog:true }));
+const cloudBase = cloudMats.map(m => m.color.clone());
+const cloudInner = new THREE.Group(), cloudOuter = new THREE.Group();
+scene.add(cloudInner, cloudOuter);
+for(let i=0;i<320;i++){
+  const r = Math.pow(Math.random(),0.7)*190, a = rand(0,Math.PI*2);
+  const sp = new THREE.Sprite(cloudMats[(Math.random()*cloudMats.length)|0]);
+  const wall = r<40 ? (40-r)*0.22 : 0;
+  sp.position.set(Math.cos(a)*r, CLOUD_TOP + rand(0,10) + r*0.03 - wall, Math.sin(a)*r);
+  const sc = rand(32,62) * (r<40?0.8:1); sp.scale.set(sc, sc*0.6, 1);
+  sp.userData.r = r;
+  (r<55 ? cloudInner : cloudOuter).add(sp);
+}
+
+// ---------- Rain ----------
+const RAIN = 1400;
+const rainGeo = new THREE.BufferGeometry();
+const rainPos = new Float32Array(RAIN*6), rainSpd = new Float32Array(RAIN);
+for(let i=0;i<RAIN;i++){
+  const x=rand(-160,160), y=rand(0,60), z=rand(-120,140);
+  rainPos.set([x,y,z,x+0.4,y+2.2,z],i*6); rainSpd[i]=rand(45,70);
+}
+rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos,3));
+const rainMat = new THREE.LineBasicMaterial({color:0x9aa4b0, transparent:true, opacity:0.3, depthWrite:false});
+scene.add(new THREE.LineSegments(rainGeo, rainMat));
+
+// ---------- Funnel (GPU particles) ----------
+const softFrag = `varying float vA; varying vec3 vC;
+  void main(){ vec2 d = gl_PointCoord-0.5; float r = length(d);
+    float a = smoothstep(0.5,0.0,r); if(a<0.01) discard;
+    gl_FragColor = vec4(vC, a*vA);
+    #include <colorspace_fragment>
+  }`;
+const FN = 9000;
+const fGeo = new THREE.BufferGeometry();
+{
+  const pos = new Float32Array(FN*3), aH=new Float32Array(FN), aA=new Float32Array(FN), aR=new Float32Array(FN), aS=new Float32Array(FN), aZ=new Float32Array(FN);
+  for(let i=0;i<FN;i++){ aH[i]=Math.random(); aA[i]=rand(0,6.283); aR[i]=Math.pow(Math.random(),0.6); aS[i]=rand(0.7,1.3); aZ[i]=rand(5,15); }
+  fGeo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  for(const [n,a] of Object.entries({aH,aA,aR,aS,aZ})) fGeo.setAttribute(n, new THREE.BufferAttribute(a,1));
+}
+const funnelU = { uTime:{value:0}, uReach:{value:0}, uAlpha:{value:0}, uTop:{value:CLOUD_TOP-6},
+  uDust:{value:0}, uBase:{value:new THREE.Vector2()}, uLight:{value:1}, uPx:{value:1} };
+const funnel = new THREE.Points(fGeo, new THREE.ShaderMaterial({
+  uniforms: funnelU, transparent:true, depthWrite:false, fragmentShader: softFrag,
+  vertexShader:`attribute float aH,aA,aR,aS,aZ;
+    uniform float uTime,uReach,uAlpha,uTop,uDust,uLight,uPx; uniform vec2 uBase;
+    varying float vA; varying vec3 vC;
+    void main(){
+      float h = fract(aH - uTime*0.06*aS);          // 0 = cloud base, 1 = tip; flows upward
+      float len = uTop*uReach;
+      float y = uTop - h*len;
+      float taper = pow(1.0-h, 2.4);
+      float r = (1.2 + 2.6*uReach + 1.5*uDust*h) + 22.0*taper;
+      r *= mix(0.55, 1.15, aR);
+      float ang = aA + uTime*(1.4 + 4.0*h)*aS;
+      vec2 c = mix(vec2(0.0), uBase, h);
+      float sway = (sin(y*0.05 + uTime*0.8)*5.0 + sin(y*0.13 - uTime*1.7)*1.4) * h * (0.4+0.6*uReach);
+      vec3 p = vec3(c.x + cos(ang)*r + sway, y, c.y + sin(ang)*r*0.95);
+      vec4 mv = modelViewMatrix*vec4(p,1.0);
+      gl_Position = projectionMatrix*mv;
+      gl_PointSize = aZ*(1.0+1.6*taper)*uPx*(300.0/-mv.z);
+      float tip = 1.0 - smoothstep(0.86,1.0,h)*(1.0-uDust*0.7);
+      vA = uAlpha * smoothstep(0.0,0.1,h) * tip * mix(0.18,0.4,aR);
+      vec3 grey = vec3(0.30,0.31,0.33), dirt = vec3(0.40,0.33,0.25);
+      vC = mix(grey, dirt, smoothstep(0.4,1.0,h)*uDust) * uLight * (0.8+0.35*sin(ang*3.0));
+    }`
+}));
+funnel.frustumCulled = false; scene.add(funnel);
+
+// ---------- Dust & debris at the base ----------
+const DN = 3500;
+const dGeo = new THREE.BufferGeometry();
+{
+  const pos=new Float32Array(DN*3), aA=new Float32Array(DN), aR=new Float32Array(DN), aP=new Float32Array(DN), aS=new Float32Array(DN), aT=new Float32Array(DN);
+  for(let i=0;i<DN;i++){ aA[i]=rand(0,6.283); aR[i]=Math.random(); aP[i]=Math.random(); aS[i]=rand(0.6,1.4); aT[i]= i<500?1:0; }
+  dGeo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  for(const [n,a] of Object.entries({aA,aR,aP,aS,aT})) dGeo.setAttribute(n, new THREE.BufferAttribute(a,1));
+}
+const dustU = { uTime:{value:0}, uDust:{value:0}, uBase:{value:new THREE.Vector2()}, uLight:{value:1}, uPx:{value:1} };
+const dust = new THREE.Points(dGeo, new THREE.ShaderMaterial({
+  uniforms: dustU, transparent:true, depthWrite:false, fragmentShader: softFrag,
+  vertexShader:`attribute float aA,aR,aP,aS,aT;
+    uniform float uTime,uDust,uLight,uPx; uniform vec2 uBase;
+    varying float vA; varying vec3 vC;
+    void main(){
+      float life = fract(uTime*0.22*aS + aP);
+      float r, y, ang, size;
+      if(aT>0.5){ // debris lofted up the vortex and flung out
+        r = 3.0 + life*(10.0+25.0*aR);
+        y = sin(life*3.14159)*(12.0+38.0*aR);
+        ang = aA + uTime*(4.0 - 2.5*life);
+        size = 1.6 + aR*1.4;
+        vA = uDust*0.9*sin(life*3.14159);
+        vC = vec3(0.13,0.11,0.09)*uLight;
+      } else {    // ground dust ring
+        r = 4.0 + life*(14.0+34.0*aR);
+        y = 0.5 + life*(3.0+16.0*aR*aR)*(1.0-0.25*life);
+        ang = aA + uTime*(3.0 - 2.2*life);
+        size = (14.0 + 30.0*aR)*(0.5+life);
+        vA = uDust*0.26*sin(life*3.14159);
+        vC = mix(vec3(0.50,0.42,0.31), vec3(0.36,0.31,0.25), aR)*uLight;
+      }
+      vec3 p = vec3(uBase.x + cos(ang)*r, y, uBase.y + sin(ang)*r);
+      vec4 mv = modelViewMatrix*vec4(p,1.0);
+      gl_Position = projectionMatrix*mv;
+      gl_PointSize = size*uPx*(300.0/-mv.z);
+    }`
+}));
+dust.frustumCulled = false; scene.add(dust);
+
+// ---------- Timeline & animation ----------
+const LOOP = 46;
+const cap = document.getElementById('cap');
+const phases = [[0,'Supercell rotating'],[6,'Funnel cloud lowering'],[13,'Touchdown'],[27,'Tornado lifting'],[32,'Skies clearing']];
+let capText = '';
+const C = (h)=>new THREE.Color(h);
+const stormTop=C(0x1f232a), stormBot=C(0x585e66), clearTop=C(0x3a78c9), clearBot=C(0xc4d9ea);
+const stormFog=C(0x41464e), clearFog=C(0xb5c8d8), white=C(0xf3f5f8);
+const tmp = new THREE.Color();
+let flash = 0, prev = performance.now(), elapsed = parseFloat(new URLSearchParams(location.search).get('t')) || 2.0;   // start slightly in, so the storm is already turning
+
+function frame(now){
+  const dt = Math.min(0.05, (now-prev)/1000); prev = now; elapsed += dt;
+  const T = elapsed % LOOP;
+
+  const storm = 1 - smooth(31,39,T) + smooth(40,LOOP,T);
+  const clear = 1 - storm;
+  const spin  = 0.35 + 0.65*smooth(0,6,T) * (1 - smooth(28,36,T));
+  const reach = smooth(5.5,13,T) * (1 - smooth(26,31.5,T));
+  const fAlpha= smooth(4.5,8,T) * (1 - smooth(29,32.5,T));
+  const ground= smooth(12.2,14.5,T) * (1 - smooth(25.5,29,T));
+
+  // lightning
+  if(storm>0.6 && Math.random() < dt*0.22) flash = rand(0.6,1.0);
+  flash *= Math.pow(0.02, dt*4);
+  const flick = flash * (0.6 + 0.4*Math.sin(now*0.09));
+
+  // sky & light
+  skyU.uTop.value.copy(stormTop).lerp(clearTop, clear);
+  skyU.uBot.value.copy(stormBot).lerp(clearBot, clear);
+  skyU.uFlash.value = flick*0.5;
+  scene.fog.color.copy(stormFog).lerp(clearFog, clear);
+  scene.fog.density = lerp(0.0016, 0.0042, storm);
+  hemi.intensity = (lerp(1.3, 0.9, storm) + flick*1.6) * Math.PI;
+  sun.intensity  = lerp(1.6, 0.3, storm) * Math.PI;
+  const light = lerp(1.35, 0.9, storm) + flick*0.8;
+
+  // cloud
+  cloudInner.rotation.y += dt*spin*0.55;
+  cloudOuter.rotation.y += dt*spin*0.12;
+  const spread = 1 + clear*0.35;
+  cloudOuter.scale.set(spread,1,spread);
+  cloudInner.position.y = (1-reach)*1.5 + clear*6;
+  cloudMats.forEach((m,i)=>{
+    m.color.copy(cloudBase[i]).lerp(white, clear*0.95);
+    m.color.multiplyScalar(1 + flick*1.5);
+    m.opacity = lerp(0.3, 0.96, storm);
+  });
+
+  // funnel & dust
+  const bx = Math.sin(elapsed*0.16)*20 + Math.sin(elapsed*0.41)*4;
+  const bz = Math.sin(elapsed*0.11+1.0)*12;
+  funnelU.uTime.value = elapsed; funnelU.uReach.value = reach; funnelU.uAlpha.value = fAlpha;
+  funnelU.uDust.value = ground; funnelU.uBase.value.set(bx,bz); funnelU.uLight.value = light;
+  dustU.uTime.value = elapsed; dustU.uDust.value = ground; dustU.uBase.value.set(bx,bz); dustU.uLight.value = light;
+  const px = renderer.getPixelRatio()*innerHeight/900;
+  funnelU.uPx.value = px; dustU.uPx.value = px;
+  funnel.visible = fAlpha > 0.001; dust.visible = ground > 0.001;
+
+  // rain
+  rainMat.opacity = 0.32*Math.max(0, storm-0.15);
+  if(rainMat.opacity > 0.01){
+    for(let i=0;i<RAIN;i++){
+      const o=i*6; let y = rainPos[o+1] - rainSpd[i]*dt;
+      if(y < 0) y += 60;
+      rainPos[o+1]=y; rainPos[o+4]=y+2.2;
+    }
+    rainGeo.attributes.position.needsUpdate = true;
+  }
+
+  // camera: slow drift across the fields
+  const ca = 0.18 + Math.sin(elapsed*0.035)*0.32;
+  const cr = 165 + Math.sin(elapsed*0.05)*14;
+  camera.position.set(Math.sin(ca)*cr, 11 + Math.sin(elapsed*0.07)*2.5, Math.cos(ca)*cr);
+  camera.lookAt(bx*0.3, 30 + reach*-4, bz*0.3);
+
+  // caption
+  let t = phases[0][1]; for(const [s,txt] of phases) if(T>=s) t = txt;
+  if(t !== capText){ capText = t; cap.firstChild.nodeValue = t; }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

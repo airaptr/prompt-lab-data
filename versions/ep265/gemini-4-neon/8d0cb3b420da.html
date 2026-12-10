@@ -1,0 +1,1627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plains Supercell — Tornado over Farmland</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #141c22;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+    }
+    #canvas-wrap {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #hud {
+      position: fixed;
+      left: 24px;
+      bottom: 22px;
+      z-index: 10;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      color: rgba(244, 240, 230, 0.82);
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    }
+    #phase-label {
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      opacity: 0.88;
+    }
+    #progress-track {
+      width: 160px;
+      height: 2px;
+      background: rgba(255, 255, 255, 0.18);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    #progress-fill {
+      width: 0%;
+      height: 100%;
+      background: rgba(255, 236, 196, 0.85);
+      border-radius: 2px;
+      transition: width 0.12s linear;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-wrap"></div>
+  <div id="hud" aria-hidden="true">
+    <div id="phase-label">Supercell Forming</div>
+    <div id="progress-track"><div id="progress-fill"></div></div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE, CAMERA & LIGHTING
+    // =========================================================================
+    const container = document.getElementById('canvas-wrap');
+    const phaseLabelEl = document.getElementById('phase-label');
+    const progressFillEl = document.getElementById('progress-fill');
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const fog = new THREE.FogExp2(0x28363c, 0.0048);
+    scene.fog = fog;
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      1200
+    );
+    camera.position.set(0, 14, 78);
+
+    // Lighting rig: ambient hemisphere + directional sun + lightning point light
+    const hemiLight = new THREE.HemisphereLight(0x556c78, 0x3b3525, 0.72);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xffdfb0, 0.75);
+    sunLight.position.set(-90, 68, -60);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
+    sunLight.shadow.camera.near = 10;
+    sunLight.shadow.camera.far = 280;
+    const d = 95;
+    sunLight.shadow.camera.left = -d;
+    sunLight.shadow.camera.right = d;
+    sunLight.shadow.camera.top = d;
+    sunLight.shadow.camera.bottom = -d;
+    sunLight.shadow.bias = -0.0005;
+    scene.add(sunLight);
+
+    // Rim fill light for storm contrast
+    const rimLight = new THREE.DirectionalLight(0x6d939e, 0.35);
+    rimLight.position.set(60, 40, 80);
+    scene.add(rimLight);
+
+    // Internal cloud lightning flash light
+    const lightningLight = new THREE.PointLight(0xd8eeff, 0, 320, 1.3);
+    lightningLight.position.set(0, 68, -20);
+    scene.add(lightningLight);
+
+    // =========================================================================
+    // 2. MATH & PROCEDURAL TEXTURES
+    // =========================================================================
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const smoothstep = (e0, e1, x) => {
+      const t = clamp((x - e0) / (e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    };
+
+    // Deterministic pseudo-random for consistent, tasteful placement
+    let seed = 4219;
+    function rand() {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    }
+
+    // Soft volumetric puff texture (clouds, dust, funnel mist)
+    function createSoftPuffTexture(size = 256) {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, size, size);
+
+      // Multi-lobe organic cloud puff
+      const lobes = [
+        [0.50, 0.50, 0.44, 0.85],
+        [0.36, 0.48, 0.30, 0.55],
+        [0.64, 0.50, 0.29, 0.55],
+        [0.48, 0.36, 0.28, 0.50],
+        [0.52, 0.62, 0.26, 0.45]
+      ];
+      for (const [lx, ly, r, a] of lobes) {
+        const cx = lx * size;
+        const cy = ly * size;
+        const rad = r * size;
+        const g = ctx.createRadialGradient(cx, cy, rad * 0.05, cx, cy, rad);
+        g.addColorStop(0.0, `rgba(255,255,255,${a})`);
+        g.addColorStop(0.42, `rgba(245,245,248,${a * 0.55})`);
+        g.addColorStop(0.75, `rgba(225,228,235,${a * 0.16})`);
+        g.addColorStop(1.0, 'rgba(220,225,230,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    // Farmland patchwork ground texture with crop rows, plowed soil & dirt road
+    function createFarmlandTexture(size = 1024) {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const ctx = c.getContext('2d');
+
+      // Base prairie earth
+      ctx.fillStyle = '#5c5838';
+      ctx.fillRect(0, 0, size, size);
+
+      // Patchwork fields
+      const fields = [
+        { x: 0,    y: 0,    w: 520, h: 480, color: '#8e7838', stripe: '#7c672e', dir: 'h', gap: 7 },  // golden wheat NW
+        { x: 520,  y: 0,    w: 504, h: 460, color: '#4d5c33', stripe: '#3f4d28', dir: 'v', gap: 9 },  // green alfalfa NE
+        { x: 0,    y: 480,  w: 440, h: 544, color: '#4b3b2b', stripe: '#3d2f21', dir: 'h', gap: 8 },  // dark plowed soil SW
+        { x: 440,  y: 460,  w: 584, h: 564, color: '#9c833f', stripe: '#887133', dir: 'v', gap: 7 },  // ripe wheat SE
+        { x: 260,  y: 260,  w: 460, h: 360, color: '#7d6c36', stripe: '#6d5e2c', dir: 'h', gap: 6 },  // central pasture
+      ];
+
+      for (const f of fields) {
+        ctx.fillStyle = f.color;
+        ctx.fillRect(f.x, f.y, f.w, f.h);
+        ctx.fillStyle = f.stripe;
+        if (f.dir === 'h') {
+          for (let y = f.y; y < f.y + f.h; y += f.gap) {
+            ctx.fillRect(f.x, y, f.w, Math.max(1, f.gap * 0.36));
+          }
+        } else {
+          for (let x = f.x; x < f.x + f.w; x += f.gap) {
+            ctx.fillRect(x, f.y, Math.max(1, f.gap * 0.36), f.h);
+          }
+        }
+      }
+
+      // Organic tonal mottling so fields look natural, not flat
+      for (let i = 0; i < 420; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const r = 18 + rand() * 75;
+        const dark = rand() > 0.5;
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+        g.addColorStop(0, dark ? 'rgba(28,24,14,0.14)' : 'rgba(218,195,120,0.11)');
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Dirt farm road curving gently across the foreground/midground
+      ctx.save();
+      ctx.strokeStyle = '#8b7355';
+      ctx.lineWidth = 22;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, size * 0.72);
+      ctx.bezierCurveTo(size * 0.32, size * 0.68, size * 0.64, size * 0.76, size, size * 0.65);
+      ctx.stroke();
+
+      // Road wheel ruts
+      ctx.strokeStyle = 'rgba(78, 58, 38, 0.55)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(0, size * 0.72 - 5);
+      ctx.bezierCurveTo(size * 0.32, size * 0.68 - 5, size * 0.64, size * 0.76 - 5, size, size * 0.65 - 5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, size * 0.72 + 5);
+      ctx.bezierCurveTo(size * 0.32, size * 0.68 + 5, size * 0.64, size * 0.76 + 5, size, size * 0.65 + 5);
+      ctx.stroke();
+      ctx.restore();
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      return tex;
+    }
+
+    // Barn red vertical wood plank texture
+    function createBarnWoodTexture() {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#7e241f';
+      ctx.fillRect(0, 0, 256, 256);
+      for (let x = 0; x < 256; x += 16) {
+        ctx.fillStyle = `rgba(0,0,0,${0.08 + rand() * 0.14})`;
+        ctx.fillRect(x, 0, 2, 256);
+        ctx.fillStyle = `rgba(255,190,170,${0.02 + rand() * 0.05})`;
+        ctx.fillRect(x + 2, 0, 12, 256);
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      return tex;
+    }
+
+    const puffTexture = createSoftPuffTexture(256);
+    const farmlandTexture = createFarmlandTexture(1024);
+    const barnWoodTexture = createBarnWoodTexture();
+
+    // =========================================================================
+    // 3. AUTOMATED STORM TIMELINE (32s SEAMLESS LOOP)
+    // =========================================================================
+    const CYCLE_DURATION = 32.0;
+
+    function getStormState(u) {
+      // u in [0, 1)
+      // 0.00 - 0.17: Dark supercell gathers and spins up
+      // 0.17 - 0.33: Funnel condenses and lowers toward the fields
+      // 0.33 - 0.67: Touchdown! Dust & debris vortex sweeps across farmland
+      // 0.67 - 0.83: Funnel ropes out, lifts, and fades
+      // 0.83 - 0.96: Sky clears, golden sunlight returns over the plains
+      // 0.96 - 1.00: Smooth atmospheric transition back to gathering storm
+
+      // Storminess: starts brooding at 0.72 so frame 1 already looks dramatic & finished!
+      const buildIn = smoothstep(0.0, 0.16, u);
+      const clearOut = smoothstep(0.76, 0.92, u);
+      const loopReturn = smoothstep(0.955, 1.0, u);
+      const storminess = clamp(lerp(0.72, 1.0, buildIn) * (1.0 - clearOut) + loopReturn * 0.72, 0, 1);
+
+      // Cloud spin speed
+      const spinSpeed = lerp(0.16, 1.15, storminess) + smoothstep(0.15, 0.35, u) * (1.0 - smoothstep(0.68, 0.84, u)) * 0.55;
+
+      // Funnel drop [0 = retracted in cloud, 1 = touching ground]
+      const funnelLower = smoothstep(0.16, 0.34, u);
+      const funnelLift = smoothstep(0.66, 0.81, u);
+      const funnelDrop = clamp(funnelLower * (1.0 - funnelLift), 0, 1);
+
+      // Rope-out factor (funnel narrows and kinks as it weakens)
+      const ropeFactor = smoothstep(0.60, 0.78, u) * (1.0 - smoothstep(0.80, 0.85, u));
+
+      // Ground touchdown intensity [0..1]
+      const touchdown = smoothstep(0.31, 0.37, u) * (1.0 - smoothstep(0.64, 0.72, u));
+
+      // Dust lingers slightly after lift-off
+      const dustIntensity = smoothstep(0.32, 0.38, u) * (1.0 - smoothstep(0.68, 0.80, u));
+
+      // Sky clearing / golden sun return
+      const sunClear = clamp(1.0 - storminess, 0, 1);
+
+      // Wind strength across the plains
+      const windStrength = 0.25 + storminess * 0.65 + touchdown * 1.15;
+
+      // Tornado horizontal path across the midground fields (behind barn, sweeping left -> right)
+      const trackProgress = smoothstep(0.16, 0.82, u);
+      const vortexX = lerp(-34, 42, trackProgress);
+      const vortexZ = -26 + Math.sin(trackProgress * Math.PI) * 14;
+
+      // Phase label for subtle HUD
+      let phaseName = 'Supercell Gathering';
+      if (u < 0.17) phaseName = 'Supercell Spinning Up';
+      else if (u < 0.33) phaseName = 'Funnel Descending';
+      else if (u < 0.66) phaseName = 'Touchdown · Debris Vortex';
+      else if (u < 0.83) phaseName = 'Funnel Lifting & Fading';
+      else phaseName = 'Sky Clearing';
+
+      return {
+        u,
+        storminess,
+        spinSpeed,
+        funnelDrop,
+        ropeFactor,
+        touchdown,
+        dustIntensity,
+        sunClear,
+        windStrength,
+        vortexX,
+        vortexZ,
+        phaseName
+      };
+    }
+
+    // =========================================================================
+    // 4. DYNAMIC SKY DOME (BRUISED SUPERCELL -> CLEAR GOLDEN PRAIRIE)
+    // =========================================================================
+    const skyUniforms = {
+      uStorm: { value: 0.75 },
+      uSunClear: { value: 0.25 },
+      uLightning: { value: 0.0 },
+      uTime: { value: 0.0 },
+      uSunDir: { value: new THREE.Vector3(-0.62, 0.34, -0.71).normalize() }
+    };
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: /* glsl */`
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform float uStorm;
+        uniform float uSunClear;
+        uniform float uLightning;
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        varying vec3 vWorldPos;
+
+        void main() {
+          vec3 dir = normalize(vWorldPos);
+          float h = clamp(dir.y, 0.0, 1.0);
+
+          // Clear late-afternoon prairie sky palette
+          vec3 clearZenith = vec3(0.16, 0.42, 0.74);
+          vec3 clearMid    = vec3(0.42, 0.64, 0.84);
+          vec3 clearHoriz  = vec3(0.95, 0.80, 0.58);
+
+          vec3 clearSky = mix(clearHoriz, clearMid, smoothstep(0.0, 0.28, h));
+          clearSky = mix(clearSky, clearZenith, smoothstep(0.22, 0.85, h));
+
+          // Ominous Great Plains tornado sky (gunmetal slate + bruised teal-green + low amber band)
+          vec3 stormZenith = vec3(0.07, 0.10, 0.14);
+          vec3 stormMid    = vec3(0.16, 0.24, 0.26);
+          vec3 stormHoriz  = vec3(0.36, 0.37, 0.30);
+
+          vec3 stormSky = mix(stormHoriz, stormMid, smoothstep(0.0, 0.22, h));
+          stormSky = mix(stormSky, stormZenith, smoothstep(0.18, 0.75, h));
+
+          // Eerie warm-amber horizon gap under the storm shelf
+          float gapBand = exp(-pow((h - 0.045) * 14.0, 2.0)) * (0.4 + 0.6 * clamp(-dir.z * 0.5 + 0.5, 0.0, 1.0));
+          stormSky += vec3(0.28, 0.20, 0.09) * gapBand;
+
+          vec3 col = mix(clearSky, stormSky, uStorm);
+
+          // Golden sun disc & atmospheric halo when clearing
+          float sunAmt = max(dot(dir, uSunDir), 0.0);
+          float sunDisc = smoothstep(0.9965, 0.9992, sunAmt);
+          float sunHalo = pow(sunAmt, 10.0) * 0.55 + pow(sunAmt, 64.0) * 0.85;
+          vec3 sunCol = vec3(1.0, 0.88, 0.64);
+          col += sunCol * (sunHalo * (0.12 + 0.88 * uSunClear) + sunDisc * 1.6 * uSunClear);
+
+          // Distant sheet lightning glow in the upper cloud bank
+          float flashMask = smoothstep(0.05, 0.45, h) * (1.0 - smoothstep(0.55, 0.9, h));
+          col += vec3(0.55, 0.70, 0.92) * uLightning * flashMask * 0.65;
+
+          // Ground horizon mist blend
+          float below = smoothstep(0.02, -0.06, dir.y);
+          vec3 groundMist = mix(vec3(0.75, 0.68, 0.52), vec3(0.18, 0.22, 0.21), uStorm);
+          col = mix(col, groundMist, below);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(540, 32, 20), skyMat);
+    scene.add(skyDome);
+
+    // =========================================================================
+    // 5. FARMLAND TERRAIN & DISTANT HORIZON SILHOUETTE
+    // =========================================================================
+    function getTerrainHeight(x, z) {
+      // Gently rolling Great Plains swells, flat near the barn & central road
+      const distFromBarn = Math.hypot(x + 28, z - 18);
+      const flatMask = smoothstep(14, 42, distFromBarn);
+      const swell =
+        Math.sin(x * 0.018 + 0.4) * Math.cos(z * 0.015) * 1.85 +
+        Math.sin(x * 0.045 - z * 0.032) * 0.48;
+      // Slight bowl rise near far horizon
+      const edgeDist = Math.hypot(x, z);
+      const horizonRise = smoothstep(140, 290, edgeDist) * 7.5;
+      return swell * flatMask + horizonRise;
+    }
+
+    const terrainGeo = new THREE.PlaneGeometry(520, 520, 128, 128);
+    terrainGeo.rotateX(-Math.PI / 2);
+    const posAttr = terrainGeo.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      posAttr.setY(i, getTerrainHeight(x, z));
+    }
+    terrainGeo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      map: farmlandTexture,
+      roughness: 0.94,
+      metalness: 0.02
+    });
+    const terrain = new THREE.Mesh(terrainGeo, terrainMat);
+    terrain.receiveShadow = true;
+    scene.add(terrain);
+
+    // =========================================================================
+    // 6. 3D FARM STRUCTURES (RED BARN, SILO, WINDMILL, FENCE, HAY BALES, TREES)
+    // =========================================================================
+    const farmGroup = new THREE.Group();
+    scene.add(farmGroup);
+
+    // --- Classic American Red Barn with Gambrel Roof ---
+    function createBarn() {
+      const g = new THREE.Group();
+      const redMat = new THREE.MeshStandardMaterial({
+        map: barnWoodTexture,
+        roughness: 0.86,
+        metalness: 0.04
+      });
+      const whiteMat = new THREE.MeshStandardMaterial({
+        color: 0xeae5d9,
+        roughness: 0.72
+      });
+      const roofMat = new THREE.MeshStandardMaterial({
+        color: 0x3a3e42,
+        roughness: 0.82,
+        metalness: 0.18
+      });
+      const darkMat = new THREE.MeshStandardMaterial({
+        color: 0x1a1715,
+        roughness: 0.95
+      });
+
+      // Lower barn walls
+      const body = new THREE.Mesh(new THREE.BoxGeometry(11.5, 6.2, 16.0), redMat);
+      body.position.y = 3.1;
+      body.castShadow = true;
+      body.receiveShadow = true;
+      g.add(body);
+
+      // Gambrel roof extrusion
+      const roofShape = new THREE.Shape();
+      roofShape.moveTo(-6.15, 6.1);
+      roofShape.lineTo(-4.4, 9.2);
+      roofShape.lineTo(0, 10.7);
+      roofShape.lineTo(4.4, 9.2);
+      roofShape.lineTo(6.15, 6.1);
+      roofShape.closePath();
+
+      const roofGeo = new THREE.ExtrudeGeometry(roofShape, {
+        depth: 16.8,
+        bevelEnabled: false
+      });
+      roofGeo.translate(0, 0, -8.4);
+      const roof = new THREE.Mesh(roofGeo, roofMat);
+      roof.castShadow = true;
+      roof.receiveShadow = true;
+      g.add(roof);
+
+      // Front & back gable infill (red)
+      const gableGeo = new THREE.ExtrudeGeometry(roofShape, {
+        depth: 16.04,
+        bevelEnabled: false
+      });
+      gableGeo.translate(0, 0, -8.02);
+      gableGeo.scale(0.95, 0.97, 1.0);
+      const gable = new THREE.Mesh(gableGeo, redMat);
+      gable.position.y = 0.08;
+      g.add(gable);
+
+      // White corner trim posts
+      for (const sx of [-5.75, 5.75]) {
+        for (const sz of [-8.0, 8.0]) {
+          const trim = new THREE.Mesh(new THREE.BoxGeometry(0.28, 6.2, 0.28), whiteMat);
+          trim.position.set(sx, 3.1, sz);
+          g.add(trim);
+        }
+      }
+
+      // Front double barn door with white X-bracing
+      const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(4.4, 4.2, 0.24), whiteMat);
+      doorFrame.position.set(0, 2.1, 8.02);
+      g.add(doorFrame);
+
+      const doorInner = new THREE.Mesh(new THREE.BoxGeometry(3.9, 3.8, 0.28), redMat);
+      doorInner.position.set(0, 2.05, 8.04);
+      g.add(doorInner);
+
+      const centerBar = new THREE.Mesh(new THREE.BoxGeometry(0.18, 3.9, 0.32), whiteMat);
+      centerBar.position.set(0, 2.05, 8.06);
+      g.add(centerBar);
+
+      for (const side of [-0.95, 0.95]) {
+        for (const angle of [0.54, -0.54]) {
+          const brace = new THREE.Mesh(new THREE.BoxGeometry(0.16, 4.1, 0.32), whiteMat);
+          brace.position.set(side, 2.05, 8.06);
+          brace.rotation.z = angle;
+          g.add(brace);
+        }
+      }
+
+      // Hayloft window & warm interior hint
+      const loftFrame = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.1, 0.22), whiteMat);
+      loftFrame.position.set(0, 7.6, 8.03);
+      g.add(loftFrame);
+      const loftDark = new THREE.Mesh(new THREE.BoxGeometry(1.65, 1.65, 0.26), darkMat);
+      loftDark.position.set(0, 7.6, 8.05);
+      g.add(loftDark);
+
+      // Roof cupola
+      const cupolaBase = new THREE.Mesh(new THREE.BoxGeometry(1.7, 1.5, 1.7), whiteMat);
+      cupolaBase.position.set(0, 11.2, 0);
+      cupolaBase.castShadow = true;
+      g.add(cupolaBase);
+      const cupolaRoof = new THREE.Mesh(new THREE.ConeGeometry(1.45, 1.2, 4), roofMat);
+      cupolaRoof.rotation.y = Math.PI / 4;
+      cupolaRoof.position.set(0, 12.5, 0);
+      g.add(cupolaRoof);
+
+      // Tall galvanized steel silo beside the barn
+      const siloMat = new THREE.MeshStandardMaterial({
+        color: 0xaab2b8,
+        roughness: 0.44,
+        metalness: 0.62
+      });
+      const siloBandMat = new THREE.MeshStandardMaterial({
+        color: 0x6c757d,
+        roughness: 0.5,
+        metalness: 0.7
+      });
+      const silo = new THREE.Mesh(new THREE.CylinderGeometry(2.7, 2.75, 15.5, 20), siloMat);
+      silo.position.set(8.3, 7.75, -2.5);
+      silo.castShadow = true;
+      silo.receiveShadow = true;
+      g.add(silo);
+
+      const siloDome = new THREE.Mesh(
+        new THREE.SphereGeometry(2.72, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.5),
+        siloMat
+      );
+      siloDome.position.set(8.3, 15.45, -2.5);
+      siloDome.castShadow = true;
+      g.add(siloDome);
+
+      for (let ry = 2.0; ry <= 14.0; ry += 2.4) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(2.74, 0.06, 6, 24), siloBandMat);
+        ring.rotation.x = Math.PI / 2;
+        ring.position.set(8.3, ry, -2.5);
+        g.add(ring);
+      }
+
+      return g;
+    }
+
+    const barn = createBarn();
+    const barnX = -29, barnZ = 16;
+    barn.position.set(barnX, getTerrainHeight(barnX, barnZ) - 0.1, barnZ);
+    barn.rotation.y = 0.42;
+    farmGroup.add(barn);
+
+    // --- Farm Windmill (spinning rotor) ---
+    let windmillRotor = null;
+    function createWindmill() {
+      const g = new THREE.Group();
+      const steelMat = new THREE.MeshStandardMaterial({
+        color: 0x6f757a,
+        roughness: 0.55,
+        metalness: 0.58
+      });
+      const bladeMat = new THREE.MeshStandardMaterial({
+        color: 0xb9bfc4,
+        roughness: 0.45,
+        metalness: 0.5,
+        side: THREE.DoubleSide
+      });
+
+      // 4 angled lattice legs
+      const legGeo = new THREE.CylinderGeometry(0.11, 0.17, 17.5, 6);
+      const legOffsets = [
+        [-1.35, -1.35,  0.075, -0.075],
+        [ 1.35, -1.35,  0.075,  0.075],
+        [-1.35,  1.35, -0.075, -0.075],
+        [ 1.35,  1.35, -0.075,  0.075]
+      ];
+      for (const [ox, oz, rx, rz] of legOffsets) {
+        const leg = new THREE.Mesh(legGeo, steelMat);
+        leg.position.set(ox * 0.6, 8.6, oz * 0.6);
+        leg.rotation.set(rx, 0, rz);
+        leg.castShadow = true;
+        g.add(leg);
+      }
+
+      // Horizontal cross-braces
+      for (let i = 0; i < 4; i++) {
+        const y = 3.2 + i * 3.6;
+        const w = lerp(2.2, 0.72, i / 3);
+        const bar1 = new THREE.Mesh(new THREE.BoxGeometry(w, 0.12, 0.12), steelMat);
+        bar1.position.set(0, y, w * 0.48);
+        g.add(bar1);
+        const bar2 = bar1.clone();
+        bar2.position.z = -w * 0.48;
+        g.add(bar2);
+        const bar3 = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, w), steelMat);
+        bar3.position.set(w * 0.48, y, 0);
+        g.add(bar3);
+        const bar4 = bar3.clone();
+        bar4.position.x = -w * 0.48;
+        g.add(bar4);
+      }
+
+      // Tail vane
+      const vaneArm = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.15, 4.2), steelMat);
+      vaneArm.position.set(0, 17.4, -2.0);
+      g.add(vaneArm);
+      const vaneFin = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.5, 2.1), new THREE.MeshStandardMaterial({
+        color: 0x8e2d25,
+        roughness: 0.7
+      }));
+      vaneFin.position.set(0, 17.4, -3.9);
+      g.add(vaneFin);
+
+      // Multi-blade rotor wheel
+      windmillRotor = new THREE.Group();
+      windmillRotor.position.set(0, 17.4, 0.9);
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.5, 10), steelMat);
+      hub.rotation.x = Math.PI / 2;
+      windmillRotor.add(hub);
+
+      const numBlades = 14;
+      const bladeGeo = new THREE.BoxGeometry(0.55, 2.6, 0.05);
+      for (let i = 0; i < numBlades; i++) {
+        const a = (i / numBlades) * Math.PI * 2;
+        const holder = new THREE.Group();
+        holder.rotation.z = a;
+        const blade = new THREE.Mesh(bladeGeo, bladeMat);
+        blade.position.y = 1.75;
+        blade.rotation.y = 0.38;
+        holder.add(blade);
+        windmillRotor.add(holder);
+      }
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(2.85, 0.06, 6, 28), steelMat);
+      windmillRotor.add(rim);
+      g.add(windmillRotor);
+
+      return g;
+    }
+
+    const windmill = createWindmill();
+    const wmX = 24, wmZ = 21;
+    windmill.position.set(wmX, getTerrainHeight(wmX, wmZ) - 0.1, wmZ);
+    windmill.rotation.y = -0.35;
+    farmGroup.add(windmill);
+
+    // --- Wooden Fence Line along the foreground farm road ---
+    const fenceMat = new THREE.MeshStandardMaterial({ color: 0x5d4935, roughness: 0.95 });
+    const postGeo = new THREE.BoxGeometry(0.26, 2.0, 0.26);
+    const railGeo = new THREE.BoxGeometry(5.3, 0.14, 0.1);
+    for (let x = -56; x <= 56; x += 5.2) {
+      const z = 34 + Math.sin(x * 0.035) * 2.8;
+      const y = getTerrainHeight(x, z);
+      const post = new THREE.Mesh(postGeo, fenceMat);
+      post.position.set(x, y + 0.9, z);
+      post.rotation.z = (rand() - 0.5) * 0.08;
+      post.castShadow = true;
+      farmGroup.add(post);
+
+      if (x < 54) {
+        const nextX = x + 5.2;
+        const nextZ = 34 + Math.sin(nextX * 0.035) * 2.8;
+        const nextY = getTerrainHeight(nextX, nextZ);
+        const angle = -Math.atan2(nextZ - z, nextX - x);
+        for (const ry of [0.75, 1.45]) {
+          const rail = new THREE.Mesh(railGeo, fenceMat);
+          rail.position.set((x + nextX) * 0.5, (y + nextY) * 0.5 + ry, (z + nextZ) * 0.5);
+          rail.rotation.y = angle;
+          farmGroup.add(rail);
+        }
+      }
+    }
+
+    // --- Scattered Round Hay Bales ---
+    const hayMat = new THREE.MeshStandardMaterial({ color: 0xb79950, roughness: 0.96 });
+    const hayGeo = new THREE.CylinderGeometry(1.15, 1.15, 1.9, 14);
+    hayGeo.rotateZ(Math.PI / 2);
+    const hayCoords = [
+      [-12, 24, 0.4], [-8, 28, -0.6], [12, 27, 0.9], [16, 17, 0.2],
+      [33, 25, -0.3], [-42, 23, 0.7], [-37, 6, 1.1], [38, 10, -0.8]
+    ];
+    for (const [hx, hz, rot] of hayCoords) {
+      const bale = new THREE.Mesh(hayGeo, hayMat);
+      bale.position.set(hx, getTerrainHeight(hx, hz) + 1.02, hz);
+      bale.rotation.y = rot;
+      bale.castShadow = true;
+      bale.receiveShadow = true;
+      farmGroup.add(bale);
+    }
+
+    // --- Windbreak Trees (lean dynamically in storm inflow!) ---
+    const windTrees = [];
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x453527, roughness: 0.95 });
+    const foliageMat = new THREE.MeshStandardMaterial({ color: 0x354a28, roughness: 0.9 });
+
+    function addTree(tx, tz, scale = 1.0) {
+      const tree = new THREE.Group();
+      const ty = getTerrainHeight(tx, tz);
+      tree.position.set(tx, ty - 0.15, tz);
+
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.24 * scale, 0.42 * scale, 4.2 * scale, 7), trunkMat);
+      trunk.position.y = 2.1 * scale;
+      trunk.castShadow = true;
+      tree.add(trunk);
+
+      const crown = new THREE.Group();
+      crown.position.y = 4.2 * scale;
+      const puffs = [
+        [0, 1.2, 0, 2.3],
+        [-1.2, 0.4, 0.6, 1.6],
+        [1.1, 0.6, -0.5, 1.7],
+        [0.2, 2.3, 0.2, 1.5]
+      ];
+      for (const [px, py, pz, pr] of puffs) {
+        const blob = new THREE.Mesh(new THREE.DodecahedronGeometry(pr * scale, 1), foliageMat);
+        blob.position.set(px * scale, py * scale, pz * scale);
+        blob.scale.set(1.05, 0.85, 1.0);
+        blob.castShadow = true;
+        crown.add(blob);
+      }
+      tree.add(crown);
+      farmGroup.add(tree);
+      windTrees.push({ tree, crown, phase: rand() * Math.PI * 2, baseScale: scale });
+    }
+
+    const treePositions = [
+      [-45, 12, 1.15], [-49, 19, 0.95], [-39, -2, 1.05], [-54, 4, 1.2],
+      [42, 16, 1.05], [47, 22, 0.9], [52, 8, 1.15], [-60, -14, 1.3], [60, -10, 1.25]
+    ];
+    for (const [tx, tz, sc] of treePositions) addTree(tx, tz, sc);
+
+    // --- Instanced Wind-Reactive Golden Wheat Field ---
+    const WHEAT_COUNT = 5500;
+    const wheatGeo = new THREE.PlaneGeometry(0.22, 1.55, 1, 3);
+    wheatGeo.translate(0, 0.77, 0);
+
+    const wheatUniforms = {
+      uTime: { value: 0 },
+      uWind: { value: 0.4 },
+      uVortexPos: { value: new THREE.Vector2(-25, -20) },
+      uStorm: { value: 0.75 },
+      uLightning: { value: 0.0 }
+    };
+
+    const wheatMat = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      uniforms: wheatUniforms,
+      vertexShader: /* glsl */`
+        uniform float uTime;
+        uniform float uWind;
+        uniform vec2 uVortexPos;
+        varying float vH;
+        varying float vShade;
+
+        void main() {
+          vH = uv.y;
+          vec4 worldBase = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+
+          // Inflow wind direction pulls gently toward the vortex + ambient prairie gust
+          vec2 toVortex = uVortexPos - worldBase.xz;
+          float dist = length(toVortex) + 0.001;
+          vec2 dirToVortex = toVortex / dist;
+          float vortexPull = clamp(28.0 / (dist + 10.0), 0.0, 1.5);
+
+          float wave = sin(uTime * (2.6 + uWind * 2.2) + worldBase.x * 0.24 + worldBase.z * 0.19) * 0.5 + 0.5;
+          float bend = (0.18 + uWind * 0.48) * (0.45 + 0.55 * wave) * vH * vH;
+
+          vec3 pos = position;
+          vec4 wp = instanceMatrix * vec4(pos, 1.0);
+          vec2 windDir = normalize(mix(vec2(0.85, -0.35), dirToVortex, clamp(vortexPull * 0.85, 0.0, 0.9)));
+          wp.x += windDir.x * bend * (1.0 + vortexPull * 0.8);
+          wp.z += windDir.y * bend * (1.0 + vortexPull * 0.8);
+          wp.y -= bend * 0.28;
+
+          vShade = 0.72 + 0.28 * wave;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform float uStorm;
+        uniform float uLightning;
+        varying float vH;
+        varying float vShade;
+
+        void main() {
+          vec3 baseCol = vec3(0.32, 0.27, 0.12);
+          vec3 tipCol  = vec3(0.86, 0.72, 0.34);
+          vec3 col = mix(baseCol, tipCol, smoothstep(0.05, 0.95, vH)) * vShade;
+
+          // Darken under heavy storm cloud, brighten in golden sun & lightning
+          col *= mix(1.08, 0.58, uStorm);
+          col += vec3(0.35, 0.42, 0.52) * uLightning * vH * 0.5;
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const wheatMesh = new THREE.InstancedMesh(wheatGeo, wheatMat, WHEAT_COUNT);
+    const dummy = new THREE.Object3D();
+    let placed = 0;
+    while (placed < WHEAT_COUNT) {
+      const wx = (rand() - 0.5) * 140;
+      const wz = -10 + rand() * 72;
+      // Keep clear of barn footprint & dirt road band
+      const nearBarn = Math.hypot(wx - barnX, wz - barnZ) < 13.5;
+      const onRoad = Math.abs(wz - (31 + Math.sin(wx * 0.035) * 2.8)) < 3.6;
+      if (nearBarn || onRoad) continue;
+
+      const wy = getTerrainHeight(wx, wz);
+      dummy.position.set(wx, wy - 0.08, wz);
+      dummy.rotation.set(0, rand() * Math.PI, 0);
+      const sc = 0.72 + rand() * 0.68;
+      dummy.scale.set(sc, sc, sc);
+      dummy.updateMatrix();
+      wheatMesh.setMatrixAt(placed, dummy.matrix);
+      placed++;
+    }
+    wheatMesh.instanceMatrix.needsUpdate = true;
+    scene.add(wheatMesh);
+
+    // =========================================================================
+    // 7. SUPERCELL STORM CLOUD DECK + ROTATING 3D WALL CLOUD
+    // =========================================================================
+    const cloudDeckUniforms = {
+      uTime: { value: 0 },
+      uSpinAngle: { value: 0 },
+      uStorm: { value: 0.75 },
+      uSunClear: { value: 0.25 },
+      uLightning: { value: 0.0 },
+      uVortexCenter: { value: new THREE.Vector2(-25, -24) }
+    };
+
+    // Gently curved overhead cloud canopy
+    const cloudDeckGeo = new THREE.PlaneGeometry(520, 520, 48, 48);
+    cloudDeckGeo.rotateX(Math.PI / 2);
+    const cdPos = cloudDeckGeo.attributes.position;
+    for (let i = 0; i < cdPos.count; i++) {
+      const x = cdPos.getX(i);
+      const z = cdPos.getZ(i);
+      const r = Math.hypot(x, z);
+      // Slight dome arch so edges drop gracefully toward the horizon
+      cdPos.setY(i, 68.0 - (r * r) * 0.00048);
+    }
+    cloudDeckGeo.computeVertexNormals();
+
+    const cloudDeckMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: cloudDeckUniforms,
+      vertexShader: /* glsl */`
+        varying vec3 vWorldPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform float uTime;
+        uniform float uSpinAngle;
+        uniform float uStorm;
+        uniform float uSunClear;
+        uniform float uLightning;
+        uniform vec2 uVortexCenter;
+        varying vec3 vWorldPos;
+        varying vec2 vUv;
+
+        // Compact 2D value noise & FBM
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash(i);
+          float b = hash(i + vec2(1.0, 0.0));
+          float c = hash(i + vec2(0.0, 1.0));
+          float d = hash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float amp = 0.5;
+          mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+          for (int i = 0; i < 5; i++) {
+            v += amp * noise(p);
+            p = rot * p * 2.03 + vec2(17.1, 31.7);
+            amp *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec2 rel = vWorldPos.xz - uVortexCenter;
+          float r = length(rel);
+
+          // Vortex spiral twist strongest near mesocyclone core
+          float twist = uSpinAngle * (0.45 + 1.45 * exp(-r * 0.014)) + 2.4 * exp(-r * 0.018);
+          float ct = cos(twist);
+          float st = sin(twist);
+          vec2 swirled = mat2(ct, -st, st, ct) * rel;
+
+          vec2 q = swirled * 0.016 + vec2(uTime * 0.025, -uTime * 0.015);
+          float n1 = fbm(q);
+          float n2 = fbm(q * 1.9 + vec2(n1 * 1.6, -n1 * 1.2) + uTime * 0.03);
+          float density = smoothstep(0.24, 0.78, n1 * 0.55 + n2 * 0.55);
+
+          // Spiral feeder bands around the mesocyclone
+          float angle = atan(rel.y, rel.x);
+          float bands = sin(angle * 3.0 + r * 0.085 - uSpinAngle * 2.8) * 0.5 + 0.5;
+          float coreMask = exp(-r * 0.013);
+          density = clamp(density + coreMask * (0.35 + 0.25 * bands) * uStorm, 0.0, 1.0);
+
+          // Radial edge fade so deck blends seamlessly into horizon fog
+          float edgeFade = 1.0 - smoothstep(130.0, 250.0, length(vWorldPos.xz));
+
+          // As sky clears, clouds thin into scattered sunlit fair-weather cumulus
+          float clearThreshold = mix(0.62, 0.08, uStorm);
+          float alpha = smoothstep(clearThreshold, clearThreshold + 0.34, density) * edgeFade;
+          alpha *= mix(0.42, 0.96, uStorm);
+
+          // Stormy dark underside vs sunlit clearing cloud tops
+          vec3 stormDark   = vec3(0.08, 0.11, 0.14);
+          vec3 stormMid    = vec3(0.22, 0.27, 0.30);
+          vec3 stormRim    = vec3(0.46, 0.50, 0.48);
+          vec3 stormCol    = mix(stormDark, stormMid, n2);
+          stormCol         = mix(stormCol, stormRim, smoothstep(0.55, 0.92, n1) * (1.0 - coreMask * 0.65));
+
+          vec3 clearShadow = vec3(0.68, 0.72, 0.78);
+          vec3 clearLit    = vec3(1.0, 0.95, 0.86);
+          vec3 clearCol    = mix(clearShadow, clearLit, smoothstep(0.3, 0.85, n2));
+
+          vec3 col = mix(clearCol, stormCol, uStorm);
+
+          // Internal lightning illumination concentrated near the storm core
+          float boltGlow = uLightning * (0.35 + 0.65 * coreMask) * (0.5 + 0.5 * n2);
+          col += vec3(0.68, 0.82, 1.0) * boltGlow * 1.15;
+
+          if (alpha < 0.01) discard;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `
+    });
+    const cloudDeck = new THREE.Mesh(cloudDeckGeo, cloudDeckMat);
+    scene.add(cloudDeck);
+
+    // --- 3D Rotating Wall Cloud & Mesocyclone Billow Puffs ---
+    const wallCloudGroup = new THREE.Group();
+    scene.add(wallCloudGroup);
+
+    const wallPuffs = [];
+    const WALL_PUFF_COUNT = 64;
+    for (let i = 0; i < WALL_PUFF_COUNT; i++) {
+      const tier = i < 20 ? 0 : i < 44 ? 1 : 2; // 0 = lower wall collar, 1 = mid shelf, 2 = upper anvil rim
+      const radius = tier === 0
+        ? 6 + rand() * 14
+        : tier === 1
+          ? 16 + rand() * 24
+          : 34 + rand() * 44;
+      const angle = (i / (tier === 0 ? 20 : tier === 1 ? 24 : 20)) * Math.PI * 2 + rand() * 0.5;
+      const baseY = tier === 0
+        ? 45 + rand() * 6
+        : tier === 1
+          ? 52 + rand() * 8
+          : 58 + rand() * 9;
+      const size = tier === 0
+        ? 16 + rand() * 12
+        : tier === 1
+          ? 24 + rand() * 18
+          : 34 + rand() * 26;
+
+      const mat = new THREE.SpriteMaterial({
+        map: puffTexture,
+        color: new THREE.Color(tier === 0 ? 0x1e262b : 0x2c363d),
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.scale.set(size * 1.55, size * 0.78, 1);
+      wallCloudGroup.add(sprite);
+
+      wallPuffs.push({
+        sprite,
+        mat,
+        tier,
+        radius,
+        angle,
+        baseY,
+        baseSize: size,
+        speedMult: tier === 0 ? 1.55 : tier === 1 ? 1.0 : 0.58,
+        bobPhase: rand() * Math.PI * 2
+      });
+    }
+
+    // --- Lightning Controller (natural double-flicker bursts) ---
+    let lightningTimer = 1.4;
+    let lightningIntensity = 0;
+    let lightningFlickerLeft = 0;
+
+    function updateLightning(dt, state) {
+      if (state.storminess > 0.58) {
+        lightningTimer -= dt * (0.7 + state.touchdown * 0.9);
+        if (lightningTimer <= 0) {
+          lightningIntensity = 0.85 + Math.random() * 0.55;
+          lightningFlickerLeft = Math.random() > 0.45 ? 1 : 0;
+          lightningTimer = lightningFlickerLeft > 0
+            ? 0.09 + Math.random() * 0.08
+            : 2.2 + Math.random() * 3.8;
+          lightningLight.position.set(
+            state.vortexX + (Math.random() - 0.5) * 45,
+            56 + Math.random() * 16,
+            state.vortexZ + (Math.random() - 0.5) * 35
+          );
+        }
+      }
+      lightningIntensity = Math.max(0, lightningIntensity - dt * 5.8);
+      lightningLight.intensity = lightningIntensity * 420;
+      return lightningIntensity;
+    }
+
+    // =========================================================================
+    // 8. HERO TORNADO FUNNEL (DUAL-LAYER VOLUMETRIC SHADER VORTEX)
+    // =========================================================================
+    const FUNNEL_HEIGHT = 54.0;
+    const funnelGeo = new THREE.CylinderGeometry(1.0, 1.0, FUNNEL_HEIGHT, 48, 64, true);
+    // Shift so y goes from 0 (ground) to FUNNEL_HEIGHT (cloud base)
+    funnelGeo.translate(0, FUNNEL_HEIGHT * 0.5, 0);
+
+    function createFunnelMaterial(isOuterSheath) {
+      return new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uDrop: { value: 0 },
+          uRope: { value: 0 },
+          uTouchdown: { value: 0 },
+          uStorm: { value: 0.75 },
+          uLightning: { value: 0 },
+          uSheath: { value: isOuterSheath ? 1.0 : 0.0 }
+        },
+        vertexShader: /* glsl */`
+          uniform float uTime;
+          uniform float uDrop;
+          uniform float uRope;
+          uniform float uTouchdown;
+          uniform float uSheath;
+
+          varying vec2 vUv;
+          varying float vH;
+          varying vec3 vNormalW;
+          varying vec3 vViewDir;
+
+          void main() {
+            vUv = uv;
+            // uv.y is 0 at bottom tip, 1 at cloud top
+            float h = uv.y;
+            vH = h;
+
+            // Funnel extends downward from cloud base (y = 54) as uDrop goes 0 -> 1
+            float topY = 54.0;
+            float tipY = mix(topY - 2.0, -0.5, uDrop);
+            float y = mix(tipY, topY, h);
+
+            // Classic supercell tornado radius profile:
+            // Wide mesocyclone collar at top, tapered trunk, narrow base
+            float baseRadius = 1.45 + pow(h, 1.55) * 6.8 + pow(max(0.0, h - 0.68) / 0.32, 2.2) * 14.5;
+
+            // Rope-out narrows the trunk dramatically while keeping a smaller collar
+            float ropeShrink = mix(1.0, 0.34 + 0.45 * h * h, uRope);
+            float r = baseRadius * ropeShrink;
+
+            // Outer sheath is slightly wider & more billowing
+            r *= mix(1.0, 1.38 + 0.15 * sin(h * 14.0 - uTime * 4.5), uSheath);
+
+            // Small turbulent wobble along circumference & height
+            float angle = atan(position.z, position.x);
+            float ripple = sin(angle * 3.0 + h * 18.0 - uTime * 8.5) * 0.18
+                         + cos(angle * 5.0 - h * 11.0 + uTime * 6.2) * 0.11;
+            r += ripple * (0.4 + 0.6 * uSheath) * (0.4 + 0.6 * h);
+
+            // Organic sinuous S-curve sway (anchored at cloud top h=1, whips lower down)
+            float swayAmp = (1.0 - h) * (1.0 - h * 0.35) * (2.6 + uRope * 5.2);
+            float bendX = sin(h * 4.8 - uTime * 1.85) * swayAmp
+                        + cos(h * 2.4 + uTime * 0.9) * swayAmp * 0.45;
+            float bendZ = cos(h * 4.2 - uTime * 1.55) * swayAmp * 0.85;
+
+            vec3 pos = vec3(
+              cos(angle) * r + bendX,
+              y,
+              sin(angle) * r + bendZ
+            );
+
+            // Approximate perturbed radial normal for soft Fresnel & lighting
+            vec3 nLocal = normalize(vec3(cos(angle), -0.22 * (1.0 - h), sin(angle)));
+            vec4 wp = modelMatrix * vec4(pos, 1.0);
+            vNormalW = normalize(mat3(modelMatrix) * nLocal);
+            vViewDir = normalize(cameraPosition - wp.xyz);
+
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: /* glsl */`
+          uniform float uTime;
+          uniform float uDrop;
+          uniform float uRope;
+          uniform float uTouchdown;
+          uniform float uStorm;
+          uniform float uLightning;
+          uniform float uSheath;
+
+          varying vec2 vUv;
+          varying float vH;
+          varying vec3 vNormalW;
+          varying vec3 vViewDir;
+
+          float hash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          }
+          float noise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            float a = hash(i);
+            float b = hash(i + vec2(1.0, 0.0));
+            float c = hash(i + vec2(0.0, 1.0));
+            float d = hash(i + vec2(1.0, 1.0));
+            return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+          }
+          float fbm(vec2 p) {
+            float v = 0.0;
+            float amp = 0.5;
+            for (int i = 0; i < 4; i++) {
+              v += amp * noise(p);
+              p = p * 2.05 + vec2(9.2, 13.7);
+              amp *= 0.5;
+            }
+            return v;
+          }
+
+          void main() {
+            if (uDrop < 0.01) discard;
+
+            // Helical rotating condensation bands
+            float spinRate = mix(2.4, 1.7, uSheath);
+            vec2 cylUv = vec2(
+              vUv.x * 6.0 + vH * 4.5 - uTime * spinRate,
+              vH * 5.0 - uTime * 1.35
+            );
+            float n1 = fbm(cylUv);
+            float n2 = fbm(cylUv * 2.1 + vec2(n1 * 1.4, -uTime * 0.8));
+            float wisps = smoothstep(0.22, 0.86, n1 * 0.6 + n2 * 0.55);
+
+            // Soft volumetric Fresnel silhouette (no hard polygon edges!)
+            float ndotv = abs(dot(normalize(vNormalW), normalize(vViewDir)));
+            float edgeSoft = smoothstep(0.04, mix(0.42, 0.65, uSheath), ndotv);
+
+            // Vertical fade into cloud base at top and tapered tip at bottom
+            float topFade = 1.0 - smoothstep(0.84, 1.0, vH);
+            float botFade = smoothstep(0.0, mix(0.14, 0.04, uTouchdown), vH);
+
+            // Overall visibility fades smoothly in/out with uDrop
+            float dropVis = smoothstep(0.02, 0.22, uDrop);
+            float alpha = edgeSoft * topFade * botFade * dropVis;
+            alpha *= mix(0.58 + 0.36 * wisps, 0.14 + 0.36 * wisps, uSheath);
+            alpha *= mix(1.0, 0.72, uRope);
+
+            // Base storm condensation color (dark charcoal core -> cool misty grey rim)
+            vec3 coreDark  = vec3(0.11, 0.14, 0.16);
+            vec3 midMist   = vec3(0.30, 0.35, 0.38);
+            vec3 rimLightC = vec3(0.56, 0.61, 0.62);
+
+            float lightSide = clamp(dot(normalize(vNormalW), normalize(vec3(-0.6, 0.3, 0.7))) * 0.5 + 0.5, 0.0, 1.0);
+            vec3 col = mix(coreDark, midMist, wisps * 0.7 + lightSide * 0.3);
+            col = mix(col, rimLightC, (1.0 - ndotv) * 0.45 * lightSide);
+
+            // Farmland topsoil dust drawn up the lower third of the funnel on touchdown!
+            float dustClimb = (1.0 - smoothstep(0.0, 0.42, vH)) * uTouchdown;
+            vec3 dustColor = vec3(0.46, 0.34, 0.22);
+            col = mix(col, dustColor, dustClimb * (0.55 + 0.35 * wisps));
+
+            // Dramatic lightning backlight flash
+            col += vec3(0.65, 0.80, 0.98) * uLightning * (0.45 + 0.55 * (1.0 - ndotv));
+
+            if (alpha < 0.01) discard;
+            gl_FragColor = vec4(col, alpha);
+          }
+        `
+      });
+    }
+
+    const funnelGroup = new THREE.Group();
+    scene.add(funnelGroup);
+
+    const funnelInnerMat = createFunnelMaterial(false);
+    const funnelOuterMat = createFunnelMaterial(true);
+    const funnelInner = new THREE.Mesh(funnelGeo, funnelInnerMat);
+    const funnelOuter = new THREE.Mesh(funnelGeo, funnelOuterMat);
+    funnelGroup.add(funnelInner);
+    funnelGroup.add(funnelOuter);
+
+    // =========================================================================
+    // 9. GROUND DUST COLLAR, SWIRLING DEBRIS & STORM RAIN
+    // =========================================================================
+    const dustGroup = new THREE.Group();
+    scene.add(dustGroup);
+
+    const DUST_COUNT = 96;
+    const dustPuffs = [];
+    for (let i = 0; i < DUST_COUNT; i++) {
+      const shade = 0.72 + rand() * 0.28;
+      const mat = new THREE.SpriteMaterial({
+        map: puffTexture,
+        color: new THREE.Color(0.56 * shade, 0.42 * shade, 0.28 * shade),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(mat);
+      dustGroup.add(sprite);
+
+      dustPuffs.push({
+        sprite,
+        mat,
+        life: rand(),                      // normalized height progress [0..1]
+        angle: rand() * Math.PI * 2,
+        baseRadius: 1.5 + rand() * 5.0,
+        expandRate: 7.0 + rand() * 14.0,
+        maxHeight: 9.0 + rand() * 19.0,
+        angularSpeed: 2.2 + rand() * 3.0,
+        riseSpeed: 0.26 + rand() * 0.28,
+        baseScale: 5.5 + rand() * 9.5
+      });
+    }
+
+    // --- Swirling Soil Clods, Straw & Debris Particles ---
+    const DEBRIS_COUNT = 420;
+    const debrisPositions = new Float32Array(DEBRIS_COUNT * 3);
+    const debrisColors = new Float32Array(DEBRIS_COUNT * 3);
+    const debrisData = [];
+
+    for (let i = 0; i < DEBRIS_COUNT; i++) {
+      const isStraw = rand() > 0.45;
+      debrisColors[i * 3 + 0] = isStraw ? 0.72 + rand() * 0.2 : 0.22 + rand() * 0.14;
+      debrisColors[i * 3 + 1] = isStraw ? 0.58 + rand() * 0.18 : 0.17 + rand() * 0.1;
+      debrisColors[i * 3 + 2] = isStraw ? 0.28 + rand() * 0.12 : 0.12 + rand() * 0.08;
+
+      debrisData.push({
+        life: rand(),
+        angle: rand() * Math.PI * 2,
+        speed: 3.4 + rand() * 4.5,
+        riseSpeed: 0.18 + rand() * 0.28,
+        radiusOffset: 1.2 + rand() * 6.5,
+        maxH: 14 + rand() * 34
+      });
+    }
+
+    const debrisGeo = new THREE.BufferGeometry();
+    debrisGeo.setAttribute('position', new THREE.BufferAttribute(debrisPositions, 3));
+    debrisGeo.setAttribute('color', new THREE.BufferAttribute(debrisColors, 3));
+
+    const debrisMat = new THREE.PointsMaterial({
+      size: 0.62,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false
+    });
+    const debrisPoints = new THREE.Points(debrisGeo, debrisMat);
+    debrisPoints.frustumCulled = false;
+    scene.add(debrisPoints);
+
+    // --- Subtle Slanting Storm Rain Streaks ---
+    const RAIN_COUNT = 260;
+    const rainPositions = new Float32Array(RAIN_COUNT * 6); // 2 vertices per line segment
+    const rainSeeds = [];
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      rainSeeds.push({
+        x: (rand() - 0.5) * 180,
+        y: rand() * 70,
+        z: -60 + rand() * 120,
+        speed: 34 + rand() * 24,
+        len: 2.2 + rand() * 2.4
+      });
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xaabcc6,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false
+    });
+    const rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    rainLines.frustumCulled = false;
+    scene.add(rainLines);
+
+    // =========================================================================
+    // 10. ANIMATION LOOP, CAMERA CHOREOGRAPHY & ENVIRONMENT UPDATES
+    // =========================================================================
+    const stormFogColor = new THREE.Color(0x28353a);
+    const clearFogColor = new THREE.Color(0xb8c8d4);
+    const stormHemiSky  = new THREE.Color(0x4b616c);
+    const clearHemiSky  = new THREE.Color(0x8ec2f0);
+    const stormHemiGnd  = new THREE.Color(0x363022);
+    const clearHemiGnd  = new THREE.Color(0x6e603d);
+    const stormSunColor = new THREE.Color(0xb4c2b8);
+    const clearSunColor = new THREE.Color(0xffe1a8);
+    const wallDarkCol   = new THREE.Color(0x1b2328);
+    const wallMidCol    = new THREE.Color(0x2d373d);
+    const wallClearCol  = new THREE.Color(0xf6efe2);
+    const flashCol      = new THREE.Color(0xcce2ff);
+    const tmpColor      = new THREE.Color();
+
+    let elapsed = 0;
+    let spinAccum = 0;
+    let lastTime = performance.now();
+    let hudTimer = 0;
+
+    // Optional debug hook for deterministic frame inspection (normal playback is automatic)
+    window.__setSimTime = (sec) => {
+      elapsed = sec;
+      spinAccum = sec * 0.7;
+      updateScene(0.016);
+      renderer.render(scene, camera);
+    };
+
+    function updateScene(dt) {
+      const u = (elapsed % CYCLE_DURATION) / CYCLE_DURATION;
+      const state = getStormState(u);
+      spinAccum += dt * state.spinSpeed;
+
+      // 1. Lightning
+      const flash = updateLightning(dt, state);
+
+      // 2. Sky, Fog & Sunlight transition (bruised supercell <-> golden prairie sun)
+      skyUniforms.uStorm.value = state.storminess;
+      skyUniforms.uSunClear.value = state.sunClear;
+      skyUniforms.uLightning.value = flash;
+      skyUniforms.uTime.value = elapsed;
+
+      fog.color.copy(clearFogColor).lerp(stormFogColor, state.storminess);
+      if (flash > 0.01) fog.color.lerp(flashCol, flash * 0.16);
+      fog.density = lerp(0.0022, 0.0052, state.storminess);
+
+      hemiLight.color.copy(clearHemiSky).lerp(stormHemiSky, state.storminess);
+      hemiLight.groundColor.copy(clearHemiGnd).lerp(stormHemiGnd, state.storminess);
+      hemiLight.intensity = lerp(1.05, 0.62, state.storminess) + flash * 0.35;
+
+      sunLight.color.copy(clearSunColor).lerp(stormSunColor, state.storminess);
+      sunLight.intensity = lerp(1.85, 0.42, state.storminess);
+      rimLight.intensity = lerp(0.2, 0.45, state.storminess) + flash * 0.6;
+      renderer.toneMappingExposure = lerp(1.16, 1.02, state.storminess);
+
+      // 3. Overhead Swirling Supercell Cloud Deck
+      cloudDeckUniforms.uTime.value = elapsed;
+      cloudDeckUniforms.uSpinAngle.value = spinAccum;
+      cloudDeckUniforms.uStorm.value = state.storminess;
+      cloudDeckUniforms.uSunClear.value = state.sunClear;
+      cloudDeckUniforms.uLightning.value = flash;
+      cloudDeckUniforms.uVortexCenter.value.set(state.vortexX, state.vortexZ);
+
+      // 4. 3D Rotating Wall Cloud & Mammatus Billows
+      const wallDropY = state.funnelDrop * 4.5;
+      for (const p of wallPuffs) {
+        const a = p.angle + spinAccum * p.speedMult * 1.15;
+        // As sky clears, cloud puffs drift outward and lift upward
+        const disperse = state.sunClear * (26 + p.tier * 22);
+        const rad = p.radius + disperse;
+        const px = state.vortexX + Math.cos(a) * rad;
+        const pz = state.vortexZ + Math.sin(a) * rad;
+        const py = p.baseY - wallDropY * (p.tier === 0 ? 1.0 : 0.4)
+                 + state.sunClear * 14.0
+                 + Math.sin(elapsed * 0.7 + p.bobPhase) * 1.2;
+
+        p.sprite.position.set(px, py, pz);
+
+        // Color & opacity
+        const baseStormC = p.tier === 0 ? wallDarkCol : wallMidCol;
+        tmpColor.copy(wallClearCol).lerp(baseStormC, state.storminess);
+        if (flash > 0.01) tmpColor.lerp(flashCol, flash * (p.tier === 0 ? 0.55 : 0.35));
+        p.mat.color.copy(tmpColor);
+
+        const targetOpacity = p.tier === 0
+          ? state.storminess * 0.82
+          : lerp(0.14, 0.72, state.storminess);
+        p.mat.opacity = targetOpacity;
+      }
+
+      // 5. Hero Tornado Funnel
+      const groundY = getTerrainHeight(state.vortexX, state.vortexZ);
+      funnelGroup.position.set(state.vortexX, groundY, state.vortexZ);
+      funnelGroup.visible = state.funnelDrop > 0.01;
+
+      for (const mat of [funnelInnerMat, funnelOuterMat]) {
+        mat.uniforms.uTime.value = elapsed;
+        mat.uniforms.uDrop.value = state.funnelDrop;
+        mat.uniforms.uRope.value = state.ropeFactor;
+        mat.uniforms.uTouchdown.value = state.touchdown;
+        mat.uniforms.uStorm.value = state.storminess;
+        mat.uniforms.uLightning.value = flash;
+      }
+
+      // 6. Ground Dust Collar & Billowing Topsoil Plume
+      const dustVis = state.dustIntensity;
+      dustGroup.visible = dustVis > 0.005;
+      if (dustGroup.visible) {
+        for (const d of dustPuffs) {
+          d.life = (d.life + dt * d.riseSpeed * (0.65 + state.touchdown * 0.7)) % 1.0;
+          d.angle += dt * d.angularSpeed * (0.8 + state.touchdown * 0.9);
+
+          const h = d.life * d.maxHeight * (0.55 + 0.45 * dustVis);
+          // Funnel-hugging at bottom, flaring outward as dust rises & weakens
+          const r = d.baseRadius + Math.pow(d.life, 1.35) * d.expandRate * (1.0 + (1.0 - state.touchdown) * 0.5);
+          d.sprite.position.set(
+            state.vortexX + Math.cos(d.angle) * r,
+            groundY + h + 1.4,
+            state.vortexZ + Math.sin(d.angle) * r
+          );
+
+          const sc = d.baseScale * (0.65 + d.life * 1.45);
+          d.sprite.scale.set(sc * 1.35, sc * 0.95, 1);
+
+          // Fade in at ground, fade out at top of plume
+          const lifeAlpha = smoothstep(0.0, 0.16, d.life) * (1.0 - smoothstep(0.55, 1.0, d.life));
+          d.mat.opacity = lifeAlpha * dustVis * 0.62;
+        }
+      }
+
+      // 7. Swirling Debris Particles (soil clods & straw)
+      debrisMat.opacity = dustVis * 0.88;
+      debrisPoints.visible = dustVis > 0.01;
+      if (debrisPoints.visible) {
+        const arr = debrisGeo.attributes.position.array;
+        for (let i = 0; i < DEBRIS_COUNT; i++) {
+          const p = debrisData[i];
+          p.life = (p.life + dt * p.riseSpeed * (0.7 + state.touchdown * 0.8)) % 1.0;
+          p.angle += dt * p.speed * (1.2 - p.life * 0.45);
+
+          const h = p.life * p.maxH;
+          const r = p.radiusOffset + Math.pow(p.life, 1.2) * 14.5 + Math.sin(p.angle * 2.0) * 1.2;
+          arr[i * 3 + 0] = state.vortexX + Math.cos(p.angle) * r;
+          arr[i * 3 + 1] = groundY + h + 0.5;
+          arr[i * 3 + 2] = state.vortexZ + Math.sin(p.angle) * r;
+        }
+        debrisGeo.attributes.position.needsUpdate = true;
+      }
+
+      // 8. Slanting Storm Rain
+      const rainAlpha = smoothstep(0.55, 0.95, state.storminess) * 0.22;
+      rainLines.visible = rainAlpha > 0.005;
+      rainMat.opacity = rainAlpha;
+      if (rainLines.visible) {
+        const rArr = rainGeo.attributes.position.array;
+        const slant = 0.28 + state.windStrength * 0.22;
+        for (let i = 0; i < RAIN_COUNT; i++) {
+          const r = rainSeeds[i];
+          r.y -= dt * r.speed;
+          r.x += dt * r.speed * slant * 0.5;
+          if (r.y < 0) {
+            r.y = 66 + Math.random() * 10;
+            r.x = (Math.random() - 0.5) * 180;
+          }
+          const idx = i * 6;
+          rArr[idx + 0] = r.x;
+          rArr[idx + 1] = r.y;
+          rArr[idx + 2] = r.z;
+          rArr[idx + 3] = r.x + r.len * slant;
+          rArr[idx + 4] = r.y - r.len;
+          rArr[idx + 5] = r.z;
+        }
+        rainGeo.attributes.position.needsUpdate = true;
+      }
+
+      // 9. Farm Wind Reactivity (wheat, windmill, trees)
+      wheatUniforms.uTime.value = elapsed;
+      wheatUniforms.uWind.value = state.windStrength;
+      wheatUniforms.uVortexPos.value.set(state.vortexX, state.vortexZ);
+      wheatUniforms.uStorm.value = state.storminess;
+      wheatUniforms.uLightning.value = flash;
+
+      if (windmillRotor) {
+        windmillRotor.rotation.z -= dt * (0.9 + state.windStrength * 5.8);
+      }
+
+      for (const t of windTrees) {
+        const gust = Math.sin(elapsed * (2.2 + state.windStrength * 1.4) + t.phase);
+        const lean = (0.04 + state.windStrength * 0.14) * (0.65 + 0.35 * gust);
+        t.crown.rotation.z = -lean;
+        t.crown.rotation.x = lean * 0.35;
+      }
+
+      // 10. Cinematic Automated Camera Choreography + Subtle Touchdown Micro-Shake
+      const camPhase = u * Math.PI * 2;
+      const baseCamX = Math.sin(camPhase) * 14.0 - 4.0;
+      const baseCamY = 12.5 + Math.sin(camPhase * 0.5) * 2.2;
+      const baseCamZ = 76.0 - Math.sin(u * Math.PI) * 9.0;
+
+      const shakeAmt = state.touchdown * 0.24;
+      const shakeX = (Math.sin(elapsed * 29.0) + Math.cos(elapsed * 41.0)) * 0.5 * shakeAmt;
+      const shakeY = (Math.cos(elapsed * 33.0) + Math.sin(elapsed * 23.0)) * 0.5 * shakeAmt;
+
+      camera.position.set(baseCamX + shakeX, baseCamY + shakeY, baseCamZ);
+      const lookX = lerp(0, state.vortexX * 0.38, 0.45 + state.funnelDrop * 0.4);
+      const lookY = lerp(22.0, 25.0, state.storminess);
+      camera.lookAt(lookX, lookY, -18);
+
+      // 11. Subtle HUD update (throttled lightly for DOM cleanliness)
+      hudTimer += dt;
+      if (hudTimer > 0.08) {
+        hudTimer = 0;
+        phaseLabelEl.textContent = state.phaseName;
+        progressFillEl.style.width = `${(u * 100).toFixed(1)}%`;
+      }
+    }
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min((now - lastTime) * 0.001, 0.05);
+      lastTime = now;
+      elapsed += dt;
+      updateScene(dt);
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Immediate first frame render so it looks finished instantly on load
+    updateScene(0.016);
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hummingbird — Hover, Dart, Slow Motion</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#13260f}
+  body{
+    background:
+      radial-gradient(ellipse 60% 50% at 72% 28%, rgba(255,236,170,.85) 0%, rgba(255,236,170,0) 70%),
+      radial-gradient(ellipse 80% 70% at 20% 80%, rgba(20,50,18,.9) 0%, rgba(20,50,18,0) 70%),
+      linear-gradient(170deg,#9fbf6a 0%,#5d8a3e 35%,#2c5226 70%,#0f230d 100%);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  canvas{display:block;position:fixed;inset:0}
+  #vig{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at 50% 50%,rgba(0,0,0,0) 55%,rgba(0,0,0,.5) 100%)}
+  .bar{position:fixed;left:0;right:0;height:0;background:#000;pointer-events:none;z-index:2}
+  #barT{top:0} #barB{bottom:0}
+  #hud{position:fixed;left:28px;top:24px;z-index:3;color:rgba(255,255,255,.92);
+    text-shadow:0 1px 6px rgba(0,0,0,.6);pointer-events:none;letter-spacing:.18em;font-size:12px;font-weight:600}
+  #mode{font-size:15px;letter-spacing:.28em}
+  #rate{opacity:.8;margin-left:10px;font-variant-numeric:tabular-nums}
+  #sub{opacity:.65;margin-top:4px;font-weight:500;letter-spacing:.12em}
+  #meter{margin-top:10px;width:160px;height:3px;background:rgba(255,255,255,.18);border-radius:2px;overflow:hidden}
+  #meterFill{height:100%;width:100%;background:linear-gradient(90deg,#ff3a4a,#ffd27a)}
+  #beat{position:fixed;left:50%;bottom:10vh;transform:translateX(-50%);z-index:3;color:#fff;
+    font-size:13px;letter-spacing:.3em;font-weight:600;text-shadow:0 1px 8px rgba(0,0,0,.7);
+    opacity:0;pointer-events:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+  #title{position:fixed;right:28px;bottom:22px;z-index:3;color:rgba(255,255,255,.55);font-size:11px;
+    letter-spacing:.3em;pointer-events:none;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="vig"></div>
+<div class="bar" id="barT"></div><div class="bar" id="barB"></div>
+<div id="hud">
+  <div><span id="mode">REAL SPEED</span><span id="rate">1×</span></div>
+  <div id="sub">≈ 48 WINGBEATS / SECOND</div>
+  <div id="meter"><div id="meterFill"></div></div>
+</div>
+<div id="beat"></div>
+<div id="title">RUBY-THROATED HUMMINGBIRD · HIBISCUS</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environment/RoomEnvironment.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setClearColor(0x000000, 0);
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(36, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(1.6, 1.75, 3.3);
+
+scene.add(new THREE.HemisphereLight(0xfff2d0, 0x23401c, 0.7));
+const sun = new THREE.DirectionalLight(0xffe8c0, 2.0);
+sun.position.set(3, 5, 4); scene.add(sun);
+const rim = new THREE.DirectionalLight(0xcfe6ff, 1.4);
+rim.position.set(-3, 2.5, -4); scene.add(rim);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function softDot(size = 64) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.55, 'rgba(255,255,255,.55)');
+  gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, size, size);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const dotTex = softDot();
+
+// ---------- background bokeh (out-of-focus garden) ----------
+const bokeh = [];
+{
+  const pal = [0xd8f08a, 0x9ccf5c, 0xfff0b0, 0x6fae48, 0xffd890, 0xb8e070];
+  for (let i = 0; i < 46; i++) {
+    const m = new THREE.SpriteMaterial({ map: dotTex, color: pal[i % pal.length], transparent: true,
+      opacity: 0.12 + Math.random() * 0.3, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+    const s = new THREE.Sprite(m);
+    s.position.set(-9 + Math.random() * 20, -1.5 + Math.random() * 8, -5 - Math.random() * 10);
+    s.scale.setScalar(0.6 + Math.random() * 2.6);
+    s.userData = { base: m.opacity, ph: Math.random() * 6.28, sp: 0.2 + Math.random() * 0.5 };
+    scene.add(s); bokeh.push(s);
+  }
+  // dark blurry foliage masses
+  for (let i = 0; i < 14; i++) {
+    const m = new THREE.SpriteMaterial({ map: dotTex, color: 0x0c2009, transparent: true,
+      opacity: 0.55, depthWrite: false, fog: false });
+    const s = new THREE.Sprite(m);
+    s.position.set(-8 + Math.random() * 18, -3 + Math.random() * 4.5, -4 - Math.random() * 6);
+    s.scale.setScalar(3 + Math.random() * 4);
+    scene.add(s);
+  }
+}
+
+// ---------- floating dust / pollen (moves in simulated time) ----------
+const DUST = 170;
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(DUST * 3), dustSeed = new Float32Array(DUST);
+for (let i = 0; i < DUST; i++) {
+  dustPos[i * 3] = -1.8 + Math.random() * 5; dustPos[i * 3 + 1] = 0.2 + Math.random() * 3;
+  dustPos[i * 3 + 2] = -1.8 + Math.random() * 3.6; dustSeed[i] = Math.random() * 100;
+}
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({ map: dotTex, color: 0xfff0b8, size: 0.03,
+  transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
+scene.add(dust);
+function updateDust(dts, st) {
+  for (let i = 0; i < DUST; i++) {
+    const s = dustSeed[i];
+    dustPos[i * 3] += Math.sin(st * 0.7 + s) * 0.05 * dts + 0.02 * dts;
+    dustPos[i * 3 + 1] += (Math.cos(st * 0.5 + s * 1.3) * 0.04 - 0.012) * dts;
+    dustPos[i * 3 + 2] += Math.sin(st * 0.6 + s * 0.7) * 0.04 * dts;
+    if (dustPos[i * 3 + 1] < 0.1) dustPos[i * 3 + 1] = 3.2;
+    if (dustPos[i * 3] > 3.3) dustPos[i * 3] = -1.8;
+  }
+  dustGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- flower ----------
+function petalGeometry() {
+  const nu = 16, nv = 12, pos = [], col = [], idx = [];
+  const cBase = new THREE.Color(0.18, 0.0, 0.02), cMid = new THREE.Color(0.75, 0.02, 0.05), cTip = new THREE.Color(1.0, 0.12, 0.14);
+  const tmp = new THREE.Color();
+  for (let i = 0; i <= nu; i++) {
+    const u = i / nu;
+    for (let j = 0; j <= nv; j++) {
+      const v = j / nv - 0.5, v2 = (2 * v) * (2 * v);
+      const w = 0.6 * Math.pow(Math.sin(Math.PI * (0.1 + 0.88 * u)), 0.55) * (0.3 + 0.7 * u);
+      const radial = 0.04 + 0.72 * Math.pow(u, 1.35) - 0.06 * v2 * u;
+      const axial = 0.5 * u - 0.16 * u * u + 0.14 * v2 * u + 0.03 * Math.sin(v * 16 + u * 6) * u * u;
+      pos.push(radial, v * w, axial);
+      if (u < 0.5) tmp.copy(cBase).lerp(cMid, smooth(u / 0.5)); else tmp.copy(cMid).lerp(cTip, (u - 0.5) / 0.5);
+      tmp.multiplyScalar(0.82 + 0.18 * Math.cos(v * 38));
+      col.push(tmp.r, tmp.g, tmp.b);
+    }
+  }
+  for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) {
+    const a = i * (nv + 1) + j, b = a + nv + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+const petalGeo = petalGeometry();
+const petalMat = new THREE.MeshPhysicalMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.5,
+  metalness: 0, sheen: 1, sheenColor: new THREE.Color(1, 0.3, 0.3), sheenRoughness: 0.4,
+  emissive: 0x2a0004, emissiveIntensity: 0.6 });
+const greenMat = new THREE.MeshStandardMaterial({ color: 0x3d7a2a, roughness: 0.6 });
+const leafMat = new THREE.MeshStandardMaterial({ color: 0x3f8a2c, roughness: 0.5, side: THREE.DoubleSide });
+
+function leafGeometry() {
+  const g = new THREE.PlaneGeometry(1, 0.42, 12, 6);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    let x = p.getX(i) + 0.5, y = p.getY(i);
+    const w = Math.sin(Math.PI * x) * (1 - 0.35 * x);
+    y *= w * 1.9;
+    p.setXYZ(i, x, y, 0.12 * x * x + 0.15 * y * y * 4 * 0.5);
+  }
+  g.computeVertexNormals(); return g;
+}
+const leafGeo = leafGeometry();
+
+function buildFlower(scale = 1) {
+  const root = new THREE.Group();
+  const head = new THREE.Group(); root.add(head);
+  for (let k = 0; k < 5; k++) {
+    const m = new THREE.Mesh(petalGeo, petalMat);
+    m.rotation.z = k * Math.PI * 2 / 5 + 0.3;
+    m.rotation.x = (Math.random() - 0.5) * 0.08;
+    head.add(m);
+  }
+  // stamen column, tilted upward so the beak can slip in below it
+  const stam = new THREE.Group(); stam.rotation.x = -0.28; head.add(stam);
+  const col = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.018, 0.48, 8),
+    new THREE.MeshStandardMaterial({ color: 0xffb0a0, roughness: 0.5 }));
+  col.rotation.x = Math.PI / 2; col.position.z = 0.24; stam.add(col);
+  const pollenMat = new THREE.MeshStandardMaterial({ color: 0xffd23a, roughness: 0.4, emissive: 0x402800 });
+  const sg = new THREE.SphereGeometry(0.016, 8, 6);
+  for (let i = 0; i < 16; i++) {
+    const s = new THREE.Mesh(sg, pollenMat), a = i * 2.4;
+    const z = 0.3 + (i / 16) * 0.14;
+    s.position.set(Math.cos(a) * 0.035, Math.sin(a) * 0.035, z); stam.add(s);
+  }
+  const stigMat = new THREE.MeshStandardMaterial({ color: 0xc0102a, roughness: 0.4 });
+  for (let i = 0; i < 5; i++) {
+    const s = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 6), stigMat), a = i * 1.2566;
+    s.position.set(Math.cos(a) * 0.03, Math.sin(a) * 0.03, 0.5); stam.add(s);
+  }
+  const calyx = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.26, 10), greenMat);
+  calyx.rotation.x = -Math.PI / 2; calyx.position.z = -0.08; head.add(calyx);
+  root.scale.setScalar(scale);
+  return { root, head };
+}
+
+const flower = buildFlower(1);
+const FLOWER_C = new THREE.Vector3(0, 1.5, 0);
+const FLOWER_AXIS = new THREE.Vector3(1, 0.2, 0).normalize();
+flower.root.position.copy(FLOWER_C);
+flower.head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), FLOWER_AXIS);
+scene.add(flower.root);
+
+function addStem(points, r) {
+  const curve = new THREE.CatmullRomCurve3(points.map(p => new THREE.Vector3(...p)));
+  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, 40, r, 8), greenMat);
+  scene.add(m); return curve;
+}
+const stemCurve = addStem([[-0.7, -2.2, 0.5], [-0.35, -0.2, 0.25], [-0.28, 0.9, 0.08], [-0.16, 1.38, 0], [-0.03, 1.49, 0]], 0.032);
+[[0.45, 0.6, 2.2], [0.62, -2.6, -0.4], [0.3, 1.0, 0.6]].forEach(([t, ry, rz]) => {
+  const l = new THREE.Mesh(leafGeo, leafMat); l.position.copy(stemCurve.getPoint(t));
+  l.rotation.set(0.3, ry, rz); l.scale.setScalar(0.9); scene.add(l);
+});
+// a second, smaller flower further back for depth
+const flower2 = buildFlower(0.7);
+flower2.root.position.set(-1.3, 0.75, -1.4);
+flower2.head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0.6, 0.35, 0.7).normalize());
+scene.add(flower2.root);
+addStem([[-1.6, -2, -1.2], [-1.45, 0, -1.35], [-1.33, 0.7, -1.42]], 0.025);
+
+// ---------- hummingbird ----------
+const BIRD_SCALE = 0.45;
+const bird = new THREE.Group(); bird.rotation.order = 'YXZ'; bird.scale.setScalar(BIRD_SCALE); scene.add(bird);
+const body = new THREE.Group(); bird.add(body);
+
+const greenIri = new THREE.MeshPhysicalMaterial({ color: 0x2a8a40, metalness: 0.55, roughness: 0.3,
+  clearcoat: 0.7, clearcoatRoughness: 0.3, iridescence: 1, iridescenceIOR: 1.6, iridescenceThicknessRange: [250, 650] });
+const redIri = new THREE.MeshPhysicalMaterial({ color: 0xd0102c, metalness: 0.6, roughness: 0.25,
+  clearcoat: 1, iridescence: 0.8, iridescenceIOR: 1.5, iridescenceThicknessRange: [300, 500], emissive: 0x300006 });
+const bellyMat = new THREE.MeshStandardMaterial({ color: 0xd9dccd, roughness: 0.85 });
+const darkMat = new THREE.MeshStandardMaterial({ color: 0x16221a, roughness: 0.5, metalness: 0.3 });
+
+{
+  const b = new THREE.Mesh(new THREE.SphereGeometry(0.3, 32, 24), greenIri);
+  b.scale.set(0.95, 0.9, 1.9); body.add(b);
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.28, 28, 20), bellyMat);
+  belly.scale.set(0.92, 0.78, 1.65); belly.position.set(0, -0.07, 0.03); body.add(belly);
+  // tucked feet
+  const fg = new THREE.SphereGeometry(0.04, 8, 6);
+  [-0.08, 0.08].forEach(x => { const f = new THREE.Mesh(fg, darkMat); f.position.set(x, -0.27, 0.02); f.scale.set(0.6, 0.6, 1.4); body.add(f); });
+}
+const tail = new THREE.Group(); tail.position.set(0, 0.02, -0.48); body.add(tail);
+{
+  const fg = new THREE.BoxGeometry(0.085, 0.014, 0.46); fg.translate(0, 0, -0.23);
+  for (let k = 0; k < 5; k++) {
+    const f = new THREE.Mesh(fg, k === 2 ? greenIri : darkMat);
+    f.rotation.y = (k - 2) * 0.13; f.position.x = (k - 2) * 0.02; tail.add(f);
+  }
+}
+const head = new THREE.Group(); bird.add(head);
+const beakTip = new THREE.Object3D();
+{
+  const h = new THREE.Mesh(new THREE.SphereGeometry(0.235, 28, 20), greenIri); h.scale.set(1, 0.97, 1.08); head.add(h);
+  const gorget = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 16), redIri);
+  gorget.scale.set(1.02, 0.85, 1.05); gorget.position.set(0, -0.11, 0.04); head.add(gorget);
+  const eyeG = new THREE.SphereGeometry(0.045, 14, 10), hlG = new THREE.SphereGeometry(0.012, 6, 4);
+  const eyeM = new THREE.MeshPhysicalMaterial({ color: 0x050505, roughness: 0.05, clearcoat: 1 });
+  const whiteM = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  [-1, 1].forEach(sd => {
+    const e = new THREE.Mesh(eyeG, eyeM); e.position.set(sd * 0.17, 0.05, 0.1); head.add(e);
+    const hl = new THREE.Mesh(hlG, whiteM); hl.position.set(sd * 0.205, 0.075, 0.12); head.add(hl);
+    const spot = new THREE.Mesh(hlG, bellyMat); spot.scale.setScalar(1.6); spot.position.set(sd * 0.19, 0.06, 0.02); head.add(spot);
+  });
+  const beak = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.03, 1.0, 10), darkMat);
+  beak.rotation.x = Math.PI / 2; beak.position.z = 0.7; head.add(beak);
+  beakTip.position.z = 1.2; head.add(beakTip);
+}
+
+// wings: each side = K ghost copies spread across the "shutter" interval -> real motion blur
+const K = 12;
+function wingTexture() {
+  const W = 512, H = 192, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, H);
+  gr.addColorStop(0, '#2b332c'); gr.addColorStop(0.35, '#4a5248'); gr.addColorStop(1, '#5d635a');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  // map: u = x/1.32, v = (y+0.32)/0.46 ; canvas y is flipped
+  const X = x => x / 1.32 * W, Y = y => H - (y + 0.32) / 0.46 * H;
+  g.strokeStyle = 'rgba(20,24,20,.75)'; g.lineWidth = 2;
+  for (let k = 0; k < 11; k++) {
+    const t = k / 10;
+    g.beginPath(); g.moveTo(X(0.05 + 0.5 * t), Y(0.06));
+    g.lineTo(X(0.1 + 1.15 * t), Y(-0.3 + 0.27 * t * t)); g.stroke();
+  }
+  g.fillStyle = 'rgba(30,60,35,.9)'; g.fillRect(0, 0, X(0.45), Y(0.02)); // green coverts
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t;
+}
+const wingGeo = (() => {
+  const s = new THREE.Shape();
+  s.moveTo(0, 0.07);
+  s.splineThru([new THREE.Vector2(0.35, 0.11), new THREE.Vector2(0.8, 0.09), new THREE.Vector2(1.18, 0.03), new THREE.Vector2(1.3, -0.03)]);
+  s.splineThru([new THREE.Vector2(1.18, -0.12), new THREE.Vector2(0.75, -0.24), new THREE.Vector2(0.32, -0.29), new THREE.Vector2(0, -0.16)]);
+  s.lineTo(0, 0.07);
+  const g = new THREE.ShapeGeometry(s, 24);
+  const p = g.attributes.position, uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, p.getX(i) / 1.32, (p.getY(i) + 0.32) / 0.46);
+  g.rotateX(Math.PI / 2); // chord along -z..+z, span along +x
+  return g;
+})();
+const wingTex = wingTexture();
+const wingSides = [];
+const wingRoot = new THREE.Group(); bird.add(wingRoot);
+[1, -1].forEach(sd => {
+  const side = new THREE.Group(); side.scale.x = sd; wingRoot.add(side);
+  const ghosts = [];
+  for (let i = 0; i < K; i++) {
+    const m = new THREE.Mesh(wingGeo, new THREE.MeshStandardMaterial({ map: wingTex, side: THREE.DoubleSide,
+      transparent: true, depthWrite: false, roughness: 0.55, metalness: 0.15 }));
+    m.rotation.order = 'YZX'; m.renderOrder = i === 0 ? 1 : 2;
+    side.add(m); ghosts.push(m);
+  }
+  wingSides.push({ side, ghosts, sd });
+});
+function wingPose(ph, m) {
+  const s = Math.sin(ph), c = Math.cos(ph);
+  m.rotation.y = -0.05 + 1.05 * s;                        // stroke: forward <-> back
+  m.rotation.z = 0.2 + 0.17 * Math.sin(2 * ph);          // figure-eight elevation
+  m.rotation.x = 0.95 * Math.tanh(2.5 * c) / Math.tanh(2.5); // wing flips at each stroke reversal
+}
+const tmpV = new THREE.Vector3(), tiltE = new THREE.Euler();
+function poseBird(tilt) {
+  body.rotation.x = -tilt;
+  tiltE.set(-tilt, 0, 0);
+  head.position.set(0, 0.6 * Math.sin(tilt) + 0.08, 0.6 * Math.cos(tilt));
+  wingRoot.position.set(0, 0.17, 0.12).applyEuler(tiltE);
+  wingSides.forEach(w => w.side.position.x = 0.16 * w.sd);
+}
+
+// ---------- choreography (in simulated seconds) ----------
+const HOVER_TILT = 0.75;
+bird.rotation.set(0, -Math.PI / 2, 0); bird.position.set(0, 0, 0); poseBird(HOVER_TILT);
+bird.updateMatrixWorld(true);
+const tipOffset = beakTip.getWorldPosition(new THREE.Vector3());
+const MOUTH = FLOWER_C.clone().addScaledVector(FLOWER_AXIS, 0.2).add(new THREE.Vector3(0, -0.04, 0));
+const F = MOUTH.clone().sub(tipOffset);                       // feeding spot
+const H = F.clone().add(new THREE.Vector3(0.5, 0.04, 0.04)); // hover spot
+const A = new THREE.Vector3(2.8, 2.5, -2.3);                 // dart-away spot
+const B = new THREE.Vector3(2.7, 2.0, 1.25);                 // second perch-in-air
+const LOOP = 10;
+const segs = [
+  [0.0, 1.0, H, H], [1.0, 1.6, H, F], [1.6, 3.0, F, F], [3.0, 3.4, F, H], [3.4, 3.8, H, H],
+  [3.8, 4.35, H, A, new THREE.Vector3(2.2, 1.3, -1.6)], [4.35, 5.4, A, A],
+  [5.4, 5.95, A, B, new THREE.Vector3(4.0, 1.6, -0.2)], [5.95, 6.6, B, B],
+  [6.6, 7.2, B, H, new THREE.Vector3(2.4, 2.3, 0.9)], [7.2, LOOP, H, H],
+];
+const SLOW = 0.025, SM0 = 7.6, SM1 = 7.75, SM2 = 7.9, SM3 = 8.05;
+function timeScaleAt(t) {
+  let k = 0;
+  if (t > SM0 && t < SM1) k = smooth((t - SM0) / (SM1 - SM0));
+  else if (t >= SM1 && t <= SM2) k = 1;
+  else if (t > SM2 && t < SM3) k = 1 - smooth((t - SM2) / (SM3 - SM2));
+  return Math.exp(Math.log(SLOW) * k);
+}
+const easeDart = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+function pathAt(t, out) {
+  t = ((t % LOOP) + LOOP) % LOOP;
+  for (const [t0, t1, a, b, c] of segs) {
+    if (t >= t0 && t < t1) {
+      const e = easeDart((t - t0) / (t1 - t0)), ie = 1 - e;
+      if (c) return out.set(0, 0, 0).addScaledVector(a, ie * ie).addScaledVector(c, 2 * ie * e).addScaledVector(b, e * e);
+      return out.copy(a).lerp(b, e);
+    }
+  }
+  return out.copy(H);
+}
+function feedingAt(t) { t %= LOOP; return smooth((t - 1.45) / 0.15) * (1 - smooth((t - 3.0) / 0.12)); }
+
+// ---------- animation state ----------
+const hud = { mode: document.getElementById('mode'), rate: document.getElementById('rate'),
+  sub: document.getElementById('sub'), fill: document.getElementById('meterFill'), beat: document.getElementById('beat'),
+  barT: document.getElementById('barT'), barB: document.getElementById('barB') };
+const WING_HZ = 48, SHUTTER = 1 / 40;
+let st = 0, wall = 0, phase = 0, yaw = -Math.PI / 2, tilt = HOVER_TILT, bank = 0, slowAmt = 0, beatBase = 0, inSlow = false;
+const P = new THREE.Vector3(), P2 = new THREE.Vector3(), vel = new THREE.Vector3(), dir = new THREE.Vector3();
+const camPos = new THREE.Vector3(1.6, 1.75, 3.3), camTgt = new THREE.Vector3(0.7, 1.45, 0);
+const desPos = new THREE.Vector3(), desTgt = new THREE.Vector3();
+let last = performance.now();
+
+function angDiff(a, b) { let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; wall += dt;
+  const ts = timeScaleAt(st % LOOP);
+  const dts = dt * ts; st += dts;
+  phase += dts * WING_HZ * Math.PI * 2;
+  const t = st;
+
+  // position + velocity
+  pathAt(t, P); pathAt(t + 0.01, P2); vel.subVectors(P2, P).divideScalar(0.01);
+  const speed = vel.length(), fly = smooth((speed - 0.4) / 2.5), feed = feedingAt(t);
+  const bobA = 1 - 0.7 * feed;
+  P.y += bobA * (0.022 * Math.sin(t * 5.1) + 0.01 * Math.sin(t * 13.7));
+  P.z += bobA * 0.012 * Math.sin(t * 3.3 + 1);
+  P.x += feed * 0.03 * Math.sin((t - 1.6) * 9) + (1 - feed) * 0.01 * Math.sin(t * 4.1);
+  bird.position.copy(P);
+
+  // heading: face the flower when hovering, face travel direction when darting
+  dir.subVectors(MOUTH, P); dir.y = 0; dir.normalize();
+  if (speed > 0.01) { const vh = vel.clone(); vh.y = 0; if (vh.lengthSq() > 1e-4) dir.lerp(vh.normalize(), fly).normalize(); }
+  const want = Math.atan2(dir.x, dir.z), d = angDiff(yaw, want), k = 1 - Math.exp(-dts * 9);
+  yaw += d * k;
+  bank = lerp(bank, clamp(-d * 0.9, -0.6, 0.6), 1 - Math.exp(-dts * 6));
+  tilt = lerp(tilt, lerp(HOVER_TILT, 0.22, fly), 1 - Math.exp(-dts * 7));
+  bird.rotation.set(0, yaw, bank);
+  poseBird(tilt);
+  const lookAround = smooth(((t % LOOP) - 4.5) / 0.2) * (1 - smooth(((t % LOOP) - 5.3) / 0.1))
+                   + smooth(((t % LOOP) - 6.0) / 0.2) * (1 - smooth(((t % LOOP) - 6.5) / 0.1));
+  head.rotation.set(0.06 + 0.06 * Math.sin(t * 3), lookAround * 0.45 * Math.sin(t * 4.2), 0);
+  tail.rotation.x = 0.15 + 0.12 * Math.sin(t * 6.5) + fly * 0.25;
+
+  // wings with motion blur
+  const adv = Math.min(1, WING_HZ * ts * SHUTTER); // cycles swept during one exposure
+  const crisp = smooth((0.3 - adv) / 0.22);
+  for (const w of wingSides) {
+    for (let i = 0; i < K; i++) {
+      const g = w.ghosts[i], f = i / (K - 1);
+      wingPose(phase - f * adv * Math.PI * 2, g);
+      g.material.opacity = i === 0 ? lerp(0.2, 1, crisp) : lerp(0.17, 0.16 * (1 - f) * (1 - f), crisp);
+      g.material.depthWrite = i === 0 && crisp > 0.6;
+      g.visible = g.material.opacity > 0.01;
+    }
+  }
+
+  // flower sway + scenery
+  flower.root.rotation.set(0.025 * Math.sin(t * 1.1), 0, 0.03 * Math.sin(t * 1.4 + 0.5));
+  flower2.root.rotation.z = 0.04 * Math.sin(t * 1.2 + 2);
+  updateDust(dts, t);
+  for (const s of bokeh) s.material.opacity = s.userData.base * (0.75 + 0.25 * Math.sin(wall * s.userData.sp + s.userData.ph));
+
+  // camera: wide garden view, tracks darts, pushes in for slow motion
+  const sTarget = smooth((1 - ts) / (1 - SLOW) * 1.15);
+  slowAmt = lerp(slowAmt, sTarget, 1 - Math.exp(-dt * 2.2));
+  desTgt.set(0.75, 1.45, 0).lerp(P, 0.35 + 0.35 * fly);
+  desPos.set(1.75 + 0.35 * Math.sin(wall * 0.13), 1.8 + 0.12 * Math.sin(wall * 0.09), 3.4 + 0.25 * fly);
+  desTgt.lerp(P2.copy(P).add(tmpV.set(-0.1, 0.08, 0)), slowAmt);
+  desPos.lerp(tmpV.set(P.x - 0.1 + 0.25 * Math.sin(wall * 0.25), P.y + 0.2, P.z + 1.5), slowAmt);
+  camTgt.lerp(desTgt, 1 - Math.exp(-dt * 3.5));
+  camPos.lerp(desPos, 1 - Math.exp(-dt * 2.2));
+  camera.position.copy(camPos); camera.lookAt(camTgt);
+  camera.fov = lerp(36, 32, slowAmt); camera.updateProjectionMatrix();
+
+  // HUD
+  const isSlow = ts < 0.9;
+  hud.mode.textContent = isSlow ? 'SLOW MOTION' : 'REAL SPEED';
+  hud.rate.textContent = ts > 0.985 ? '1×' : '1/' + Math.round(1 / ts) + '×';
+  hud.sub.textContent = isSlow ? 'WATCH EACH WINGBEAT' : '≈ 48 WINGBEATS / SECOND';
+  hud.fill.style.width = (100 * (1 - Math.log(ts) / Math.log(SLOW) * 0.96)).toFixed(1) + '%';
+  const bar = (slowAmt * 7).toFixed(2) + 'vh';
+  hud.barT.style.height = bar; hud.barB.style.height = bar;
+  const cyc = phase / (Math.PI * 2);
+  if (ts < 0.15 && !inSlow) { inSlow = true; beatBase = Math.floor(cyc); }
+  if (ts > 0.3) inSlow = false;
+  if (inSlow) {
+    const stroke = Math.cos(phase) > 0 ? 'UPSTROKE  ↺' : 'DOWNSTROKE  ↻';
+    hud.beat.textContent = 'WINGBEAT ' + (Math.floor(cyc) - beatBase + 1) + '  ·  ' + stroke;
+  }
+  hud.beat.style.opacity = clamp((0.15 - ts) / 0.08, 0, 1).toFixed(2);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(t => { last = t; frame(t); });
+</script>
+</body>
+</html>

@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pendulum Wave</title>
+<style>
+  html,body{margin:0;height:100%;background:#07080d;overflow:hidden;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#e8ecf5}
+  #stage,#fallback{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #fallback{display:none}
+  .vignette{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at 50% 45%,transparent 55%,rgba(0,0,0,.55) 100%)}
+  .hud{position:fixed;left:clamp(18px,4vw,48px);top:clamp(16px,4vh,40px);pointer-events:none;user-select:none}
+  .hud h1{margin:0;font-size:clamp(18px,2.2vw,28px);font-weight:600;letter-spacing:.02em}
+  .hud p{margin:6px 0 0;font-size:13px;color:#8d96ad;letter-spacing:.04em}
+  .phase{position:fixed;left:50%;bottom:clamp(26px,6vh,56px);transform:translateX(-50%);text-align:center;pointer-events:none;user-select:none}
+  #phaseName{font-size:clamp(15px,1.6vw,20px);font-weight:500;letter-spacing:.08em;text-transform:uppercase;transition:opacity .5s ease;min-height:1.3em}
+  .bar{margin:12px auto 0;width:min(340px,60vw);height:3px;border-radius:2px;background:rgba(255,255,255,.1);position:relative;overflow:hidden}
+  #barFill{position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,#4fd1ff,#a78bfa,#ff6fa8)}
+  #clock{margin-top:8px;font-size:12px;color:#6f7891;font-variant-numeric:tabular-nums;letter-spacing:.06em}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<canvas id="fallback"></canvas>
+<div class="vignette"></div>
+<div class="hud">
+  <h1>Pendulum Wave</h1>
+  <p>24 pendulums &middot; one shared rhythm &middot; 36 second cycle</p>
+</div>
+<div class="phase">
+  <div id="phaseName">In step</div>
+  <div class="bar"><div id="barFill"></div></div>
+  <div id="clock">0.0 s / 36 s</div>
+</div>
+<script type="module">
+// ---- Shared pendulum-wave model ----
+// Pendulum i completes (K + i) full swings every T seconds, so all realign each cycle.
+const N = 24, K = 18, T = 36, AMP = 0.42, G = 9.81;
+const freq = Array.from({length:N}, (_, i) => (K + i) / T);
+const length = freq.map(f => G / Math.pow(2 * Math.PI * f, 2)); // metres
+const angleAt = (i, t) => AMP * Math.cos(2 * Math.PI * freq[i] * t);
+const hue = i => 195 + (i / (N - 1)) * 140; // cyan -> violet -> pink
+
+const t0 = performance.now();
+const now = () => (performance.now() - t0) / 1000;
+
+// ---- Phase description ----
+const phaseEl = document.getElementById('phaseName');
+const barEl = document.getElementById('barFill');
+const clockEl = document.getElementById('clock');
+const PHASES = [
+  [0.000, 0.035, 'In step'],
+  [0.035, 0.16,  'Travelling wave'],
+  [0.16,  0.235, 'Snakes'],
+  [0.235, 0.265, 'Four groups'],
+  [0.265, 0.315, 'Unravelling'],
+  [0.315, 0.350, 'Three groups'],
+  [0.350, 0.480, 'Chaos'],
+  [0.480, 0.520, 'Two rows, opposed'],
+  [0.520, 0.650, 'Chaos'],
+  [0.650, 0.685, 'Three groups'],
+  [0.685, 0.735, 'Gathering'],
+  [0.735, 0.765, 'Four groups'],
+  [0.765, 0.840, 'Snakes'],
+  [0.840, 0.965, 'Wave returning'],
+  [0.965, 1.001, 'Lining up again'],
+];
+let lastLabel = '';
+function updateHud(t) {
+  const p = (t % T) / T;
+  const label = PHASES.find(([a, b]) => p >= a && p < b)?.[2] ?? 'In step';
+  if (label !== lastLabel) {
+    lastLabel = label;
+    phaseEl.style.opacity = 0;
+    setTimeout(() => { phaseEl.textContent = label; phaseEl.style.opacity = 1; }, 250);
+  }
+  barEl.style.width = (p * 100).toFixed(2) + '%';
+  clockEl.textContent = (t % T).toFixed(1) + ' s / ' + T + ' s';
+}
+
+// ---- 2D fallback renderer (used only if three.js can't load quickly) ----
+let fallbackRaf = 0, using3D = false;
+function start2D() {
+  if (using3D || fallbackRaf) return;
+  const cv = document.getElementById('fallback');
+  document.getElementById('stage').style.display = 'none';
+  cv.style.display = 'block';
+  const ctx = cv.getContext('2d');
+  const resize = () => {
+    const d = Math.min(devicePixelRatio, 2);
+    cv.width = innerWidth * d; cv.height = innerHeight * d;
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+  };
+  resize(); addEventListener('resize', resize);
+  const frame = () => {
+    const t = now(), W = innerWidth, H = innerHeight;
+    ctx.fillStyle = '#07080d'; ctx.fillRect(0, 0, W, H);
+    // oblique view: row recedes up-right, swing is horizontal
+    const scale = Math.min(W, H) * 0.55, ox = W * 0.32, oy = H * 0.16;
+    const dx = W * 0.36 / N, dy = H * 0.012;
+    ctx.strokeStyle = '#3a4150'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(ox - 20, oy); ctx.lineTo(ox + dx * (N - 1) + 20, oy - dy * (N - 1)); ctx.stroke();
+    const pts = [];
+    for (let i = N - 1; i >= 0; i--) {
+      const a = angleAt(i, t), L = length[i] * scale;
+      const px = ox + dx * i, py = oy - dy * i;
+      const bx = px + Math.sin(a) * L, by = py + Math.cos(a) * L;
+      pts[i] = [bx, by];
+      ctx.strokeStyle = 'rgba(200,210,230,.35)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(bx, by); ctx.stroke();
+      const g = ctx.createRadialGradient(bx - 3, by - 3, 1, bx, by, 11);
+      g.addColorStop(0, `hsl(${hue(i)},90%,80%)`); g.addColorStop(1, `hsl(${hue(i)},80%,45%)`);
+      ctx.fillStyle = g; ctx.shadowColor = `hsl(${hue(i)},90%,60%)`; ctx.shadowBlur = 18;
+      ctx.beginPath(); ctx.arc(bx, by, 10, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
+    }
+    updateHud(t);
+    fallbackRaf = requestAnimationFrame(frame);
+  };
+  frame();
+}
+function stop2D() {
+  cancelAnimationFrame(fallbackRaf); fallbackRaf = 0;
+  document.getElementById('fallback').style.display = 'none';
+  document.getElementById('stage').style.display = 'block';
+}
+const fallbackTimer = setTimeout(start2D, 1200);
+
+// ---- three.js renderer ----
+import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js').then(THREE => {
+  clearTimeout(fallbackTimer);
+  using3D = true; stop2D();
+
+  const canvas = document.getElementById('stage');
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x07080d);
+  scene.fog = new THREE.Fog(0x07080d, 14, 34);
+  const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+
+  const S = 6;                     // metres -> scene units
+  const SPACING = 0.42;
+  const TOP = 7.2;
+  const rowLen = (N - 1) * SPACING;
+  const zOf = i => i * SPACING - rowLen / 2;
+
+  // lights
+  scene.add(new THREE.HemisphereLight(0x8fa8ff, 0x10121a, 0.6));
+  const key = new THREE.DirectionalLight(0xffffff, 1.6);
+  key.position.set(6, 14, 8); key.castShadow = true;
+  key.shadow.mapSize.set(2048, 2048);
+  Object.assign(key.shadow.camera, {left:-9, right:9, top:9, bottom:-9, near:1, far:40});
+  key.shadow.camera.updateProjectionMatrix();
+  key.shadow.bias = -0.0005;
+  scene.add(key);
+  const rim = new THREE.DirectionalLight(0xb48cff, 0.8); rim.position.set(-8, 6, -10); scene.add(rim);
+
+  // floor
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(30, 64),
+    new THREE.MeshStandardMaterial({color:0x0d0f16, roughness:0.85, metalness:0.1}));
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+
+  // frame: top beam + two posts
+  const metal = new THREE.MeshStandardMaterial({color:0x5a6274, roughness:0.35, metalness:0.85});
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, rowLen + 1.4, 24), metal);
+  beam.rotation.x = Math.PI / 2; beam.position.y = TOP; beam.castShadow = true; scene.add(beam);
+  for (const s of [-1, 1]) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, TOP, 16), metal);
+    post.position.set(0, TOP / 2, s * (rowLen / 2 + 0.7)); post.castShadow = true; scene.add(post);
+    const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 2.4, 16), metal);
+    foot.rotation.z = Math.PI / 2; foot.position.set(0, 0.06, s * (rowLen / 2 + 0.7)); scene.add(foot);
+  }
+
+  // pendulums: pivot groups rotating about the z axis (swing in the x-y plane)
+  const bobGeo = new THREE.SphereGeometry(0.17, 32, 20);
+  const pivots = [], bobs = [];
+  for (let i = 0; i < N; i++) {
+    const L = length[i] * S;
+    const col = new THREE.Color().setHSL(hue(i) / 360, 0.85, 0.58);
+    const pivot = new THREE.Group(); pivot.position.set(0, TOP, zOf(i)); scene.add(pivot);
+    // V-shaped bifilar strings keep each bob in its plane, like the real demo rig
+    const sg = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, -0.16), new THREE.Vector3(0, -L, 0),
+      new THREE.Vector3(0, 0, 0.16), new THREE.Vector3(0, -L, 0)]);
+    pivot.add(new THREE.LineSegments(sg, new THREE.LineBasicMaterial({color:0x9aa4bb, transparent:true, opacity:0.45})));
+    const bob = new THREE.Mesh(bobGeo, new THREE.MeshStandardMaterial({
+      color:col, emissive:col, emissiveIntensity:0.55, roughness:0.25, metalness:0.3}));
+    bob.position.y = -L; bob.castShadow = true; pivot.add(bob);
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex(), color:col, transparent:true,
+      opacity:0.55, depthWrite:false, blending:THREE.AdditiveBlending}));
+    halo.scale.setScalar(1.0); bob.add(halo);
+    pivots.push(pivot); bobs.push(bob);
+  }
+
+  // "snake" ribbon joining the bobs, makes waves easy to read
+  const snakePos = new Float32Array(N * 3), snakeCol = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) { const c = new THREE.Color().setHSL(hue(i) / 360, 0.9, 0.65); snakeCol.set([c.r, c.g, c.b], i * 3); }
+  const snakeGeo = new THREE.BufferGeometry();
+  snakeGeo.setAttribute('position', new THREE.BufferAttribute(snakePos, 3));
+  snakeGeo.setAttribute('color', new THREE.BufferAttribute(snakeCol, 3));
+  const snake = new THREE.Line(snakeGeo, new THREE.LineBasicMaterial({vertexColors:true, transparent:true,
+    opacity:0.5, blending:THREE.AdditiveBlending, depthWrite:false}));
+  scene.add(snake);
+
+  // top-down "floor trace": projected bob positions as glowing dots on the floor
+  const dots = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({size:0.5, map:glowTex(),
+    vertexColors:true, transparent:true, opacity:0.7, depthWrite:false, blending:THREE.AdditiveBlending}));
+  const dotPos = new Float32Array(N * 3);
+  dots.geometry.setAttribute('position', new THREE.BufferAttribute(dotPos, 3));
+  dots.geometry.setAttribute('color', new THREE.BufferAttribute(snakeCol, 3));
+  scene.add(dots);
+
+  function glowTex() {
+    if (glowTex.t) return glowTex.t;
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const g = c.getContext('2d'), r = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(0.25, 'rgba(255,255,255,.35)'); r.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = r; g.fillRect(0, 0, 64, 64);
+    return (glowTex.t = new THREE.CanvasTexture(c));
+  }
+
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  const v = new THREE.Vector3();
+  function frame() {
+    const t = now();
+    for (let i = 0; i < N; i++) {
+      pivots[i].rotation.z = angleAt(i, t);
+      bobs[i].getWorldPosition(v);
+      snakePos.set([v.x, v.y, v.z], i * 3);
+      dotPos.set([v.x, 0.03, v.z], i * 3);
+    }
+    snakeGeo.attributes.position.needsUpdate = true;
+    dots.geometry.attributes.position.needsUpdate = true;
+
+    // slow cinematic orbit between a 3/4 view and a near end-on view (best for seeing snakes)
+    const a = 0.75 + 0.55 * Math.sin(t * 2 * Math.PI / 48);
+    const r = 15 + 1.5 * Math.sin(t * 2 * Math.PI / 31);
+    camera.position.set(Math.cos(a) * r, 5.2 + 1.2 * Math.sin(t * 2 * Math.PI / 27), Math.sin(a) * r);
+    camera.lookAt(0, 3.4, 0);
+
+    updateHud(t);
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+  frame();
+}).catch(err => { console.warn('three.js unavailable, using 2D', err); clearTimeout(fallbackTimer); start2D(); });
+</script>
+</body>
+</html>

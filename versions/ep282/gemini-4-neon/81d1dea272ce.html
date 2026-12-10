@@ -1,0 +1,1261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kite Festival on the Green Hill</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #6eb5e5;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let W = 0, H = 0, DPR = 1;
+  let time = 12.0; // start pre-warmed so everything is mid-dance on frame 0
+  let lastNow = performance.now();
+
+  // Optional gentle pointer breeze (never required)
+  const pointer = { x: -9999, y: -9999, vx: 0, vy: 0, active: false };
+  window.addEventListener('pointermove', (e) => {
+    if (pointer.active) {
+      pointer.vx = Math.max(-40, Math.min(40, e.clientX - pointer.x));
+      pointer.vy = Math.max(-40, Math.min(40, e.clientY - pointer.y));
+    }
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    pointer.active = true;
+  }, { passive: true });
+  window.addEventListener('pointerleave', () => { pointer.active = false; });
+
+  // Deterministic PRNG so initial composition is always balanced & gorgeous
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rand = mulberry32(20260418);
+  const randRange = (a, b) => a + rand() * (b - a);
+  const pick = (arr) => arr[(rand() * arr.length) | 0];
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  // Coherent wind field: prevailing rightward breeze + rolling gust fronts + updrafts
+  function getWind(nx, ny, t) {
+    // nx, ny in [0..1] screen-normalized coordinates
+    const gustWave = Math.sin(nx * 3.8 - t * 0.72) * 0.55 + Math.sin(nx * 1.9 - t * 0.38 + 1.4) * 0.45;
+    const gust = 0.55 + 0.45 * gustWave; // ~[0.1 .. 1.0]
+    const eddyX = Math.sin(ny * 5.2 + t * 1.15 + nx * 2.1) * 0.22;
+    const eddyY = Math.cos(nx * 4.6 - t * 0.95 + ny * 3.3) * 0.28 + Math.sin(t * 0.55 + nx * 2.4) * 0.16;
+    const vx = 0.85 + gust * 0.95 + eddyX;
+    const vy = -0.18 * gust + eddyY;
+    return { vx, vy, gust };
+  }
+
+  // Hill elevation profile (returns Y in pixels for a given X in pixels)
+  function hillY(x, layer) {
+    const nx = x / W;
+    if (layer === 0) {
+      // Far misty ridge
+      return H * (0.64 - 0.045 * Math.sin(nx * 3.2 + 0.4) - 0.025 * Math.cos(nx * 6.5 - 0.8));
+    }
+    if (layer === 1) {
+      // Mid rolling meadow hill
+      return H * (0.715 - 0.055 * Math.sin(nx * 2.7 - 0.35) - 0.022 * Math.sin(nx * 5.8 + 1.1));
+    }
+    // Foreground main green hill where flyers stand & grass sways
+    return H * (0.79 - 0.075 * Math.sin(nx * 2.15 + 0.35) - 0.018 * Math.cos(nx * 4.9 - 0.6));
+  }
+
+  // ---- CLOUDS ----
+  const clouds = [];
+  function createCloud(layer, initialXNorm) {
+    const depth = layer; // 0 = far, 1 = mid, 2 = near
+    const scale = depth === 0 ? randRange(0.55, 0.95) : depth === 1 ? randRange(0.9, 1.45) : randRange(1.25, 1.85);
+    const puffCount = depth === 0 ? 6 : depth === 1 ? 8 : 7;
+    const puffs = [];
+    for (let i = 0; i < puffCount; i++) {
+      const u = (i / (puffCount - 1)) * 2 - 1; // -1..1
+      const arch = 1 - u * u * 0.72;
+      puffs.push({
+        ox: u * randRange(68, 92) + randRange(-14, 14),
+        oy: -arch * randRange(16, 44) + randRange(-8, 10),
+        r: (26 + arch * 34) * randRange(0.82, 1.18)
+      });
+    }
+    return {
+      depth,
+      x: initialXNorm, // normalized [-0.25 .. 1.25]
+      y: depth === 0 ? randRange(0.08, 0.32) : depth === 1 ? randRange(0.11, 0.42) : randRange(0.05, 0.24),
+      scale,
+      speed: (depth === 0 ? 0.0045 : depth === 1 ? 0.0095 : 0.016) * randRange(0.8, 1.25),
+      opacity: depth === 0 ? randRange(0.52, 0.72) : depth === 1 ? randRange(0.78, 0.94) : randRange(0.45, 0.65),
+      puffs
+    };
+  }
+
+  function initClouds() {
+    clouds.length = 0;
+    for (let i = 0; i < 6; i++) clouds.push(createCloud(0, randRange(-0.15, 1.15)));
+    for (let i = 0; i < 7; i++) clouds.push(createCloud(1, randRange(-0.15, 1.15)));
+    for (let i = 0; i < 3; i++) clouds.push(createCloud(2, randRange(-0.15, 1.15)));
+  }
+
+  function drawSkyAndSun() {
+    // Rich sunlit afternoon sky
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, H * 0.78);
+    skyGrad.addColorStop(0.0, '#2c7fd1');
+    skyGrad.addColorStop(0.32, '#5aa8e8');
+    skyGrad.addColorStop(0.68, '#9fd5f6');
+    skyGrad.addColorStop(1.0, '#e8f5e9');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Warm sun in upper left-center sky
+    const sunX = W * 0.19;
+    const sunY = H * 0.17;
+    const sunR = Math.min(W, H) * 0.26;
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, sunR * 0.04, sunX, sunY, sunR);
+    sunGlow.addColorStop(0.0, 'rgba(255, 253, 232, 0.98)');
+    sunGlow.addColorStop(0.14, 'rgba(255, 246, 200, 0.72)');
+    sunGlow.addColorStop(0.42, 'rgba(255, 238, 185, 0.22)');
+    sunGlow.addColorStop(1.0, 'rgba(255, 238, 185, 0.0)');
+    ctx.fillStyle = sunGlow;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle soft sunbeams slanting across the sky
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    for (let i = 0; i < 4; i++) {
+      const sway = Math.sin(time * 0.18 + i * 1.7) * 0.025;
+      const angle = 0.58 + i * 0.16 + sway;
+      const len = Math.max(W, H) * 1.15;
+      const spread = 0.055 + (i % 2) * 0.025;
+      const beamGrad = ctx.createLinearGradient(sunX, sunY, sunX + Math.cos(angle) * len, sunY + Math.sin(angle) * len);
+      beamGrad.addColorStop(0, 'rgba(255, 250, 220, 0.075)');
+      beamGrad.addColorStop(0.55, 'rgba(255, 250, 220, 0.028)');
+      beamGrad.addColorStop(1, 'rgba(255, 250, 220, 0)');
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.moveTo(sunX, sunY);
+      ctx.lineTo(sunX + Math.cos(angle - spread) * len, sunY + Math.sin(angle - spread) * len);
+      ctx.lineTo(sunX + Math.cos(angle + spread) * len, sunY + Math.sin(angle + spread) * len);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function updateAndDrawClouds(dt, targetDepth) {
+    const baseScale = Math.min(W, H) / 860;
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      if (c.depth !== targetDepth) continue;
+      c.x += c.speed * dt;
+      if (c.x > 1.32) {
+        c.x = -0.32;
+        c.y = c.depth === 0 ? randRange(0.08, 0.32) : c.depth === 1 ? randRange(0.11, 0.40) : randRange(0.05, 0.22);
+      }
+
+      const cx = c.x * W;
+      const cy = c.y * H;
+      const s = c.scale * baseScale;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(s, s);
+      ctx.globalAlpha = c.opacity;
+
+      // Soft cool lavender-blue cloud underside with flatter cumulus base
+      ctx.fillStyle = c.depth === 0 ? '#cce2f4' : '#bfd8ee';
+      ctx.beginPath();
+      for (let j = 0; j < c.puffs.length; j++) {
+        const p = c.puffs[j];
+        ctx.moveTo(p.ox + p.r * 0.98, p.oy + 8);
+        ctx.ellipse(p.ox, p.oy + 8, p.r * 0.98, p.r * 0.72, 0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Main luminous white cloud body (unified solid fill, no circle seams)
+      ctx.fillStyle = c.depth === 0 ? '#f3f9ff' : '#ffffff';
+      ctx.beginPath();
+      for (let j = 0; j < c.puffs.length; j++) {
+        const p = c.puffs[j];
+        ctx.moveTo(p.ox + p.r, p.oy);
+        ctx.ellipse(p.ox, p.oy, p.r * 1.04, p.r * 0.82, 0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Subtle warm sunlit top highlight
+      ctx.fillStyle = 'rgba(255, 253, 240, 0.55)';
+      ctx.beginPath();
+      for (let j = 0; j < c.puffs.length; j++) {
+        const p = c.puffs[j];
+        ctx.moveTo(p.ox - 5 + p.r * 0.78, p.oy - 7);
+        ctx.ellipse(p.ox - 5, p.oy - 7, p.r * 0.78, p.r * 0.55, 0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      ctx.restore();
+    }
+  }
+
+  // ---- DISTANT BIRDS & POLLEN MOTES ----
+  const birds = [];
+  const motes = [];
+  function initAtmosphere() {
+    birds.length = 0;
+    for (let i = 0; i < 9; i++) {
+      birds.push({
+        x: randRange(0, 1),
+        y: randRange(0.16, 0.44),
+        speed: randRange(0.016, 0.032),
+        size: randRange(4.5, 8.5),
+        phase: randRange(0, Math.PI * 2),
+        flapSpeed: randRange(4.2, 6.2)
+      });
+    }
+    motes.length = 0;
+    for (let i = 0; i < 42; i++) {
+      motes.push({
+        x: randRange(0, 1),
+        y: randRange(0.18, 0.92),
+        r: randRange(1.1, 2.5),
+        speed: randRange(0.015, 0.045),
+        phase: randRange(0, Math.PI * 2),
+        alpha: randRange(0.25, 0.65)
+      });
+    }
+  }
+
+  function updateAndDrawBirds(dt) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(42, 72, 108, 0.42)';
+    ctx.lineCap = 'round';
+    for (let i = 0; i < birds.length; i++) {
+      const b = birds[i];
+      b.x += b.speed * dt;
+      if (b.x > 1.08) { b.x = -0.08; b.y = randRange(0.16, 0.44); }
+      const bx = b.x * W;
+      const by = b.y * H + Math.sin(time * 1.4 + b.phase) * 8;
+      const flap = Math.sin(time * b.flapSpeed + b.phase);
+      const wingY = flap * b.size * 0.55;
+      ctx.lineWidth = Math.max(1.1, b.size * 0.19);
+      ctx.beginPath();
+      ctx.moveTo(bx - b.size, by - wingY);
+      ctx.quadraticCurveTo(bx - b.size * 0.4, by - b.size * 0.35 - wingY * 0.4, bx, by);
+      ctx.quadraticCurveTo(bx + b.size * 0.4, by - b.size * 0.35 - wingY * 0.4, bx + b.size, by - wingY);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function updateAndDrawMotes(dt) {
+    ctx.save();
+    for (let i = 0; i < motes.length; i++) {
+      const m = motes[i];
+      const w = getWind(m.x, m.y, time);
+      m.x += m.speed * w.vx * dt;
+      m.y += (w.vy * 0.012 + Math.sin(time * 1.6 + m.phase) * 0.008) * dt;
+      if (m.x > 1.05) { m.x = -0.05; m.y = randRange(0.2, 0.92); }
+      if (m.y < 0.05) m.y = 0.9;
+      if (m.y > 0.98) m.y = 0.25;
+      const pulse = 0.65 + 0.35 * Math.sin(time * 2.5 + m.phase);
+      ctx.fillStyle = `rgba(255, 252, 224, ${(m.alpha * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(m.x * W, m.y * H, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---- GREEN HILLS, GRASS, WILDFLOWERS, BUNTING & FLYERS ----
+  const grassBlades = [];
+  const wildflowers = [];
+  const flyers = [];
+  const buntingPosts = [
+    { nx: 0.09, h: 36 },
+    { nx: 0.23, h: 34 },
+    { nx: 0.36, h: 32 },
+    { nx: 0.66, h: 32 },
+    { nx: 0.80, h: 35 },
+    { nx: 0.93, h: 34 }
+  ];
+  const pennantColors = ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#ff924c', '#c77dff', '#ffffff'];
+
+  function initHillDetails() {
+    grassBlades.length = 0;
+    for (let i = 0; i < 360; i++) {
+      const nx = randRange(-0.01, 1.01);
+      const depthRow = rand(); // 0 = crest, 1 = bottom foreground
+      grassBlades.push({
+        nx,
+        depthRow,
+        height: lerp(9, 28, depthRow) * randRange(0.75, 1.35),
+        lean: randRange(-0.2, 0.3),
+        phase: randRange(0, Math.PI * 2),
+        hueShift: randRange(-8, 10),
+        lightShift: randRange(-6, 8)
+      });
+    }
+    grassBlades.sort((a, b) => a.depthRow - b.depthRow);
+
+    wildflowers.length = 0;
+    const flowerColors = ['#fff59d', '#ffffff', '#ffd54f', '#ff8a80', '#f8bbd0', '#ffe082'];
+    for (let i = 0; i < 95; i++) {
+      wildflowers.push({
+        nx: randRange(0.01, 0.99),
+        depthRow: randRange(0.05, 0.95),
+        r: randRange(1.8, 3.6),
+        color: pick(flowerColors),
+        phase: randRange(0, Math.PI * 2)
+      });
+    }
+
+    // Small charming festival flyers along the crest & slope
+    flyers.length = 0;
+    const shirtColors = ['#e63946', '#f4a261', '#2a9d8f', '#457b9d', '#e9c46a', '#9b5de5', '#f15bb5', '#ffffff'];
+    const flyerPositions = [0.14, 0.21, 0.29, 0.38, 0.45, 0.53, 0.61, 0.70, 0.77, 0.85];
+    for (let i = 0; i < flyerPositions.length; i++) {
+      flyers.push({
+        nx: flyerPositions[i] + randRange(-0.015, 0.015),
+        depthOffset: randRange(0.01, 0.16),
+        scale: randRange(0.85, 1.15),
+        shirt: shirtColors[i % shirtColors.length],
+        pants: pick(['#264653', '#3d405b', '#4a4e69', '#5c4033']),
+        phase: randRange(0, Math.PI * 2)
+      });
+    }
+  }
+
+  function fillHillCurve(layer, fillStyle) {
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    const steps = 48;
+    for (let i = 0; i <= steps; i++) {
+      const x = (i / steps) * W;
+      ctx.lineTo(x, hillY(x, layer));
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawDistantHills() {
+    // Layer 0: far misty blue-green ridge
+    const farGrad = ctx.createLinearGradient(0, H * 0.56, 0, H * 0.82);
+    farGrad.addColorStop(0, '#85bcab');
+    farGrad.addColorStop(1, '#5d9e7e');
+    fillHillCurve(0, farGrad);
+
+    // Layer 1: mid sunlit rolling hill
+    const midGrad = ctx.createLinearGradient(0, H * 0.63, 0, H * 0.92);
+    midGrad.addColorStop(0, '#72c060');
+    midGrad.addColorStop(0.55, '#4da348');
+    midGrad.addColorStop(1, '#367d39');
+    fillHillCurve(1, midGrad);
+
+    // Soft drifting cloud shadows across mid hill
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let i = 0; i <= 40; i++) {
+      const x = (i / 40) * W;
+      ctx.lineTo(x, hillY(x, 1));
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.clip();
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      if (c.depth !== 1) continue;
+      const sx = (c.x + 0.08) * W;
+      const sy = hillY(clamp(sx, 0, W), 1) + 28;
+      const rx = 130 * c.scale * (W / 1280);
+      const ry = 22 * c.scale;
+      ctx.fillStyle = 'rgba(26, 74, 48, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawBuntingSpan(p1, p2) {
+    const x1 = p1.nx * W, y1 = hillY(x1, 2) + 8;
+    const x2 = p2.nx * W, y2 = hillY(x2, 2) + 8;
+    const top1Y = y1 - p1.h, top2Y = y2 - p2.h;
+
+    // Wooden poles
+    ctx.strokeStyle = '#6d4c41';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1 + 4); ctx.lineTo(x1, top1Y);
+    ctx.moveTo(x2, y2 + 4); ctx.lineTo(x2, top2Y);
+    ctx.stroke();
+
+    // Catenary string + fluttering triangular pennants
+    const count = 9;
+    const wMid = getWind((p1.nx + p2.nx) * 0.5, 0.75, time);
+    const sag = 15 + Math.sin(time * 2.2 + p1.nx * 10) * 2.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x1, top1Y + 2);
+    ctx.quadraticCurveTo((x1 + x2) * 0.5, (top1Y + top2Y) * 0.5 + sag, x2, top2Y + 2);
+    ctx.stroke();
+
+    for (let i = 1; i < count; i++) {
+      const u = i / count;
+      const inv = 1 - u;
+      const px = inv * inv * x1 + 2 * inv * u * ((x1 + x2) * 0.5) + u * u * x2;
+      const py = inv * inv * (top1Y + 2) + 2 * inv * u * ((top1Y + top2Y) * 0.5 + sag) + u * u * (top2Y + 2);
+      const flutter = Math.sin(time * 7.5 + i * 1.1 + p1.nx * 12) * (3 + wMid.gust * 4);
+      const windPush = 4 + wMid.vx * 3.5;
+      ctx.fillStyle = pennantColors[(i + Math.round(p1.nx * 20)) % pennantColors.length];
+      ctx.beginPath();
+      ctx.moveTo(px - 4.5, py);
+      ctx.lineTo(px + 4.5, py);
+      ctx.lineTo(px + windPush + flutter * 0.5, py + 11 + flutter * 0.25);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawForegroundHill() {
+    // Main lush green hill
+    const hillGrad = ctx.createLinearGradient(0, H * 0.68, 0, H);
+    hillGrad.addColorStop(0.0, '#8ad452');
+    hillGrad.addColorStop(0.26, '#5cb842');
+    hillGrad.addColorStop(0.68, '#3b9236');
+    hillGrad.addColorStop(1.0, '#236829');
+    fillHillCurve(2, hillGrad);
+
+    // Warm sunlit rim highlight along the crest
+    ctx.save();
+    ctx.strokeStyle = 'rgba(218, 248, 130, 0.55)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    for (let i = 0; i <= 48; i++) {
+      const x = (i / 48) * W;
+      const y = hillY(x, 2) + 1.5;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Rolling cloud shadows & wind shimmer bands clipped to foreground hill
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let i = 0; i <= 48; i++) {
+      const x = (i / 48) * W;
+      ctx.lineTo(x, hillY(x, 2));
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.clip();
+
+    // Drifting soft feathered cloud shadows
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      if (c.depth === 0) continue;
+      const sx = (c.x + 0.05) * W;
+      const baseY = hillY(clamp(sx, 0, W), 2);
+      const sy = baseY + (c.depth === 1 ? 58 : 108);
+      const rx = 210 * c.scale * (W / 1280);
+      const ry = 46 * c.scale;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(1, ry / rx);
+      const shGrad = ctx.createRadialGradient(0, 0, rx * 0.1, 0, 0, rx);
+      shGrad.addColorStop(0, 'rgba(18, 66, 32, 0.16)');
+      shGrad.addColorStop(0.6, 'rgba(18, 66, 32, 0.07)');
+      shGrad.addColorStop(1, 'rgba(18, 66, 32, 0)');
+      ctx.fillStyle = shGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Subtle sunlit wind-wave sheen gliding across the meadow
+    for (let k = 0; k < 3; k++) {
+      const waveX = (((time * 0.12 + k * 0.36) % 1.4) - 0.2) * W;
+      const wy = hillY(clamp(waveX, 0, W), 2) + 45 + k * 38;
+      const sheen = ctx.createRadialGradient(waveX, wy, 10, waveX, wy, W * 0.22);
+      sheen.addColorStop(0, 'rgba(220, 255, 140, 0.14)');
+      sheen.addColorStop(1, 'rgba(220, 255, 140, 0)');
+      ctx.fillStyle = sheen;
+      ctx.beginPath();
+      ctx.ellipse(waveX, wy, W * 0.22, 42, -0.04, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Small picnic blanket on the right slope
+    const pbx = W * 0.64;
+    const pby = hillY(pbx, 2) + 34;
+    ctx.save();
+    ctx.translate(pbx, pby);
+    ctx.rotate(0.06);
+    ctx.fillStyle = '#e63946';
+    ctx.beginPath();
+    ctx.moveTo(-26, -6); ctx.lineTo(24, -9); ctx.lineTo(32, 9); ctx.lineTo(-22, 11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.68)';
+    ctx.fillRect(-14, -6, 6, 15);
+    ctx.fillRect(6, -7, 6, 15);
+    ctx.restore();
+
+    ctx.restore();
+
+    // Festival bunting spans
+    drawBuntingSpan(buntingPosts[0], buntingPosts[1]);
+    drawBuntingSpan(buntingPosts[1], buntingPosts[2]);
+    drawBuntingSpan(buntingPosts[3], buntingPosts[4]);
+    drawBuntingSpan(buntingPosts[4], buntingPosts[5]);
+
+    // Charming tiny kite flyers on the hillside
+    for (let i = 0; i < flyers.length; i++) {
+      const f = flyers[i];
+      const fx = f.nx * W;
+      const crest = hillY(fx, 2);
+      const fy = crest + f.depthOffset * (H - crest) * 0.55 + 6;
+      const s = f.scale * (0.85 + f.depthOffset * 1.4);
+      const sway = Math.sin(time * 1.8 + f.phase) * 1.3;
+
+      ctx.save();
+      ctx.translate(fx, fy);
+      ctx.scale(s, s);
+      // Ground shadow
+      ctx.fillStyle = 'rgba(18, 56, 24, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(3, 1, 7, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Legs
+      ctx.strokeStyle = f.pants;
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-2, -9); ctx.lineTo(-3.5, 0);
+      ctx.moveTo(2, -9); ctx.lineTo(3.5, 0);
+      ctx.stroke();
+      // Torso
+      ctx.fillStyle = f.shirt;
+      ctx.beginPath();
+      ctx.roundRect(-4.2, -19, 8.4, 11, 3);
+      ctx.fill();
+      // Raised arm holding kite line
+      ctx.strokeStyle = f.shirt;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.moveTo(2, -16);
+      ctx.lineTo(8 + sway * 0.5, -24);
+      ctx.stroke();
+      // Head
+      ctx.fillStyle = '#f3c6a5';
+      ctx.beginPath();
+      ctx.arc(0, -22.5, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Swaying grass blades & nodding wildflowers
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let i = 0; i < grassBlades.length; i++) {
+      const g = grassBlades[i];
+      const gx = g.nx * W;
+      const crest = hillY(gx, 2);
+      const gy = crest + g.depthRow * (H - crest);
+      const w = getWind(g.nx, 0.85, time);
+      const bend = (w.vx * 9.5 + Math.sin(time * 3.8 + g.phase + g.nx * 14) * (3.2 + w.gust * 4.5)) * (0.45 + g.depthRow * 0.75);
+      const tipX = gx + bend + g.lean * g.height;
+      const tipY = gy - g.height * (1 - Math.min(0.32, Math.abs(bend) * 0.008));
+
+      const hue = 104 + g.hueShift;
+      const light = lerp(47, 25, g.depthRow) + g.lightShift;
+      ctx.strokeStyle = `hsl(${hue}, 56%, ${light}%)`;
+      ctx.lineWidth = lerp(1.1, 2.5, g.depthRow);
+      ctx.beginPath();
+      ctx.moveTo(gx, gy);
+      ctx.quadraticCurveTo(gx + bend * 0.35, gy - g.height * 0.55, tipX, tipY);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < wildflowers.length; i++) {
+      const fl = wildflowers[i];
+      const fx = fl.nx * W;
+      const crest = hillY(fx, 2);
+      const fy = crest + fl.depthRow * (H - crest);
+      const w = getWind(fl.nx, 0.85, time);
+      const sway = (w.vx * 4.5 + Math.sin(time * 3.6 + fl.phase) * 3.0) * (0.4 + fl.depthRow * 0.6);
+      ctx.fillStyle = fl.color;
+      ctx.beginPath();
+      ctx.arc(fx + sway, fy - lerp(6, 15, fl.depthRow), fl.r * (0.7 + fl.depthRow * 0.5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ---- COLORFUL KITES, STREAMING TAILS & SWAYING STRINGS ----
+  const kites = [];
+  const palettes = [
+    ['#ff3b5c', '#ffd166', '#ffffff', '#ff7b54'], // Coral Crimson & Gold
+    ['#00b4d8', '#ffd60a', '#ffffff', '#0077b6'], // Cerulean & Sunburst
+    ['#ff6b35', '#f7c59f', '#efefd0', '#004e89'], // Tangerine & Navy
+    ['#9b5de5', '#f15bb5', '#fee440', '#00f5d4'], // Electric Carnival
+    ['#e63946', '#f1faee', '#457b9d', '#ffb703'], // Classic Festival
+    ['#2ec4b6', '#ff9f1c', '#ffffff', '#e71d36'], // Turquoise & Marigold
+    ['#ff4d6d', '#ffb3c1', '#fff0f3', '#c9184a'], // Blossom Pink
+    ['#3a86ff', '#ff006e', '#ffbe0b', '#8338ec'], // Vivid Prism
+    ['#52b788', '#ffd166', '#ff6b6b', '#ffffff'], // Meadow & Berry
+    ['#fb5607', '#ffbe0b', '#3a86ff', '#ffffff']  // Sunset Kite
+  ];
+
+  const kiteTypes = ['diamond', 'diamond', 'delta', 'rokkaku', 'butterfly', 'parafoil', 'diamond', 'delta'];
+
+  function createKite(index, depth) {
+    const isDragon = index === 0 && depth >= 1;
+    const type = isDragon ? 'dragon' : pick(kiteTypes);
+    const pal = pick(palettes);
+
+    // Spread gracefully across the sky dome, with natural clustering over the hill
+    const homeNx = randRange(0.07, 0.94);
+    const homeNy = depth === 0
+      ? randRange(0.14, 0.50)
+      : depth === 1
+        ? randRange(0.09, 0.54)
+        : randRange(0.08, 0.48);
+
+    // Anchor on the green hill slightly upwind (to the left) of the kite
+    let anchorNx = clamp(homeNx - randRange(0.06, 0.20), 0.04, 0.96);
+    let anchorFlyer = null;
+    if (depth >= 1 && flyers.length > 0 && rand() < 0.65) {
+      // Snap to the nearest upwind flyer for realistic ground anchoring
+      let best = flyers[0], bestDist = 99;
+      for (let i = 0; i < flyers.length; i++) {
+        const d = Math.abs(flyers[i].nx - anchorNx);
+        if (d < bestDist) { bestDist = d; best = flyers[i]; }
+      }
+      if (bestDist < 0.14) {
+        anchorFlyer = best;
+        anchorNx = best.nx;
+      }
+    }
+
+    const sizeBase = depth === 0
+      ? randRange(13, 21)
+      : depth === 1
+        ? randRange(23, 36)
+        : randRange(38, 54);
+
+    const tailCount = type === 'parafoil' ? 3 : type === 'delta' ? 2 : type === 'dragon' ? 1 : 1;
+    const tailLen = type === 'dragon' ? 14 : depth === 0 ? 11 : depth === 1 ? 15 : 18;
+    const tails = [];
+    for (let t = 0; t < tailCount; t++) {
+      const pts = [];
+      for (let j = 0; j < tailLen; j++) pts.push({ x: 0, y: 0 });
+      tails.push(pts);
+    }
+
+    return {
+      index,
+      depth,
+      type,
+      pal,
+      size: sizeBase,
+      homeNx,
+      homeNy,
+      anchorNx,
+      anchorFlyer,
+      anchorHillLayer: depth === 0 ? 1 : 2,
+      anchorDepthOffset: randRange(0.02, 0.22),
+      x: homeNx * W,
+      y: homeNy * H,
+      vx: 0,
+      vy: 0,
+      angle: 0.35,
+      phase: randRange(0, Math.PI * 2),
+      danceFreqX: randRange(0.32, 0.72),
+      danceFreqY: randRange(0.45, 0.95),
+      danceAmpX: randRange(18, 48) * (0.55 + depth * 0.3),
+      danceAmpY: randRange(14, 38) * (0.55 + depth * 0.3),
+      stringBowPhase: randRange(0, Math.PI * 2),
+      tails,
+      bowColors: [pal[0], pal[1], pal[3], pal[2]],
+      pattern: (rand() * 3) | 0
+    };
+  }
+
+  function getKiteAnchor(k) {
+    if (k.anchorFlyer) {
+      const f = k.anchorFlyer;
+      const fx = f.nx * W;
+      const crest = hillY(fx, 2);
+      const fy = crest + f.depthOffset * (H - crest) * 0.55 + 6;
+      const s = f.scale * (0.85 + f.depthOffset * 1.4);
+      const sway = Math.sin(time * 1.8 + f.phase) * 1.3;
+      return { x: fx + (8 + sway * 0.5) * s, y: fy - 24 * s };
+    }
+    const ax = k.anchorNx * W;
+    const crest = hillY(ax, k.anchorHillLayer);
+    return { x: ax, y: crest + k.anchorDepthOffset * (H - crest) * 0.35 };
+  }
+
+  function initKites() {
+    kites.length = 0;
+    // 16 far kites, 20 mid kites, 12 near kites = 48 colorful kites!
+    for (let i = 0; i < 16; i++) kites.push(createKite(i, 0));
+    for (let i = 0; i < 20; i++) kites.push(createKite(i, 1));
+    for (let i = 0; i < 12; i++) kites.push(createKite(i, 2));
+
+    // Pre-warm positions & streaming tails so frame 0 looks completely alive
+    for (let step = 0; step < 36; step++) {
+      updateKites(1 / 60, true);
+    }
+  }
+
+  function updateKites(dt, isPrewarm) {
+    const scaleFactor = clamp(Math.min(W, H) / 900, 0.65, 1.35);
+
+    for (let i = 0; i < kites.length; i++) {
+      const k = kites[i];
+      const nx = clamp(k.x / W, 0, 1);
+      const ny = clamp(k.y / H, 0, 1);
+      const w = getWind(nx, ny, time);
+
+      // Natural dancing target: figure-8 + gust lift + occasional playful swoop
+      const swoop = Math.sin(time * 0.28 + k.phase * 1.7) > 0.82
+        ? Math.sin(time * 2.2 + k.phase) * 24
+        : 0;
+      const targetX = k.homeNx * W
+        + Math.sin(time * k.danceFreqX + k.phase) * k.danceAmpX * scaleFactor
+        + (w.vx - 1.2) * 34 * (0.5 + k.depth * 0.3)
+        + swoop * 0.6;
+      const targetY = k.homeNy * H
+        + Math.cos(time * k.danceFreqY + k.phase * 1.3) * k.danceAmpY * scaleFactor
+        + w.vy * 38 * (0.5 + k.depth * 0.3)
+        - w.gust * 16 * scaleFactor;
+
+      // Spring-damped follow for organic aerial inertia
+      const stiff = 2.6 + k.depth * 0.4;
+      const damp = 0.88;
+      let ax = (targetX - k.x) * stiff;
+      let ay = (targetY - k.y) * stiff;
+
+      // Optional gentle pointer breeze nudge
+      if (!isPrewarm && pointer.active) {
+        const dx = k.x - pointer.x;
+        const dy = k.y - pointer.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 26000) {
+          const f = (1 - Math.sqrt(d2) / 161) * 18;
+          ax += pointer.vx * f;
+          ay += pointer.vy * f - 40 * (f / 18);
+        }
+      }
+
+      k.vx = (k.vx + ax * dt) * Math.pow(damp, dt * 60);
+      k.vy = (k.vy + ay * dt) * Math.pow(damp, dt * 60);
+      k.x += k.vx * dt;
+      k.y += k.vy * dt;
+
+      // Tilt into the wind and bank with horizontal velocity
+      const desiredAngle = 0.28 + (w.gust - 0.5) * 0.22 + clamp(k.vx * 0.0048, -0.48, 0.48)
+        + Math.sin(time * 2.1 + k.phase) * 0.08;
+      k.angle = lerp(k.angle, desiredAngle, Math.min(1, dt * 6));
+
+      // Update streaming tail segments in wind
+      const s = k.size * scaleFactor;
+      const cosA = Math.cos(k.angle);
+      const sinA = Math.sin(k.angle);
+      const tailCount = k.tails.length;
+
+      for (let t = 0; t < tailCount; t++) {
+        const pts = k.tails[t];
+        // Attach point at tail end of kite
+        let localX = 0, localY = s * 0.95;
+        if (k.type === 'delta' && tailCount === 2) {
+          localX = (t === 0 ? -0.45 : 0.45) * s;
+          localY = s * 0.65;
+        } else if (k.type === 'parafoil') {
+          localX = (t - 1) * s * 0.38;
+          localY = s * 0.58;
+        } else if (k.type === 'dragon') {
+          localX = 0;
+          localY = s * 0.55;
+        }
+
+        const rootX = k.x + localX * cosA - localY * sinA;
+        const rootY = k.y + localX * sinA + localY * cosA;
+        pts[0].x = rootX;
+        pts[0].y = rootY;
+
+        const segLen = (k.type === 'dragon' ? s * 0.34 : s * 0.28);
+        const windStepX = (w.vx * 0.92 + 0.35) * segLen;
+        const windStepY = (0.28 + w.vy * 0.45) * segLen;
+
+        for (let j = 1; j < pts.length; j++) {
+          const prev = pts[j - 1];
+          const cur = pts[j];
+          // Traveling sinusoidal ribbon wave propagating down the tail
+          const waveAmp = (2.2 + j * 0.58) * (0.45 + w.gust * 0.75) * scaleFactor;
+          const wave = Math.sin(time * (6.2 + w.gust * 2.5) - j * 0.68 + k.phase + t * 1.4) * waveAmp;
+          const goalX = prev.x + windStepX;
+          const goalY = prev.y + windStepY + wave;
+
+          if (isPrewarm) {
+            cur.x = goalX;
+            cur.y = goalY;
+          } else {
+            const follow = Math.min(1, dt * 16);
+            cur.x = lerp(cur.x, goalX, follow);
+            cur.y = lerp(cur.y, goalY, follow);
+          }
+
+          // Enforce segment length constraint so tail never stretches or collapses
+          const dx = cur.x - prev.x;
+          const dy = cur.y - prev.y;
+          const dist = Math.hypot(dx, dy) || 0.001;
+          cur.x = prev.x + (dx / dist) * segLen;
+          cur.y = prev.y + (dy / dist) * segLen;
+        }
+      }
+    }
+  }
+
+  function drawKiteString(k) {
+    const anchor = getKiteAnchor(k);
+    const dx = k.x - anchor.x;
+    const dy = k.y - anchor.y;
+    const w = getWind(clamp((anchor.x + k.x) / (2 * W), 0, 1), clamp((anchor.y + k.y) / (2 * H), 0, 1), time);
+
+    // Graceful catenary bow swaying in the wind
+    const midX = (anchor.x + k.x) * 0.5 + (w.vx * 18 + Math.sin(time * 1.6 + k.stringBowPhase) * 14) * (0.5 + k.depth * 0.35);
+    const midY = (anchor.y + k.y) * 0.5 + Math.abs(dx) * 0.14 + 22 + Math.cos(time * 1.3 + k.stringBowPhase) * 10;
+
+    ctx.save();
+    const alpha = k.depth === 0 ? 0.16 : k.depth === 1 ? 0.28 : 0.42;
+    ctx.strokeStyle = `rgba(255, 253, 245, ${alpha})`;
+    ctx.lineWidth = k.depth === 0 ? 0.65 : k.depth === 1 ? 0.95 : 1.25;
+    ctx.beginPath();
+    ctx.moveTo(anchor.x, anchor.y);
+    ctx.quadraticCurveTo(midX, midY, k.x, k.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawKiteTails(k, scaleFactor) {
+    const s = k.size * scaleFactor;
+    const alpha = k.depth === 0 ? 0.78 : k.depth === 1 ? 0.92 : 1.0;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    if (k.type === 'dragon') {
+      // Undulating chain of colorful paper discs for the dragon kite
+      const pts = k.tails[0];
+      // Connecting spine thread
+      ctx.strokeStyle = 'rgba(255, 245, 210, 0.7)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let j = 0; j < pts.length; j++) {
+        if (j === 0) ctx.moveTo(pts[j].x, pts[j].y);
+        else ctx.lineTo(pts[j].x, pts[j].y);
+      }
+      ctx.stroke();
+
+      for (let j = pts.length - 1; j >= 1; j--) {
+        const p = pts[j];
+        const prev = pts[j - 1];
+        const ang = Math.atan2(p.y - prev.y, p.x - prev.x);
+        const r = s * lerp(0.36, 0.14, j / pts.length);
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(ang);
+        ctx.fillStyle = k.pal[j % k.pal.length];
+        ctx.beginPath();
+        ctx.ellipse(0, 0, r * 0.72, r, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+        // Tiny side whiskers on alternating segments
+        if (j % 2 === 1 && k.depth >= 1) {
+          ctx.strokeStyle = k.pal[(j + 1) % k.pal.length];
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(0, -r); ctx.lineTo(-r * 0.4, -r * 1.45);
+          ctx.moveTo(0, r); ctx.lineTo(-r * 0.4, r * 1.45);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Standard & multi-streamer ribbon tails with tied paper bows
+    for (let t = 0; t < k.tails.length; t++) {
+      const pts = k.tails[t];
+      ctx.strokeStyle = k.type === 'parafoil'
+        ? k.pal[t % k.pal.length]
+        : 'rgba(255, 250, 238, 0.85)';
+      ctx.lineWidth = k.type === 'parafoil'
+        ? Math.max(1.8, s * 0.095)
+        : Math.max(1.0, s * 0.052);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let j = 1; j < pts.length - 1; j++) {
+        const mx = (pts[j].x + pts[j + 1].x) * 0.5;
+        const my = (pts[j].y + pts[j + 1].y) * 0.5;
+        ctx.quadraticCurveTo(pts[j].x, pts[j].y, mx, my);
+      }
+      ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+      ctx.stroke();
+
+      // Tied colorful fabric bows along diamond / rokkaku / butterfly tails
+      if (k.type !== 'parafoil') {
+        const bowStep = k.depth === 0 ? 3 : 2;
+        for (let j = 2; j < pts.length - 1; j += bowStep) {
+          const p = pts[j];
+          const prev = pts[j - 1];
+          const ang = Math.atan2(p.y - prev.y, p.x - prev.x);
+          const bs = s * lerp(0.16, 0.09, j / pts.length);
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.rotate(ang + Math.PI * 0.5);
+          ctx.fillStyle = k.bowColors[(j + t) % k.bowColors.length];
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(-bs, -bs * 0.52);
+          ctx.lineTo(-bs, bs * 0.52);
+          ctx.closePath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(bs, -bs * 0.52);
+          ctx.lineTo(bs, bs * 0.52);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawKiteBody(k, scaleFactor) {
+    const s = k.size * scaleFactor;
+    const flutter = Math.sin(time * 9.0 + k.phase) * 0.035;
+    const [c0, c1, c2, c3] = k.pal;
+
+    ctx.save();
+    ctx.translate(k.x, k.y);
+    ctx.rotate(k.angle);
+    // Subtle 3D foreshortening as the kite banks in the wind
+    const bankScaleX = 0.88 + Math.cos(time * 1.4 + k.phase) * 0.12;
+    ctx.scale(bankScaleX, 1 + flutter);
+
+    // Atmospheric perspective softens far kites slightly toward sky blue
+    if (k.depth === 0) ctx.globalAlpha = 0.82;
+
+    if (k.type === 'diamond') {
+      const top = -s * 0.88, bot = s * 0.96, side = s * 0.68, midY = -s * 0.16;
+      // 4-panel quartered diamond
+      const panels = [
+        { pts: [[0, top], [side, midY], [0, midY]], col: c0 },
+        { pts: [[0, top], [0, midY], [-side, midY]], col: c1 },
+        { pts: [[0, bot], [side, midY], [0, midY]], col: k.pattern === 0 ? c1 : c3 },
+        { pts: [[0, bot], [0, midY], [-side, midY]], col: k.pattern === 0 ? c0 : c2 }
+      ];
+      for (let i = 0; i < 4; i++) {
+        ctx.fillStyle = panels[i].col;
+        ctx.beginPath();
+        ctx.moveTo(panels[i].pts[0][0], panels[i].pts[0][1]);
+        ctx.lineTo(panels[i].pts[1][0], panels[i].pts[1][1]);
+        ctx.lineTo(panels[i].pts[2][0], panels[i].pts[2][1]);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Sunlit center medallion or cross-spar
+      if (k.pattern === 2) {
+        ctx.fillStyle = c2;
+        ctx.beginPath();
+        ctx.arc(0, midY, s * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Subtle wooden cross spars
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.lineWidth = Math.max(0.8, s * 0.032);
+      ctx.beginPath();
+      ctx.moveTo(0, top); ctx.lineTo(0, bot);
+      ctx.moveTo(-side, midY); ctx.lineTo(side, midY);
+      ctx.stroke();
+
+      // Crisp outer hem
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+      ctx.lineWidth = Math.max(0.9, s * 0.035);
+      ctx.beginPath();
+      ctx.moveTo(0, top); ctx.lineTo(side, midY); ctx.lineTo(0, bot); ctx.lineTo(-side, midY);
+      ctx.closePath();
+      ctx.stroke();
+
+    } else if (k.type === 'delta') {
+      const nose = -s * 0.85, wingX = s * 0.98, wingY = s * 0.62, notchY = s * 0.30;
+      // Left & right swept wings
+      ctx.fillStyle = c0;
+      ctx.beginPath();
+      ctx.moveTo(0, nose); ctx.lineTo(-wingX, wingY); ctx.lineTo(0, notchY);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = c1;
+      ctx.beginPath();
+      ctx.moveTo(0, nose); ctx.lineTo(wingX, wingY); ctx.lineTo(0, notchY);
+      ctx.closePath();
+      ctx.fill();
+
+      // Accent chevron wingtips
+      ctx.fillStyle = c2;
+      ctx.beginPath();
+      ctx.moveTo(0, nose * 0.35);
+      ctx.lineTo(-wingX * 0.55, wingY * 0.68);
+      ctx.lineTo(0, notchY);
+      ctx.lineTo(wingX * 0.55, wingY * 0.68);
+      ctx.closePath();
+      ctx.fill();
+
+      // Center spine
+      ctx.strokeStyle = c3;
+      ctx.lineWidth = Math.max(1.1, s * 0.045);
+      ctx.beginPath();
+      ctx.moveTo(0, nose); ctx.lineTo(0, notchY);
+      ctx.stroke();
+
+    } else if (k.type === 'rokkaku') {
+      // Hexagonal Japanese festival kite
+      const w = s * 0.66, hTop = -s * 0.84, hMid1 = -s * 0.36, hMid2 = s * 0.36, hBot = s * 0.84;
+      ctx.fillStyle = c0;
+      ctx.beginPath();
+      ctx.moveTo(0, hTop); ctx.lineTo(w, hMid1); ctx.lineTo(w, hMid2);
+      ctx.lineTo(0, hBot); ctx.lineTo(-w, hMid2); ctx.lineTo(-w, hMid1);
+      ctx.closePath();
+      ctx.fill();
+
+      // Bold horizontal band
+      ctx.fillStyle = c1;
+      ctx.fillRect(-w * 0.98, -s * 0.24, w * 1.96, s * 0.48);
+
+      // Sun / diamond emblem in center
+      ctx.fillStyle = c2;
+      ctx.beginPath();
+      ctx.arc(0, 0, s * 0.26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = c3;
+      ctx.beginPath();
+      ctx.arc(0, 0, s * 0.13, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp outline
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.lineWidth = Math.max(1.0, s * 0.036);
+      ctx.beginPath();
+      ctx.moveTo(0, hTop); ctx.lineTo(w, hMid1); ctx.lineTo(w, hMid2);
+      ctx.lineTo(0, hBot); ctx.lineTo(-w, hMid2); ctx.lineTo(-w, hMid1);
+      ctx.closePath();
+      ctx.stroke();
+
+    } else if (k.type === 'butterfly') {
+      // Scalloped twin butterfly wings
+      for (const dir of [-1, 1]) {
+        // Upper wing
+        ctx.fillStyle = c0;
+        ctx.beginPath();
+        ctx.moveTo(0, -s * 0.15);
+        ctx.bezierCurveTo(dir * s * 0.65, -s * 0.95, dir * s * 1.15, -s * 0.35, dir * s * 0.85, s * 0.12);
+        ctx.quadraticCurveTo(dir * s * 0.45, s * 0.18, 0, s * 0.08);
+        ctx.closePath();
+        ctx.fill();
+
+        // Lower wing
+        ctx.fillStyle = c1;
+        ctx.beginPath();
+        ctx.moveTo(0, s * 0.05);
+        ctx.bezierCurveTo(dir * s * 0.78, s * 0.12, dir * s * 0.82, s * 0.85, dir * s * 0.34, s * 0.74);
+        ctx.quadraticCurveTo(dir * s * 0.15, s * 0.55, 0, s * 0.35);
+        ctx.closePath();
+        ctx.fill();
+
+        // Bright wing eye-spot
+        ctx.fillStyle = c2;
+        ctx.beginPath();
+        ctx.arc(dir * s * 0.52, -s * 0.24, s * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = c3;
+        ctx.beginPath();
+        ctx.arc(dir * s * 0.52, -s * 0.24, s * 0.075, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Body
+      ctx.fillStyle = '#2b2d42';
+      ctx.beginPath();
+      ctx.ellipse(0, s * 0.05, s * 0.08, s * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+    } else if (k.type === 'parafoil') {
+      // Soft arched multi-cell parafoil canopy
+      const cells = 5;
+      const totalW = s * 1.65;
+      const cellW = totalW / cells;
+      for (let c = 0; c < cells; c++) {
+        const cx = -totalW * 0.5 + (c + 0.5) * cellW;
+        const arch = -Math.cos(((c + 0.5) / cells - 0.5) * Math.PI) * s * 0.28;
+        ctx.fillStyle = c % 2 === 0 ? c0 : c1;
+        ctx.beginPath();
+        ctx.roundRect(cx - cellW * 0.5, arch - s * 0.42, cellW + 0.8, s * 0.96, 4);
+        ctx.fill();
+      }
+      // Sunlit top arch highlight
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-totalW * 0.5, -s * 0.38);
+      ctx.quadraticCurveTo(0, -s * 0.82, totalW * 0.5, -s * 0.38);
+      ctx.stroke();
+
+    } else if (k.type === 'dragon') {
+      // Stylized traditional festival dragon kite head
+      ctx.fillStyle = c0;
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 0.72);
+      ctx.quadraticCurveTo(s * 0.62, -s * 0.25, s * 0.42, s * 0.45);
+      ctx.quadraticCurveTo(0, s * 0.62, -s * 0.42, s * 0.45);
+      ctx.quadraticCurveTo(-s * 0.62, -s * 0.25, 0, -s * 0.72);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = c1;
+      ctx.lineWidth = Math.max(1.2, s * 0.05);
+      ctx.stroke();
+      // Swept golden crest horns
+      ctx.fillStyle = c1;
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.18, -s * 0.48); ctx.lineTo(-s * 0.56, -s * 0.96); ctx.lineTo(-s * 0.04, -s * 0.58);
+      ctx.moveTo(s * 0.18, -s * 0.48); ctx.lineTo(s * 0.56, -s * 0.96); ctx.lineTo(s * 0.04, -s * 0.58);
+      ctx.fill();
+      // Expressive tilted dragon eyes
+      ctx.fillStyle = '#fff9db';
+      ctx.beginPath();
+      ctx.ellipse(-s * 0.2, -s * 0.1, s * 0.12, s * 0.08, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(s * 0.2, -s * 0.1, s * 0.12, s * 0.08, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1d1d2c';
+      ctx.beginPath();
+      ctx.arc(-s * 0.2, -s * 0.1, s * 0.045, 0, Math.PI * 2);
+      ctx.arc(s * 0.2, -s * 0.1, s * 0.045, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawKiteLayer(targetDepth) {
+    const scaleFactor = clamp(Math.min(W, H) / 900, 0.65, 1.35);
+    // Draw strings first, then tails, then kite bodies for clean layering
+    for (let i = 0; i < kites.length; i++) {
+      if (kites[i].depth === targetDepth) drawKiteString(kites[i]);
+    }
+    for (let i = 0; i < kites.length; i++) {
+      if (kites[i].depth === targetDepth) drawKiteTails(kites[i], scaleFactor);
+    }
+    for (let i = 0; i < kites.length; i++) {
+      if (kites[i].depth === targetDepth) drawKiteBody(kites[i], scaleFactor);
+    }
+  }
+
+  function resize() {
+    const prevW = W || window.innerWidth;
+    const prevH = H || window.innerHeight;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    if (kites.length > 0 && prevW > 0 && prevH > 0) {
+      const rx = W / prevW;
+      const ry = H / prevH;
+      for (let i = 0; i < kites.length; i++) {
+        kites[i].x *= rx;
+        kites[i].y *= ry;
+        for (let t = 0; t < kites[i].tails.length; t++) {
+          for (let j = 0; j < kites[i].tails[t].length; j++) {
+            kites[i].tails[t][j].x *= rx;
+            kites[i].tails[t][j].y *= ry;
+          }
+        }
+      }
+    }
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+    lastNow = now;
+    time += dt;
+    pointer.vx *= 0.9;
+    pointer.vy *= 0.9;
+
+    updateKites(dt, false);
+
+    drawSkyAndSun();
+    updateAndDrawClouds(dt, 0);
+    updateAndDrawBirds(dt);
+    drawDistantHills();
+    drawKiteLayer(0);
+    updateAndDrawClouds(dt, 1);
+    drawForegroundHill();
+    drawKiteLayer(1);
+    drawKiteLayer(2);
+    updateAndDrawClouds(dt, 2);
+    updateAndDrawMotes(dt);
+
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  window.addEventListener('resize', resize);
+  initClouds();
+  initAtmosphere();
+  initHillDetails();
+  initKites();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

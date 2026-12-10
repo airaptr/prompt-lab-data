@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kite Festival</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden;
+    background: linear-gradient(#3f8fe0 0%, #8cc6f2 55%, #d9eefa 72%, #6fb34a 73%, #3d8a2e 100%); }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #title { position: fixed; left: 24px; bottom: 20px; color: #fff; font: 600 15px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .18em; text-transform: uppercase; text-shadow: 0 1px 6px rgba(0,40,0,.45); opacity: .85; pointer-events: none; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="title">Kite Festival</div>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const HORIZON = new THREE.Color('#cfe6f5');
+scene.fog = new THREE.Fog(HORIZON, 140, 560);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.5, 2500);
+camera.position.set(0, 13, 48);
+const lookTarget = new THREE.Vector3(0, 24, -30);
+camera.lookAt(lookTarget);
+
+// deterministic random
+let seed = 1337;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const rr = (a, b) => a + (b - a) * rnd();
+
+// ---------- sky ----------
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  uniforms: { top: { value: new THREE.Color('#2f7fd6') }, mid: { value: new THREE.Color('#86c2ef') }, hor: { value: HORIZON } },
+  vertexShader: `varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: `uniform vec3 top; uniform vec3 mid; uniform vec3 hor; varying vec3 vP;
+    void main(){ float h = vP.y;
+      vec3 c = mix(hor, mid, smoothstep(0.0, 0.18, h));
+      c = mix(c, top, smoothstep(0.18, 0.75, h));
+      float glow = pow(max(0.0, dot(vP, normalize(vec3(-0.5, 0.25, -1.0)))), 12.0);
+      c += vec3(1.0, 0.93, 0.75) * glow * 0.35;
+      gl_FragColor = vec4(c, 1.0); }`
+});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(1400, 32, 16), skyMat));
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight('#cfe8ff', '#5d8f3a', 1.1));
+const sun = new THREE.DirectionalLight('#fff1d6', 2.0);
+sun.position.set(50, 90, 110);
+scene.add(sun);
+
+// ---------- terrain ----------
+function hgt(x, z) {
+  let h = 12 * Math.exp(-((x * x) / (2 * 65 * 65) + ((z - 14) ** 2) / (2 * 26 * 26)));
+  h += 2.0 * Math.sin(x * 0.035 + 1.0) * Math.cos(z * 0.04) + 1.0 * Math.sin(x * 0.08 + z * 0.05);
+  return h - 2;
+}
+{
+  const g = new THREE.PlaneGeometry(700, 500, 180, 130);
+  g.rotateX(-Math.PI / 2);
+  g.translate(0, 0, -100);
+  const pos = g.attributes.position, cols = [];
+  const c = new THREE.Color(), dark = new THREE.Color('#2f7a26'), light = new THREE.Color('#8fcf4f');
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i), y = hgt(x, z);
+    pos.setY(i, y);
+    const n = 0.5 + 0.25 * Math.sin(x * 0.21 + z * 0.13) + 0.25 * Math.sin(x * 0.07 - z * 0.19);
+    c.copy(dark).lerp(light, THREE.MathUtils.clamp((y + 2) / 14 * 0.6 + n * 0.4, 0, 1));
+    cols.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  g.computeVertexNormals();
+  scene.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true })));
+}
+// distant rolling hills
+for (let i = 0; i < 9; i++) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16),
+    new THREE.MeshLambertMaterial({ color: new THREE.Color().setHSL(0.28 + rr(-0.03, 0.03), 0.45, 0.32 + rr(0, 0.08)) }));
+  m.scale.set(rr(90, 170), rr(22, 45), rr(40, 70));
+  m.position.set(-420 + i * 105 + rr(-30, 30), -8, rr(-330, -280));
+  scene.add(m);
+}
+
+// ---------- trees ----------
+{
+  const spots = [];
+  while (spots.length < 70) {
+    const x = rr(-230, 230), z = rr(-200, 30);
+    if (Math.abs(x) < 85 && z > -60) continue;
+    spots.push([x, z]);
+  }
+  const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.4, 0.6, 3, 6), new THREE.MeshLambertMaterial({ color: '#6b4a2b' }), spots.length);
+  const crown = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshLambertMaterial({ color: '#ffffff', flatShading: true }), spots.length);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  spots.forEach(([x, z], i) => {
+    const y = hgt(x, z), k = rr(0.8, 1.6);
+    trunk.setMatrixAt(i, m.compose(p.set(x, y + 1.5 * k, z), q, s.set(k, k, k)));
+    crown.setMatrixAt(i, m.compose(p.set(x, y + 4.8 * k, z), q, s.set(3 * k, 3.6 * k, 3 * k)));
+    crown.setColorAt(i, new THREE.Color().setHSL(0.27 + rr(-0.04, 0.04), 0.55, rr(0.2, 0.3)));
+  });
+  scene.add(trunk, crown);
+}
+
+// ---------- wildflowers ----------
+{
+  const N = 1800;
+  const fl = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.16, 0), new THREE.MeshBasicMaterial(), N);
+  const pal = ['#ffffff', '#ffe14d', '#ff7aa8', '#c58bff', '#ff9a3d'].map(c => new THREE.Color(c));
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < N; i++) {
+    const x = rr(-110, 110), z = rr(-40, 46);
+    m.makeTranslation(x, hgt(x, z) + 0.1, z);
+    fl.setMatrixAt(i, m);
+    fl.setColorAt(i, pal[(rnd() * pal.length) | 0]);
+  }
+  scene.add(fl);
+}
+
+// ---------- clouds ----------
+const clouds = [];
+const PUFFS = [];
+for (let i = 0; i < 18; i++) {
+  const cl = { x: rr(-380, 380), y: rr(55, 120), z: rr(-320, -70), v: rr(2.5, 6), puffs: [] };
+  const n = 6 + ((rnd() * 5) | 0), w = rr(14, 30);
+  for (let j = 0; j < n; j++) {
+    const r = rr(6, 13) * (1 - Math.abs(j / (n - 1) - 0.5) * 0.9);
+    cl.puffs.push({ dx: (j / (n - 1) - 0.5) * w * 2 + rr(-3, 3), dy: rr(0, 4) + r * 0.3, dz: rr(-6, 6), r });
+  }
+  clouds.push(cl);
+  PUFFS.push(...cl.puffs.map(p => [cl, p]));
+}
+const cloudMesh = new THREE.InstancedMesh(
+  new THREE.IcosahedronGeometry(1, 3),
+  new THREE.MeshLambertMaterial({ color: '#ffffff', emissive: '#b9cde0', emissiveIntensity: 0.45 }),
+  PUFFS.length);
+scene.add(cloudMesh);
+const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _p = new THREE.Vector3();
+function updateClouds(dt) {
+  for (const c of clouds) { c.x += c.v * dt; if (c.x > 420) c.x -= 840; }
+  PUFFS.forEach(([c, p], i) => {
+    cloudMesh.setMatrixAt(i, _m.compose(_p.set(c.x + p.dx, c.y + p.dy, c.z + p.dz), _q, _s.set(p.r * 1.25, p.r * 0.8, p.r)));
+  });
+  cloudMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- wind ----------
+function windAt(t, x) {
+  const gust = Math.sin(t * 0.31 + x * 0.02) * 0.5 + Math.sin(t * 0.73 + x * 0.05 + 1.7) * 0.3 + Math.sin(t * 1.9 + x * 0.11) * 0.2;
+  return 1 + gust * 0.6;
+}
+
+// ---------- kites ----------
+const PALETTE = ['#ff3b3b', '#ff8c1a', '#ffd31a', '#2ecc71', '#1abcfe', '#3b5bff', '#9b4dff', '#ff4fb8', '#ffffff', '#00d6b4', '#ff6f61', '#111827'];
+const pick = () => new THREE.Color(PALETTE[(rnd() * PALETTE.length) | 0]);
+function pick2() { const a = pick(); let b = pick(); while (b.equals(a)) b = pick(); return [a, b]; }
+
+function diamondGeo(c1, c2) {
+  const T = [0, 1.1, 0], L = [-0.78, 0.28, 0], R = [0.78, 0.28, 0], B = [0, -1.55, 0], C = [0, 0.28, 0.16];
+  const tris = [[C, T, L, c1], [C, R, T, c2], [C, L, B, c2], [C, B, R, c1]];
+  return triGeo(tris);
+}
+function deltaGeo(c1, c2) {
+  const N = [0, 1.05, 0], LW = [-1.45, -0.55, 0], RW = [1.45, -0.55, 0], M = [0, -0.45, 0.12], LM = [-0.7, -0.15, 0.05], RM = [0.7, -0.15, 0.05];
+  const tris = [[N, LM, M, c1], [N, M, RM, c1], [N, LW, LM, c2], [N, RM, RW, c2], [LM, LW, M, c1], [RM, M, RW, c1]];
+  return triGeo(tris);
+}
+function triGeo(tris) {
+  const p = [], c = [];
+  for (const [a, b, d, col] of tris) { p.push(...a, ...b, ...d); for (let k = 0; k < 3; k++) c.push(col.r, col.g, col.b); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(c, 3));
+  g.computeVertexNormals();
+  return g;
+}
+const kiteMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+const sparMat = new THREE.LineBasicMaterial({ color: '#3a2a1a' });
+const tailMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, fog: true });
+const bodyGeo = new THREE.CylinderGeometry(0.22, 0.32, 1.1, 8), headGeo = new THREE.SphereGeometry(0.22, 10, 8);
+const skinMat = new THREE.MeshLambertMaterial({ color: '#e7b48f' });
+
+const TAIL_N = 20;
+const kites = [];
+const KITE_COUNT = 46;
+for (let i = 0; i < KITE_COUNT; i++) {
+  const type = rnd() < 0.62 ? 'diamond' : 'delta';
+  const [c1, c2] = pick2();
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(type === 'diamond' ? diamondGeo(c1, c2) : deltaGeo(c1, c2), kiteMat));
+  const spar = new THREE.BufferGeometry().setFromPoints(type === 'diamond'
+    ? [new THREE.Vector3(0, 1.1, 0.02), new THREE.Vector3(0, -1.55, 0.02), new THREE.Vector3(-0.78, 0.28, 0.02), new THREE.Vector3(0.78, 0.28, 0.02)]
+    : [new THREE.Vector3(0, 1.05, 0.02), new THREE.Vector3(0, -0.45, 0.13), new THREE.Vector3(-0.9, -0.2, 0.06), new THREE.Vector3(0.9, -0.2, 0.06)]);
+  g.add(new THREE.LineSegments(spar, sparMat));
+  const scale = rr(1.5, 2.6);
+  g.scale.setScalar(scale);
+  g.rotation.order = 'YXZ';
+  scene.add(g);
+
+  // flyer standing on the hill
+  const ax = THREE.MathUtils.clamp(rr(-1, 1) * 55, -60, 60), az = rr(2, 26), ay = hgt(ax, az);
+  const person = new THREE.Group();
+  const body = new THREE.Mesh(bodyGeo, new THREE.MeshLambertMaterial({ color: pick() }));
+  body.position.y = 0.55;
+  const head = new THREE.Mesh(headGeo, skinMat); head.position.y = 1.35;
+  person.add(body, head);
+  person.position.set(ax, ay, az);
+  scene.add(person);
+
+  // tail ribbon
+  const tailCols = pick2();
+  const tg = new THREE.BufferGeometry();
+  const tpos = new Float32Array(TAIL_N * 2 * 3), tcol = new Float32Array(TAIL_N * 2 * 3), idx = [];
+  const tmp = new THREE.Color();
+  for (let j = 0; j < TAIL_N; j++) {
+    tmp.copy(tailCols[0]).lerp(tailCols[1], 0.5 + 0.5 * Math.sin(j * 0.9));
+    tcol.set([tmp.r, tmp.g, tmp.b, tmp.r, tmp.g, tmp.b], j * 6);
+    if (j < TAIL_N - 1) { const a = j * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  }
+  tg.setAttribute('position', new THREE.BufferAttribute(tpos, 3).setUsage(THREE.DynamicDrawUsage));
+  tg.setAttribute('color', new THREE.BufferAttribute(tcol, 3));
+  tg.setIndex(idx);
+  const tailMesh = new THREE.Mesh(tg, tailMat);
+  tailMesh.frustumCulled = false;
+  scene.add(tailMesh);
+
+  const kx = THREE.MathUtils.clamp(ax * 1.15 + rr(-14, 14), -78, 78);
+  kites.push({
+    g, type, scale, tailMesh, tpos,
+    hand: new THREE.Vector3(ax + 0.3, ay + 1.0, az),
+    base: new THREE.Vector3(kx, rr(17, 50), rr(-72, -8)),
+    ph: [rr(0, 6.28), rr(0, 6.28), rr(0, 6.28), rr(0, 6.28)],
+    fr: [rr(0.25, 0.5), rr(0.35, 0.7), rr(0.6, 1.2), rr(0.2, 0.4)],
+    amp: [rr(3, 7), rr(2, 5), rr(1, 3)],
+    tailLen: (type === 'diamond' ? 0.55 : 0.75) * scale * rr(0.85, 1.25),
+    tailW: 0.22 * scale,
+    tailAttach: new THREE.Vector3(0, type === 'diamond' ? -1.55 : -0.45, 0),
+    bridle: new THREE.Vector3(0, 0.1, 0.35),
+    pts: new Float32Array(TAIL_N * 3), prev: new Float32Array(TAIL_N * 3),
+    vx: 0,
+  });
+}
+// all strings in one draw call
+const STR_SEG = 18;
+const strPos = new Float32Array(KITE_COUNT * STR_SEG * 2 * 3);
+const strGeo = new THREE.BufferGeometry();
+strGeo.setAttribute('position', new THREE.BufferAttribute(strPos, 3).setUsage(THREE.DynamicDrawUsage));
+const strings = new THREE.LineSegments(strGeo, new THREE.LineBasicMaterial({ color: '#f4f1ea', transparent: true, opacity: 0.6 }));
+strings.frustumCulled = false;
+scene.add(strings);
+
+// stunt kites fly figure-eights
+kites.forEach(k => { k.stunt = rnd() < 0.22; k.sf = rr(0.35, 0.6); });
+
+// ---------- simulation ----------
+const _v = new THREE.Vector3(), _b = new THREE.Vector3();
+function updateKite(k, t) {
+  const w = windAt(t, k.base.x), [p0, p1, p2, p3] = k.ph, [f0, f1, f2, f3] = k.fr, [a0, a1, a2] = k.amp;
+  let x = k.base.x + Math.sin(t * f0 + p0) * a0 + Math.sin(t * f2 * 1.7 + p2) * a2 * 0.4;
+  let y = k.base.y + Math.sin(t * f1 + p1) * a1 + (w - 1) * 4;
+  const z = k.base.z + Math.sin(t * f3 + p3) * a2;
+  const vx = Math.cos(t * f0 + p0) * a0 * f0;
+  let roll = -vx * 0.08 + Math.sin(t * f2 * 2.3 + p2) * 0.22 * w;
+  if (k.stunt) {
+    const s = k.sf, q = t * s + p3;
+    x += Math.sin(q) * 9; y += Math.sin(2 * q) * 4.5;
+    roll = -Math.atan2(Math.cos(q) * 9, Math.cos(2 * q) * 9);   // nose follows the path
+  }
+  k.g.position.set(x, y, z);
+  k.g.rotation.set(-0.28 + Math.sin(t * f1 * 1.3 + p1) * 0.12, -0.15 + Math.sin(t * f3 + p3) * 0.25, roll);
+  k.g.updateMatrixWorld();
+  k.w = w;
+}
+
+const DT = 1 / 60;
+function stepTail(k, t, init) {
+  const P = k.pts, Q = k.prev, L = k.tailLen;
+  _v.copy(k.tailAttach).applyMatrix4(k.g.matrixWorld);
+  if (init) {
+    for (let i = 0; i < TAIL_N; i++) { P[i * 3] = Q[i * 3] = _v.x + i * L * 0.6; P[i * 3 + 1] = Q[i * 3 + 1] = _v.y - i * L * 0.8; P[i * 3 + 2] = Q[i * 3 + 2] = _v.z; }
+  }
+  P[0] = _v.x; P[1] = _v.y; P[2] = _v.z;
+  const w = k.w, dt2 = DT * DT, [p0, p1] = k.ph;
+  for (let i = 1; i < TAIL_N; i++) {
+    const o = i * 3, f = i / TAIL_N;
+    const ax = 9 * w + Math.sin(t * 5.3 + i * 0.7 + p1) * 5 * f;
+    const ay = -7 + Math.sin(t * 6.1 + i * 0.55 + p0) * 7 * (0.3 + f);
+    const az = -4 + Math.cos(t * 4.4 + i * 0.6 + p1) * 3 * f;
+    for (let c = 0; c < 3; c++) {
+      const cur = P[o + c], vel = (cur - Q[o + c]) * 0.965;
+      Q[o + c] = cur;
+      P[o + c] = cur + vel + (c === 0 ? ax : c === 1 ? ay : az) * dt2;
+    }
+    // follow-the-leader distance constraint
+    let dx = P[o] - P[o - 3], dy = P[o + 1] - P[o - 2], dz = P[o + 2] - P[o - 1];
+    const d = Math.hypot(dx, dy, dz) || 1e-5, s = L / d;
+    P[o] = P[o - 3] + dx * s; P[o + 1] = P[o - 2] + dy * s; P[o + 2] = P[o - 1] + dz * s;
+  }
+}
+
+function buildTail(k) {
+  const P = k.pts, T = k.tpos, cx = camera.position.x, cy = camera.position.y, cz = camera.position.z;
+  for (let j = 0; j < TAIL_N; j++) {
+    const a = Math.max(0, j - 1) * 3, b = Math.min(TAIL_N - 1, j + 1) * 3, o = j * 3;
+    const dx = P[b] - P[a], dy = P[b + 1] - P[a + 1], dz = P[b + 2] - P[a + 2];
+    const vx = cx - P[o], vy = cy - P[o + 1], vz = cz - P[o + 2];
+    let sx = dy * vz - dz * vy, sy = dz * vx - dx * vz, sz = dx * vy - dy * vx;
+    const w = k.tailW * (1 - 0.55 * j / TAIL_N) / (Math.hypot(sx, sy, sz) || 1);
+    sx *= w; sy *= w; sz *= w;
+    T[j * 6] = P[o] - sx; T[j * 6 + 1] = P[o + 1] - sy; T[j * 6 + 2] = P[o + 2] - sz;
+    T[j * 6 + 3] = P[o] + sx; T[j * 6 + 4] = P[o + 1] + sy; T[j * 6 + 5] = P[o + 2] + sz;
+  }
+  k.tailMesh.geometry.attributes.position.needsUpdate = true;
+}
+
+function buildStrings(t) {
+  let n = 0;
+  kites.forEach(k => {
+    _b.copy(k.bridle).applyMatrix4(k.g.matrixWorld);
+    const h = k.hand, len = h.distanceTo(_b), sag = len * 0.045 * (1.35 - 0.35 * k.w);
+    const sway = Math.sin(t * 0.9 + k.ph[0]) * len * 0.012;
+    let px, py, pz;
+    for (let s = 0; s <= STR_SEG; s++) {
+      const u = s / STR_SEG, bow = Math.sin(Math.PI * u);
+      const x = h.x + (_b.x - h.x) * u + bow * sway, y = h.y + (_b.y - h.y) * u - bow * sag, z = h.z + (_b.z - h.z) * u;
+      if (s > 0) { strPos.set([px, py, pz, x, y, z], n); n += 6; }
+      px = x; py = y; pz = z;
+    }
+  });
+  strGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- warm-up so the first frame already looks alive ----------
+let simT = 0;
+kites.forEach(k => { updateKite(k, 0); stepTail(k, 0, true); });
+for (let i = 0; i < 180; i++) { simT += DT; kites.forEach(k => { updateKite(k, simT); stepTail(k, simT); }); }
+updateClouds(0);
+
+// ---------- loop ----------
+let last = performance.now(), acc = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  acc += dt;
+  let steps = 0;
+  while (acc >= DT && steps < 4) {
+    simT += DT; acc -= DT; steps++;
+    for (const k of kites) { updateKite(k, simT); stepTail(k, simT); }
+  }
+  if (steps === 4) acc = 0;
+  const t = simT;
+  camera.position.set(Math.sin(t * 0.05) * 7, 13 + Math.sin(t * 0.07) * 1.2, 48 + Math.sin(t * 0.04) * 3);
+  camera.lookAt(lookTarget.x + Math.sin(t * 0.06) * 4, lookTarget.y, lookTarget.z);
+  for (const k of kites) buildTail(k);
+  buildStrings(t);
+  updateClouds(dt);
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

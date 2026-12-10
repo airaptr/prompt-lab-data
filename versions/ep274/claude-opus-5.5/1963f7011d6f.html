@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Windmill Farm — Storm Front</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#6f8193;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  canvas{display:block}
+  #hud{position:fixed;left:20px;bottom:20px;padding:14px 18px;min-width:190px;border-radius:12px;
+    background:rgba(12,18,26,.42);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+    color:#eef4f8;border:1px solid rgba(255,255,255,.14);box-shadow:0 6px 24px rgba(0,0,0,.25);user-select:none}
+  #hud .lbl{font-size:10px;letter-spacing:.16em;text-transform:uppercase;opacity:.7}
+  #hud .big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.1;margin:2px 0 8px}
+  #hud .big small{font-size:14px;font-weight:500;opacity:.75;margin-left:4px}
+  #hud .row{display:flex;justify-content:space-between;gap:16px;font-size:12px;font-variant-numeric:tabular-nums;opacity:.9;margin-top:3px}
+  #bar{height:4px;border-radius:2px;background:rgba(255,255,255,.15);overflow:hidden;margin:2px 0 8px}
+  #bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#9fe3a0,#f5e27a,#ffb35c)}
+  #flash{position:fixed;inset:0;background:#dfe8ff;opacity:0;pointer-events:none;mix-blend-mode:screen}
+</style>
+</head>
+<body>
+<div id="flash"></div>
+<div id="hud">
+  <div class="lbl">Farm output</div>
+  <div class="big"><span id="pw">0.0</span><small>MW</small></div>
+  <div id="bar"><i id="barfill"></i></div>
+  <div class="row"><span>Wind</span><span id="ws">0.0 m/s</span></div>
+  <div class="row"><span>Energy today</span><span id="en">0.00 MWh</span></div>
+</div>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({antialias:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x9fb0c0, 60, 330);
+const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.5, 1200);
+
+// ---------- sky dome ----------
+const skyU = { top:{value:new THREE.Color(0x4f7fb5)}, horizon:{value:new THREE.Color(0xc9d8e4)},
+               sunDir:{value:new THREE.Vector3(0.5,0.4,-0.6)}, sunCol:{value:new THREE.Color(0xfff0d0)} };
+const sky = new THREE.Mesh(new THREE.SphereGeometry(900, 32, 16), new THREE.ShaderMaterial({
+  side:THREE.BackSide, depthWrite:false, fog:false, uniforms:skyU,
+  vertexShader:`varying vec3 vD; void main(){ vD=normalize(position); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader:`uniform vec3 top,horizon,sunDir,sunCol; varying vec3 vD;
+    void main(){ float h=clamp(vD.y,0.,1.); vec3 c=mix(horizon,top,pow(h,0.55));
+      float s=max(dot(normalize(vD),normalize(sunDir)),0.); c+=sunCol*(pow(s,600.)*1.5+pow(s,8.)*0.25);
+      if(vD.y<0.) c=horizon; gl_FragColor=vec4(c,1.); }`
+}));
+scene.add(sky);
+
+// ---------- lights ----------
+const hemi = new THREE.HemisphereLight(0xcfe0ff, 0x4a5a32, 0.9);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, {left:-130,right:130,top:130,bottom:-130,near:1,far:500});
+sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.6;
+scene.add(sun, sun.target);
+
+// ---------- terrain ----------
+function height(x, z){
+  let h = Math.sin(x*0.018+1.3)*Math.cos(z*0.015)*9
+        + Math.sin(x*0.041+z*0.027)*4.5
+        + Math.cos(z*0.052-x*0.013)*2.6
+        + Math.sin(x*0.11+z*0.09)*0.6;
+  return h + 4;
+}
+const TS = 700, TN = 220;
+const tg = new THREE.PlaneGeometry(TS, TS, TN, TN); tg.rotateX(-Math.PI/2);
+const tp = tg.attributes.position, tcol = [];
+const cLow = new THREE.Color(0x4f7a2f), cHigh = new THREE.Color(0x9bb355), cDry = new THREE.Color(0x8a8a4a), tmp = new THREE.Color();
+for(let i=0;i<tp.count;i++){
+  const x=tp.getX(i), z=tp.getZ(i), y=height(x,z); tp.setY(i,y);
+  const n = Math.sin(x*0.3)*Math.cos(z*0.27)*0.5+0.5;
+  tmp.copy(cLow).lerp(cHigh, THREE.MathUtils.clamp((y+4)/24,0,1)).lerp(cDry, n*0.22);
+  tcol.push(tmp.r,tmp.g,tmp.b);
+}
+tg.setAttribute('color', new THREE.Float32BufferAttribute(tcol,3));
+tg.computeVertexNormals();
+const terrain = new THREE.Mesh(tg, new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.95, metalness:0}));
+terrain.receiveShadow = true;
+scene.add(terrain);
+
+// ---------- turbines ----------
+const white = new THREE.MeshStandardMaterial({color:0xf4f6f8, roughness:0.45, metalness:0.05});
+const grey  = new THREE.MeshStandardMaterial({color:0xd5dade, roughness:0.5});
+const redTip= new THREE.MeshStandardMaterial({color:0xc8403a, roughness:0.5});
+const beaconMat = new THREE.MeshBasicMaterial({color:0xff2a1a});
+
+function bladeGeometry(len){
+  // tapered, slightly twisted airfoil-ish blade built along +Y
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.35,0); shape.quadraticCurveTo(-1.25,len*0.18,-0.55,len*0.62);
+  shape.lineTo(-0.12,len); shape.lineTo(0.08,len); shape.quadraticCurveTo(0.55,len*0.3,0.35,0); shape.closePath();
+  const g = new THREE.ExtrudeGeometry(shape,{depth:0.22,bevelEnabled:false,steps:1,curveSegments:8});
+  g.translate(0,0,-0.11);
+  return g;
+}
+const TOWER_H = 34, BLADE = 17;
+const towerGeo = new THREE.CylinderGeometry(0.75, 1.55, TOWER_H, 20, 1);
+towerGeo.translate(0, TOWER_H/2, 0);
+const nacGeo = new THREE.CapsuleGeometry(1.15, 4.2, 6, 14); nacGeo.rotateX(Math.PI/2);
+const hubGeo = new THREE.SphereGeometry(1.2, 18, 12); hubGeo.scale(1,1,1.5);
+const bGeo = bladeGeometry(BLADE);
+const tipGeo = new THREE.BoxGeometry(0.4, 1.6, 0.25); tipGeo.translate(-0.03, BLADE-0.8, 0);
+
+const turbines = [];
+function makeTurbine(x, z, s){
+  const g = new THREE.Group();
+  const y = height(x,z) - 0.6;
+  g.position.set(x, y, z); g.scale.setScalar(s);
+  const tower = new THREE.Mesh(towerGeo, white); tower.castShadow = tower.receiveShadow = true; g.add(tower);
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(2.2,2.4,0.8,20), grey); base.position.y=0.3; base.receiveShadow=true; g.add(base);
+  const yaw = new THREE.Group(); yaw.position.y = TOWER_H + 0.6; g.add(yaw);
+  const nac = new THREE.Mesh(nacGeo, white); nac.position.z = -1.2; nac.castShadow = true; yaw.add(nac);
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.28,8,6), beaconMat); beacon.position.set(0,1.25,-3.4); yaw.add(beacon);
+  const rotor = new THREE.Group(); rotor.position.z = 1.6; yaw.add(rotor);
+  const hub = new THREE.Mesh(hubGeo, white); hub.castShadow = true; rotor.add(hub);
+  for(let k=0;k<3;k++){
+    const arm = new THREE.Group(); arm.rotation.z = k*Math.PI*2/3;
+    const b = new THREE.Mesh(bGeo, white); b.position.y = 0.6; b.rotation.y = 0.25; b.castShadow = true; arm.add(b);
+    const tip = new THREE.Mesh(tipGeo, redTip); tip.position.y = 0.6; tip.rotation.y = 0.25; arm.add(tip);
+    rotor.add(arm);
+  }
+  rotor.rotation.z = Math.random()*Math.PI*2;
+  scene.add(g);
+  turbines.push({g, yaw, rotor, beacon, phase:Math.random()*6.28, lag:0.85+Math.random()*0.3, rated:3.6*s*s});
+}
+// place on a loose grid following ridges
+const spots = [];
+for(let gx=-4; gx<=4; gx++) for(let gz=-4; gz<=2; gz++){
+  const x = gx*46 + Math.sin(gz*2.1+gx)*12, z = gz*52 + Math.cos(gx*1.7)*14;
+  if(Math.hypot(x, z-40) < 30) continue;
+  spots.push([x, z, height(x,z)]);
+}
+spots.sort((a,b)=>b[2]-a[2]);
+spots.slice(0, 26).forEach(([x,z])=>makeTurbine(x, z, 0.9+Math.random()*0.25));
+
+// ---------- clouds (soft sprites) ----------
+function puffTexture(){
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  for(let i=0;i<14;i++){
+    const px=30+Math.random()*68, py=36+Math.random()*56, r=18+Math.random()*28;
+    const g=x.createRadialGradient(px,py,0,px,py,r);
+    g.addColorStop(0,'rgba(255,255,255,0.55)'); g.addColorStop(1,'rgba(255,255,255,0)');
+    x.fillStyle=g; x.beginPath(); x.arc(px,py,r,0,7); x.fill();
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const puffTex = puffTexture();
+const cloudMat = new THREE.SpriteMaterial({map:puffTex, color:0xffffff, transparent:true, depthWrite:false, opacity:0.9, fog:true});
+const clouds = [];
+const CLOUD_RANGE = 520;
+for(let i=0;i<34;i++){
+  const grp = new THREE.Group();
+  const n = 6 + (Math.random()*8|0), w = 30 + Math.random()*50;
+  for(let j=0;j<n;j++){
+    const s = new THREE.Sprite(cloudMat);
+    const sz = 26 + Math.random()*34;
+    s.scale.set(sz*1.5, sz, 1);
+    s.position.set((Math.random()-0.5)*w, Math.random()*10 - (j%3)*2, (Math.random()-0.5)*w*0.5);
+    grp.add(s);
+  }
+  grp.position.set((Math.random()-0.5)*CLOUD_RANGE*2, 85 + Math.random()*45, -260 + Math.random()*420);
+  grp.userData.speed = 0.7 + Math.random()*0.6;
+  scene.add(grp); clouds.push(grp);
+}
+
+// ---------- rain ----------
+const RAIN = 5000, rainPos = new Float32Array(RAIN*6), rainSeed = new Float32Array(RAIN*3);
+for(let i=0;i<RAIN;i++){ rainSeed[i*3]=(Math.random()-0.5)*220; rainSeed[i*3+1]=Math.random()*90; rainSeed[i*3+2]=(Math.random()-0.5)*220; }
+const rainGeo = new THREE.BufferGeometry(); rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos,3));
+const rainMat = new THREE.LineBasicMaterial({color:0xaab8c8, transparent:true, opacity:0, depthWrite:false});
+const rain = new THREE.LineSegments(rainGeo, rainMat); rain.frustumCulled = false; scene.add(rain);
+
+// ---------- palettes ----------
+const P = {
+  clearTop:new THREE.Color(0x3f78b8), clearHor:new THREE.Color(0xd3e0ea),
+  stormTop:new THREE.Color(0x2b333d), stormHor:new THREE.Color(0x6c7580),
+  goldTop:new THREE.Color(0x4a6a9a), goldHor:new THREE.Color(0xf2c99a),
+  sunClear:new THREE.Color(0xfff1da), sunGold:new THREE.Color(0xffb46b), sunStorm:new THREE.Color(0x9aa6b4),
+  cloudLight:new THREE.Color(0xffffff), cloudDark:new THREE.Color(0x4a525c),
+  fogClear:new THREE.Color(0xb9c8d6), fogStorm:new THREE.Color(0x5d6670)
+};
+const cA = new THREE.Color(), cB = new THREE.Color();
+const smooth = (a,b,x)=>{ x=THREE.MathUtils.clamp((x-a)/(b-a),0,1); return x*x*(3-2*x); };
+
+// ---------- HUD ----------
+const $pw=document.getElementById('pw'), $ws=document.getElementById('ws'), $en=document.getElementById('en'),
+      $bar=document.getElementById('barfill'), $flash=document.getElementById('flash');
+const farmRated = turbines.reduce((s,t)=>s+t.rated,0);
+let energy = 0, shownPower = 0, hudTimer = 0;
+
+// ---------- weather timeline ----------
+const CYCLE = 96;            // seconds for one calm → storm → clearing cycle
+const T0 = 14;               // start a little into the cycle so it's already alive
+function weather(t){
+  const c = (t % CYCLE)/CYCLE;
+  // storm builds 0.15→0.55, peaks, clears 0.75→0.95
+  const storm = smooth(0.12,0.55,c) * (1 - smooth(0.74,0.96,c));
+  const gust  = Math.sin(t*0.9)*0.6 + Math.sin(t*2.3+1)*0.35 + Math.sin(t*0.37)*0.8;
+  const wind  = Math.max(2.5, 4.5 + storm*15 + gust*(0.6+storm*1.6));
+  return {storm, gold: c>0.8 ? smooth(0.8,0.98,c) : (c<0.1 ? 1-smooth(0,0.1,c) : 0), wind};
+}
+function powerFrac(v){ // simple turbine power curve
+  if(v < 3 || v > 25) return 0;
+  return Math.min(1, Math.pow((v-3)/(12.5-3), 3));
+}
+
+// ---------- animation ----------
+const clock = new THREE.Clock();
+const sunDir = new THREE.Vector3(), camTarget = new THREE.Vector3(), tv = new THREE.Vector3();
+let flash = 0, nextBolt = 3;
+function frame(){
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime + T0;
+  const W = weather(t), s = W.storm, gold = W.gold;
+
+  // sun path & colour
+  const az = 0.9 + Math.sin(t*0.02)*0.25, el = 0.62 - gold*0.38 + Math.sin(t*0.031)*0.05;
+  sunDir.set(Math.cos(az)*Math.cos(el), Math.sin(el), -Math.sin(az)*Math.cos(el)).normalize();
+  sun.position.copy(sunDir).multiplyScalar(220); sun.target.position.set(0,0,0);
+  skyU.sunDir.value.copy(sunDir);
+
+  // clouds drift, darken, and shade the sun when crossing it
+  let shade = 0;
+  cloudMat.color.copy(P.cloudLight).lerp(P.cloudDark, s*0.85).lerp(cA.set(0xffd2a8), gold*(1-s)*0.35);
+  cloudMat.opacity = 0.72 + s*0.26;
+  for(const c of clouds){
+    c.position.x += (2 + W.wind*0.9) * c.userData.speed * dt;
+    if(c.position.x > CLOUD_RANGE){ c.position.x = -CLOUD_RANGE; c.position.z = -260 + Math.random()*420; }
+    tv.copy(c.position).addScaledVector(sunDir, -c.position.y/sunDir.y);
+    const d = Math.hypot(tv.x - camTarget.x, tv.z - camTarget.z);
+    shade = Math.max(shade, 1 - smooth(25, 70, d));
+    c.visible = true;
+  }
+  const lightAmt = (1 - s*0.82) * (1 - shade*0.55);
+  sun.intensity = 2.6 * lightAmt;
+  sun.color.copy(P.sunClear).lerp(P.sunGold, gold).lerp(P.sunStorm, s);
+  skyU.sunCol.value.copy(sun.color).multiplyScalar(1 - s*0.9);
+  hemi.intensity = 0.75 + s*0.15 + flash*3;
+  skyU.top.value.copy(P.clearTop).lerp(P.goldTop, gold).lerp(P.stormTop, s);
+  skyU.horizon.value.copy(P.clearHor).lerp(P.goldHor, gold).lerp(P.stormHor, s);
+  if(flash > 0){ skyU.top.value.lerp(cB.set(0xc8d4ff), flash*0.6); skyU.horizon.value.lerp(cB, flash*0.6); }
+  scene.fog.color.copy(P.fogClear).lerp(cA.set(0xe8c7a8), gold*0.6).lerp(P.fogStorm, s);
+  scene.fog.near = 70 - s*40; scene.fog.far = 380 - s*170;
+  renderer.toneMappingExposure = 1.0 - s*0.12 + flash*0.8;
+
+  // lightning
+  nextBolt -= dt;
+  if(s > 0.65 && nextBolt < 0){ flash = 1; nextBolt = 2.5 + Math.random()*6; }
+  flash = Math.max(0, flash - dt*(flash > 0.5 ? 2.5 : 5));
+  $flash.style.opacity = (flash*flash*0.55).toFixed(3);
+
+  // rain follows the camera
+  rainMat.opacity = smooth(0.45, 0.8, s)*0.55;
+  if(rainMat.opacity > 0.01){
+    rain.visible = true;
+    const fall = t*55, slant = W.wind*0.09;
+    for(let i=0;i<RAIN;i++){
+      const y = 90 - ((rainSeed[i*3+1] + fall) % 90);
+      const x = camera.position.x + rainSeed[i*3] , z = camera.position.z - 60 + rainSeed[i*3+2];
+      const o = i*6;
+      rainPos[o]=x; rainPos[o+1]=y; rainPos[o+2]=z;
+      rainPos[o+3]=x - slant*1.6; rainPos[o+4]=y + 1.8; rainPos[o+5]=z;
+    }
+    rainGeo.attributes.position.needsUpdate = true;
+  } else rain.visible = false;
+
+  // turbines: yaw into wind, spin with wind, beacons blink
+  const windAng = -Math.PI/2 + Math.sin(t*0.05)*0.12;
+  const blink = (Math.sin(t*3.2) > 0.6) ? 1 : 0;
+  let total = 0;
+  for(const tb of turbines){
+    const local = W.wind * tb.lag * (1 + 0.06*Math.sin(t*0.7 + tb.phase));
+    const target = Math.min(local, 15) * 0.15;          // rad/s, ~ up to 21 rpm
+    tb.speed = (tb.speed ?? target) + (target - (tb.speed ?? target)) * Math.min(1, dt*0.8);
+    tb.rotor.rotation.z -= tb.speed * dt;
+    tb.yaw.rotation.y += (windAng + Math.sin(tb.phase)*0.06 - tb.yaw.rotation.y) * dt*0.3;
+    tb.beacon.visible = blink === 1 && (s > 0.2 || gold > 0.3);
+    total += tb.rated * powerFrac(local);
+  }
+  shownPower += (total - shownPower) * Math.min(1, dt*1.5);
+  energy += shownPower * dt / 3600 * 60;   // 1 real second ≈ 1 farm minute
+  hudTimer -= dt;
+  if(hudTimer <= 0){
+    hudTimer = 0.1;
+    $pw.textContent = shownPower.toFixed(1);
+    $ws.textContent = W.wind.toFixed(1) + ' m/s';
+    $en.textContent = energy.toFixed(2) + ' MWh';
+    $bar.style.width = (100*shownPower/farmRated).toFixed(1) + '%';
+  }
+
+  // slow cinematic camera drift
+  const ca = -2.25 + Math.sin(t*0.035)*0.42;
+  const r = 150 + Math.sin(t*0.05)*25;
+  camTarget.set(Math.sin(t*0.03)*20, 22, -30);
+  camera.position.set(camTarget.x + Math.cos(ca)*r, 0, camTarget.z - Math.sin(ca)*r);
+  camera.position.y = Math.max(height(camera.position.x, camera.position.z) + 18, 34 + Math.sin(t*0.07)*8);
+  camera.lookAt(camTarget);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+frame();
+</script>
+</body>
+</html>

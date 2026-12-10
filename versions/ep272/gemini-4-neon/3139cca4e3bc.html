@@ -1,0 +1,1658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Storm Lighthouse</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #060e17;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE, CAMERA
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = false;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const fogColor = new THREE.Color(0x0b1622);
+    scene.background = fogColor.clone();
+    scene.fog = new THREE.FogExp2(0x0b1622, 0.0085);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      window.innerWidth / window.innerHeight,
+      0.5,
+      650
+    );
+    const baseCamPos = new THREE.Vector3(-28, 7.8, 34);
+    const baseCamTarget = new THREE.Vector3(6.5, 9.2, -7.5);
+    camera.position.copy(baseCamPos);
+    camera.lookAt(baseCamTarget);
+
+    // Subtle pointer parallax (optional; scene runs autonomously without input)
+    const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
+    window.addEventListener('pointermove', (e) => {
+      pointer.tx = (e.clientX / window.innerWidth - 0.5) * 2;
+      pointer.ty = (e.clientY / window.innerHeight - 0.5) * 2;
+    }, { passive: true });
+
+    // =========================================================================
+    // 2. SHARED GERSTNER WAVE PARAMETERS (CPU + GPU IN SYNC)
+    // =========================================================================
+    // Waves travel predominantly from left-front (-x, +z) toward the rocky point (+x, -z)
+    const WAVES = [
+      { dx:  0.84, dz: -0.54, steepness: 0.34, wavelength: 42.0, speed: 1.05 },
+      { dx:  0.94, dz: -0.34, steepness: 0.28, wavelength: 25.0, speed: 1.15 },
+      { dx:  0.65, dz: -0.76, steepness: 0.22, wavelength: 16.5, speed: 1.25 },
+      { dx:  0.98, dz:  0.18, steepness: 0.16, wavelength: 11.2, speed: 1.35 },
+      { dx:  0.42, dz: -0.91, steepness: 0.12, wavelength:  7.8, speed: 1.45 },
+      { dx:  0.78, dz: -0.62, steepness: 0.09, wavelength:  4.9, speed: 1.60 }
+    ];
+
+    function evaluateGerstner(x, z, t) {
+      let dispX = 0, dispY = 0, dispZ = 0;
+      let tx = 1, ty = 0, tz = 0;
+      let bx = 0, by = 0, bz = 1;
+
+      for (let i = 0; i < WAVES.length; i++) {
+        const w = WAVES[i];
+        const k = (Math.PI * 2) / w.wavelength;
+        const c = Math.sqrt(9.8 / k) * w.speed;
+        const f = k * (w.dx * x + w.dz * z - c * t);
+        const a = w.steepness / k;
+        const cosF = Math.cos(f);
+        const sinF = Math.sin(f);
+
+        dispX += w.dx * (a * cosF);
+        dispY += a * sinF;
+        dispZ += w.dz * (a * cosF);
+
+        const wa = k * a;
+        tx -= w.dx * w.dx * wa * sinF;
+        ty += w.dx * wa * cosF;
+        tz -= w.dx * w.dz * wa * sinF;
+
+        bx -= w.dx * w.dz * wa * sinF;
+        by += w.dz * wa * cosF;
+        bz -= w.dz * w.dz * wa * sinF;
+      }
+
+      // Normal = cross(B, T)
+      const nx = by * tz - bz * ty;
+      const ny = bz * tx - bx * tz;
+      const nz = bx * ty - by * tx;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      return {
+        x: x + dispX,
+        y: dispY,
+        z: z + dispZ,
+        nx: nx / len,
+        ny: ny / len,
+        nz: nz / len
+      };
+    }
+
+    // Approximate height at world (wx, wz) using 1 iteration of inverse horizontal offset
+    function sampleOceanAt(wx, wz, t) {
+      const p0 = evaluateGerstner(wx, wz, t);
+      const p1 = evaluateGerstner(wx - (p0.x - wx), wz - (p0.z - wz), t);
+      return p1;
+    }
+
+    // =========================================================================
+    // 3. PROCEDURAL TEXTURES (CANVAS-BASED, ZERO EXTERNAL ASSETS)
+    // =========================================================================
+    function createSoftParticleTexture() {
+      const size = 128;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const g = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+      g.addColorStop(0.0, 'rgba(255, 255, 255, 0.95)');
+      g.addColorStop(0.32, 'rgba(235, 245, 255, 0.65)');
+      g.addColorStop(0.68, 'rgba(200, 222, 240, 0.20)');
+      g.addColorStop(1.0, 'rgba(180, 205, 230, 0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    function createGlowTexture() {
+      const size = 128;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      g.addColorStop(0.0, 'rgba(255, 250, 225, 1.0)');
+      g.addColorStop(0.18, 'rgba(255, 225, 150, 0.85)');
+      g.addColorStop(0.45, 'rgba(255, 185, 95, 0.30)');
+      g.addColorStop(1.0, 'rgba(255, 150, 50, 0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    const softParticleTex = createSoftParticleTexture();
+    const glowTex = createGlowTexture();
+
+    // =========================================================================
+    // 4. STORMY SKY DOME & LIGHTING
+    // =========================================================================
+    const skyUniforms = {
+      uTime: { value: 0 },
+      uLightning: { value: 0 },
+      uLightningDir: { value: new THREE.Vector3(-0.6, 0.35, -0.72).normalize() }
+    };
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uLightning;
+        uniform vec3 uLightningDir;
+        varying vec3 vWorldDir;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash(i);
+          float b = hash(i + vec2(1.0, 0.0));
+          float c = hash(i + vec2(0.0, 1.0));
+          float d = hash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float amp = 0.5;
+          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += amp * noise(p);
+            p = rot * p * 2.03;
+            amp *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 d = normalize(vWorldDir);
+          float h = clamp(d.y, 0.0, 1.0);
+
+          vec3 horizonCol = vec3(0.055, 0.105, 0.165);
+          vec3 zenithCol = vec3(0.018, 0.032, 0.058);
+          vec3 col = mix(horizonCol, zenithCol, pow(h, 0.58));
+
+          // Storm cloud layer projected onto sky plane
+          float cloudPlane = max(d.y, 0.045);
+          vec2 uv = d.xz / (cloudPlane + 0.18) * 1.15;
+          uv += vec2(uTime * 0.032, -uTime * 0.018);
+
+          float c1 = fbm(uv * 1.4);
+          float c2 = fbm(uv * 2.9 - vec2(uTime * 0.04, 0.0));
+          float clouds = smoothstep(0.32, 0.82, c1 * 0.68 + c2 * 0.42);
+          float horizonFade = smoothstep(0.01, 0.22, d.y);
+
+          // Faint silver-blue moonlit cloud edges
+          vec3 moonDir = normalize(vec3(-0.45, 0.38, -0.80));
+          float moonGlow = pow(max(dot(d, moonDir), 0.0), 10.0) * 0.22;
+          vec3 cloudDark = vec3(0.025, 0.045, 0.075);
+          vec3 cloudLit = vec3(0.11, 0.18, 0.26);
+          vec3 cloudCol = mix(cloudDark, cloudLit, smoothstep(0.4, 0.9, c2) * 0.65 + moonGlow);
+
+          col = mix(col, cloudCol, clouds * horizonFade * 0.88);
+          col += vec3(0.12, 0.19, 0.28) * moonGlow * (1.0 - clouds * 0.5) * horizonFade;
+
+          // Sheet lightning glow behind clouds
+          float lDot = max(dot(d, normalize(uLightningDir)), 0.0);
+          float lBloom = pow(lDot, 3.0) * 0.85 + 0.22;
+          float cloudBreak = (1.0 - clouds * 0.55) + smoothstep(0.55, 0.9, c1) * 0.6;
+          col += vec3(0.58, 0.76, 1.0) * uLightning * lBloom * cloudBreak * horizonFade;
+
+          // Blend seamlessly into horizon fog
+          float mist = 1.0 - smoothstep(-0.02, 0.14, d.y);
+          vec3 mistCol = vec3(0.043, 0.086, 0.133) + vec3(0.18, 0.26, 0.36) * uLightning * 0.45;
+          col = mix(col, mistCol, mist);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(520, 32, 20), skyMat);
+    scene.add(skyDome);
+
+    // Ambient / Hemisphere storm light
+    const hemiLight = new THREE.HemisphereLight(0x3a5b7c, 0x09131d, 0.75);
+    scene.add(hemiLight);
+
+    // Cold moonlit directional rim through clouds
+    const moonLight = new THREE.DirectionalLight(0x6e94ba, 0.85);
+    moonLight.position.set(-45, 38, -60);
+    scene.add(moonLight);
+
+    // Dynamic lightning flash light
+    const lightningLight = new THREE.DirectionalLight(0xa8ceff, 0.0);
+    lightningLight.position.set(-60, 45, -70);
+    scene.add(lightningLight);
+
+    // =========================================================================
+    // 5. OCEAN MESH WITH CUSTOM GERSTNER + BEAM-REFLECTION SHADER
+    // =========================================================================
+    const oceanUniforms = {
+      uTime: { value: 0 },
+      uLightning: { value: 0 },
+      uFogColor: { value: fogColor.clone() },
+      uFogDensity: { value: 0.0085 },
+      uBeamOrigin: { value: new THREE.Vector3(16.0, 27.5, -10.5) },
+      uBeamDir: { value: new THREE.Vector3(-1.0, -0.18, 0.0).normalize() },
+      uBoatLightPos: { value: new THREE.Vector3(-12.0, 2.5, 11.0) },
+      uRockCenter: { value: new THREE.Vector2(17.0, -10.5) }
+    };
+
+    const oceanGeo = new THREE.PlaneGeometry(340, 340, 180, 180);
+    oceanGeo.rotateX(-Math.PI / 2);
+
+    const oceanMat = new THREE.ShaderMaterial({
+      uniforms: oceanUniforms,
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying float vCrest;
+
+        vec3 gerstnerWave(vec4 wave, float speed, vec3 p, inout vec3 tangent, inout vec3 binormal) {
+          float steepness = wave.z;
+          float wavelength = wave.w;
+          float k = 6.2831853 / wavelength;
+          float c = sqrt(9.8 / k) * speed;
+          vec2 d = normalize(wave.xy);
+          float f = k * (dot(d, p.xz) - c * uTime);
+          float a = steepness / k;
+
+          float cosF = cos(f);
+          float sinF = sin(f);
+          float wa = k * a;
+
+          tangent += vec3(
+            -d.x * d.x * wa * sinF,
+             d.x * wa * cosF,
+            -d.x * d.y * wa * sinF
+          );
+          binormal += vec3(
+            -d.x * d.y * wa * sinF,
+             d.y * wa * cosF,
+            -d.y * d.y * wa * sinF
+          );
+
+          return vec3(d.x * (a * cosF), a * sinF, d.y * (a * cosF));
+        }
+
+        void main() {
+          vec3 p = position;
+          vec3 tangent = vec3(1.0, 0.0, 0.0);
+          vec3 binormal = vec3(0.0, 0.0, 1.0);
+          vec3 disp = vec3(0.0);
+
+          disp += gerstnerWave(vec4(0.84, -0.54, 0.34, 42.0), 1.05, p, tangent, binormal);
+          disp += gerstnerWave(vec4(0.94, -0.34, 0.28, 25.0), 1.15, p, tangent, binormal);
+          disp += gerstnerWave(vec4(0.65, -0.76, 0.22, 16.5), 1.25, p, tangent, binormal);
+          disp += gerstnerWave(vec4(0.98,  0.18, 0.16, 11.2), 1.35, p, tangent, binormal);
+          disp += gerstnerWave(vec4(0.42, -0.91, 0.12,  7.8), 1.45, p, tangent, binormal);
+          disp += gerstnerWave(vec4(0.78, -0.62, 0.09,  4.9), 1.60, p, tangent, binormal);
+
+          // Attenuate wave amplitude slightly near far horizon to avoid silhouette aliasing
+          float distFade = 1.0 - smoothstep(110.0, 170.0, length(p.xz));
+          vec3 finalPos = p + disp * mix(0.35, 1.0, distFade);
+
+          vec4 wp = modelMatrix * vec4(finalPos, 1.0);
+          vWorldPos = wp.xyz;
+          vNormal = normalize(cross(binormal, tangent));
+          vCrest = disp.y;
+
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform float uLightning;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec3 uBeamOrigin;
+        uniform vec3 uBeamDir;
+        uniform vec3 uBoatLightPos;
+        uniform vec2 uRockCenter;
+
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying float vCrest;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 3; i++) {
+            v += a * noise(p);
+            p = p * 2.07 + vec2(13.1, 7.7);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 V = normalize(cameraPosition - vWorldPos);
+
+          // High-frequency wind capillary ripples perturbing the wave normal
+          vec2 uv1 = vWorldPos.xz * 0.28 + vec2(-uTime * 0.72, uTime * 0.44);
+          vec2 uv2 = vWorldPos.xz * 0.62 + vec2(-uTime * 1.15, -uTime * 0.55);
+          float r1 = noise(uv1) - 0.5;
+          float r2 = noise(uv2) - 0.5;
+          vec3 N = normalize(vNormal + vec3(r1 * 0.18 + r2 * 0.12, 0.0, r2 * 0.18 - r1 * 0.12));
+
+          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+
+          // Deep storm sea base & translucent emerald-teal crests
+          vec3 deepCol = vec3(0.012, 0.042, 0.068);
+          vec3 shallowCol = vec3(0.032, 0.115, 0.145);
+          vec3 skyRefl = vec3(0.085, 0.145, 0.215) + vec3(0.38, 0.52, 0.72) * uLightning;
+
+          float crestFactor = smoothstep(-1.0, 3.2, vCrest);
+          vec3 col = mix(deepCol, shallowCol, crestFactor * 0.75);
+
+          // Moonlit specular glints
+          vec3 moonDir = normalize(vec3(-0.45, 0.38, -0.80));
+          vec3 Hmoon = normalize(moonDir + V);
+          float moonSpec = pow(max(dot(N, Hmoon), 0.0), 75.0);
+          col += vec3(0.45, 0.62, 0.80) * moonSpec * (0.55 + uLightning * 1.8);
+
+          // Fresnel sky reflection
+          col = mix(col, skyRefl, fresnel * 0.62);
+
+          // Sweeping lighthouse beam illumination on the water surface
+          vec3 toWater = vWorldPos - uBeamOrigin;
+          float distToBeamOrigin = length(toWater);
+          vec3 beamRay = toWater / max(distToBeamOrigin, 0.001);
+          vec3 bDir = normalize(uBeamDir);
+          // Compare horizontal azimuth primarily so the beam paints a dramatic path across the sea
+          float coneAlign = dot(beamRay, bDir);
+          float horizAlign = dot(normalize(vec3(beamRay.x, 0.0, beamRay.z)), normalize(vec3(bDir.x, 0.0, bDir.z)));
+          float beamMask = smoothstep(0.86, 0.985, horizAlign) * smoothstep(0.65, 0.94, coneAlign);
+          float beamAtten = exp(-distToBeamOrigin * 0.0115);
+          vec3 Lbeam = normalize(uBeamOrigin - vWorldPos);
+          vec3 Hbeam = normalize(Lbeam + V);
+          float beamSpec = pow(max(dot(N, Hbeam), 0.0), 36.0);
+          float beamDiff = max(dot(N, Lbeam), 0.0);
+          vec3 beamColor = vec3(1.0, 0.88, 0.62);
+          col += beamColor * beamMask * beamAtten * (beamDiff * 0.55 + beamSpec * 2.4 + 0.18);
+
+          // Warm amber reflection from the small boat's lantern
+          vec3 toBoat = uBoatLightPos - vWorldPos;
+          float boatDist = length(toBoat);
+          float boatAtten = 1.0 / (1.0 + boatDist * boatDist * 0.085);
+          vec3 Lboat = toBoat / max(boatDist, 0.001);
+          vec3 Hboat = normalize(Lboat + V);
+          float boatSpec = pow(max(dot(N, Hboat), 0.0), 28.0);
+          col += vec3(1.0, 0.62, 0.22) * boatAtten * (0.45 + boatSpec * 2.6);
+
+          // Wave-crest whitecaps & wind-blown foam streaks
+          float foamNoise = fbm(vWorldPos.xz * 0.22 + vec2(-uTime * 0.35, uTime * 0.22));
+          float crestFoam = smoothstep(1.55, 3.35, vCrest + (foamNoise - 0.5) * 1.45);
+          float streakNoise = fbm(vec2(vWorldPos.x * 0.12 - uTime * 0.25, vWorldPos.z * 0.45 + uTime * 0.18));
+          float windStreaks = smoothstep(0.66, 0.86, streakNoise) * 0.25;
+
+          // Churning whitewater surf around the rocky headland & outer reef rocks
+          float dMainRock = length((vWorldPos.xz - uRockCenter) * vec2(0.82, 1.05));
+          float dReef1 = length(vWorldPos.xz - vec2(4.5, -2.5));
+          float dReef2 = length(vWorldPos.xz - vec2(9.2, 4.2));
+          float dRock = min(dMainRock, min(dReef1 + 7.5, dReef2 + 8.5));
+          float surfPulse = 0.5 + 0.5 * sin(dRock * 0.9 - uTime * 2.8 + foamNoise * 3.0);
+          float rockFoam = smoothstep(19.5, 11.2, dRock) * (0.45 + 0.55 * foamNoise) * (0.55 + 0.45 * surfPulse);
+
+          float totalFoam = clamp(crestFoam * 0.85 + windStreaks + rockFoam * 1.25, 0.0, 1.0);
+          vec3 foamCol = vec3(0.56, 0.68, 0.76) * (0.62 + uLightning * 0.9)
+                       + beamColor * beamMask * beamAtten * 0.95;
+          col = mix(col, foamCol, totalFoam);
+
+          // Exponential distance fog
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+          vec3 dynFog = uFogColor + vec3(0.16, 0.24, 0.34) * uLightning * 0.45;
+          col = mix(col, dynFog, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
+    scene.add(oceanMesh);
+
+    // =========================================================================
+    // 6. ROCKY POINT, SEA STACKS & LIGHTHOUSE
+    // =========================================================================
+    const headlandGroup = new THREE.Group();
+    scene.add(headlandGroup);
+
+    // Deterministic pseudo-random helper for sculpting rocks
+    function hash3(x, y, z) {
+      const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453;
+      return s - Math.floor(s);
+    }
+
+    function createBasaltRock(radiusX, radiusY, radiusZ, detail, seed, flatTop = false) {
+      const geo = new THREE.IcosahedronGeometry(1, detail);
+      const pos = geo.attributes.position;
+      const v = new THREE.Vector3();
+
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i);
+        const nx = v.x, ny = v.y, nz = v.z;
+
+        // Multi-frequency angular crag displacement
+        const n1 = Math.sin(nx * 2.8 + seed) * Math.cos(nz * 2.6 - seed * 0.7) * 0.24;
+        const n2 = Math.sin((nx + ny) * 5.7 + seed * 1.9) * Math.cos((nz - ny) * 5.2) * 0.13;
+        const n3 = (hash3(Math.round(nx * 6 + seed), Math.round(ny * 6), Math.round(nz * 6)) - 0.5) * 0.14;
+        const scale = 1.0 + n1 + n2 + n3;
+
+        let x = nx * radiusX * scale;
+        let y = ny * radiusY * scale;
+        let z = nz * radiusZ * scale;
+
+        // Taper outward toward base so rock sits solidly in the sea
+        if (ny < 0) {
+          const flare = 1.0 + (-ny) * 0.42;
+          x *= flare;
+          z *= flare;
+        }
+        // Optional flattened plateau for lighthouse foundation
+        if (flatTop && y > radiusY * 0.58) {
+          y = radiusY * 0.58 + (y - radiusY * 0.58) * 0.18;
+        }
+        pos.setXYZ(i, x, y, z);
+      }
+
+      geo.computeVertexNormals();
+      // Add subtle vertex colors: wet dark lower basalt, slate-charcoal upper crags
+      const colors = new Float32Array(pos.count * 3);
+      for (let i = 0; i < pos.count; i++) {
+        const y = pos.getY(i);
+        const hNorm = THREE.MathUtils.clamp((y + radiusY * 0.4) / (radiusY * 1.4), 0, 1);
+        const jitter = (hash3(i * 0.13, seed, y) - 0.5) * 0.04;
+        const r = THREE.MathUtils.lerp(0.055, 0.135, hNorm) + jitter;
+        const g = THREE.MathUtils.lerp(0.072, 0.155, hNorm) + jitter;
+        const b = THREE.MathUtils.lerp(0.095, 0.185, hNorm) + jitter;
+        colors[i * 3] = r;
+        colors[i * 3 + 1] = g;
+        colors[i * 3 + 2] = b;
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      return geo;
+    }
+
+    const wetRockMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.42,
+      metalness: 0.14,
+      flatShading: true
+    });
+
+    // Main craggy promontory under the lighthouse
+    const mainCliff = new THREE.Mesh(createBasaltRock(14.5, 11.2, 12.2, 3, 1.4, true), wetRockMat);
+    mainCliff.position.set(17.0, 2.2, -10.5);
+    headlandGroup.add(mainCliff);
+
+    // Secondary ridge extending behind & to the right
+    const backRidge = new THREE.Mesh(createBasaltRock(16.0, 9.5, 11.0, 3, 4.7, false), wetRockMat);
+    backRidge.position.set(28.5, 0.6, -16.5);
+    backRidge.rotation.y = 0.4;
+    headlandGroup.add(backRidge);
+
+    // Windward shoulder jutting into the crashing swell
+    const frontLedge = new THREE.Mesh(createBasaltRock(8.5, 5.4, 7.6, 2, 7.2, false), wetRockMat);
+    frontLedge.position.set(8.2, -0.5, -5.8);
+    headlandGroup.add(frontLedge);
+
+    // Jagged outer sea stacks & wave-breaker reef rocks
+    const seaStacks = [
+      { rx: 3.8, ry: 4.8, rz: 3.4, x:  4.5, y: -0.9, z: -2.5, seed: 11.3 },
+      { rx: 3.2, ry: 3.3, rz: 3.0, x:  9.2, y: -1.1, z:  4.2, seed: 15.8 },
+      { rx: 4.6, ry: 3.8, rz: 3.8, x: 14.5, y: -1.4, z:  1.6, seed: 19.1 },
+      { rx: 2.5, ry: 2.7, rz: 2.2, x:  1.8, y: -1.5, z: -6.8, seed: 23.4 },
+      { rx: 5.5, ry: 4.4, rz: 4.8, x: 24.5, y: -0.8, z: -3.2, seed: 28.9 }
+    ];
+    for (const s of seaStacks) {
+      const m = new THREE.Mesh(createBasaltRock(s.rx, s.ry, s.rz, 2, s.seed, false), wetRockMat);
+      m.position.set(s.x, s.y, s.z);
+      headlandGroup.add(m);
+    }
+
+    // --- Procedural weathered lighthouse tower texture ---
+    function createLighthouseTexture() {
+      const w = 512, h = 512;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+
+      // Base weathered off-white masonry
+      ctx.fillStyle = '#d6d4cc';
+      ctx.fillRect(0, 0, w, h);
+
+      // Classic maritime crimson-red horizontal daymark bands
+      ctx.fillStyle = '#8b2323';
+      ctx.fillRect(0, h * 0.16, w, h * 0.20);
+      ctx.fillRect(0, h * 0.56, w, h * 0.21);
+
+      // Stone block joints & weathering streaks
+      ctx.strokeStyle = 'rgba(20, 26, 34, 0.16)';
+      ctx.lineWidth = 1.5;
+      const rows = 26;
+      const rowH = h / rows;
+      for (let r = 0; r < rows; r++) {
+        const y = r * rowH;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+        const cols = 12;
+        const offset = (r % 2) * (w / cols) * 0.5;
+        for (let c = 0; c < cols; c++) {
+          const x = (c * (w / cols) + offset) % w;
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(x, y + rowH);
+          ctx.stroke();
+        }
+      }
+
+      // Rain & salt-spray grime streaks near bottom and seams
+      for (let i = 0; i < 240; i++) {
+        const x = Math.random() * w;
+        const y = Math.random() * h;
+        const len = 18 + Math.random() * 65;
+        ctx.fillStyle = `rgba(18, 28, 36, ${0.03 + Math.random() * 0.08})`;
+        ctx.fillRect(x, y, 2 + Math.random() * 4, len);
+      }
+
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0.0, 'rgba(12, 18, 25, 0.18)');
+      grad.addColorStop(0.75, 'rgba(12, 18, 25, 0.05)');
+      grad.addColorStop(1.0, 'rgba(10, 16, 22, 0.48)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // --- Lighthouse assembly ---
+    const lighthousePos = new THREE.Vector3(16.0, 8.6, -10.5);
+    const lighthouseGroup = new THREE.Group();
+    lighthouseGroup.position.copy(lighthousePos);
+    scene.add(lighthouseGroup);
+
+    const stoneMat = new THREE.MeshStandardMaterial({
+      color: 0x3b444e,
+      roughness: 0.85,
+      metalness: 0.08
+    });
+    const darkIronMat = new THREE.MeshStandardMaterial({
+      color: 0x1b222a,
+      roughness: 0.5,
+      metalness: 0.65
+    });
+    const copperMat = new THREE.MeshStandardMaterial({
+      color: 0x2a4542,
+      roughness: 0.45,
+      metalness: 0.55
+    });
+    const warmWindowMat = new THREE.MeshBasicMaterial({
+      color: 0xffb85c
+    });
+
+    // Heavy stone plinth anchored into the cliff
+    const plinth = new THREE.Mesh(new THREE.CylinderGeometry(4.4, 5.2, 3.2, 16), stoneMat);
+    plinth.position.y = -0.2;
+    lighthouseGroup.add(plinth);
+
+    // Main tapered lighthouse tower
+    const towerMat = new THREE.MeshStandardMaterial({
+      map: createLighthouseTexture(),
+      roughness: 0.78,
+      metalness: 0.06
+    });
+    const tower = new THREE.Mesh(new THREE.CylinderGeometry(2.35, 3.75, 16.5, 24), towerMat);
+    tower.position.y = 9.6;
+    lighthouseGroup.add(tower);
+
+    // Small warm-lit tower windows facing seaward
+    for (let i = 0; i < 3; i++) {
+      const wy = 5.0 + i * 4.4;
+      const angle = -2.35 + (i % 2) * 0.55;
+      const r = THREE.MathUtils.lerp(3.55, 2.55, i / 2.5);
+      const winFrame = new THREE.Mesh(new THREE.BoxGeometry(0.68, 1.05, 0.35), darkIronMat);
+      winFrame.position.set(Math.cos(angle) * r, wy, Math.sin(angle) * r);
+      winFrame.rotation.y = -angle + Math.PI / 2;
+      lighthouseGroup.add(winFrame);
+
+      const winPane = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.80), warmWindowMat);
+      winPane.position.set(Math.cos(angle) * (r + 0.19), wy, Math.sin(angle) * (r + 0.19));
+      winPane.rotation.y = -angle + Math.PI / 2;
+      lighthouseGroup.add(winPane);
+    }
+
+    // Corbeled gallery deck
+    const corbel = new THREE.Mesh(new THREE.CylinderGeometry(3.25, 2.38, 1.15, 24), stoneMat);
+    corbel.position.y = 18.2;
+    lighthouseGroup.add(corbel);
+
+    const galleryDeck = new THREE.Mesh(new THREE.CylinderGeometry(3.35, 3.35, 0.35, 24), darkIronMat);
+    galleryDeck.position.y = 18.9;
+    lighthouseGroup.add(galleryDeck);
+
+    // Gallery iron railing
+    const railRing = new THREE.Mesh(new THREE.TorusGeometry(3.22, 0.06, 8, 28), darkIronMat);
+    railRing.rotation.x = Math.PI / 2;
+    railRing.position.y = 19.95;
+    lighthouseGroup.add(railRing);
+
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 1.05, 6), darkIronMat);
+      post.position.set(Math.cos(a) * 3.22, 19.45, Math.sin(a) * 3.22);
+      lighthouseGroup.add(post);
+    }
+
+    // Lantern room parapet, glass cylinder, vertical mullions
+    const parapet = new THREE.Mesh(new THREE.CylinderGeometry(2.15, 2.22, 1.1, 20), darkIronMat);
+    parapet.position.y = 19.6;
+    lighthouseGroup.add(parapet);
+
+    const lanternGlass = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.05, 2.05, 2.45, 20, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffe4a8,
+        transparent: true,
+        opacity: 0.34,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
+    lanternGlass.position.y = 21.35;
+    lighthouseGroup.add(lanternGlass);
+
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const mullion = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 2.55, 6), darkIronMat);
+      mullion.position.set(Math.cos(a) * 2.08, 21.35, Math.sin(a) * 2.08);
+      lighthouseGroup.add(mullion);
+    }
+
+    // Copper cupola dome & lightning spire
+    const domeBase = new THREE.Mesh(new THREE.CylinderGeometry(2.25, 2.25, 0.28, 20), darkIronMat);
+    domeBase.position.y = 22.65;
+    lighthouseGroup.add(domeBase);
+
+    const cupola = new THREE.Mesh(
+      new THREE.SphereGeometry(2.15, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      copperMat
+    );
+    cupola.position.y = 22.65;
+    lighthouseGroup.add(cupola);
+
+    const finial = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.14, 1.85, 8), darkIronMat);
+    finial.position.y = 25.4;
+    lighthouseGroup.add(finial);
+
+    // Keeper's cottage tucked in the lee of the tower
+    const cottageGroup = new THREE.Group();
+    cottageGroup.position.set(4.5, 1.1, -2.4);
+    cottageGroup.rotation.y = -0.35;
+    lighthouseGroup.add(cottageGroup);
+
+    const cottageBody = new THREE.Mesh(
+      new THREE.BoxGeometry(5.6, 3.2, 4.0),
+      new THREE.MeshStandardMaterial({ color: 0x8e9398, roughness: 0.88 })
+    );
+    cottageBody.position.y = 1.6;
+    cottageGroup.add(cottageBody);
+
+    const roofGeo = new THREE.ConeGeometry(4.4, 2.2, 4);
+    roofGeo.rotateY(Math.PI / 4);
+    roofGeo.scale(1.12, 1.0, 0.82);
+    const cottageRoof = new THREE.Mesh(
+      roofGeo,
+      new THREE.MeshStandardMaterial({ color: 0x262e36, roughness: 0.8 })
+    );
+    cottageRoof.position.y = 4.25;
+    cottageGroup.add(cottageRoof);
+
+    // Warm glowing cottage windows
+    const cottageWin1 = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.0), warmWindowMat);
+    cottageWin1.position.set(-1.3, 1.7, 2.02);
+    cottageGroup.add(cottageWin1);
+
+    const cottageWin2 = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.0), warmWindowMat);
+    cottageWin2.position.set(1.1, 1.7, 2.02);
+    cottageGroup.add(cottageWin2);
+
+    const cottageLight = new THREE.PointLight(0xffa448, 8, 18, 1.7);
+    cottageLight.position.set(0, 2.0, 3.2);
+    cottageGroup.add(cottageLight);
+
+    // --- Rotating Fresnel Lens & Volumetric Sweeping Beam ---
+    const beamPivot = new THREE.Group();
+    beamPivot.position.set(0, 21.35, 0);
+    lighthouseGroup.add(beamPivot);
+
+    // Glowing Fresnel core inside lantern room
+    const lensCore = new THREE.Mesh(
+      new THREE.SphereGeometry(0.92, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xfff8dc })
+    );
+    beamPivot.add(lensCore);
+
+    // Atmospheric halo sprite around the lantern
+    const lanternHalo = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: glowTex,
+        color: 0xffdf9e,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    lanternHalo.scale.set(11.5, 11.5, 1);
+    beamPivot.add(lanternHalo);
+
+    // Custom volumetric light beam shader (soft edges, animated fog/rain wisps)
+    const beamUniforms = {
+      uTime: { value: 0 },
+      uColor: { value: new THREE.Color(0xffe6a8) },
+      uIntensity: { value: 1.0 }
+    };
+
+    function createBeamCone(length, farRadius, nearRadius, opacityScale) {
+      const geo = new THREE.CylinderGeometry(nearRadius, farRadius, length, 32, 16, true);
+      // Orient cone so apex is at origin and extends along +Z (tilted slightly down)
+      geo.translate(0, -length / 2, 0);
+      geo.rotateX(-Math.PI / 2);
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        uniforms: {
+          uTime: beamUniforms.uTime,
+          uColor: beamUniforms.uColor,
+          uOpacity: { value: opacityScale }
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vNormalWorld;
+          varying vec3 vViewDir;
+          varying vec3 vWorldPos;
+          void main() {
+            vUv = uv;
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            vNormalWorld = normalize(mat3(modelMatrix) * normal);
+            vViewDir = normalize(cameraPosition - wp.xyz);
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform vec3 uColor;
+          uniform float uOpacity;
+          varying vec2 vUv;
+          varying vec3 vNormalWorld;
+          varying vec3 vViewDir;
+          varying vec3 vWorldPos;
+
+          float hash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          }
+          float noise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+              mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+              f.y
+            );
+          }
+
+          void main() {
+            // vUv.y = 1 near lantern, 0 at far end
+            float distAlong = 1.0 - vUv.y;
+            float nearFade = smoothstep(0.0, 0.05, distAlong);
+            float farFade = pow(1.0 - distAlong, 1.65);
+
+            // Soft cylindrical edge falloff so cone never shows hard geometric silhouette
+            float facing = abs(dot(normalize(vNormalWorld), normalize(vViewDir)));
+            float edgeSoft = pow(facing, 1.75);
+
+            // Drifting fog & rain wisps catching the beam
+            float fog1 = noise(vWorldPos.xz * 0.065 + vec2(uTime * 0.25, -uTime * 0.18));
+            float fog2 = noise(vec2(vWorldPos.x * 0.14 - uTime * 0.9, vWorldPos.y * 0.18 + uTime * 1.4));
+            float mistMod = 0.62 + 0.38 * fog1 + 0.18 * fog2;
+
+            float alpha = nearFade * farFade * edgeSoft * mistMod * uOpacity;
+            gl_FragColor = vec4(uColor * (1.15 - distAlong * 0.35), alpha);
+          }
+        `
+      });
+      return new THREE.Mesh(geo, mat);
+    }
+
+    // Primary beam (outer atmospheric scatter + bright inner core)
+    const primaryBeamGroup = new THREE.Group();
+    primaryBeamGroup.rotation.x = 0.14; // slight downward tilt across the sea
+    beamPivot.add(primaryBeamGroup);
+
+    primaryBeamGroup.add(createBeamCone(155, 22.0, 0.9, 0.24));
+    primaryBeamGroup.add(createBeamCone(118, 10.5, 0.65, 0.30));
+
+    // Subtle opposing secondary lobe (classic dual-optic Fresnel balance)
+    const secondaryBeamGroup = new THREE.Group();
+    secondaryBeamGroup.rotation.y = Math.PI;
+    secondaryBeamGroup.rotation.x = 0.12;
+    beamPivot.add(secondaryBeamGroup);
+    secondaryBeamGroup.add(createBeamCone(110, 15.0, 0.8, 0.13));
+
+    // Real SpotLight synchronized to primary beam so rocks, spray, and boat illuminate as it sweeps
+    const beamSpot = new THREE.SpotLight(0xffe1a0, 180, 150, 0.36, 0.65, 1.25);
+    beamSpot.position.set(0, 0, 0);
+    const beamSpotTarget = new THREE.Object3D();
+    beamSpotTarget.position.set(0, -14, 95);
+    beamPivot.add(beamSpot);
+    beamPivot.add(beamSpotTarget);
+    beamSpot.target = beamSpotTarget;
+
+    // Warm local lantern spill onto gallery & dome
+    const lanternLocalLight = new THREE.PointLight(0xffcf82, 16, 22, 1.6);
+    beamPivot.add(lanternLocalLight);
+
+    // Start beam sweeping from a dramatic hero angle right on frame 0
+    beamPivot.rotation.y = -1.68;
+
+    // =========================================================================
+    // 7. SMALL BOAT RIDING THE SWELL TOWARD THE LIGHT
+    // =========================================================================
+    const boatGroup = new THREE.Group();
+    scene.add(boatGroup);
+
+    const hullWoodMat = new THREE.MeshStandardMaterial({
+      color: 0x3b261b,
+      roughness: 0.65,
+      metalness: 0.08
+    });
+    const hullStripeMat = new THREE.MeshStandardMaterial({
+      color: 0x7b2c25,
+      roughness: 0.6,
+      metalness: 0.08
+    });
+    const deckWoodMat = new THREE.MeshStandardMaterial({
+      color: 0x5c402c,
+      roughness: 0.78,
+      metalness: 0.05
+    });
+    const cabinMat = new THREE.MeshStandardMaterial({
+      color: 0x9aa09a,
+      roughness: 0.75,
+      metalness: 0.05
+    });
+
+    // Sculpted curved wooden boat hull (oriented with bow along +Z)
+    function createBoatHullGeometry() {
+      const len = 5.4;
+      const halfBeam = 1.18;
+      const depth = 1.05;
+      const segL = 16;
+      const segV = 8;
+
+      const positions = [];
+      const indices = [];
+
+      // Cross-sections from stern (-len/2) to bow (+len/2)
+      for (let i = 0; i <= segL; i++) {
+        const u = i / segL; // 0 = stern, 1 = bow
+        const z = (u - 0.5) * len;
+
+        // Beam profile: tapers to sharp bow, slightly narrower at transom
+        const beamProfile = Math.sin(Math.pow(u, 0.78) * Math.PI);
+        const sternWidth = (1.0 - u) * (1.0 - u) * 0.58;
+        const w = halfBeam * Math.min(1.0, beamProfile * 1.06 + sternWidth);
+
+        // Sheer line rises gracefully at bow & slightly at stern
+        const sheerY = 0.45 + Math.pow(u, 2.4) * 0.52 + Math.pow(1.0 - u, 2.2) * 0.14;
+        const keelY = -depth * (0.45 + 0.55 * Math.sin(u * Math.PI * 0.85));
+
+        for (let j = 0; j <= segV; j++) {
+          const v = j / segV; // 0 = port gunwale, 0.5 = keel, 1 = starboard gunwale
+          const s = (v - 0.5) * 2.0; // -1 .. 1
+          const absS = Math.abs(s);
+
+          // Flared hull cross-section
+          const x = Math.sign(s) * Math.pow(absS, 0.78) * w;
+          const y = THREE.MathUtils.lerp(keelY, sheerY, Math.pow(absS, 1.45));
+          positions.push(x, y, z);
+        }
+      }
+
+      const row = segV + 1;
+      for (let i = 0; i < segL; i++) {
+        for (let j = 0; j < segV; j++) {
+          const a = i * row + j;
+          const b = (i + 1) * row + j;
+          const c = (i + 1) * row + (j + 1);
+          const d = i * row + (j + 1);
+          indices.push(a, b, d);
+          indices.push(b, c, d);
+        }
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+      return geo;
+    }
+
+    const boatModel = new THREE.Group();
+    boatGroup.add(boatModel);
+
+    const hullMesh = new THREE.Mesh(createBoatHullGeometry(), hullWoodMat);
+    boatModel.add(hullMesh);
+
+    // Gunwale trim & deck
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(1.95, 0.14, 4.1), deckWoodMat);
+    deck.position.set(0, 0.42, -0.15);
+    boatModel.add(deck);
+
+    const bowDeck = new THREE.Mesh(new THREE.ConeGeometry(1.05, 1.65, 4), hullStripeMat);
+    bowDeck.rotation.x = Math.PI / 2;
+    bowDeck.rotation.z = Math.PI / 4;
+    bowDeck.scale.set(0.95, 1.0, 0.22);
+    bowDeck.position.set(0, 0.68, 1.9);
+    boatModel.add(bowDeck);
+
+    // Small sturdy pilothouse / cabin
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.38, 1.18, 1.55), cabinMat);
+    cabin.position.set(0, 1.04, -0.35);
+    boatModel.add(cabin);
+
+    const cabinRoof = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.14, 1.78), hullStripeMat);
+    cabinRoof.position.set(0, 1.68, -0.32);
+    boatModel.add(cabinRoof);
+
+    // Warm glowing cabin portholes & front wheelhouse window
+    const winFront = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.46), warmWindowMat);
+    winFront.position.set(0, 1.22, 0.435);
+    boatModel.add(winFront);
+
+    const winPort = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.42), warmWindowMat);
+    winPort.position.set(-0.70, 1.20, -0.35);
+    winPort.rotation.y = -Math.PI / 2;
+    boatModel.add(winPort);
+
+    const winStbd = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.42), warmWindowMat);
+    winStbd.position.set(0.70, 1.20, -0.35);
+    winStbd.rotation.y = Math.PI / 2;
+    boatModel.add(winStbd);
+
+    // Mast, cross-arm & swaying bow/mast lantern
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.075, 3.25, 8), deckWoodMat);
+    mast.position.set(0, 2.25, 0.62);
+    mast.rotation.x = -0.06;
+    boatModel.add(mast);
+
+    const yardArm = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1.35, 6), deckWoodMat);
+    yardArm.rotation.z = Math.PI / 2;
+    yardArm.position.set(0, 3.05, 0.56);
+    boatModel.add(yardArm);
+
+    // Warm amber navigation lantern at mast/bow
+    const lanternAnchor = new THREE.Group();
+    lanternAnchor.position.set(0, 3.35, 0.72);
+    boatModel.add(lanternAnchor);
+
+    const lanternBulb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.12, 10, 8),
+      new THREE.MeshBasicMaterial({ color: 0xffd27a })
+    );
+    lanternAnchor.add(lanternBulb);
+
+    const boatLanternGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: glowTex,
+        color: 0xffa844,
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    boatLanternGlow.scale.set(2.4, 2.4, 1);
+    lanternAnchor.add(boatLanternGlow);
+
+    const boatLight = new THREE.PointLight(0xff9c38, 12, 20, 1.6);
+    lanternAnchor.add(boatLight);
+
+    // Boat navigation state: rides the swell steadily toward the lighthouse point
+    const boatStart = new THREE.Vector3(-25.0, 0, 22.0);
+    const boatEnd = new THREE.Vector3(-2.5, 0, 3.2);
+    const boatHeadingDir = new THREE.Vector3().subVectors(boatEnd, boatStart).normalize();
+    const boatBaseYaw = Math.atan2(boatHeadingDir.x, boatHeadingDir.z);
+    const boatState = {
+      x: -16.0,
+      z: 14.5,
+      progress: 0.36,
+      smoothY: 0,
+      smoothPitch: 0,
+      smoothRoll: 0,
+      smoothYaw: boatBaseYaw
+    };
+
+    // =========================================================================
+    // 8. WAVE-SMASH SPRAY PLUMES & BOAT WAKE (CUSTOM SHADER PARTICLE SYSTEM)
+    // =========================================================================
+    const SPRAY_COUNT = 950;
+    const sprayPositions = new Float32Array(SPRAY_COUNT * 3);
+    const sprayVelocities = new Float32Array(SPRAY_COUNT * 3);
+    const sprayAges = new Float32Array(SPRAY_COUNT);
+    const sprayLifes = new Float32Array(SPRAY_COUNT);
+    const spraySizes = new Float32Array(SPRAY_COUNT);
+    const sprayAlphas = new Float32Array(SPRAY_COUNT);
+
+    let sprayCursor = 0;
+
+    function spawnSprayParticle(x, y, z, vx, vy, vz, life, size) {
+      const idx = sprayCursor;
+      sprayCursor = (sprayCursor + 1) % SPRAY_COUNT;
+      sprayPositions[idx * 3] = x;
+      sprayPositions[idx * 3 + 1] = y;
+      sprayPositions[idx * 3 + 2] = z;
+      sprayVelocities[idx * 3] = vx;
+      sprayVelocities[idx * 3 + 1] = vy;
+      sprayVelocities[idx * 3 + 2] = vz;
+      sprayAges[idx] = 0;
+      sprayLifes[idx] = life;
+      spraySizes[idx] = size;
+      sprayAlphas[idx] = 0.0;
+    }
+
+    // Impact zones along the windward side of the rocky point & outer sea stacks
+    const IMPACT_ZONES = [
+      { x:  4.2, z: -2.2, scale: 1.25, cooldown: 0 },
+      { x:  8.2, z: -5.4, scale: 1.45, cooldown: 0.6 },
+      { x:  9.0, z:  4.0, scale: 1.15, cooldown: 1.1 },
+      { x: 12.2, z: -0.6, scale: 1.35, cooldown: 0.3 },
+      { x: 14.2, z:  1.8, scale: 1.10, cooldown: 1.5 },
+      { x:  5.8, z: -7.6, scale: 1.20, cooldown: 0.9 }
+    ];
+
+    function triggerWaveSmash(zone, intensity) {
+      const count = Math.floor((14 + intensity * 22) * zone.scale);
+      for (let i = 0; i < count; i++) {
+        const spreadX = (Math.random() - 0.5) * 4.2 * zone.scale;
+        const spreadZ = (Math.random() - 0.5) * 4.2 * zone.scale;
+        // Dramatic upward + windward-swept explosion
+        const upVel = (5.2 + Math.random() * 7.8) * (0.65 + intensity * 0.65) * zone.scale;
+        const vx = 2.8 + (Math.random() - 0.35) * 4.5;
+        const vz = -1.6 + (Math.random() - 0.5) * 4.0;
+        const life = 1.6 + Math.random() * 2.1;
+        const size = (4.5 + Math.random() * 6.5) * zone.scale;
+        spawnSprayParticle(
+          zone.x + spreadX,
+          0.3 + Math.random() * 1.4,
+          zone.z + spreadZ,
+          vx,
+          upVel,
+          vz,
+          life,
+          size
+        );
+      }
+    }
+
+    // Pre-seed spray plumes so frame 0 immediately looks mid-storm
+    for (let k = 0; k < 260; k++) {
+      const z = IMPACT_ZONES[k % IMPACT_ZONES.length];
+      const age = Math.random() * 2.2;
+      const life = 1.8 + Math.random() * 1.8;
+      const vy0 = 6.0 + Math.random() * 7.5;
+      const vx0 = 2.6 + (Math.random() - 0.35) * 3.5;
+      const vz0 = -1.4 + (Math.random() - 0.5) * 3.2;
+      const px = z.x + (Math.random() - 0.5) * 4.5 + vx0 * age;
+      const py = Math.max(-0.5, 0.5 + vy0 * age - 0.5 * 5.2 * age * age);
+      const pz = z.z + (Math.random() - 0.5) * 4.5 + vz0 * age;
+      spawnSprayParticle(px, py, pz, vx0, vy0 - 5.2 * age, vz0, life, 5.5 + Math.random() * 6.5);
+      const idx = (sprayCursor - 1 + SPRAY_COUNT) % SPRAY_COUNT;
+      sprayAges[idx] = age;
+    }
+
+    const sprayGeo = new THREE.BufferGeometry();
+    sprayGeo.setAttribute('position', new THREE.BufferAttribute(sprayPositions, 3));
+    sprayGeo.setAttribute('aSize', new THREE.BufferAttribute(spraySizes, 1));
+    sprayGeo.setAttribute('aAlpha', new THREE.BufferAttribute(sprayAlphas, 1));
+
+    const sprayUniforms = {
+      uMap: { value: softParticleTex },
+      uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+      uLightning: { value: 0 },
+      uBeamOrigin: { value: new THREE.Vector3(16.0, 29.95, -10.5) },
+      uBeamDir: { value: new THREE.Vector3(-1, -0.15, 0).normalize() }
+    };
+
+    const sprayMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: sprayUniforms,
+      vertexShader: /* glsl */ `
+        attribute float aSize;
+        attribute float aAlpha;
+        uniform float uPixelRatio;
+        varying float vAlpha;
+        varying vec3 vWorldPos;
+        void main() {
+          vAlpha = aAlpha;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vec4 mvPos = viewMatrix * wp;
+          gl_PointSize = aSize * uPixelRatio * (185.0 / max(-mvPos.z, 1.0));
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        uniform float uLightning;
+        uniform vec3 uBeamOrigin;
+        uniform vec3 uBeamDir;
+        varying float vAlpha;
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 tex = texture2D(uMap, gl_PointCoord);
+          if (tex.a * vAlpha < 0.01) discard;
+
+          // Base stormy sea-spray tint + lightning
+          vec3 col = vec3(0.46, 0.58, 0.68) * (0.68 + uLightning * 1.15);
+
+          // Warm illumination when lighthouse beam sweeps through the spray
+          vec3 toP = vWorldPos - uBeamOrigin;
+          float d = length(toP);
+          float align = dot(toP / max(d, 0.001), normalize(uBeamDir));
+          float beamHit = smoothstep(0.84, 0.96, align) * exp(-d * 0.014);
+          col += vec3(1.0, 0.86, 0.58) * beamHit * 1.35;
+
+          gl_FragColor = vec4(col, tex.a * vAlpha * 0.72);
+        }
+      `
+    });
+    const sprayPoints = new THREE.Points(sprayGeo, sprayMat);
+    sprayPoints.frustumCulled = false;
+    scene.add(sprayPoints);
+
+    // =========================================================================
+    // 9. DRIVING WIND-SLANTED RAIN (GPU-DRIVEN LINE SEGMENTS)
+    // =========================================================================
+    const RAIN_COUNT = 2600;
+    const rainBox = new THREE.Vector3(96, 46, 96);
+    const rainSeeds = new Float32Array(RAIN_COUNT * 2 * 3);
+    const rainEnds = new Float32Array(RAIN_COUNT * 2);
+
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      const sx = (Math.random() - 0.5) * rainBox.x;
+      const sy = Math.random() * rainBox.y;
+      const sz = (Math.random() - 0.5) * rainBox.z;
+      const i6 = i * 6;
+      rainSeeds[i6] = sx;
+      rainSeeds[i6 + 1] = sy;
+      rainSeeds[i6 + 2] = sz;
+      rainSeeds[i6 + 3] = sx;
+      rainSeeds[i6 + 4] = sy;
+      rainSeeds[i6 + 5] = sz;
+
+      rainEnds[i * 2] = 0.0;
+      rainEnds[i * 2 + 1] = 1.0;
+    }
+
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(rainSeeds, 3));
+    rainGeo.setAttribute('aEnd', new THREE.BufferAttribute(rainEnds, 1));
+
+    const rainUniforms = {
+      uTime: { value: 0 },
+      uCamPos: { value: camera.position.clone() },
+      uBox: { value: rainBox },
+      uLightning: { value: 0 },
+      uBeamOrigin: { value: new THREE.Vector3(16.0, 29.95, -10.5) },
+      uBeamDir: { value: new THREE.Vector3(-1, -0.15, 0).normalize() }
+    };
+
+    const rainMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: rainUniforms,
+      vertexShader: /* glsl */ `
+        attribute float aEnd;
+        uniform float uTime;
+        uniform vec3 uCamPos;
+        uniform vec3 uBox;
+        varying float vEnd;
+        varying vec3 vWorldPos;
+        void main() {
+          vEnd = aEnd;
+          // Fast driving wind from left-front toward right-back (+x, -y, -z)
+          vec3 vel = vec3(14.0, -34.0, -7.5);
+          vec3 p = position + vel * uTime;
+          // Wrap seamlessly around camera
+          vec3 rel = mod(p - uCamPos + uBox * 0.5, uBox) - uBox * 0.5;
+          vec3 worldPos = uCamPos + rel;
+
+          // Stretch streak along velocity vector
+          vec3 streak = normalize(vel) * (1.85 * aEnd);
+          worldPos += streak;
+          vWorldPos = worldPos;
+
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uLightning;
+        uniform vec3 uBeamOrigin;
+        uniform vec3 uBeamDir;
+        varying float vEnd;
+        varying vec3 vWorldPos;
+        void main() {
+          vec3 toP = vWorldPos - uBeamOrigin;
+          float d = length(toP);
+          float align = dot(toP / max(d, 0.001), normalize(uBeamDir));
+          float inBeam = smoothstep(0.88, 0.98, align) * exp(-d * 0.012);
+
+          vec3 baseCol = vec3(0.32, 0.45, 0.58) * (0.48 + uLightning * 1.4);
+          vec3 beamCol = vec3(1.0, 0.88, 0.62) * inBeam * 1.4;
+          float alpha = (0.13 + inBeam * 0.32 + uLightning * 0.12) * (0.35 + 0.65 * vEnd);
+          gl_FragColor = vec4(baseCol + beamCol, alpha);
+        }
+      `
+    });
+    const rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    rainLines.frustumCulled = false;
+    scene.add(rainLines);
+
+    // =========================================================================
+    // 10. LIGHTNING CONTROLLER & MAIN ANIMATION LOOP
+    // =========================================================================
+    const lightningState = {
+      nextStrike: 4.5,
+      flashTimer: 0,
+      intensity: 0,
+      pattern: 0
+    };
+
+    const beamWorldOrigin = new THREE.Vector3();
+    const beamWorldDir = new THREE.Vector3();
+    const beamWorldQuat = new THREE.Quaternion();
+    const camToLantern = new THREE.Vector3();
+    const boatLightWorld = new THREE.Vector3();
+    const tempFogColor = new THREE.Color();
+
+    let boatInitialized = false;
+    let wakeSpawnAccum = 0;
+    let simTime = 12.0; // Start mid-storm phase so swells are immediately dramatic
+
+    function updateLightning(dt) {
+      lightningState.nextStrike -= dt;
+      if (lightningState.nextStrike <= 0) {
+        lightningState.flashTimer = 0.65;
+        lightningState.pattern = Math.random();
+        lightningState.nextStrike = 6.5 + Math.random() * 8.5;
+        skyUniforms.uLightningDir.value.set(
+          -0.85 + Math.random() * 1.4,
+          0.25 + Math.random() * 0.35,
+          -0.9 + Math.random() * 0.4
+        ).normalize();
+      }
+
+      if (lightningState.flashTimer > 0) {
+        lightningState.flashTimer = Math.max(0, lightningState.flashTimer - dt);
+        const p = 1.0 - lightningState.flashTimer / 0.65;
+        // Double-peak realistic sheet lightning envelope
+        const peak1 = Math.exp(-Math.pow((p - 0.12) * 14.0, 2.0));
+        const peak2 = Math.exp(-Math.pow((p - 0.38) * 10.0, 2.0)) * (0.65 + 0.35 * lightningState.pattern);
+        const tail = Math.exp(-p * 6.5) * 0.25;
+        lightningState.intensity = Math.min(1.0, peak1 + peak2 + tail);
+      } else {
+        lightningState.intensity = 0;
+      }
+
+      const lVal = lightningState.intensity;
+      skyUniforms.uLightning.value = lVal;
+      oceanUniforms.uLightning.value = lVal;
+      sprayUniforms.uLightning.value = lVal;
+      rainUniforms.uLightning.value = lVal;
+      lightningLight.intensity = lVal * 5.2;
+
+      tempFogColor.setRGB(
+        fogColor.r + lVal * 0.14,
+        fogColor.g + lVal * 0.20,
+        fogColor.b + lVal * 0.28
+      );
+      scene.fog.color.copy(tempFogColor);
+    }
+
+    function updateBoat(dt, t) {
+      // Steady determined forward headway toward the lighthouse point
+      boatState.progress += dt * 0.016;
+      if (boatState.progress > 1.0) {
+        boatState.progress -= 1.0;
+      }
+      const baseX = THREE.MathUtils.lerp(boatStart.x, boatEnd.x, boatState.progress);
+      const baseZ = THREE.MathUtils.lerp(boatStart.z, boatEnd.z, boatState.progress);
+      // Slight natural lateral tacking sway
+      const sway = Math.sin(t * 0.28) * 1.1;
+      const wx = baseX - boatHeadingDir.z * sway;
+      const wz = baseZ + boatHeadingDir.x * sway;
+
+      // Sample ocean at 4 hull points (bow, stern, port, starboard)
+      const cosY = Math.cos(boatBaseYaw);
+      const sinY = Math.sin(boatBaseYaw);
+      const bowSample   = sampleOceanAt(wx + sinY * 2.3, wz + cosY * 2.3, t);
+      const sternSample = sampleOceanAt(wx - sinY * 2.3, wz - cosY * 2.3, t);
+      const portSample  = sampleOceanAt(wx - cosY * 1.1, wz + sinY * 1.1, t);
+      const stbdSample  = sampleOceanAt(wx + cosY * 1.1, wz - sinY * 1.1, t);
+      const centerSample = sampleOceanAt(wx, wz, t);
+
+      const targetY = (bowSample.y + sternSample.y + portSample.y + stbdSample.y + centerSample.y) / 5.0 + 0.12;
+      const targetPitch = -Math.atan2(bowSample.y - sternSample.y, 4.6) * 0.92;
+      const targetRoll = Math.atan2(portSample.y - stbdSample.y, 2.2) * 0.85;
+      const targetYaw = boatBaseYaw + Math.sin(t * 0.42) * 0.08;
+
+      const damp = boatInitialized ? 1.0 - Math.exp(-dt * 7.5) : 1.0;
+      boatInitialized = true;
+      boatState.smoothY = THREE.MathUtils.lerp(boatState.smoothY, targetY, damp);
+      boatState.smoothPitch = THREE.MathUtils.lerp(boatState.smoothPitch, targetPitch, damp);
+      boatState.smoothRoll = THREE.MathUtils.lerp(boatState.smoothRoll, targetRoll, damp);
+      boatState.smoothYaw = THREE.MathUtils.lerp(boatState.smoothYaw, targetYaw, damp);
+
+      boatGroup.position.set(wx, boatState.smoothY, wz);
+      boatGroup.rotation.order = 'YXZ';
+      boatGroup.rotation.y = boatState.smoothYaw;
+      boatGroup.rotation.x = boatState.smoothPitch;
+      boatGroup.rotation.z = boatState.smoothRoll;
+
+      // Gentle lantern flicker
+      const flicker = 0.92 + 0.08 * Math.sin(t * 11.3) * Math.cos(t * 7.1);
+      boatLight.intensity = 12.5 * flicker;
+      boatLanternGlow.scale.setScalar(2.35 * flicker);
+
+      lanternAnchor.getWorldPosition(boatLightWorld);
+      oceanUniforms.uBoatLightPos.value.copy(boatLightWorld);
+
+      // Spawn bow spray & stern wake droplets
+      wakeSpawnAccum += dt;
+      if (wakeSpawnAccum > 0.065) {
+        wakeSpawnAccum = 0;
+        const bowX = wx + sinY * 2.5;
+        const bowZ = wz + cosY * 2.5;
+        const sternX = wx - sinY * 2.6;
+        const sternZ = wz - cosY * 2.6;
+
+        // Bow splash when pitching into a crest
+        if (bowSample.y > 0.45) {
+          spawnSprayParticle(
+            bowX + (Math.random() - 0.5) * 0.9,
+            bowSample.y + 0.35,
+            bowZ + (Math.random() - 0.5) * 0.9,
+            (Math.random() - 0.5) * 2.2 + 0.8,
+            1.8 + Math.random() * 2.2,
+            (Math.random() - 0.5) * 2.2 - 0.5,
+            0.85 + Math.random() * 0.5,
+            2.1 + Math.random() * 1.6
+          );
+        }
+        // Stern frothy wake
+        spawnSprayParticle(
+          sternX + (Math.random() - 0.5) * 0.8,
+          sternSample.y + 0.05,
+          sternZ + (Math.random() - 0.5) * 0.8,
+          -sinY * 1.4 + (Math.random() - 0.5) * 0.8,
+          0.35 + Math.random() * 0.5,
+          -cosY * 1.4 + (Math.random() - 0.5) * 0.8,
+          1.2 + Math.random() * 0.7,
+          2.6 + Math.random() * 1.8
+        );
+      }
+    }
+
+    function updateSpray(dt, t) {
+      // Check each rock impact zone for incoming big wave crests
+      for (let i = 0; i < IMPACT_ZONES.length; i++) {
+        const zone = IMPACT_ZONES[i];
+        zone.cooldown = Math.max(0, zone.cooldown - dt);
+        const wave = sampleOceanAt(zone.x, zone.z, t);
+
+        if (wave.y > 1.35 && zone.cooldown <= 0) {
+          const intensity = THREE.MathUtils.clamp((wave.y - 1.1) / 2.2, 0.35, 1.35);
+          triggerWaveSmash(zone, intensity);
+          zone.cooldown = 1.15 + Math.random() * 1.1;
+        } else if (Math.random() < dt * 3.8) {
+          // Continuous churning surf mist around the wet rocks
+          spawnSprayParticle(
+            zone.x + (Math.random() - 0.5) * 4.5,
+            Math.max(0.0, wave.y + 0.2),
+            zone.z + (Math.random() - 0.5) * 4.5,
+            2.2 + Math.random() * 2.0,
+            2.4 + Math.random() * 2.8,
+            -1.0 + (Math.random() - 0.5) * 2.2,
+            1.4 + Math.random() * 1.2,
+            4.2 + Math.random() * 4.5
+          );
+        }
+      }
+
+      // Integrate all spray particles
+      const posAttr = sprayGeo.attributes.position;
+      const sizeAttr = sprayGeo.attributes.aSize;
+      const alphaAttr = sprayGeo.attributes.aAlpha;
+
+      for (let i = 0; i < SPRAY_COUNT; i++) {
+        const life = sprayLifes[i];
+        if (life <= 0) continue;
+        sprayAges[i] += dt;
+        const age = sprayAges[i];
+        if (age >= life) {
+          sprayAlphas[i] = 0;
+          continue;
+        }
+        const u = age / life;
+        const i3 = i * 3;
+
+        // Gravity + wind drag pushing mist across the rocky point
+        sprayVelocities[i3]     += (4.2 - sprayVelocities[i3]) * dt * 0.45;
+        sprayVelocities[i3 + 1] -= 5.4 * dt;
+        sprayVelocities[i3 + 2] += (-2.2 - sprayVelocities[i3 + 2]) * dt * 0.45;
+
+        sprayPositions[i3]     += sprayVelocities[i3] * dt;
+        sprayPositions[i3 + 1] += sprayVelocities[i3 + 1] * dt;
+        sprayPositions[i3 + 2] += sprayVelocities[i3 + 2] * dt;
+
+        // Billow larger as spray turns to mist
+        spraySizes[i] += dt * 1.85;
+
+        // Smooth fade-in then long misty fade-out
+        const fadeIn = Math.min(1.0, u / 0.12);
+        const fadeOut = Math.pow(1.0 - u, 1.35);
+        sprayAlphas[i] = fadeIn * fadeOut;
+      }
+
+      posAttr.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+      alphaAttr.needsUpdate = true;
+    }
+
+    function stepSimulation(dt) {
+      simTime += dt;
+
+      skyUniforms.uTime.value = simTime;
+      oceanUniforms.uTime.value = simTime;
+      beamUniforms.uTime.value = simTime;
+      rainUniforms.uTime.value = simTime;
+
+      // Rotate lighthouse beam steadily (~12 seconds per full revolution)
+      beamPivot.rotation.y += dt * 0.52;
+      beamPivot.updateMatrixWorld(true);
+
+      // Extract exact world-space origin & direction of primary beam for ocean/spray/rain shaders
+      beamPivot.getWorldPosition(beamWorldOrigin);
+      beamPivot.getWorldQuaternion(beamWorldQuat);
+      beamWorldDir.set(0, -0.14, 1).normalize().applyQuaternion(beamWorldQuat);
+
+      oceanUniforms.uBeamOrigin.value.copy(beamWorldOrigin);
+      oceanUniforms.uBeamDir.value.copy(beamWorldDir);
+      sprayUniforms.uBeamOrigin.value.copy(beamWorldOrigin);
+      sprayUniforms.uBeamDir.value.copy(beamWorldDir);
+      rainUniforms.uBeamOrigin.value.copy(beamWorldOrigin);
+      rainUniforms.uBeamDir.value.copy(beamWorldDir);
+
+      // Subtle atmospheric glare when beam sweeps toward the camera
+      camToLantern.subVectors(camera.position, beamWorldOrigin).normalize();
+      const glare = Math.pow(Math.max(0, beamWorldDir.dot(camToLantern)), 6.0);
+      const haloScale = 11.0 + glare * 14.0;
+      lanternHalo.scale.set(haloScale, haloScale, 1);
+      lanternHalo.material.opacity = 0.78 + glare * 0.22;
+
+      updateLightning(dt);
+      updateBoat(dt, simTime);
+      updateSpray(dt, simTime);
+
+      // Organic maritime camera breathing + gentle optional pointer parallax
+      pointer.x += (pointer.tx - pointer.x) * Math.min(1, dt * 3.0);
+      pointer.y += (pointer.ty - pointer.y) * Math.min(1, dt * 3.0);
+
+      const driftX = Math.sin(simTime * 0.19) * 2.1 + pointer.x * 2.8;
+      const driftY = Math.sin(simTime * 0.43) * 0.65 - pointer.y * 1.4;
+      const driftZ = Math.cos(simTime * 0.15) * 1.6;
+      camera.position.set(
+        baseCamPos.x + driftX,
+        baseCamPos.y + driftY,
+        baseCamPos.z + driftZ
+      );
+      camera.lookAt(
+        baseCamTarget.x + Math.sin(simTime * 0.13) * 0.8,
+        baseCamTarget.y + Math.cos(simTime * 0.21) * 0.4,
+        baseCamTarget.z
+      );
+      // Subtle horizon roll as if filming from a stabilized vessel at sea
+      camera.rotation.z += Math.sin(simTime * 0.37) * 0.016;
+
+      rainUniforms.uCamPos.value.copy(camera.position);
+    }
+
+    // Initialize state synchronously so frame 0 looks completely finished immediately
+    stepSimulation(0.016);
+    renderer.render(scene, camera);
+
+    // Main render loop
+    let lastTime = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      stepSimulation(dt);
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(animate);
+
+    // Responsive resize
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+      const pr = Math.min(window.devicePixelRatio, 2);
+      renderer.setPixelRatio(pr);
+      sprayUniforms.uPixelRatio.value = pr;
+    });
+  </script>
+</body>
+</html>

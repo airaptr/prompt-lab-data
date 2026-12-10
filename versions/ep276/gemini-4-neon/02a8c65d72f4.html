@@ -1,0 +1,1708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dusk on the Frozen Pond</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b1124;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas#scene {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="Animated dusk scene of skaters looping on a frozen pond with string lights and falling snow"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  // Offscreen static backdrop & vignette layers (rebuilt only on resize)
+  const bgCanvas = document.createElement('canvas');
+  const bgCtx = bgCanvas.getContext('2d');
+  const vigCanvas = document.createElement('canvas');
+  const vigCtx = vigCanvas.getContext('2d');
+
+  // Viewport state
+  let W = 1280;
+  let H = 720;
+  let DPR = 1;
+
+  // Deterministic PRNG for consistent, pleasing scenery layout
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  // Pond geometry and perspective projection
+  // Local pond coordinates (u, v) in roughly [-1, 1] x [-1, 1]
+  // v = -1 is far shore, v = +1 is near shore
+  const pond = {
+    cx: 0.5,
+    cy: 0.725,
+    rx: 0.445,
+    ry: 0.225
+  };
+
+  function pondRadiusScale(theta) {
+    return (
+      1.0 +
+      0.048 * Math.sin(theta * 2 + 0.5) +
+      0.036 * Math.cos(theta * 3 - 0.8) +
+      0.022 * Math.sin(theta * 5 + 1.4)
+    );
+  }
+
+  function pondToScreen(u, v) {
+    // Subtle trapezoid perspective: far edge narrows gently, near edge widens
+    const persp = lerp(0.84, 1.12, (v + 1) * 0.5);
+    const x = (pond.cx + u * pond.rx * persp) * W;
+    // Slight vertical foreshortening so far distances feel compressed
+    const vMapped = v - 0.08 * (1 - v * v);
+    const y = (pond.cy + vMapped * pond.ry) * H;
+    const depth = (v + 1) * 0.5; // 0 = far, 1 = near
+    const scale = lerp(0.56, 1.18, depth);
+    return { x, y, depth, scale };
+  }
+
+  function tracePondPath(c, scaleFactor = 1.0, yOffsetPx = 0) {
+    const steps = 110;
+    c.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const r = pondRadiusScale(a) * scaleFactor;
+      const u = Math.cos(a) * r;
+      const v = Math.sin(a) * r;
+      const p = pondToScreen(u, v);
+      if (i === 0) c.moveTo(p.x, p.y + yOffsetPx);
+      else c.lineTo(p.x, p.y + yOffsetPx);
+    }
+    c.closePath();
+  }
+
+  // Scene data populated on resize
+  let stars = [];
+  let bgTrees = [];
+  let fgTrees = [];
+  let cabinPos = { x: 0, y: 0, scale: 1 };
+
+  // Dynamic scene state
+  let lightPosts = [];
+  let lightStrands = [];
+  let warmBulbSprite = null;
+  let coolSparkSprite = null;
+
+  function makeRadialSprite(size, stops) {
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const g = c.getContext('2d');
+    const r = size * 0.5;
+    const grad = g.createRadialGradient(r, r, 0, r, r, r);
+    for (const [offset, color] of stops) {
+      grad.addColorStop(offset, color);
+    }
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  function initSprites() {
+    warmBulbSprite = makeRadialSprite(64, [
+      [0.00, 'rgba(255, 250, 224, 1.00)'],
+      [0.14, 'rgba(255, 220, 138, 0.85)'],
+      [0.36, 'rgba(255, 166, 68, 0.34)'],
+      [0.68, 'rgba(242, 118, 42, 0.09)'],
+      [1.00, 'rgba(242, 118, 42, 0.00)']
+    ]);
+    coolSparkSprite = makeRadialSprite(32, [
+      [0.00, 'rgba(255, 255, 255, 0.95)'],
+      [0.30, 'rgba(215, 236, 255, 0.45)'],
+      [1.00, 'rgba(180, 215, 255, 0.00)']
+    ]);
+  }
+
+  function drawPineTree(c, x, y, height, width, darkColor, snowTint, rng) {
+    c.save();
+    c.translate(x, y);
+
+    // Trunk
+    c.fillStyle = '#15121a';
+    const trunkW = Math.max(2, width * 0.13);
+    c.fillRect(-trunkW * 0.5, -height * 0.14, trunkW, height * 0.16);
+
+    const tiers = 5 + Math.floor(rng() * 3);
+    for (let i = 0; i < tiers; i++) {
+      const t = i / (tiers - 1);
+      const tierY = -height * (0.14 + t * 0.74);
+      const tierH = height * lerp(0.30, 0.20, t);
+      const tierW = width * lerp(0.52, 0.15, t) * (0.92 + rng() * 0.16);
+      const droop = tierH * 0.18;
+
+      // Dark evergreen bough
+      c.fillStyle = darkColor;
+      c.beginPath();
+      c.moveTo(0, tierY - tierH);
+      c.quadraticCurveTo(tierW * 0.45, tierY - tierH * 0.35, tierW, tierY + droop);
+      c.quadraticCurveTo(tierW * 0.4, tierY + droop * 0.25, 0, tierY + droop * 0.45);
+      c.quadraticCurveTo(-tierW * 0.4, tierY + droop * 0.25, -tierW, tierY + droop);
+      c.quadraticCurveTo(-tierW * 0.45, tierY - tierH * 0.35, 0, tierY - tierH);
+      c.closePath();
+      c.fill();
+
+      // Snow resting on upper bough ridges
+      c.fillStyle = snowTint;
+      c.beginPath();
+      c.moveTo(0, tierY - tierH);
+      c.quadraticCurveTo(tierW * 0.38, tierY - tierH * 0.48, tierW * 0.78, tierY - tierH * 0.08);
+      c.quadraticCurveTo(tierW * 0.32, tierY - tierH * 0.28, 0, tierY - tierH * 0.42);
+      c.quadraticCurveTo(-tierW * 0.32, tierY - tierH * 0.28, -tierW * 0.78, tierY - tierH * 0.08);
+      c.quadraticCurveTo(-tierW * 0.38, tierY - tierH * 0.48, 0, tierY - tierH);
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawWarmingCabin(c, x, y, s) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+
+    // Warm light spill on the snow right in front of the cabin
+    const spill = c.createRadialGradient(4, 8, 4, 4, 14, 72);
+    spill.addColorStop(0, 'rgba(255, 196, 112, 0.36)');
+    spill.addColorStop(0.55, 'rgba(240, 152, 76, 0.14)');
+    spill.addColorStop(1, 'rgba(240, 152, 76, 0)');
+    c.fillStyle = spill;
+    c.beginPath();
+    c.ellipse(4, 12, 72, 22, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Stone chimney
+    c.fillStyle = '#262433';
+    c.fillRect(20, -56, 10, 26);
+    c.fillStyle = '#5f6f92';
+    c.fillRect(19, -58, 12, 3);
+
+    // Main timber cabin body
+    c.fillStyle = '#251d2a';
+    c.fillRect(-38, -28, 76, 30);
+
+    // Side porch extension
+    c.fillStyle = '#1e1824';
+    c.fillRect(-52, -16, 16, 18);
+
+    // Subtle horizontal log lines
+    c.strokeStyle = 'rgba(12, 10, 18, 0.45)';
+    c.lineWidth = 1;
+    for (let ly = -24; ly <= -2; ly += 5) {
+      c.beginPath();
+      c.moveTo(-38, ly);
+      c.lineTo(38, ly);
+      c.stroke();
+    }
+
+    // Pitched roof overhang
+    c.fillStyle = '#1b1d30';
+    c.beginPath();
+    c.moveTo(-46, -25);
+    c.lineTo(0, -54);
+    c.lineTo(46, -25);
+    c.closePath();
+    c.fill();
+
+    // Thick snow blanket on roof
+    const roofSnow = c.createLinearGradient(0, -56, 0, -24);
+    roofSnow.addColorStop(0, '#9fb0cf');
+    roofSnow.addColorStop(0.6, '#6d7ea3');
+    roofSnow.addColorStop(1, '#556487');
+    c.fillStyle = roofSnow;
+    c.beginPath();
+    c.moveTo(-47, -25);
+    c.lineTo(0, -56);
+    c.lineTo(47, -25);
+    c.quadraticCurveTo(36, -21, 22, -25);
+    c.lineTo(0, -49);
+    c.lineTo(-22, -25);
+    c.quadraticCurveTo(-36, -21, -47, -25);
+    c.closePath();
+    c.fill();
+
+    // Porch roof snow
+    c.beginPath();
+    c.moveTo(-55, -15);
+    c.lineTo(-37, -23);
+    c.lineTo(-37, -18);
+    c.lineTo(-54, -12);
+    c.closePath();
+    c.fill();
+
+    // Warm glowing windows
+    const windows = [
+      { x: -26, y: -19, w: 14, h: 12 },
+      { x: -4, y: -19, w: 16, h: 12 },
+      { x: 18, y: -19, w: 12, h: 12 }
+    ];
+    for (const win of windows) {
+      // Soft window halo
+      const halo = c.createRadialGradient(
+        win.x + win.w * 0.5, win.y + win.h * 0.5, 2,
+        win.x + win.w * 0.5, win.y + win.h * 0.5, 24
+      );
+      halo.addColorStop(0, 'rgba(255, 214, 128, 0.55)');
+      halo.addColorStop(0.5, 'rgba(255, 166, 77, 0.18)');
+      halo.addColorStop(1, 'rgba(255, 140, 50, 0)');
+      c.fillStyle = halo;
+      c.fillRect(win.x - 20, win.y - 20, win.w + 40, win.h + 40);
+
+      // Glass pane
+      const wg = c.createLinearGradient(win.x, win.y, win.x, win.y + win.h);
+      wg.addColorStop(0, '#fff2c2');
+      wg.addColorStop(0.6, '#ffc86b');
+      wg.addColorStop(1, '#f09442');
+      c.fillStyle = wg;
+      c.fillRect(win.x, win.y, win.w, win.h);
+
+      // Window mullions
+      c.strokeStyle = '#332225';
+      c.lineWidth = 1.2;
+      c.strokeRect(win.x, win.y, win.w, win.h);
+      c.beginPath();
+      c.moveTo(win.x + win.w * 0.5, win.y);
+      c.lineTo(win.x + win.w * 0.5, win.y + win.h);
+      c.moveTo(win.x, win.y + win.h * 0.5);
+      c.lineTo(win.x + win.w, win.y + win.h * 0.5);
+      c.stroke();
+    }
+
+    // Tiny porch lantern
+    const lx = -43, ly = -12;
+    const lg = c.createRadialGradient(lx, ly, 1, lx, ly, 14);
+    lg.addColorStop(0, 'rgba(255, 236, 175, 0.95)');
+    lg.addColorStop(0.4, 'rgba(255, 176, 84, 0.35)');
+    lg.addColorStop(1, 'rgba(255, 150, 60, 0)');
+    c.fillStyle = lg;
+    c.beginPath();
+    c.arc(lx, ly, 14, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = '#fff5d1';
+    c.beginPath();
+    c.arc(lx, ly, 2, 0, Math.PI * 2);
+    c.fill();
+
+    c.restore();
+  }
+
+  function drawShoreBench(c, x, y, s) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+    c.fillStyle = 'rgba(12, 18, 36, 0.45)';
+    c.beginPath();
+    c.ellipse(0, 7, 22, 5, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // Legs
+    c.fillStyle = '#1f1c2b';
+    c.fillRect(-15, -2, 3, 9);
+    c.fillRect(12, -2, 3, 9);
+    // Backrest & seat
+    c.fillStyle = '#302736';
+    c.fillRect(-18, -9, 36, 4);
+    c.fillRect(-19, -3, 38, 4);
+    // Dusting of snow
+    c.fillStyle = '#8d9ec2';
+    c.fillRect(-18, -10.5, 36, 2);
+    c.fillRect(-19, -4.2, 38, 1.8);
+    c.restore();
+  }
+
+  function buildStaticBackdrop() {
+    bgCanvas.width = Math.round(W * DPR);
+    bgCanvas.height = Math.round(H * DPR);
+    bgCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    const rng = mulberry32(20261204);
+
+    // 1. Rich Dusk Sky Gradient
+    const skyH = H * 0.48;
+    const skyGrad = bgCtx.createLinearGradient(0, 0, 0, skyH);
+    skyGrad.addColorStop(0.00, '#0a1126');
+    skyGrad.addColorStop(0.24, '#151e3d');
+    skyGrad.addColorStop(0.50, '#2c294f');
+    skyGrad.addColorStop(0.72, '#5d3a5c');
+    skyGrad.addColorStop(0.88, '#b5655f');
+    skyGrad.addColorStop(1.00, '#eea06a');
+    bgCtx.fillStyle = skyGrad;
+    bgCtx.fillRect(0, 0, W, skyH + 20);
+
+    // Warm sunset afterglow dome off-center left
+    const sunGlow = bgCtx.createRadialGradient(
+      W * 0.34, H * 0.43, W * 0.02,
+      W * 0.34, H * 0.43, W * 0.46
+    );
+    sunGlow.addColorStop(0, 'rgba(255, 195, 125, 0.45)');
+    sunGlow.addColorStop(0.4, 'rgba(232, 128, 96, 0.22)');
+    sunGlow.addColorStop(1, 'rgba(232, 128, 96, 0)');
+    bgCtx.fillStyle = sunGlow;
+    bgCtx.fillRect(0, 0, W, skyH + 30);
+
+    // 2. Soft Twilight Clouds
+    for (let i = 0; i < 9; i++) {
+      const cx = (0.08 + rng() * 0.86) * W;
+      const cy = (0.13 + rng() * 0.22) * H;
+      const cw = (0.10 + rng() * 0.16) * W;
+      const ch = (0.014 + rng() * 0.018) * H;
+
+      // Rose-gold lit underside
+      const underG = bgCtx.createLinearGradient(cx, cy - ch, cx, cy + ch);
+      underG.addColorStop(0, 'rgba(34, 30, 62, 0.38)');
+      underG.addColorStop(0.65, 'rgba(130, 74, 96, 0.24)');
+      underG.addColorStop(1, 'rgba(242, 152, 108, 0.32)');
+      bgCtx.fillStyle = underG;
+      bgCtx.beginPath();
+      bgCtx.ellipse(cx, cy, cw, ch, 0, 0, Math.PI * 2);
+      bgCtx.fill();
+
+      // Secondary wispy puff
+      bgCtx.beginPath();
+      bgCtx.ellipse(cx + cw * 0.32, cy - ch * 0.25, cw * 0.55, ch * 0.72, 0, 0, Math.PI * 2);
+      bgCtx.fill();
+    }
+
+    // 3. Crescent Moon (upper right)
+    const moonX = W * 0.78;
+    const moonY = H * 0.135;
+    const moonR = Math.max(12, Math.min(W, H) * 0.022);
+    const moonHalo = bgCtx.createRadialGradient(moonX, moonY, moonR * 0.4, moonX, moonY, moonR * 6.5);
+    moonHalo.addColorStop(0, 'rgba(235, 242, 255, 0.34)');
+    moonHalo.addColorStop(0.35, 'rgba(182, 202, 240, 0.12)');
+    moonHalo.addColorStop(1, 'rgba(150, 175, 225, 0)');
+    bgCtx.fillStyle = moonHalo;
+    bgCtx.beginPath();
+    bgCtx.arc(moonX, moonY, moonR * 6.5, 0, Math.PI * 2);
+    bgCtx.fill();
+
+    // Draw crisp crescent using a tiny offscreen stamp to avoid erasing sky
+    const mc = document.createElement('canvas');
+    const ms = Math.ceil(moonR * 3);
+    mc.width = ms;
+    mc.height = ms;
+    const mctx = mc.getContext('2d');
+    mctx.fillStyle = '#f5f2e6';
+    mctx.beginPath();
+    mctx.arc(ms * 0.5, ms * 0.5, moonR, 0, Math.PI * 2);
+    mctx.fill();
+    mctx.globalCompositeOperation = 'destination-out';
+    mctx.beginPath();
+    mctx.arc(ms * 0.5 - moonR * 0.42, ms * 0.5 - moonR * 0.18, moonR * 0.88, 0, Math.PI * 2);
+    mctx.fill();
+    bgCtx.drawImage(mc, moonX - ms * 0.5, moonY - ms * 0.5);
+
+    // 4. Twinkling Star Seed List (rendered dynamically each frame)
+    stars = [];
+    for (let i = 0; i < 82; i++) {
+      const sy = rng() * H * 0.33;
+      const altitudeFade = clamp(1 - sy / (H * 0.33), 0, 1);
+      stars.push({
+        x: rng() * W,
+        y: sy,
+        r: 0.6 + rng() * 1.25,
+        baseAlpha: (0.2 + rng() * 0.7) * altitudeFade,
+        phase: rng() * Math.PI * 2,
+        speed: 0.8 + rng() * 2.2
+      });
+    }
+
+    // 5. Distant Snowy Mountain / Hill Ridges
+    function drawRidge(baseY, amp, freq, phase, topColor, botColor) {
+      const grad = bgCtx.createLinearGradient(0, baseY - amp, 0, baseY + H * 0.14);
+      grad.addColorStop(0, topColor);
+      grad.addColorStop(1, botColor);
+      bgCtx.fillStyle = grad;
+      bgCtx.beginPath();
+      bgCtx.moveTo(0, H);
+      for (let x = 0; x <= W; x += 12) {
+        const nx = x / W;
+        const y =
+          baseY -
+          Math.sin(nx * Math.PI * freq + phase) * amp * 0.65 -
+          Math.sin(nx * Math.PI * (freq * 2.3) + phase * 1.7) * amp * 0.28 -
+          Math.cos(nx * Math.PI * (freq * 4.1) - phase) * amp * 0.08;
+        bgCtx.lineTo(x, y);
+      }
+      bgCtx.lineTo(W, H);
+      bgCtx.closePath();
+      bgCtx.fill();
+    }
+
+    drawRidge(H * 0.425, H * 0.055, 1.5, 0.3, '#3c3a61', '#222847');
+    drawRidge(H * 0.455, H * 0.036, 2.2, 2.1, '#293152', '#19223b');
+
+    // Soft winter twilight mist along the valley
+    const mistG = bgCtx.createLinearGradient(0, H * 0.39, 0, H * 0.50);
+    mistG.addColorStop(0, 'rgba(232, 162, 132, 0)');
+    mistG.addColorStop(0.5, 'rgba(210, 152, 145, 0.16)');
+    mistG.addColorStop(1, 'rgba(42, 54, 86, 0)');
+    bgCtx.fillStyle = mistG;
+    bgCtx.fillRect(0, H * 0.39, W, H * 0.11);
+
+    // 6. Snow-Covered Ground & Surrounding Banks
+    const groundGrad = bgCtx.createLinearGradient(0, H * 0.44, 0, H);
+    groundGrad.addColorStop(0.00, '#4f5f84');
+    groundGrad.addColorStop(0.16, '#405073');
+    groundGrad.addColorStop(0.55, '#2b3859');
+    groundGrad.addColorStop(1.00, '#182138');
+    bgCtx.fillStyle = groundGrad;
+    bgCtx.beginPath();
+    bgCtx.moveTo(0, H * 0.47);
+    for (let x = 0; x <= W; x += 16) {
+      const nx = x / W;
+      const ridge =
+        H * 0.468 +
+        Math.sin(nx * Math.PI * 2.1 + 0.5) * H * 0.012 +
+        Math.cos(nx * Math.PI * 5.0) * H * 0.004;
+      bgCtx.lineTo(x, ridge);
+    }
+    bgCtx.lineTo(W, H);
+    bgCtx.lineTo(0, H);
+    bgCtx.closePath();
+    bgCtx.fill();
+
+    // Subtle snowdrift contour highlights
+    bgCtx.fillStyle = 'rgba(136, 158, 198, 0.16)';
+    bgCtx.beginPath();
+    bgCtx.ellipse(W * 0.14, H * 0.53, W * 0.22, H * 0.04, -0.1, 0, Math.PI * 2);
+    bgCtx.fill();
+    bgCtx.beginPath();
+    bgCtx.ellipse(W * 0.88, H * 0.56, W * 0.20, H * 0.045, 0.12, 0, Math.PI * 2);
+    bgCtx.fill();
+
+    // 7. Far-Bank Pine Forest & Cozy Warming Cabin
+    bgTrees = [];
+    const treeCount = 46;
+    for (let i = 0; i < treeCount; i++) {
+      const nx = (i + rng() * 0.75) / treeCount;
+      // Leave a cozy clearing around the cabin (nx ~ 0.17..0.27) and a slight scenic valley opening
+      if (nx > 0.175 && nx < 0.265) continue;
+      const x = nx * W;
+      const edgeLift = Math.pow(Math.abs(nx - 0.5) * 2, 1.5);
+      const y = H * (0.478 + edgeLift * 0.055 + (rng() - 0.5) * 0.025);
+      const h = H * (0.075 + rng() * 0.075 + edgeLift * 0.05);
+      const w = h * (0.42 + rng() * 0.14);
+      bgTrees.push({ x, y, h, w, seed: Math.floor(rng() * 1e6) });
+    }
+    bgTrees.sort((a, b) => a.y - b.y);
+    for (const t of bgTrees) {
+      const trng = mulberry32(t.seed);
+      const depthMix = clamp((t.y - H * 0.45) / (H * 0.12), 0, 1);
+      const col = depthMix > 0.5 ? '#101b2e' : '#17233a';
+      const snowCol = depthMix > 0.5 ? 'rgba(148, 168, 204, 0.62)' : 'rgba(165, 178, 208, 0.48)';
+      drawPineTree(bgCtx, t.x, t.y, t.h, t.w, col, snowCol, trng);
+    }
+
+    // Warming cabin nestled on the far-left bank
+    const cabinScale = clamp(Math.min(W, H) / 720, 0.68, 1.32);
+    cabinPos = { x: W * 0.22, y: H * 0.482, scale: cabinScale };
+    drawWarmingCabin(bgCtx, cabinPos.x, cabinPos.y, cabinPos.scale);
+
+    // Small wooden bench on the far-right shore
+    drawShoreBench(bgCtx, W * 0.81, H * 0.528, cabinScale * 0.9);
+
+    // 8. Frozen Pond Base Surface
+    // Snowbank rim lip around the pond
+    bgCtx.save();
+    tracePondPath(bgCtx, 1.035, 3);
+    const rimGrad = bgCtx.createLinearGradient(0, H * 0.48, 0, H * 0.96);
+    rimGrad.addColorStop(0, '#5a6e94');
+    rimGrad.addColorStop(0.5, '#3b4c70');
+    rimGrad.addColorStop(1, '#263452');
+    bgCtx.fillStyle = rimGrad;
+    bgCtx.fill();
+
+    // Inner snow lip bevel (gives tactile snowbank edge dropping down onto the ice)
+    tracePondPath(bgCtx, 1.012, -2);
+    bgCtx.fillStyle = 'rgba(182, 200, 232, 0.35)';
+    bgCtx.fill();
+
+    // Clip to the pond surface
+    tracePondPath(bgCtx, 1.0, 0);
+    bgCtx.clip();
+
+    // Glassy ice gradient reflecting the twilight sky (warm peach horizon near far shore -> deep indigo/teal near viewer)
+    const iceGrad = bgCtx.createLinearGradient(0, H * 0.49, 0, H * 0.96);
+    iceGrad.addColorStop(0.00, '#6a5b74');
+    iceGrad.addColorStop(0.16, '#485278');
+    iceGrad.addColorStop(0.45, '#2b4066');
+    iceGrad.addColorStop(0.78, '#1d3254');
+    iceGrad.addColorStop(1.00, '#142440');
+    bgCtx.fillStyle = iceGrad;
+    bgCtx.fillRect(0, H * 0.45, W, H * 0.55);
+
+    // Soft sunset reflection glow across the upper-left ice
+    const skyRefl = bgCtx.createRadialGradient(
+      W * 0.36, H * 0.56, W * 0.02,
+      W * 0.38, H * 0.62, W * 0.38
+    );
+    skyRefl.addColorStop(0, 'rgba(244, 168, 118, 0.34)');
+    skyRefl.addColorStop(0.45, 'rgba(186, 118, 128, 0.16)');
+    skyRefl.addColorStop(1, 'rgba(80, 96, 140, 0)');
+    bgCtx.fillStyle = skyRefl;
+    bgCtx.fillRect(0, H * 0.45, W, H * 0.55);
+
+    // Soft moon reflection shimmer on right side of pond
+    const moonRefl = bgCtx.createRadialGradient(
+      W * 0.76, H * 0.65, 4,
+      W * 0.76, H * 0.68, W * 0.16
+    );
+    moonRefl.addColorStop(0, 'rgba(210, 228, 255, 0.18)');
+    moonRefl.addColorStop(0.5, 'rgba(150, 185, 235, 0.07)');
+    moonRefl.addColorStop(1, 'rgba(120, 150, 210, 0)');
+    bgCtx.fillStyle = moonRefl;
+    bgCtx.fillRect(0, H * 0.45, W, H * 0.55);
+
+    // Warm cabin window reflection streak on the far-left ice
+    const cabRefl = bgCtx.createRadialGradient(
+      cabinPos.x + 6, H * 0.57, 2,
+      cabinPos.x + 6, H * 0.59, W * 0.08
+    );
+    cabRefl.addColorStop(0, 'rgba(255, 198, 108, 0.28)');
+    cabRefl.addColorStop(0.5, 'rgba(245, 162, 78, 0.10)');
+    cabRefl.addColorStop(1, 'rgba(245, 150, 68, 0)');
+    bgCtx.fillStyle = cabRefl;
+    bgCtx.fillRect(0, H * 0.48, W, H * 0.32);
+
+    // Subtle organic ice cloudiness / frost patches under surface
+    for (let i = 0; i < 18; i++) {
+      const pu = (rng() - 0.5) * 1.65;
+      const pv = (rng() - 0.5) * 1.65;
+      if (pu * pu + pv * pv > 0.85) continue;
+      const pt = pondToScreen(pu, pv);
+      const rx = (28 + rng() * 90) * pt.scale;
+      const ry = rx * (0.28 + rng() * 0.18);
+      const fg = bgCtx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, rx);
+      fg.addColorStop(0, 'rgba(195, 222, 248, 0.055)');
+      fg.addColorStop(1, 'rgba(195, 222, 248, 0)');
+      bgCtx.fillStyle = fg;
+      bgCtx.beginPath();
+      bgCtx.ellipse(pt.x, pt.y, rx, ry, (rng() - 0.5) * 0.3, 0, Math.PI * 2);
+      bgCtx.fill();
+    }
+
+    // Faint deep ice pressure cracks
+    bgCtx.strokeStyle = 'rgba(170, 210, 242, 0.10)';
+    bgCtx.lineWidth = 0.8;
+    for (let i = 0; i < 7; i++) {
+      let cu = (rng() - 0.5) * 1.3;
+      let cv = (rng() - 0.5) * 1.3;
+      let ang = rng() * Math.PI * 2;
+      bgCtx.beginPath();
+      let p0 = pondToScreen(cu, cv);
+      bgCtx.moveTo(p0.x, p0.y);
+      for (let s = 0; s < 6; s++) {
+        ang += (rng() - 0.5) * 0.65;
+        cu += Math.cos(ang) * 0.11;
+        cv += Math.sin(ang) * 0.11;
+        const ps = pondToScreen(cu, cv);
+        bgCtx.lineTo(ps.x, ps.y);
+      }
+      bgCtx.stroke();
+    }
+
+    // Pre-existing subtle worn curved skate marks so the pond looks lived-in immediately
+    bgCtx.strokeStyle = 'rgba(222, 240, 255, 0.16)';
+    bgCtx.lineWidth = 1.05;
+    for (let i = 0; i < 14; i++) {
+      const a0 = rng() * Math.PI * 2;
+      const span = 0.9 + rng() * 1.8;
+      const radU = 0.25 + rng() * 0.55;
+      const radV = 0.20 + rng() * 0.52;
+      const ox = (rng() - 0.5) * 0.35;
+      const oy = (rng() - 0.5) * 0.30;
+      bgCtx.beginPath();
+      for (let k = 0; k <= 32; k++) {
+        const th = a0 + (k / 32) * span;
+        const p = pondToScreen(ox + Math.cos(th) * radU, oy + Math.sin(th) * radV);
+        if (k === 0) bgCtx.moveTo(p.x, p.y);
+        else bgCtx.lineTo(p.x, p.y);
+      }
+      bgCtx.stroke();
+    }
+
+    // Darkened shoreline shadow hugging the pond perimeter
+    tracePondPath(bgCtx, 1.0, 0);
+    bgCtx.strokeStyle = 'rgba(14, 22, 42, 0.45)';
+    bgCtx.lineWidth = 6;
+    bgCtx.stroke();
+
+    bgCtx.restore();
+
+    // 9. Framing Foreground Pine Silhouettes (far left & far right edges)
+    fgTrees = [
+      { x: W * 0.02, y: H * 0.72, h: H * 0.36, w: H * 0.18, seed: 9101 },
+      { x: W * 0.08, y: H * 0.60, h: H * 0.24, w: H * 0.12, seed: 9102 },
+      { x: W * 0.98, y: H * 0.75, h: H * 0.38, w: H * 0.19, seed: 9103 },
+      { x: W * 0.92, y: H * 0.62, h: H * 0.22, w: H * 0.11, seed: 9104 }
+    ];
+    for (const ft of fgTrees) {
+      drawPineTree(
+        bgCtx, ft.x, ft.y, ft.h, ft.w,
+        '#0c1324', 'rgba(110, 130, 168, 0.45)',
+        mulberry32(ft.seed)
+      );
+    }
+  }
+
+  function buildStringLights() {
+    const postSpecs = [
+      { u: -0.98, v:  0.40, h: 122 }, // P0 left foreground
+      { u: -0.96, v: -0.44, h:  86 }, // P1 left mid-back
+      { u: -0.38, v: -1.03, h:  62 }, // P2 far left-center
+      { u:  0.38, v: -1.03, h:  62 }, // P3 far right-center
+      { u:  0.96, v: -0.42, h:  86 }, // P4 right mid-back
+      { u:  0.98, v:  0.40, h: 124 }  // P5 right foreground
+    ];
+
+    const hScale = clamp(H / 720, 0.65, 1.35);
+    lightPosts = postSpecs.map((spec, idx) => {
+      const base = pondToScreen(spec.u, spec.v);
+      const height = spec.h * hScale;
+      return {
+        idx,
+        u: spec.u,
+        v: spec.v,
+        baseX: base.x,
+        baseY: base.y,
+        topX: base.x,
+        topY: base.y - height,
+        height,
+        scale: base.scale,
+        depth: base.depth
+      };
+    });
+
+    const strandSpecs = [
+      // Perimeter strands around the pond
+      { a: 0, b: 1, sag: 30, count: 8,  layer: 'back',  swayAmp: 3.2 },
+      { a: 1, b: 2, sag: 24, count: 9,  layer: 'back',  swayAmp: 2.5 },
+      { a: 2, b: 3, sag: 22, count: 10, layer: 'back',  swayAmp: 2.0 },
+      { a: 3, b: 4, sag: 24, count: 9,  layer: 'back',  swayAmp: 2.5 },
+      { a: 4, b: 5, sag: 30, count: 8,  layer: 'back',  swayAmp: 3.2 },
+      // Festive overhead strands arching gracefully across the pond edges & upper sky
+      { a: 0, b: 2, sag: 46, count: 12, layer: 'front', swayAmp: 4.5 },
+      { a: 3, b: 5, sag: 46, count: 12, layer: 'front', swayAmp: 4.5 },
+      { a: 1, b: 4, sag: 40, count: 15, layer: 'front', swayAmp: 3.8 }
+    ];
+
+    const rng = mulberry32(448811);
+    lightStrands = strandSpecs.map((s, si) => {
+      const bulbs = [];
+      for (let i = 1; i <= s.count; i++) {
+        const t = i / (s.count + 1);
+        bulbs.push({
+          t,
+          phase: rng() * Math.PI * 2,
+          flickerSpeed: 1.4 + rng() * 2.1,
+          warmth: 0.88 + rng() * 0.24,
+          size: 0.85 + rng() * 0.30
+        });
+      }
+      return {
+        a: lightPosts[s.a],
+        b: lightPosts[s.b],
+        sag: s.sag * hScale,
+        layer: s.layer,
+        swayAmp: s.swayAmp * hScale,
+        swayPhase: si * 1.17,
+        bulbs
+      };
+    });
+  }
+
+  function strandPoint(strand, t, time) {
+    const sway = Math.sin(time * 0.85 + strand.swayPhase) * strand.swayAmp * 4 * t * (1 - t);
+    const x = lerp(strand.a.topX, strand.b.topX, t) + sway * 0.45;
+    const catenary = 4 * t * (1 - t) * strand.sag;
+    const y = lerp(strand.a.topY, strand.b.topY, t) + catenary + Math.abs(sway) * 0.12;
+    const baseY = lerp(strand.a.baseY, strand.b.baseY, t);
+    const scale = lerp(strand.a.scale, strand.b.scale, t);
+    return { x, y, baseY, scale };
+  }
+
+  // Soft warm golden light reflections on the frozen pond ice
+  function drawStringLightReflections(c, time) {
+    c.save();
+    tracePondPath(c, 1.0, 0);
+    c.clip();
+    c.globalCompositeOperation = 'screen';
+
+    for (const strand of lightStrands) {
+      for (const bulb of strand.bulbs) {
+        const p = strandPoint(strand, bulb.t, time);
+        const shimmer = 0.78 + 0.22 * Math.sin(time * bulb.flickerSpeed + bulb.phase);
+        // Project reflection onto the pond surface below the bulb's horizontal position
+        const drop = (p.baseY - p.y) * 0.52;
+        const reflY = p.baseY + drop * 0.45;
+        const rx = (10 + p.scale * 11) * bulb.size;
+        const ry = (18 + p.scale * 26) * bulb.size;
+
+        c.globalAlpha = (strand.layer === 'front' ? 0.25 : 0.20) * shimmer * bulb.warmth;
+        c.drawImage(warmBulbSprite, p.x - rx, reflY - ry * 0.45, rx * 2, ry * 1.35);
+
+        // Subtle thin vertical ice-grain shimmer streak
+        c.globalAlpha = 0.15 * shimmer;
+        const streakW = 3.4 * p.scale;
+        const streakH = (24 + 14 * Math.sin(time * 1.6 + bulb.phase)) * p.scale;
+        c.drawImage(warmBulbSprite, p.x - streakW, reflY - streakH * 0.2, streakW * 2, streakH);
+      }
+    }
+
+    // Subtle warm shimmer from the cabin windows on the far ice
+    const cabShimmer = 0.85 + 0.15 * Math.sin(time * 2.1);
+    c.globalAlpha = 0.18 * cabShimmer;
+    c.drawImage(warmBulbSprite, cabinPos.x - 56, H * 0.51, 128, 78);
+
+    c.restore();
+  }
+
+  function drawWoodenPost(c, post) {
+    const w = Math.max(3.5, 6.2 * post.scale);
+    // Warm glow cast onto snow around post base
+    c.save();
+    c.globalCompositeOperation = 'screen';
+    c.globalAlpha = 0.16;
+    const glowR = 44 * post.scale;
+    c.drawImage(warmBulbSprite, post.baseX - glowR, post.baseY - glowR * 0.45, glowR * 2, glowR * 0.9);
+    c.restore();
+
+    // Post shadow on snow
+    c.fillStyle = 'rgba(10, 16, 32, 0.45)';
+    c.beginPath();
+    c.ellipse(post.baseX + w * 0.8, post.baseY + 1, w * 1.9, w * 0.55, 0.15, 0, Math.PI * 2);
+    c.fill();
+
+    // Timber shaft
+    const grad = c.createLinearGradient(post.topX - w * 0.5, 0, post.topX + w * 0.5, 0);
+    grad.addColorStop(0, '#18141f');
+    grad.addColorStop(0.65, '#2b222c');
+    grad.addColorStop(1, '#4a3533');
+    c.fillStyle = grad;
+    c.fillRect(post.topX - w * 0.5, post.topY, w, post.height + 2);
+
+    // Small cross-arm finial & snow cap
+    c.fillStyle = '#241d29';
+    c.fillRect(post.topX - w * 0.85, post.topY - 2, w * 1.7, 3.2);
+    c.fillStyle = '#a9badb';
+    c.beginPath();
+    c.ellipse(post.topX, post.topY - 2.4, w * 0.9, 2.2, 0, Math.PI, Math.PI * 2);
+    c.fill();
+  }
+
+  function drawStringLightsLayer(c, time, whichLayer) {
+    // Draw posts belonging to this depth pass
+    for (const post of lightPosts) {
+      const isBack = post.v < 0;
+      if ((whichLayer === 'back' && isBack) || (whichLayer === 'front' && !isBack)) {
+        drawWoodenPost(c, post);
+      }
+    }
+
+    // Draw catenary cables and glowing bulbs
+    for (const strand of lightStrands) {
+      if (strand.layer !== whichLayer) continue;
+
+      // Dark wire cable
+      c.save();
+      c.strokeStyle = 'rgba(16, 18, 30, 0.82)';
+      c.lineWidth = whichLayer === 'front' ? 1.5 : 1.1;
+      c.beginPath();
+      const segs = 28;
+      for (let i = 0; i <= segs; i++) {
+        const pt = strandPoint(strand, i / segs, time);
+        if (i === 0) c.moveTo(pt.x, pt.y);
+        else c.lineTo(pt.x, pt.y);
+      }
+      c.stroke();
+
+      // Glowing festoon bulbs
+      for (const bulb of strand.bulbs) {
+        const pt = strandPoint(strand, bulb.t, time);
+        const flicker = 0.86 + 0.14 * Math.sin(time * bulb.flickerSpeed + bulb.phase);
+        const rHalo = (14 + pt.scale * 13) * bulb.size * flicker;
+
+        // Tiny socket stem hanging down from cable
+        c.fillStyle = '#181822';
+        c.fillRect(pt.x - 1, pt.y, 2, 3.2 * pt.scale);
+
+        const by = pt.y + 4.0 * pt.scale;
+
+        // Warm atmospheric bloom
+        c.save();
+        c.globalCompositeOperation = 'screen';
+        c.globalAlpha = 0.92 * bulb.warmth * flicker;
+        c.drawImage(warmBulbSprite, pt.x - rHalo, by - rHalo, rHalo * 2, rHalo * 2);
+        c.restore();
+
+        // Crisp bright bulb glass core
+        const coreR = Math.max(1.8, (2.2 + pt.scale * 1.4) * bulb.size);
+        c.fillStyle = '#fff9e0';
+        c.beginPath();
+        c.arc(pt.x, by, coreR, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    }
+  }
+
+  // Skater definitions, trails, and ice spray / breath particles
+  let skaters = [];
+  let iceParticles = [];
+  let breathPuffs = [];
+  let simTime = 0;
+
+  const SKATER_PALETTE = [
+    { coat: '#a63446', scarf: '#f4d38c', hat: '#2c3554', pants: '#192038' }, // cranberry & cream
+    { coat: '#2b5d6b', scarf: '#e87a5d', hat: '#d9ccb4', pants: '#182033' }, // pine teal & coral
+    { coat: '#c48b3f', scarf: '#7a283b', hat: '#28324a', pants: '#1a2034' }, // ochre & burgundy
+    { coat: '#465a8a', scarf: '#f0b86e', hat: '#9e3848', pants: '#161d30' }, // winter cobalt & amber
+    { coat: '#703d5e', scarf: '#dbe6f5', hat: '#c98842', pants: '#181e32' }, // plum & frost
+    { coat: '#b5523b', scarf: '#f5e6c4', hat: '#2c4c57', pants: '#192030' }, // rust & ivory
+    { coat: '#334d5c', scarf: '#d65a5a', hat: '#e3c78a', pants: '#151c2e' }, // slate & crimson
+    { coat: '#d4c3a3', scarf: '#8f303e', hat: '#314461', pants: '#1d243b' }  // cream wool & berry
+  ];
+
+  function evalLoopRaw(cfg, t) {
+    const th = t * cfg.speed * cfg.dir + cfg.phase;
+    let u = 0, v = 0;
+    if (cfg.type === 'figure8') {
+      const lx = Math.sin(th) * cfg.rx;
+      const ly = Math.sin(th * 2) * cfg.ry * 0.55;
+      const c = Math.cos(cfg.rot);
+      const s = Math.sin(cfg.rot);
+      u = cfg.cx + lx * c - ly * s;
+      v = cfg.cy + lx * s + ly * c;
+    } else if (cfg.type === 'oval') {
+      const wobble = 1 + cfg.carveAmp * Math.sin(th * cfg.carveFreq + cfg.phase);
+      const lx = Math.cos(th) * cfg.rx * wobble;
+      const ly = Math.sin(th) * cfg.ry * wobble;
+      const c = Math.cos(cfg.rot);
+      const s = Math.sin(cfg.rot);
+      u = cfg.cx + lx * c - ly * s;
+      v = cfg.cy + lx * s + ly * c;
+    } else if (cfg.type === 'clover') {
+      const lx = Math.cos(th) * cfg.rx + Math.cos(th * 2 + 0.4) * cfg.rx * 0.28;
+      const ly = Math.sin(th) * cfg.ry - Math.sin(th * 2 + 0.4) * cfg.ry * 0.28;
+      const c = Math.cos(cfg.rot);
+      const s = Math.sin(cfg.rot);
+      u = cfg.cx + lx * c - ly * s;
+      v = cfg.cy + lx * s + ly * c;
+    }
+    // Keep gracefully inside the frozen pond bounds
+    const r2 = u * u + v * v;
+    if (r2 > 0.79) {
+      const k = Math.sqrt(0.79 / r2);
+      u *= k;
+      v *= k;
+    }
+    return { u, v };
+  }
+
+  function evalSkaterKinematics(skater, t) {
+    const dt = 0.04;
+    const pPrev = evalLoopRaw(skater.cfg, t - dt);
+    const pCurr = evalLoopRaw(skater.cfg, t);
+    const pNext = evalLoopRaw(skater.cfg, t + dt);
+
+    let vu = (pNext.u - pPrev.u) / (2 * dt);
+    let vv = (pNext.v - pPrev.v) / (2 * dt);
+    const speed = Math.hypot(vu, vv) || 0.001;
+    const nu = -vv / speed;
+    const nv = vu / speed;
+
+    // Subtle skating-stride lateral weave perpendicular to travel
+    const strideFreq = 2.6 + skater.cfg.speed * 1.4;
+    const stridePhase = t * strideFreq + skater.strideOffset;
+    const weave = Math.sin(stridePhase) * skater.weaveAmp;
+
+    // Side offset for hand-in-hand pairs + skating weave
+    const latOffset = skater.pairOffset + weave;
+    const u = pCurr.u + nu * latOffset;
+    const v = pCurr.v + nv * latOffset;
+
+    // Estimate curvature / lateral acceleration for authentic body lean & skate carving
+    const au = (pNext.u - 2 * pCurr.u + pPrev.u) / (dt * dt);
+    const av = (pNext.v - 2 * pCurr.v + pPrev.v) / (dt * dt);
+    const latAccel = au * nu + av * nv;
+
+    const screen = pondToScreen(u, v);
+    const screenPrev = pondToScreen(pPrev.u + nu * latOffset, pPrev.v + nv * latOffset);
+    const screenNext = pondToScreen(pNext.u + nu * latOffset, pNext.v + nv * latOffset);
+    const sdx = (screenNext.x - screenPrev.x) * 0.5;
+    const sdy = (screenNext.y - screenPrev.y) * 0.5;
+    const screenAngle = Math.atan2(sdy, sdx);
+    // Smooth continuous horizontal centripetal acceleration for natural curve leaning
+    const screenAx = (screenNext.x - 2 * screen.x + screenPrev.x) / (dt * dt);
+    const leanTarget = clamp(screenAx / Math.max(W, 600) * 1.35, -0.30, 0.30);
+
+    return {
+      u, v,
+      x: screen.x,
+      y: screen.y,
+      depth: screen.depth,
+      scale: screen.scale * skater.heightFactor,
+      vx: sdx,
+      vy: sdy,
+      speed,
+      screenAngle,
+      facing: sdx >= 0 ? 1 : -1,
+      stridePhase,
+      latAccel,
+      leanTarget,
+      carve: clamp(Math.abs(latAccel) * 2.2, 0, 1)
+    };
+  }
+
+  function initSkaters() {
+    const configs = [
+      // Sweeping figure-8 skaters in center-left and center-right
+      { type: 'figure8', cx: -0.06, cy:  0.04, rx: 0.56, ry: 0.50, rot:  0.18, speed: 0.36, dir:  1, phase: 0.2, height: 1.00, pal: 0, weave: 0.012 },
+      { type: 'figure8', cx:  0.10, cy: -0.08, rx: 0.48, ry: 0.44, rot: -0.26, speed: 0.41, dir: -1, phase: 2.3, height: 0.96, pal: 1, weave: 0.011 },
+      { type: 'figure8', cx: -0.20, cy:  0.16, rx: 0.36, ry: 0.30, rot:  0.42, speed: 0.48, dir:  1, phase: 4.5, height: 0.88, pal: 2, weave: 0.010 },
+
+      // Grand perimeter ovals cruising around the pond
+      { type: 'oval', cx: 0.00, cy: 0.00, rx: 0.74, ry: 0.68, rot: 0.05, speed: 0.31, dir:  1, phase: 0.6, carveAmp: 0.055, carveFreq: 5, height: 1.04, pal: 3, weave: 0.014 },
+      { type: 'oval', cx: 0.02, cy: 0.02, rx: 0.72, ry: 0.64, rot: -0.06, speed: 0.29, dir: 1, phase: 3.7, carveAmp: 0.050, carveFreq: 4, height: 0.98, pal: 4, weave: 0.013 },
+      { type: 'oval', cx: -0.03, cy: -0.02, rx: 0.64, ry: 0.58, rot: 0.08, speed: 0.34, dir: -1, phase: 1.9, carveAmp: 0.060, carveFreq: 5, height: 0.94, pal: 5, weave: 0.012 },
+
+      // Hand-in-hand couple gliding in a wide romantic oval (pairId: 1)
+      { type: 'oval', cx: 0.00, cy: 0.03, rx: 0.56, ry: 0.52, rot: -0.04, speed: 0.27, dir: 1, phase: 5.1, carveAmp: 0.03, carveFreq: 3, height: 1.05, pal: 6, weave: 0.005, pairId: 1, pairOffset: -0.032 },
+      { type: 'oval', cx: 0.00, cy: 0.03, rx: 0.56, ry: 0.52, rot: -0.04, speed: 0.27, dir: 1, phase: 5.1, carveAmp: 0.03, carveFreq: 3, height: 0.94, pal: 7, weave: 0.005, pairId: 1, pairOffset:  0.032 },
+
+      // Inner waltz / clover flourishes
+      { type: 'clover', cx:  0.12, cy:  0.10, rx: 0.32, ry: 0.30, rot: 0.2, speed: 0.44, dir: -1, phase: 1.1, height: 0.95, pal: 0, weave: 0.009 },
+      { type: 'clover', cx: -0.18, cy: -0.16, rx: 0.30, ry: 0.28, rot: -0.5, speed: 0.46, dir:  1, phase: 3.4, height: 0.90, pal: 2, weave: 0.009 },
+
+      // Playful child carving brisk tight loops on right-center ice
+      { type: 'oval', cx: 0.34, cy: 0.14, rx: 0.22, ry: 0.20, rot: 0.12, speed: 0.72, dir: -1, phase: 0.8, carveAmp: 0.07, carveFreq: 3, height: 0.76, pal: 5, weave: 0.008 }
+    ];
+
+    const rng = mulberry32(773399);
+    skaters = configs.map((cfg, idx) => ({
+      id: idx,
+      cfg,
+      palette: SKATER_PALETTE[cfg.pal % SKATER_PALETTE.length],
+      heightFactor: cfg.height,
+      weaveAmp: cfg.weave,
+      pairId: cfg.pairId || null,
+      pairOffset: cfg.pairOffset || 0,
+      strideOffset: rng() * Math.PI * 2,
+      scarfPhase: rng() * Math.PI * 2,
+      breathTimer: rng() * 3.5,
+      trail: [],
+      maxTrail: 440,
+      state: null
+    }));
+
+    // Pre-simulate 12 seconds of skating so curved white loops are already etched at frame 1
+    const preStep = 0.028;
+    const preDuration = 12.2;
+    for (let t = -preDuration; t <= 0; t += preStep) {
+      for (const sk of skaters) {
+        const k = evalSkaterKinematics(sk, t);
+        sk.trail.push({ u: k.u, v: k.v, carve: k.carve });
+        if (sk.trail.length > sk.maxTrail) sk.trail.shift();
+        sk.state = k;
+      }
+    }
+    simTime = 0;
+    iceParticles = [];
+    breathPuffs = [];
+  }
+
+  let trailSampleAcc = 0;
+
+  function updateSkaters(dt) {
+    simTime += dt;
+    trailSampleAcc += dt;
+    const shouldSample = trailSampleAcc >= 0.028;
+    if (shouldSample) trailSampleAcc %= 0.028;
+
+    for (const sk of skaters) {
+      const k = evalSkaterKinematics(sk, simTime);
+      sk.state = k;
+
+      if (shouldSample) {
+        sk.trail.push({ u: k.u, v: k.v, carve: k.carve });
+        if (sk.trail.length > sk.maxTrail) sk.trail.shift();
+      }
+
+      // Crisp ice-shaving spray when carving sharper bends
+      if (k.carve > 0.34 && Math.random() < k.carve * 0.45 && iceParticles.length < 180) {
+        const ang = k.screenAngle + Math.PI + (Math.random() - 0.5) * 0.9;
+        const spd = (14 + Math.random() * 28) * k.scale;
+        iceParticles.push({
+          x: k.x,
+          y: k.y - 1,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd * 0.45 - (10 + Math.random() * 14) * k.scale,
+          life: 0,
+          maxLife: 0.32 + Math.random() * 0.28,
+          size: (0.9 + Math.random() * 1.3) * k.scale
+        });
+      }
+
+      // Occasional cold twilight breath vapor puff
+      sk.breathTimer -= dt;
+      if (sk.breathTimer <= 0 && breathPuffs.length < 40) {
+        sk.breathTimer = 2.8 + Math.random() * 3.4;
+        const headY = k.y - 28 * k.scale;
+        breathPuffs.push({
+          x: k.x + k.facing * 3.5 * k.scale,
+          y: headY,
+          vx: k.vx * 1.4 + k.facing * 6 * k.scale,
+          vy: -8 * k.scale,
+          r: 2.2 * k.scale,
+          life: 0,
+          maxLife: 1.15 + Math.random() * 0.5
+        });
+      }
+    }
+
+    // Update ice spray particles
+    for (let i = iceParticles.length - 1; i >= 0; i--) {
+      const p = iceParticles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        iceParticles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 65 * dt;
+      p.vx *= 0.95;
+    }
+
+    // Update breath puffs
+    for (let i = breathPuffs.length - 1; i >= 0; i--) {
+      const b = breathPuffs[i];
+      b.life += dt;
+      if (b.life >= b.maxLife) {
+        breathPuffs.splice(i, 1);
+        continue;
+      }
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.vx *= 0.96;
+      b.r += dt * 4.8;
+    }
+  }
+
+  // Render smooth curved white skate trails etched into the ice
+  function drawSkateTrails(c) {
+    c.save();
+    tracePondPath(c, 1.0, 0);
+    c.clip();
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+
+    const bands = 10;
+    for (const sk of skaters) {
+      const pts = sk.trail;
+      const len = pts.length;
+      if (len < 4) continue;
+
+      const bandSize = Math.max(2, Math.floor(len / bands));
+      for (let b = 0; b < bands; b++) {
+        const start = b * bandSize;
+        const end = b === bands - 1 ? len - 1 : Math.min(len - 1, (b + 1) * bandSize);
+        if (end <= start) continue;
+
+        const freshness = (b + 1) / bands; // 0.1 = oldest, 1.0 = freshest behind blades
+        const midPt = pondToScreen(pts[Math.floor((start + end) * 0.5)].u, pts[Math.floor((start + end) * 0.5)].v);
+        const alpha = Math.pow(freshness, 1.35) * 0.86;
+        const baseWidth = lerp(0.9, 2.2, freshness) * midPt.scale;
+
+        // Soft frosty ice halo under the freshest half of the trail
+        if (freshness > 0.35) {
+          c.strokeStyle = `rgba(204, 232, 255, ${(alpha * 0.30).toFixed(3)})`;
+          c.lineWidth = baseWidth * 2.6;
+          c.beginPath();
+          for (let i = start; i <= end; i++) {
+            const sp = pondToScreen(pts[i].u, pts[i].v);
+            if (i === start) c.moveTo(sp.x, sp.y);
+            else c.lineTo(sp.x, sp.y);
+          }
+          c.stroke();
+        }
+
+        // Crisp curved white blade etch line
+        c.strokeStyle = `rgba(246, 251, 255, ${alpha.toFixed(3)})`;
+        c.lineWidth = baseWidth;
+        c.beginPath();
+        for (let i = start; i <= end; i++) {
+          const sp = pondToScreen(pts[i].u, pts[i].v);
+          if (i === start) c.moveTo(sp.x, sp.y);
+          else c.lineTo(sp.x, sp.y);
+        }
+        c.stroke();
+
+        // Subtle second parallel blade groove on fresh curves
+        if (freshness > 0.35) {
+          c.strokeStyle = `rgba(224, 240, 255, ${(alpha * 0.42).toFixed(3)})`;
+          c.lineWidth = Math.max(0.6, baseWidth * 0.55);
+          c.beginPath();
+          const offY = 1.6 * midPt.scale;
+          const offX = 1.2 * midPt.scale;
+          for (let i = start; i <= end; i++) {
+            const sp = pondToScreen(pts[i].u, pts[i].v);
+            if (i === start) c.moveTo(sp.x + offX, sp.y + offY);
+            else c.lineTo(sp.x + offX, sp.y + offY);
+          }
+          c.stroke();
+        }
+      }
+    }
+
+    // Ice shaving sparkle spray
+    for (const p of iceParticles) {
+      const t = 1 - p.life / p.maxLife;
+      c.fillStyle = `rgba(242, 250, 255, ${(t * 0.85).toFixed(3)})`;
+      c.beginPath();
+      c.arc(p.x, p.y, p.size * t, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.restore();
+  }
+
+  function drawSingleSkaterFigure(c, sk, time, isReflection) {
+    const st = sk.state;
+    const s = st.scale;
+    const pal = sk.palette;
+    const facing = st.facing;
+
+    // Smooth body lean into turns
+    const lean = st.leanTarget + facing * 0.06;
+    const stride = Math.sin(st.stridePhase);
+    const push = Math.cos(st.stridePhase);
+    const bob = Math.abs(stride) * 1.4;
+
+    c.save();
+    c.translate(st.x, st.y);
+    if (isReflection) {
+      c.scale(1, -0.58);
+      c.globalAlpha = 0.20;
+    }
+
+    // Contact shadow on ice (non-reflection pass only)
+    if (!isReflection) {
+      c.fillStyle = 'rgba(10, 18, 36, 0.42)';
+      c.beginPath();
+      c.ellipse(0, 1.5 * s, 9.5 * s, 3.0 * s, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.scale(s, s);
+    c.rotate(lean);
+
+    const hipY = -12.5 - bob;
+    const shoulderY = -23.5 - bob;
+    const headY = -28.5 - bob;
+
+    // Back leg (pushing off during stride)
+    const backFootX = -facing * (3.5 + Math.max(0, stride) * 7.5);
+    const backFootY = -Math.max(0, stride) * 3.8;
+    const backKneeX = lerp(0, backFootX, 0.5) + facing * 1.6;
+    const backKneeY = lerp(hipY, backFootY, 0.48);
+
+    // Front gliding leg
+    const frontFootX = facing * (1.8 + Math.max(0, -stride) * 3.8);
+    const frontFootY = 0;
+    const frontKneeX = lerp(0, frontFootX, 0.5) + facing * 2.2;
+    const frontKneeY = lerp(hipY, frontFootY, 0.48);
+
+    // Draw legs
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    c.strokeStyle = pal.pants;
+    c.lineWidth = 3.0;
+    // Back leg
+    c.beginPath();
+    c.moveTo(-facing * 1.2, hipY);
+    c.lineTo(backKneeX, backKneeY);
+    c.lineTo(backFootX, backFootY - 1.5);
+    c.stroke();
+    // Front leg
+    c.beginPath();
+    c.moveTo(facing * 1.2, hipY);
+    c.lineTo(frontKneeX, frontKneeY);
+    c.lineTo(frontFootX, frontFootY - 1.5);
+    c.stroke();
+
+    // Boots & steel skate blades
+    const feet = [
+      { x: backFootX, y: backFootY },
+      { x: frontFootX, y: frontFootY }
+    ];
+    for (const f of feet) {
+      c.fillStyle = '#121521';
+      c.fillRect(f.x - 2.4, f.y - 3.2, 4.8, 2.8);
+      // Glinting steel skate blade
+      c.strokeStyle = '#dceaff';
+      c.lineWidth = 1.05;
+      c.beginPath();
+      c.moveTo(f.x - 3.2 * facing, f.y);
+      c.lineTo(f.x + 3.8 * facing, f.y);
+      c.stroke();
+    }
+
+    // Back swinging arm
+    c.strokeStyle = pal.coat;
+    c.lineWidth = 2.6;
+    const backHandX = -facing * (5.5 + push * 3.8);
+    const backHandY = shoulderY + 7.5 - push * 2.2;
+    c.beginPath();
+    c.moveTo(-facing * 1.5, shoulderY + 1.5);
+    c.lineTo(backHandX, backHandY);
+    c.stroke();
+
+    // Torso / Winter Coat (tapered cozy silhouette)
+    c.fillStyle = pal.coat;
+    c.beginPath();
+    c.moveTo(-4.2, shoulderY);
+    c.lineTo(4.2, shoulderY);
+    c.quadraticCurveTo(5.6, hipY - 2, 5.2, hipY + 1.5);
+    c.lineTo(-5.2, hipY + 1.5);
+    c.quadraticCurveTo(-5.6, hipY - 2, -4.2, shoulderY);
+    c.closePath();
+    c.fill();
+
+    // Warm golden rim-light highlight on coat shoulder facing string lights
+    if (!isReflection) {
+      c.strokeStyle = 'rgba(255, 214, 148, 0.38)';
+      c.lineWidth = 1.1;
+      c.beginPath();
+      c.moveTo(-3.8, shoulderY + 0.5);
+      c.quadraticCurveTo(0, shoulderY - 0.8, 3.8, shoulderY + 0.5);
+      c.stroke();
+    }
+
+    // Front swinging arm
+    const frontHandX = facing * (5.2 + push * 3.6);
+    const frontHandY = shoulderY + 7.2 + push * 1.8;
+    c.strokeStyle = pal.coat;
+    c.lineWidth = 2.6;
+    c.beginPath();
+    c.moveTo(facing * 1.5, shoulderY + 1.5);
+    c.lineTo(frontHandX, frontHandY);
+    c.stroke();
+    // Mittens
+    c.fillStyle = pal.scarf;
+    c.beginPath();
+    c.arc(frontHandX, frontHandY, 1.6, 0, Math.PI * 2);
+    c.arc(backHandX, backHandY, 1.5, 0, Math.PI * 2);
+    c.fill();
+
+    // Flowing animated scarf trailing behind neck
+    const flutter1 = Math.sin(time * 5.2 + sk.scarfPhase) * 2.2;
+    const flutter2 = Math.cos(time * 6.4 + sk.scarfPhase) * 3.2;
+    c.strokeStyle = pal.scarf;
+    c.lineWidth = 2.4;
+    c.beginPath();
+    c.moveTo(0, shoulderY - 0.5);
+    c.quadraticCurveTo(
+      -facing * 6.5, shoulderY + 1.2 + flutter1 * 0.6,
+      -facing * 12.5, shoulderY + 3.2 + flutter2
+    );
+    c.stroke();
+    // Scarf neck wrap
+    c.lineWidth = 2.8;
+    c.beginPath();
+    c.moveTo(-3.4, shoulderY - 0.4);
+    c.lineTo(3.4, shoulderY - 0.4);
+    c.stroke();
+
+    // Head
+    c.fillStyle = '#e8c4b0';
+    c.beginPath();
+    c.arc(facing * 0.4, headY, 3.3, 0, Math.PI * 2);
+    c.fill();
+
+    // Knit winter beanie & pom-pom
+    c.fillStyle = pal.hat;
+    c.beginPath();
+    c.arc(facing * 0.3, headY - 1.1, 3.5, Math.PI, Math.PI * 2);
+    c.closePath();
+    c.fill();
+    c.fillRect(-3.4 + facing * 0.3, headY - 2.0, 6.8, 1.8);
+    // Pom-pom
+    c.fillStyle = pal.scarf;
+    c.beginPath();
+    c.arc(-facing * 0.6, headY - 5.1, 1.45, 0, Math.PI * 2);
+    c.fill();
+
+    c.restore();
+  }
+
+  function drawSkaters(c, time) {
+    // Sort back-to-front by screen Y for proper depth occlusion
+    const ordered = skaters.slice().sort((a, b) => a.state.y - b.state.y);
+
+    // 1. Soft vertical reflections on the frozen ice (clipped to pond)
+    c.save();
+    tracePondPath(c, 1.0, 0);
+    c.clip();
+    for (const sk of ordered) {
+      drawSingleSkaterFigure(c, sk, time, true);
+    }
+    c.restore();
+
+    // 2. Actual skaters (and connecting mittens for hand-in-hand pairs)
+    const pairDrawn = new Set();
+    for (const sk of ordered) {
+      drawSingleSkaterFigure(c, sk, time, false);
+      if (sk.pairId && !pairDrawn.has(sk.pairId)) {
+        const partner = ordered.find(other => other.pairId === sk.pairId && other.id !== sk.id);
+        if (partner) {
+          pairDrawn.add(sk.pairId);
+          const sAvg = (sk.state.scale + partner.state.scale) * 0.5;
+          const x1 = sk.state.x;
+          const y1 = sk.state.y - 18 * sk.state.scale;
+          const x2 = partner.state.x;
+          const y2 = partner.state.y - 18 * partner.state.scale;
+          c.save();
+          c.strokeStyle = sk.palette.coat;
+          c.lineWidth = Math.max(1.5, 2.2 * sAvg);
+          c.beginPath();
+          c.moveTo(x1, y1);
+          c.quadraticCurveTo((x1 + x2) * 0.5, (y1 + y2) * 0.5 + 3 * sAvg, x2, y2);
+          c.stroke();
+          c.restore();
+        }
+      }
+    }
+
+    // 3. Delicate cold breath puffs
+    for (const b of breathPuffs) {
+      const t = b.life / b.maxLife;
+      const alpha = Math.sin(t * Math.PI) * 0.24;
+      c.fillStyle = `rgba(220, 235, 255, ${alpha.toFixed(3)})`;
+      c.beginPath();
+      c.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  // Multi-layered falling snow, chimney smoke, and ice sparkle glints
+  let snowflakes = [];
+  let smokePuffs = [];
+  let smokeAcc = 0;
+  let iceGlints = [];
+
+  function initAtmosphere() {
+    const rng = mulberry32(990011);
+    const areaScale = clamp((W * H) / (1280 * 720), 0.55, 1.5);
+
+    // 3 depth layers: 0 = far tiny, 1 = mid gentle, 2 = near soft bokeh
+    const counts = [
+      Math.round(95 * areaScale),
+      Math.round(85 * areaScale),
+      Math.round(32 * areaScale)
+    ];
+
+    snowflakes = [];
+    for (let layer = 0; layer < 3; layer++) {
+      for (let i = 0; i < counts[layer]; i++) {
+        const r =
+          layer === 0 ? 0.7 + rng() * 0.9 :
+          layer === 1 ? 1.3 + rng() * 1.4 :
+                        2.6 + rng() * 2.4;
+        const vy =
+          layer === 0 ? 16 + rng() * 14 :
+          layer === 1 ? 28 + rng() * 22 :
+                        46 + rng() * 28;
+        snowflakes.push({
+          layer,
+          x: rng() * W,
+          y: rng() * H,
+          r,
+          vy,
+          vxBase: -6 - rng() * 12 * (layer + 1) * 0.5,
+          swayAmp: 8 + rng() * 16 * (layer + 1) * 0.55,
+          swayFreq: 0.5 + rng() * 1.1,
+          phase: rng() * Math.PI * 2,
+          alpha: layer === 0 ? 0.35 + rng() * 0.3 :
+                 layer === 1 ? 0.55 + rng() * 0.32 :
+                               0.22 + rng() * 0.25
+        });
+      }
+    }
+
+    // Pre-seed chimney smoke so it is already curling gently on frame 1
+    smokePuffs = [];
+    const chimX = cabinPos.x + 25 * cabinPos.scale;
+    const chimY = cabinPos.y - 59 * cabinPos.scale;
+    for (let i = 0; i < 16; i++) {
+      const age = i * 0.42;
+      smokePuffs.push({
+        x: chimX + age * 8.5 + Math.sin(age * 1.3) * 4,
+        y: chimY - age * 14.5,
+        r: (3.2 + age * 3.1) * cabinPos.scale,
+        age,
+        maxAge: 7.0,
+        drift: 7 + rng() * 5,
+        phase: rng() * Math.PI * 2
+      });
+    }
+
+    // Tiny periodic specular glints on the pond surface
+    iceGlints = [];
+    for (let i = 0; i < 24; i++) {
+      const a = rng() * Math.PI * 2;
+      const rad = Math.sqrt(rng()) * 0.85;
+      const pt = pondToScreen(Math.cos(a) * rad, Math.sin(a) * rad);
+      iceGlints.push({
+        x: pt.x,
+        y: pt.y,
+        phase: rng() * Math.PI * 2,
+        speed: 0.9 + rng() * 1.8,
+        size: (3 + rng() * 4.5) * pt.scale
+      });
+    }
+  }
+
+  function updateAtmosphere(dt, time) {
+    const breeze = Math.sin(time * 0.28) * 14 + Math.cos(time * 0.61) * 6;
+
+    for (const f of snowflakes) {
+      f.y += f.vy * dt;
+      f.x += (f.vxBase + breeze * (0.4 + f.layer * 0.35) + Math.sin(time * f.swayFreq + f.phase) * f.swayAmp) * dt;
+      if (f.y > H + 12) {
+        f.y = -10;
+        f.x = Math.random() * (W + 80) - 40;
+      }
+      if (f.x < -20) f.x = W + 16;
+      else if (f.x > W + 20) f.x = -16;
+    }
+
+    // Spawn & drift chimney smoke
+    smokeAcc += dt;
+    if (smokeAcc >= 0.40) {
+      smokeAcc = 0;
+      smokePuffs.push({
+        x: cabinPos.x + 25 * cabinPos.scale,
+        y: cabinPos.y - 59 * cabinPos.scale,
+        r: 3.0 * cabinPos.scale,
+        age: 0,
+        maxAge: 6.8 + Math.random() * 1.4,
+        drift: 7.5 + Math.random() * 4.5,
+        phase: Math.random() * Math.PI * 2
+      });
+    }
+    for (let i = smokePuffs.length - 1; i >= 0; i--) {
+      const s = smokePuffs[i];
+      s.age += dt;
+      if (s.age >= s.maxAge) {
+        smokePuffs.splice(i, 1);
+        continue;
+      }
+      s.x += (s.drift + breeze * 0.35 + Math.sin(time * 0.9 + s.phase) * 3.5) * dt;
+      s.y -= 13.5 * dt;
+      s.r += 3.0 * cabinPos.scale * dt;
+    }
+  }
+
+  function drawStars(c, time) {
+    for (const s of stars) {
+      const tw = 0.55 + 0.45 * Math.sin(time * s.speed + s.phase);
+      const a = s.baseAlpha * tw;
+      c.fillStyle = `rgba(236, 242, 255, ${a.toFixed(3)})`;
+      c.beginPath();
+      c.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  function drawChimneySmoke(c) {
+    for (const s of smokePuffs) {
+      const t = s.age / s.maxAge;
+      const alpha = Math.sin(t * Math.PI) * 0.16 * (1 - t * 0.35);
+      c.fillStyle = `rgba(182, 186, 212, ${alpha.toFixed(3)})`;
+      c.beginPath();
+      c.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  function drawSnowLayer(c, minLayer, maxLayer) {
+    // Snowflakes passing near the string-light zone pick up a subtle warm golden blush
+    const lightBandTop = H * 0.34;
+    const lightBandBot = H * 0.64;
+
+    for (const f of snowflakes) {
+      if (f.layer < minLayer || f.layer > maxLayer) continue;
+
+      const inWarmBand = f.y > lightBandTop && f.y < lightBandBot;
+      if (f.layer === 2) {
+        // Soft foreground bokeh flake using pre-rendered radial sprite
+        c.save();
+        c.globalAlpha = f.alpha;
+        const d = f.r * 3.6;
+        c.drawImage(inWarmBand ? warmBulbSprite : coolSparkSprite, f.x - d * 0.5, f.y - d * 0.5, d, d);
+        c.restore();
+      } else {
+        c.fillStyle = inWarmBand
+          ? `rgba(255, 242, 220, ${f.alpha.toFixed(3)})`
+          : `rgba(232, 242, 255, ${f.alpha.toFixed(3)})`;
+        c.beginPath();
+        c.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+  }
+
+  function drawIceGlints(c, time) {
+    c.save();
+    c.globalCompositeOperation = 'screen';
+    for (const g of iceGlints) {
+      const pulse = Math.pow(Math.max(0, Math.sin(time * g.speed + g.phase)), 8);
+      if (pulse < 0.05) continue;
+      c.globalAlpha = pulse * 0.42;
+      const d = g.size * (0.8 + pulse * 0.6);
+      c.drawImage(coolSparkSprite, g.x - d, g.y - d, d * 2, d * 2);
+    }
+    c.restore();
+  }
+
+  function buildVignette() {
+    vigCanvas.width = Math.round(W * DPR);
+    vigCanvas.height = Math.round(H * DPR);
+    vigCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    vigCtx.clearRect(0, 0, W, H);
+    const vig = vigCtx.createRadialGradient(
+      W * 0.5, H * 0.55, Math.min(W, H) * 0.36,
+      W * 0.5, H * 0.52, Math.max(W, H) * 0.78
+    );
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(1, 'rgba(6, 10, 22, 0.38)');
+    vigCtx.fillStyle = vig;
+    vigCtx.fillRect(0, 0, W, H);
+  }
+
+  function drawVignette(c) {
+    c.drawImage(vigCanvas, 0, 0, W, H);
+  }
+
+  function renderFrame(time) {
+    // 1. Static twilight backdrop (sky, mountains, pines, cabin, snowbanks, pond base)
+    ctx.drawImage(bgCanvas, 0, 0, W, H);
+
+    // 2. Twinkling dusk stars & gentle cabin chimney smoke
+    drawStars(ctx, time);
+    drawChimneySmoke(ctx);
+
+    // 3. Far snow layer drifting softly behind the pond
+    drawSnowLayer(ctx, 0, 0);
+
+    // 4. Shimmering golden reflections of the string lights & cabin on the frozen pond
+    drawStringLightReflections(ctx, time);
+
+    // 5. Curved white skate trails & crisp ice spray etched onto the pond
+    drawSkateTrails(ctx);
+
+    // 6. Subtle crystalline glints on the ice
+    drawIceGlints(ctx, time);
+
+    // 7. Back perimeter posts & string-light strands
+    drawStringLightsLayer(ctx, time, 'back');
+
+    // 8. Skaters (with soft vertical ice reflections, scarves, and breath puffs)
+    drawSkaters(ctx, time);
+
+    // 9. Foreground wooden posts & arching overhead string lights
+    drawStringLightsLayer(ctx, time, 'front');
+
+    // 10. Mid & foreground soft-bokeh falling snow
+    drawSnowLayer(ctx, 1, 2);
+
+    // 11. Subtle cinematic twilight vignette
+    drawVignette(ctx);
+  }
+
+  let lastTs = 0;
+  let elapsed = 0;
+
+  function loop(ts) {
+    if (!lastTs) lastTs = ts;
+    // Clamp delta-time so tab-switching never causes jumps
+    const dt = Math.min((ts - lastTs) * 0.001, 0.05);
+    lastTs = ts;
+    elapsed += dt;
+
+    updateSkaters(dt);
+    updateAtmosphere(dt, elapsed);
+    renderFrame(elapsed);
+
+    requestAnimationFrame(loop);
+  }
+
+  function resize() {
+    W = window.innerWidth || 1280;
+    H = window.innerHeight || 720;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    buildStaticBackdrop();
+    buildVignette();
+    initSprites();
+    buildStringLights();
+    if (skaters.length === 0) {
+      initSkaters();
+    } else {
+      for (const sk of skaters) sk.state = evalSkaterKinematics(sk, simTime);
+    }
+    initAtmosphere();
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+  // Immediate first render so the page looks completely finished within milliseconds of load
+  renderFrame(0);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

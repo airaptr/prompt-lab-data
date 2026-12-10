@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metro · a subway map that draws itself</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#f6f2e9}
+  canvas{display:block;position:fixed;left:0;top:0;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="Animated subway map drawing itself"></canvas>
+<script>
+"use strict";
+(() => {
+const cv = document.getElementById('map');
+const ctx = cv.getContext('2d');
+const FONT = '"Helvetica Neue",Helvetica,Arial,sans-serif';
+const PAPER = '#f6f2e9';
+const SUBTITLE = 'Metro & Rapid Transit Network';
+const CYCLE = 46;   // seconds a city stays before a new one draws itself
+const FADE = 1.2;
+
+const PALETTE = [
+  {c:'#E32017', n:'Crimson'}, {c:'#0098D4', n:'Harbour'}, {c:'#00843D', n:'Forest'},
+  {c:'#FFC20E', n:'Sunrise'}, {c:'#9B0058', n:'Plum'},    {c:'#EE7C0E', n:'Amber'},
+  {c:'#6A3FA0', n:'Violet'},  {c:'#00A6A6', n:'Lagoon'},  {c:'#F08AB4', n:'Blossom'},
+  {c:'#1C3F94', n:'Navy'},    {c:'#84B817', n:'Lime'},    {c:'#8B5A2B', n:'Copper'}
+];
+const CITIES = ['Northbridge','Port Adria','Valecross','Halden','Marisport','Kestrel Bay',
+  'Orinth','Lowmarsh','Saint Aubel','Greywater','New Carran','Ostrava Vale','Bellhaven','Corvallis'];
+const NAMES_A = ["King's","North","Old","Market","River","Union","Grand","Mill","Bridge","Park",
+  "Harbour","Chapel","Elm","Victoria","Abbey","Crown","Oak","West","East","South","High","Silver",
+  "Lantern","Fox","Raven","Mercer","Tanner","Bishop","Queen's","Canal","Orchard","Foundry","Ferry",
+  "Garden","Stone","Beacon","Willow","Ash","Cedar","Maple","Granary","Lark","Heron","Pilgrim",
+  "Clock","Tower","Museum","Hollow","Juniper","Copper","Salt","Wool","Glass","Brewer's"];
+const NAMES_B = ["Cross","Gate","Green","Square","Fields","Lane","Road","Street","Central","Heights",
+  "Junction","Park","Hill","Wharf","Bridge","Common","Row","Yard","Quay","Place","Circus","Terrace",
+  "Market","Docks","Vale","End","Rise","Walk","Parade","Exchange"];
+
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+let rnd = Math.random;
+const R = (a,b) => a+(b-a)*rnd();
+const RI = (a,b) => Math.floor(R(a,b+1));
+const pick = a => a[Math.floor(rnd()*a.length)];
+const clamp = (v,a,b) => v<a?a:v>b?b:v;
+const lerp2 = (a,b,t) => [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t];
+const ease = x => 0.5-0.5*Math.cos(Math.PI*x);
+const easeOutBack = x => { const c1=2.1, c3=c1+1; return 1+c3*Math.pow(x-1,3)+c1*Math.pow(x-1,2); };
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(rnd()*(i+1)); const t=a[i]; a[i]=a[j]; a[j]=t; } return a; }
+function rgba(hex,a){ const n=parseInt(hex.slice(1),16); return 'rgba('+(n>>16&255)+','+(n>>8&255)+','+(n&255)+','+a+')'; }
+function lum(hex){ const n=parseInt(hex.slice(1),16); return 0.299*(n>>16&255)+0.587*(n>>8&255)+0.114*(n&255); }
+function rrect(c,x,y,w,h,r){ r=Math.max(0,Math.min(r,w/2,h/2)); c.beginPath(); c.moveTo(x+r,y);
+  c.arcTo(x+w,y,x+w,y+h,r); c.arcTo(x+w,y+h,x,y+h,r); c.arcTo(x,y+h,x,y,r); c.arcTo(x,y,x+w,y,r); c.closePath(); }
+function dot(x,y,r){ ctx.beginPath(); ctx.arc(x,y,Math.max(0,r),0,Math.PI*2); }
+
+let W=0, H=0, DPR=1;
+let G=null, T=0, cycle=0;
+let seed = (Math.random()*1e9)>>>0;
+
+// ---------- geometry helpers ----------
+function smooth(V, closed, rad){
+  const n=V.length, out=[];
+  const corner = i => {
+    const p=V[(i-1+n)%n], v=V[i], q=V[(i+1)%n];
+    let ax=v[0]-p[0], ay=v[1]-p[1]; const la=Math.hypot(ax,ay); ax/=la; ay/=la;
+    let bx=q[0]-v[0], by=q[1]-v[1]; const lb=Math.hypot(bx,by); bx/=lb; by/=lb;
+    const r=Math.min(rad[i], la*0.5, lb*0.5);
+    const x1=v[0]-ax*r, y1=v[1]-ay*r, x2=v[0]+bx*r, y2=v[1]+by*r;
+    for(let k=0;k<=10;k++){ const t=k/10, u=1-t;
+      out.push([u*u*x1+2*u*t*v[0]+t*t*x2, u*u*y1+2*u*t*v[1]+t*t*y2]); }
+  };
+  if(closed){ for(let i=0;i<n;i++) corner(i); out.push(out[0].slice()); }
+  else { out.push(V[0]); for(let i=1;i<n-1;i++) corner(i); out.push(V[n-1]); }
+  const res=[out[0]];
+  for(let i=1;i<out.length;i++){ const l=res[res.length-1];
+    if(Math.hypot(out[i][0]-l[0], out[i][1]-l[1])>0.05) res.push(out[i]); }
+  return res;
+}
+function project(ln,x,y){
+  const P=ln.pts, C=ln.cum; let best=Infinity, r={s:0,x:P[0][0],y:P[0][1]};
+  for(let i=0;i<P.length-1;i++){
+    const ax=P[i][0], ay=P[i][1], dx=P[i+1][0]-ax, dy=P[i+1][1]-ay, l2=dx*dx+dy*dy||1;
+    const t=clamp(((x-ax)*dx+(y-ay)*dy)/l2,0,1), qx=ax+dx*t, qy=ay+dy*t;
+    const d=(qx-x)*(qx-x)+(qy-y)*(qy-y);
+    if(d<best){ best=d; r={s:C[i]+(C[i+1]-C[i])*t, x:qx, y:qy}; }
+  }
+  return r;
+}
+function pointAt(ln,s){
+  const C=ln.cum, P=ln.pts, L=ln.total;
+  s = ln.closed ? ((s%L)+L)%L : clamp(s,0,L);
+  let lo=0, hi=C.length-1;
+  while(hi-lo>1){ const m=(lo+hi)>>1; if(C[m]<=s) lo=m; else hi=m; }
+  const a=P[lo], b=P[hi], t=(s-C[lo])/((C[hi]-C[lo])||1);
+  return {x:a[0]+(b[0]-a[0])*t, y:a[1]+(b[1]-a[1])*t, a:Math.atan2(b[1]-a[1], b[0]-a[0])};
+}
+function segHitsRect(x1,y1,x2,y2,r){
+  let t0=0, t1=1; const dx=x2-x1, dy=y2-y1;
+  const p=[-dx,dx,-dy,dy], q=[x1-r.x, r.x+r.w-x1, y1-r.y, r.y+r.h-y1];
+  for(let i=0;i<4;i++){
+    if(p[i]===0){ if(q[i]<0) return false; }
+    else { const t=q[i]/p[i];
+      if(p[i]<0){ if(t>t1) return false; if(t>t0) t0=t; }
+      else { if(t<t0) return false; if(t<t1) t1=t; } }
+  }
+  return true;
+}
+const overlap = (a,b) => a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y;
+
+// ---------- panel layouts ----------
+function titleLayout(city,U){
+  const pad=16*U, rr=19*U;
+  ctx.font='800 '+(28*U)+'px '+FONT; const tw=ctx.measureText(city.toUpperCase()).width;
+  ctx.font='500 '+(12.5*U)+'px '+FONT; const sw=ctx.measureText(SUBTITLE).width;
+  const m=20*U;
+  return {x:m, y:m, w:pad+rr*2+16*U+Math.max(tw,sw)+pad+4*U, h:pad*2+28*U+8*U+13*U, pad, rr};
+}
+function legendLayout(names,U){
+  ctx.font='600 '+(13*U)+'px '+FONT;
+  const tw=Math.max(40, ...names.map(n=>ctx.measureText(n).width));
+  const pad=14*U, ih=21*U, head=22*U, colW=36*U+tw+18*U;
+  let ncol=1, nrow=names.length;
+  if(pad*2+head+nrow*ih > H*0.42){ ncol=2; nrow=Math.ceil(names.length/2); }
+  const w=pad*2+colW*ncol-18*U, h=pad*2+head+nrow*ih-4*U, m=20*U;
+  return {x:W-w-m, y:H-h-m, w, h, pad, ih, head, colW, ncol, nrow};
+}
+function statusLayout(U){
+  const text='Good service on all lines';
+  ctx.font='600 '+(12.5*U)+'px '+FONT;
+  const w=ctx.measureText(text).width+44*U, h=30*U;
+  return {x:W-w-20*U, y:20*U, w, h, text};
+}
+
+// ---------- network generation ----------
+function build(seedv, settle){
+  rnd = mulberry32(seedv);
+  const minD=Math.min(W,H);
+  const U=clamp(minD/850,0.72,1.3);
+  const cell=Math.max(24, minD/(minD<600?12.5:16));
+  const lw=Math.max(5, cell*0.23);
+  const cols=Math.max(7,Math.floor(W/cell)), rows=Math.max(7,Math.floor(H/cell));
+  const ox=(W-(cols-1)*cell)/2, oy=(H-(rows-1)*cell)/2;
+  const px = g => [ox+g[0]*cell, oy+g[1]*cell];
+  const key = g => g[0]*1000+g[1];
+  const ekey = (a,b) => { const ka=key(a), kb=key(b); return ka<kb ? ka*1e6+kb : kb*1e6+ka; };
+
+  const city=pick(CITIES);
+  const palette=shuffle(PALETTE.slice());
+  const title=titleLayout(city,U);
+  ctx.font='600 '+(13*U)+'px '+FONT;
+  const longest=PALETTE.map(p=>p.n+' Line').sort((a,b)=>ctx.measureText(b).width-ctx.measureText(a).width)[0];
+  const area=cols*rows;
+  const NR=area>420?10:area>320?9:area>240?7:area>150?6:5;
+  const legend0=legendLayout(new Array(NR+1).fill(longest),U);
+  const status=statusLayout(U);
+  const blockers=[title,legend0,status].map(r=>({x:r.x-cell*0.45, y:r.y-cell*0.45, w:r.w+cell*0.9, h:r.h+cell*0.9}));
+  const blocked = g => { const p=px(g); return blockers.some(r=>p[0]>r.x&&p[0]<r.x+r.w&&p[1]>r.y&&p[1]<r.y+r.h); };
+  const inB = g => g[0]>=1 && g[0]<=cols-2 && g[1]>=1 && g[1]<=rows-2;
+
+  const edgeSet=new Set(), owners=new Map(), defs=[];
+
+  function expand(verts, closed){
+    const V=closed ? verts.concat([verts[0]]) : verts, out=[V[0].slice()];
+    for(let i=1;i<V.length;i++){
+      const a=V[i-1], b=V[i], dx=b[0]-a[0], dy=b[1]-a[1];
+      const n=Math.max(Math.abs(dx),Math.abs(dy)); if(!n) continue;
+      if(dx && dy && Math.abs(dx)!==Math.abs(dy)) return null;
+      const sx=Math.sign(dx), sy=Math.sign(dy);
+      for(let k=1;k<=n;k++) out.push([a[0]+sx*k, a[1]+sy*k]);
+    }
+    if(closed) out.pop();
+    return out;
+  }
+  function valid(nodes, closed){
+    const N=nodes.length; if(N<(closed?8:5)) return false;
+    const seen=new Set();
+    for(const g of nodes){ if(!inB(g)||blocked(g)) return false; const k=key(g); if(seen.has(k)) return false; seen.add(k); }
+    const M=closed?N:N-1, dirs=[];
+    for(let i=0;i<M;i++){ const a=nodes[i], b=nodes[(i+1)%N];
+      if(edgeSet.has(ekey(a,b))) return false; dirs.push([b[0]-a[0], b[1]-a[1]]); }
+    let run=1, bends=0; const runs=[];
+    for(let i=1;i<dirs.length;i++){ const a=dirs[i-1], b=dirs[i];
+      if(a[0]===b[0]&&a[1]===b[1]) run++;
+      else { if(a[0]*b[0]+a[1]*b[1]<0) return false; bends++; runs.push(run); run=1; } }
+    runs.push(run);
+    if(runs.some(r=>r<2)) return false;
+    if(!closed && bends>6) return false;
+    let shared=0; for(const g of nodes) if(owners.has(key(g))) shared++;
+    return shared<=6;
+  }
+  function commit(nodes, closed){
+    const N=nodes.length, M=closed?N:N-1;
+    for(let i=0;i<M;i++) edgeSet.add(ekey(nodes[i],nodes[(i+1)%N]));
+    nodes.forEach(g=>{ const k=key(g); if(!owners.has(k)) owners.set(k,[]); owners.get(k).push(defs.length); });
+    defs.push({nodes, closed});
+  }
+  function route(P,Q){
+    const dx=Q[0]-P[0], dy=Q[1]-P[1], ax=Math.abs(dx), ay=Math.abs(dy);
+    if(!ax||!ay||ax===ay) return [Q];
+    const d=Math.min(ax,ay), sx=Math.sign(dx), sy=Math.sign(dy);
+    return [rnd()<0.5 ? [P[0]+sx*d, P[1]+sy*d] : [Q[0]-sx*d, Q[1]-sy*d], Q];
+  }
+  function toEdge(from,dx,dy,f){
+    let t=1e9;
+    if(dx>1e-6) t=Math.min(t,(cols-2-from[0])/dx); if(dx<-1e-6) t=Math.min(t,(1-from[0])/dx);
+    if(dy>1e-6) t=Math.min(t,(rows-2-from[1])/dy); if(dy<-1e-6) t=Math.min(t,(1-from[1])/dy);
+    t=Math.max(0,t)*f; return [from[0]+dx*t, from[1]+dy*t];
+  }
+  const snap = g => [clamp(Math.round(g[0]),1,cols-2), clamp(Math.round(g[1]),1,rows-2)];
+  const cx=Math.round((cols-1)/2+R(-1,1)), cy=Math.round((rows-1)/2+R(-1,1));
+
+  // a circle line (octagon) around the centre
+  if(rnd()<0.8){
+    for(let t=0;t<30;t++){
+      const Rx=Math.round(cols*R(0.17,0.24)), Ry=Math.round(rows*R(0.2,0.27));
+      const d=Math.round(Math.min(Rx,Ry)*R(0.35,0.6));
+      if(Rx-d<1||Ry-d<1||d<2) continue;
+      const a=Rx-d, b=Ry-d, x=cx+RI(-1,1), y=cy+RI(-1,1);
+      const v=[[x-a,y-Ry],[x+a,y-Ry],[x+Rx,y-b],[x+Rx,y+b],[x+a,y+Ry],[x-a,y+Ry],[x-Rx,y+b],[x-Rx,y-b]];
+      const nodes=expand(v,true);
+      if(nodes && valid(nodes,true)){ commit(nodes,true); break; }
+    }
+  }
+  // cross-city lines running edge to edge
+  const base=R(0,Math.PI);
+  for(let i=0;i<NR;i++){
+    for(let t=0;t<140;t++){
+      const ang=base+i*Math.PI/NR+R(-0.25,0.25);
+      const dx=Math.cos(ang), dy=Math.sin(ang), qx=-dy, qy=dx;
+      const spread=Math.min(cols,rows)*(t<70?0.3:0.42);
+      const off=R(-spread,spread);
+      const mc=[clamp(cx+qx*off+dx*R(-2,2),2,cols-3), clamp(cy+qy*off+dy*R(-2,2),2,rows-3)];
+      const A=toEdge(mc,-dx,-dy,R(0.72,1)), B=toEdge(mc,dx,dy,R(0.72,1));
+      const wp=[A];
+      if(rnd()<0.55){ const m=lerp2(A,mc,R(0.3,0.65)), j=R(-2.5,2.5); wp.push([m[0]+qx*j, m[1]+qy*j]); }
+      wp.push(mc);
+      if(rnd()<0.55){ const m=lerp2(mc,B,R(0.35,0.7)), j=R(-2.5,2.5); wp.push([m[0]+qx*j, m[1]+qy*j]); }
+      wp.push(B);
+      const g=wp.map(snap).filter((p,k,arr)=>k===0||p[0]!==arr[k-1][0]||p[1]!==arr[k-1][1]);
+      if(g.length<2) continue;
+      let verts=[g[0]];
+      for(let k=1;k<g.length;k++) verts=verts.concat(route(g[k-1],g[k]));
+      const nodes=expand(verts,false);
+      if(nodes && valid(nodes,false)){ commit(nodes,false); break; }
+    }
+  }
+
+  // ---- line geometry ----
+  const lines=defs.map((d,li)=>{
+    const nodes=d.nodes, closed=d.closed, N=nodes.length;
+    const isInter = i => owners.get(key(nodes[i])).length>1;
+    const dirAt = i => { const a=nodes[i], b=nodes[(i+1)%N]; return [b[0]-a[0], b[1]-a[1]]; };
+    const bend=new Set(), vIdx=[];
+    const turns = (a,b) => a[0]!==b[0]||a[1]!==b[1];
+    if(closed){ for(let i=0;i<N;i++) if(turns(dirAt((i-1+N)%N),dirAt(i))){ bend.add(i); vIdx.push(i); } }
+    else { vIdx.push(0); for(let i=1;i<N-1;i++) if(turns(dirAt(i-1),dirAt(i))){ bend.add(i); vIdx.push(i); } vIdx.push(N-1); }
+    const pts=smooth(vIdx.map(i=>px(nodes[i])), closed, vIdx.map(i=>isInter(i)?cell*0.28:cell*0.85));
+    const cum=[0];
+    for(let i=1;i<pts.length;i++) cum.push(cum[i-1]+Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]));
+    const path=new Path2D(); path.moveTo(pts[0][0],pts[0][1]);
+    for(let i=1;i<pts.length;i++) path.lineTo(pts[i][0],pts[i][1]);
+    if(closed) path.closePath();
+    const col=palette[li%palette.length];
+    return {nodes, closed, isInter, bend, pts, cum, total:cum[cum.length-1], path,
+      color:col.c, name:col.n+(closed?' Loop':' Line'), stops:[], spawned:false};
+  });
+
+  // ---- stations ----
+  const stMap=new Map(), stations=[];
+  const getSt=(g,x,y)=>{ const k=key(g); let s=stMap.get(k);
+    if(!s){ s={g,x,y,lines:[],inter:false,term:false,appearT:null,name:null,label:null}; stMap.set(k,s); stations.push(s); }
+    return s; };
+  lines.forEach(ln=>{
+    const N=ln.nodes.length, chosen=[], k=RI(2,3); let last=-99;
+    for(let i=0;i<N;i++){
+      const term=!ln.closed&&(i===0||i===N-1);
+      if(ln.isInter(i)||term){ chosen.push(i); last=i; continue; }
+      if(i-last>=k && !ln.bend.has(i) && !(i+1<N&&ln.isInter(i+1)) && !(!ln.closed&&i===N-2)){ chosen.push(i); last=i; }
+    }
+    if(ln.closed && chosen.length>2){ const l=chosen[chosen.length-1];
+      if(N-l+chosen[0]<2 && !ln.isInter(l)) chosen.pop(); }
+    for(const i of chosen){
+      const g=ln.nodes[i], p=px(g), inter=ln.isInter(i), pr=project(ln,p[0],p[1]);
+      const st=inter ? getSt(g,p[0],p[1]) : getSt(g,pr.x,pr.y);
+      if(st.lines.indexOf(ln)<0) st.lines.push(ln);
+      st.inter=st.inter||inter;
+      if(!ln.closed&&(i===0||i===N-1)) st.term=true;
+      ln.stops.push({st, s:pr.s});
+    }
+    ln.stops.sort((a,b)=>a.s-b.s);
+  });
+
+  // ---- station labels (interchanges and termini) ----
+  const fs=Math.round(clamp(cell*0.29,10,15));
+  const used=new Set();
+  const nameGen=()=>{ for(let t=0;t<60;t++){ const a=pick(NAMES_A), b=pick(NAMES_B);
+      const n=a+' '+b; if(a!==b && !used.has(n)){ used.add(n); return n; } } return null; };
+  const stR = s => s.inter ? lw*1.05 : lw*0.65;
+  const rects=blockers.slice();
+  stations.forEach(s=>{ const r=stR(s); rects.push({x:s.x-r,y:s.y-r,w:r*2,h:r*2}); });
+  const segs=[];
+  lines.forEach(ln=>{ for(let i=1;i<ln.pts.length;i++) segs.push([ln.pts[i-1][0],ln.pts[i-1][1],ln.pts[i][0],ln.pts[i][1]]); });
+  const cand=stations.filter(s=>s.inter||s.term).sort((a,b)=>(b.lines.length-a.lines.length)||(b.term-a.term));
+  for(const s of cand){
+    const name=nameGen(); if(!name) continue;
+    ctx.font=(s.term?'700 ':'600 ')+fs+'px '+FONT;
+    const w=ctx.measureText(name).width, h=fs, r=stR(s)+4, d=r*0.75;
+    const opts=[[s.x+r,s.y-h/2],[s.x-r-w,s.y-h/2],[s.x-w/2,s.y-r-h],[s.x-w/2,s.y+r],
+      [s.x+d,s.y-d-h],[s.x+d,s.y+d],[s.x-d-w,s.y-d-h],[s.x-d-w,s.y+d]];
+    let best=null, bestC=1e9;
+    for(const o of opts){
+      const rc={x:o[0]-2,y:o[1]-2,w:w+4,h:h+4};
+      if(rc.x<4||rc.y<4||rc.x+rc.w>W-4||rc.y+rc.h>H-4) continue;
+      if(rects.some(q=>overlap(rc,q))) continue;
+      const inf={x:rc.x-lw/2,y:rc.y-lw/2,w:rc.w+lw,h:rc.h+lw};
+      let c=0; for(const sg of segs) if(segHitsRect(sg[0],sg[1],sg[2],sg[3],inf)) c++;
+      if(c<bestC){ bestC=c; best=rc; }
+      if(c===0) break;
+    }
+    if(best && bestC<=2){ s.name=name; s.label={x:best.x+2, y:best.y+2}; rects.push(best); }
+    else used.delete(name);
+  }
+
+  // ---- drawing order and timing ----
+  const order=lines.slice();
+  if(order.length && order[0].closed){ const r=order.shift(); order.splice(Math.min(2,order.length),0,r); }
+  const speed=Math.hypot(W,H)*0.42;
+  order.forEach((ln,i)=>{ ln.start=0.15+i*0.5; ln.dur=clamp(ln.total/speed,1.0,2.4); });
+  const allDone=order.reduce((m,l)=>Math.max(m,l.start+l.dur),0);
+  const legend=legendLayout(order.length?order.map(l=>l.name):['—'],U);
+  const byDark=order.slice().sort((a,b)=>lum(a.color)-lum(b.color));
+  const brand2=byDark.length?byDark[0].color:'#1C3F94';
+  const reds=order.filter(l=>l.color!==brand2&&lum(l.color)<170);
+  const brand1=reds.length?reds[0].color:'#E32017';
+
+  const net={U,cell,lw,cols,rows,ox,oy,city,title,legend,status,lines,order,stations,fs,
+    allDone,brand1,brand2,trains:[],bg:buildBG(cell,ox,oy,cols,rows)};
+  if(settle){
+    order.forEach(ln=>{ const L=drawnLen(ln); ln.stops.forEach(sp=>{ if(sp.s<=L+0.5) sp.st.appearT=-99; }); });
+  }
+  return net;
+}
+
+// ---------- paper background: rivers, parks, faint grid ----------
+function buildBG(cell,ox,oy,cols,rows){
+  const c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(W*DPR)); c.height=Math.max(1,Math.round(H*DPR));
+  const b=c.getContext('2d'); b.setTransform(DPR,0,0,DPR,0,0);
+  b.fillStyle=PAPER; b.fillRect(0,0,W,H);
+  b.fillStyle='#e4ecd7';
+  for(let i=0,n=RI(4,7);i<n;i++){ const w=cell*R(1.5,4), h=cell*R(1.2,3);
+    rrect(b,R(0,W-w),R(0,H-h),w,h,cell*0.5); b.fill(); }
+  const horiz=W>=H, Lm=horiz?W:H, Ls=horiz?H:W;
+  const base=Ls*R(0.3,0.7), amp=Ls*R(0.06,0.12), ph=R(0,6.28), fr=R(1.2,2.2);
+  const P=[];
+  for(let i=0;i<=24;i++){ const u=-0.05+i/24*1.1, a=u*Lm;
+    const v=base+Math.sin(u*Math.PI*fr+ph)*amp+Math.sin(u*7.3+ph*2)*amp*0.25;
+    P.push(horiz?[a,v]:[v,a]); }
+  const river=()=>{ b.beginPath(); b.moveTo(P[0][0],P[0][1]);
+    for(let i=1;i<P.length-1;i++) b.quadraticCurveTo(P[i][0],P[i][1],(P[i][0]+P[i+1][0])/2,(P[i][1]+P[i+1][1])/2);
+    b.lineTo(P[P.length-1][0],P[P.length-1][1]); b.stroke(); };
+  const rw=cell*R(0.8,1.1);
+  b.lineCap='round'; b.lineJoin='round';
+  b.strokeStyle='#bcd5e3'; b.lineWidth=rw+4; river();
+  b.strokeStyle='#d4e6f0'; b.lineWidth=rw; river();
+  b.strokeStyle='rgba(70,55,30,0.035)'; b.lineWidth=1; b.beginPath();
+  for(let i=0;i<cols;i++){ const x=Math.round(ox+i*cell)+0.5; b.moveTo(x,0); b.lineTo(x,H); }
+  for(let j=0;j<rows;j++){ const y=Math.round(oy+j*cell)+0.5; b.moveTo(0,y); b.lineTo(W,y); }
+  b.stroke();
+  b.fillStyle='rgba(70,55,30,0.12)';
+  for(let i=0;i<cols;i++) for(let j=0;j<rows;j++) b.fillRect(ox+i*cell-0.8, oy+j*cell-0.8, 1.6, 1.6);
+  const g=b.createRadialGradient(W/2,H/2,Math.min(W,H)*0.3,W/2,H/2,Math.hypot(W,H)*0.62);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(90,70,40,0.10)');
+  b.fillStyle=g; b.fillRect(0,0,W,H);
+  return c;
+}
+// ---------- animation state ----------
+function drawnLen(ln){ return ease(clamp((T-ln.start)/ln.dur,0,1))*ln.total; }
+function tracePartial(ln,L){
+  const P=ln.pts, C=ln.cum; ctx.beginPath(); ctx.moveTo(P[0][0],P[0][1]);
+  let i=1; while(i<P.length && C[i]<=L){ ctx.lineTo(P[i][0],P[i][1]); i++; }
+  let hx=P[i-1][0], hy=P[i-1][1];
+  if(i<P.length){ const t=(L-C[i-1])/((C[i]-C[i-1])||1); hx+=(P[i][0]-hx)*t; hy+=(P[i][1]-hy)*t; ctx.lineTo(hx,hy); }
+  return [hx,hy];
+}
+
+// ---------- trains ----------
+function nextStop(tr){ const n=tr.ln.stops.length; return tr.ln.closed ? (tr.i+tr.dir+n)%n : tr.i+tr.dir; }
+function legDist(tr){
+  const S=tr.ln.stops, L=tr.ln.total;
+  if(!tr.ln.closed) return Math.abs(S[tr.j].s-S[tr.i].s);
+  const d=tr.dir>0 ? S[tr.j].s-S[tr.i].s : S[tr.i].s-S[tr.j].s; return ((d%L)+L)%L;
+}
+function trainS(tr){
+  const S=tr.ln.stops; if(tr.phase==='dwell') return S[tr.i].s;
+  const e=ease(clamp(tr.t/tr.dur,0,1));
+  return tr.ln.closed ? S[tr.i].s+tr.dir*tr.dist*e : S[tr.i].s+(S[tr.j].s-S[tr.i].s)*e;
+}
+function spawnTrains(g,ln){
+  const n=ln.stops.length; if(n<2) return;
+  const count=ln.closed?4:clamp(Math.round(ln.total/(g.cell*7)),2,4);
+  for(let k=0;k<count;k++){
+    let i=ln.closed?Math.floor(k*n/count):Math.round(k*(n-1)/count), dir=k%2===0?1:-1;
+    if(!ln.closed){ if(i<=0){i=0;dir=1;} if(i>=n-1){i=n-1;dir=-1;} }
+    const tr={ln,i,dir,j:0,phase:'dwell',t:0,dwell:0.25+k*0.3,born:T+k*0.12,dist:0,dur:1,side:dir};
+    tr.j=nextStop(tr); g.trains.push(tr);
+  }
+}
+function stepTrain(tr,dt,g){
+  tr.t+=dt; const n=tr.ln.stops.length;
+  if(tr.phase==='dwell'){
+    if(tr.t>=tr.dwell){ tr.phase='move'; tr.t=0; tr.dist=legDist(tr); tr.dur=Math.max(0.7,tr.dist/(g.cell*3.4)+0.35); }
+  } else if(tr.t>=tr.dur){
+    tr.i=tr.j; tr.phase='dwell'; tr.t=0; let term=false;
+    if(!tr.ln.closed){ if(tr.i>=n-1){tr.dir=-1;term=true;} else if(tr.i<=0){tr.dir=1;term=true;} }
+    tr.j=nextStop(tr); tr.dwell=term?R(1.4,2.2):R(0.45,0.9);
+  }
+  const S=tr.ln.stops;
+  const fwd=tr.ln.closed ? tr.dir : (Math.sign(S[tr.j].s-S[tr.i].s)||tr.dir);
+  tr.fwd=fwd; tr.side+=(fwd-tr.side)*Math.min(1,dt*5);
+}
+function drawTrain(tr,g){
+  const al=clamp((T-tr.born)/0.5,0,1); if(al<=0) return;
+  const p=pointAt(tr.ln,trainS(tr)), h=p.a+(tr.fwd<0?Math.PI:0);
+  const o=tr.side*g.lw*0.2, nx=-Math.sin(p.a), ny=Math.cos(p.a);
+  const L=g.lw*1.9, w=g.lw*0.56, sw=Math.max(1,g.lw*0.11);
+  ctx.save(); ctx.globalAlpha=al; ctx.translate(p.x+nx*o, p.y+ny*o); ctx.rotate(h);
+  rrect(ctx,-L/2,-w/2,L,w,w*0.45); ctx.fillStyle='#fff'; ctx.fill();
+  ctx.lineWidth=sw; ctx.strokeStyle='rgba(25,25,28,0.9)'; ctx.stroke();
+  rrect(ctx,L/2-w*0.75,-w/2+sw*0.5,w*0.6,w-sw,w*0.3); ctx.fillStyle='#1d1d1f'; ctx.fill();
+  ctx.restore();
+}
+
+// ---------- panels ----------
+function card(r,U){
+  ctx.save(); ctx.shadowColor='rgba(40,30,10,0.16)'; ctx.shadowBlur=18*U; ctx.shadowOffsetY=4*U;
+  rrect(ctx,r.x,r.y,r.w,r.h,10*U); ctx.fillStyle='rgba(255,255,255,0.96)'; ctx.fill(); ctx.restore();
+}
+function drawPanels(g){
+  const U=g.U, t=g.title, a=clamp(T/0.35,0,1);
+  ctx.globalAlpha=a; card(t,U);
+  const cx=t.x+t.pad+t.rr, cy=t.y+t.h/2;
+  ctx.lineWidth=7*U; ctx.strokeStyle=g.brand1; dot(cx,cy,t.rr-3.5*U); ctx.stroke();
+  const bw=t.rr*2.5, bh=9.5*U; ctx.fillStyle=g.brand2; ctx.fillRect(cx-bw/2,cy-bh/2,bw,bh);
+  ctx.fillStyle='#fff'; ctx.font='800 '+(6.6*U)+'px '+FONT; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('METRO',cx,cy+0.4*U);
+  ctx.textAlign='left'; ctx.textBaseline='top';
+  const tx=t.x+t.pad+t.rr*2+16*U;
+  ctx.fillStyle='#16161a'; ctx.font='800 '+(28*U)+'px '+FONT; ctx.fillText(g.city.toUpperCase(),tx,t.y+t.pad);
+  ctx.fillStyle='#6b6458'; ctx.font='500 '+(12.5*U)+'px '+FONT; ctx.fillText(SUBTITLE,tx,t.y+t.pad+36*U);
+
+  const lg=g.legend; card(lg,U);
+  ctx.fillStyle='#8a8275'; ctx.font='700 '+(10.5*U)+'px '+FONT; ctx.fillText('L I N E S',lg.x+lg.pad,lg.y+lg.pad);
+  ctx.font='600 '+(13*U)+'px '+FONT;
+  g.order.forEach((ln,i)=>{
+    const c=Math.floor(i/lg.nrow), r=i%lg.nrow, x=lg.x+lg.pad+c*lg.colW, y=lg.y+lg.pad+lg.head+r*lg.ih;
+    ctx.globalAlpha=a*0.12; rrect(ctx,x,y+4*U,26*U,8*U,4*U); ctx.fillStyle='#000'; ctx.fill();
+    const p=clamp((T-ln.start)/ln.dur,0,1); if(p<=0) return;
+    ctx.globalAlpha=a; rrect(ctx,x,y+4*U,Math.max(8*U,26*U*ease(p)),8*U,4*U); ctx.fillStyle=ln.color; ctx.fill();
+    ctx.globalAlpha=a*clamp((T-ln.start)/0.4,0,1); ctx.fillStyle='#222';
+    ctx.fillText(ln.name,x+36*U,y+(1-clamp((T-ln.start)/0.4,0,1))*4*U+1*U);
+  });
+
+  const st=g.status, sa=clamp((T-g.allDone-0.3)/0.6,0,1);
+  if(sa>0){
+    ctx.globalAlpha=a*sa; card({x:st.x,y:st.y,w:st.w,h:st.h},U);
+    const pr=0.5+0.5*Math.sin(T*3);
+    ctx.fillStyle='rgba(0,160,80,'+(0.25*pr)+')'; dot(st.x+18*U,st.y+st.h/2,8*U); ctx.fill();
+    ctx.fillStyle='#00a050'; dot(st.x+18*U,st.y+st.h/2,4.5*U); ctx.fill();
+    ctx.fillStyle='#222'; ctx.font='600 '+(12.5*U)+'px '+FONT; ctx.textBaseline='middle';
+    ctx.fillText(st.text,st.x+32*U,st.y+st.h/2+0.5*U); ctx.textBaseline='top';
+  }
+  ctx.globalAlpha=a*0.55; ctx.fillStyle='#4a4438'; ctx.font='500 '+(11*U)+'px '+FONT; ctx.textBaseline='bottom';
+  ctx.fillText('\u00A9 '+g.city+' Transit Authority  \u00B7  Diagram not to scale',20*U,H-12*U);
+  ctx.textBaseline='top'; ctx.globalAlpha=1;
+}
+
+// ---------- render ----------
+function render(dt){
+  const g=G; ctx.setTransform(DPR,0,0,DPR,0,0); ctx.globalAlpha=1;
+  ctx.drawImage(g.bg,0,0,W,H);
+  ctx.lineCap='round'; ctx.lineJoin='round';
+  const heads=[];
+  for(const ln of g.order){
+    const L=drawnLen(ln); if(L<=0) continue;
+    if(L>=ln.total-0.01){
+      ctx.lineWidth=g.lw*1.55; ctx.strokeStyle=PAPER; ctx.stroke(ln.path);
+      ctx.lineWidth=g.lw; ctx.strokeStyle=ln.color; ctx.stroke(ln.path);
+      if(!ln.spawned){ ln.spawned=true; spawnTrains(g,ln); }
+    } else {
+      const h=tracePartial(ln,L);
+      ctx.lineWidth=g.lw*1.55; ctx.strokeStyle=PAPER; ctx.stroke();
+      ctx.lineWidth=g.lw; ctx.strokeStyle=ln.color; ctx.stroke();
+      heads.push([h,ln]);
+    }
+    for(const sp of ln.stops) if(sp.st.appearT===null && sp.s<=L+0.5) sp.st.appearT=T;
+  }
+  for(const [h,ln] of heads){
+    ctx.fillStyle=rgba(ln.color,0.22); dot(h[0],h[1],g.lw*1.7); ctx.fill();
+    ctx.fillStyle=ln.color; dot(h[0],h[1],g.lw*0.85); ctx.fill();
+    ctx.fillStyle='#fff'; dot(h[0],h[1],g.lw*0.32); ctx.fill();
+  }
+  // stations pop in with a ripple
+  for(const s of g.stations){
+    if(s.appearT===null) continue;
+    const a=T-s.appearT, k=a>=0.5?1:easeOutBack(clamp(a/0.5,0,1)), col=s.lines[0].color;
+    const base=s.inter?g.lw*0.95:g.lw*0.55;
+    if(a>=0 && a<0.7){ const q=a/0.7; ctx.lineWidth=2; ctx.strokeStyle=rgba(s.inter?'#222222':col,0.5*(1-q));
+      dot(s.x,s.y,base*(1+q*2.4)); ctx.stroke(); }
+    dot(s.x,s.y,base*k); ctx.fillStyle='#fff'; ctx.fill();
+    ctx.lineWidth=(s.inter?0.32:0.28)*g.lw*Math.min(1,k); ctx.strokeStyle=s.inter?'#1d1d1f':col; ctx.stroke();
+  }
+  for(const tr of g.trains){ stepTrain(tr,dt,g); drawTrain(tr,g); }
+  // labels
+  ctx.textBaseline='top'; ctx.textAlign='left';
+  for(const s of g.stations){
+    if(!s.label||s.appearT===null) continue;
+    const al=clamp((T-s.appearT-0.15)/0.4,0,1); if(al<=0) continue;
+    ctx.globalAlpha=al; ctx.font=(s.term?'700 ':'600 ')+g.fs+'px '+FONT;
+    const y=s.label.y+(1-al)*3;
+    ctx.lineWidth=4; ctx.strokeStyle=PAPER; ctx.strokeText(s.name,s.label.x,y);
+    ctx.fillStyle=s.term?'#111':'#2b2b2b'; ctx.fillText(s.name,s.label.x,y);
+  }
+  ctx.globalAlpha=1;
+  drawPanels(g);
+  // gentle cross-fade between cities
+  let ov=0;
+  if(T>CYCLE-FADE) ov=clamp((T-(CYCLE-FADE))/FADE,0,1);
+  if(cycle>0 && T<0.5) ov=Math.max(ov,1-T/0.5);
+  if(ov>0){ ctx.globalAlpha=ov; ctx.fillStyle=PAPER; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+}
+
+// ---------- boot ----------
+function setup(){
+  DPR=Math.min(2,window.devicePixelRatio||1);
+  W=Math.max(1,window.innerWidth); H=Math.max(1,window.innerHeight);
+  cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR);
+}
+let lastNow=0;
+function frame(now){
+  const dt=Math.min(0.05,Math.max(0,(now-lastNow)/1000)); lastNow=now; T+=dt;
+  if(T>=CYCLE){ seed=(Math.imul(seed,1664525)+1013904223)>>>0; cycle++; T=0; G=build(seed,false); }
+  render(dt);
+  requestAnimationFrame(frame);
+}
+let rzT=0;
+window.addEventListener('resize',()=>{ clearTimeout(rzT); rzT=setTimeout(()=>{ setup(); G=build(seed,true); },150); });
+setup(); G=build(seed,false);
+lastNow=performance.now(); render(0);
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

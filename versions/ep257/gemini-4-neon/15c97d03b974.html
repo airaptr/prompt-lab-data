@@ -1,0 +1,1447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Midnight Carousel</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #060913;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(ellipse at center, rgba(0,0,0,0) 54%, rgba(3,5,12,0.52) 100%);
+    }
+  </style>
+</head>
+<body>
+  <div id="vignette"></div>
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE, CAMERAS & LIGHTING
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.18;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x060a16);
+    scene.fog = new THREE.FogExp2(0x080d1d, 0.019);
+
+    const camera = new THREE.PerspectiveCamera(
+      42,
+      window.innerWidth / window.innerHeight,
+      0.15,
+      180
+    );
+    const camTarget = new THREE.Vector3(0, 3.1, 0);
+    camera.position.set(13.5, 4.3, 14.5);
+    camera.lookAt(camTarget);
+
+    // Subtle cool night hemisphere + warm carousel core illumination
+    const hemiLight = new THREE.HemisphereLight(0x3a568e, 0x1a1310, 0.72);
+    scene.add(hemiLight);
+
+    const moonLight = new THREE.DirectionalLight(0x88a8e6, 0.42);
+    moonLight.position.set(-18, 28, -14);
+    scene.add(moonLight);
+
+    // Main warm golden glow from inside the carousel
+    const coreLight = new THREE.PointLight(0xffb454, 48, 28, 1.5);
+    coreLight.position.set(0, 4.6, 0);
+    coreLight.castShadow = true;
+    coreLight.shadow.mapSize.set(1024, 1024);
+    coreLight.shadow.bias = -0.001;
+    scene.add(coreLight);
+
+    // Secondary warm ring lights under the canopy so horses & deck gleam warmly
+    const canopyLights = [];
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      const pl = new THREE.PointLight(0xffc978, 18, 16, 1.65);
+      pl.position.set(Math.cos(a) * 4.2, 4.7, Math.sin(a) * 4.2);
+      scene.add(pl);
+      canopyLights.push(pl);
+    }
+
+    // =========================================================================
+    // 2. PROCEDURAL TEXTURES & GLOW SPRITES
+    // =========================================================================
+    function createGlowTexture(innerColor, midColor) {
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0.0, innerColor);
+      g.addColorStop(0.28, midColor);
+      g.addColorStop(0.65, 'rgba(255, 165, 65, 0.14)');
+      g.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 128, 128);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const warmGlowTex = createGlowTexture('rgba(255,252,230,1)', 'rgba(255,205,110,0.65)');
+    const goldGlowTex = createGlowTexture('rgba(255,244,200,0.95)', 'rgba(255,170,60,0.48)');
+
+    function createWoodDeckTexture() {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#4a2614';
+      ctx.fillRect(0, 0, 512, 512);
+      const cx = 256, cy = 256;
+      // Radial varnished wood planks
+      for (let i = 0; i < 48; i++) {
+        const a0 = (i / 48) * Math.PI * 2;
+        const a1 = ((i + 1) / 48) * Math.PI * 2;
+        const shade = 62 + ((i * 19) % 28);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, 256, a0, a1);
+        ctx.closePath();
+        ctx.fillStyle = `rgb(${shade + 26}, ${Math.floor(shade * 0.62)}, ${Math.floor(shade * 0.34)})`;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(25, 10, 4, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      // Concentric inlaid brass & dark mahogany rings
+      [78, 148, 212, 244].forEach((r, idx) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = idx % 2 === 0 ? 'rgba(218, 174, 78, 0.72)' : 'rgba(28, 12, 5, 0.65)';
+        ctx.lineWidth = idx === 3 ? 6 : 3;
+        ctx.stroke();
+      });
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createFasciaTexture() {
+      const c = document.createElement('canvas');
+      c.width = 1024;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      // Rich burgundy velvet base
+      const bg = ctx.createLinearGradient(0, 0, 0, 256);
+      bg.addColorStop(0, '#4f0c16');
+      bg.addColorStop(0.5, '#7c1322');
+      bg.addColorStop(1, '#3d0810');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 1024, 256);
+
+      // Top and bottom gilded moldings
+      ctx.fillStyle = '#d9a844';
+      ctx.fillRect(0, 0, 1024, 18);
+      ctx.fillRect(0, 234, 1024, 22);
+      ctx.fillStyle = '#fff0b8';
+      ctx.fillRect(0, 6, 1024, 4);
+      ctx.fillRect(0, 240, 1024, 5);
+
+      // Repeating ornate Belle Epoque gold cartouches & scrollwork
+      const panels = 8;
+      const pw = 1024 / panels;
+      for (let i = 0; i < panels; i++) {
+        const x = i * pw + pw * 0.5;
+        // Scalloped arch
+        ctx.strokeStyle = '#e8bc5c';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(x, 128, pw * 0.36, 74, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Inner cream medallion
+        ctx.fillStyle = '#f5e4c3';
+        ctx.beginPath();
+        ctx.ellipse(x, 128, pw * 0.23, 46, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crimson inner crest
+        ctx.fillStyle = '#991b2b';
+        ctx.beginPath();
+        ctx.ellipse(x, 128, pw * 0.14, 28, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Gold star / fleur emblem
+        ctx.fillStyle = '#ffd978';
+        ctx.beginPath();
+        for (let s = 0; s < 8; s++) {
+          const ang = (s / 8) * Math.PI * 2;
+          const rad = s % 2 === 0 ? 16 : 6;
+          const px = x + Math.cos(ang) * rad;
+          const py = 128 + Math.sin(ang) * rad;
+          if (s === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+
+        // Divider column ornament
+        ctx.fillStyle = '#d9a844';
+        ctx.fillRect(i * pw - 4, 24, 8, 204);
+      }
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.repeat.set(2, 1);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createCanopyTexture() {
+      const c = document.createElement('canvas');
+      c.width = 1024;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+      const stripes = 16;
+      const sw = 1024 / stripes;
+      for (let i = 0; i < stripes; i++) {
+        const isRed = i % 2 === 0;
+        const g = ctx.createLinearGradient(0, 0, 0, 512);
+        if (isRed) {
+          g.addColorStop(0, '#6e0d1c');
+          g.addColorStop(0.55, '#a8182b');
+          g.addColorStop(1, '#7a1120');
+        } else {
+          g.addColorStop(0, '#d8c39b');
+          g.addColorStop(0.55, '#f6ebd2');
+          g.addColorStop(1, '#d9c49e');
+        }
+        ctx.fillStyle = g;
+        ctx.fillRect(i * sw, 0, sw, 512);
+
+        // Gold piping along seam
+        ctx.fillStyle = '#d7a846';
+        ctx.fillRect(i * sw - 2, 0, 4, 512);
+      }
+      // Decorative gold band near eaves
+      ctx.fillStyle = '#e0b34c';
+      ctx.fillRect(0, 456, 1024, 18);
+      ctx.fillStyle = '#5c0c18';
+      ctx.fillRect(0, 474, 1024, 38);
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // =========================================================================
+    // 3. TWILIGHT NIGHT SKY DOME & STARS
+    // =========================================================================
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uTime: { value: 0 }
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec3 vWorldPos;
+        void main() {
+          vec3 dir = normalize(vWorldPos);
+          float h = clamp(dir.y, 0.0, 1.0);
+          vec3 horizon = vec3(0.09, 0.13, 0.24);
+          vec3 midSky  = vec3(0.035, 0.055, 0.135);
+          vec3 zenith  = vec3(0.012, 0.018, 0.052);
+          vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
+          col = mix(col, zenith, smoothstep(0.22, 0.85, h));
+
+          // Subtle warm city/fairground horizon haze
+          float warmHaze = exp(-h * 8.5) * 0.22;
+          col += vec3(0.45, 0.24, 0.10) * warmHaze;
+
+          // Soft drifting night clouds
+          float c1 = sin(dir.x * 7.0 + uTime * 0.03) * cos(dir.z * 6.0 - uTime * 0.02);
+          float c2 = sin(dir.x * 13.0 - dir.z * 11.0 + uTime * 0.02);
+          float cloud = smoothstep(0.2, 0.85, (c1 * 0.5 + c2 * 0.5) * 0.5 + 0.5);
+          col += vec3(0.05, 0.07, 0.12) * cloud * smoothstep(0.04, 0.35, h) * (1.0 - smoothstep(0.45, 0.9, h));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(95, 32, 20), skyMat);
+    scene.add(skyDome);
+
+    // Subtle twinkling stars in upper sky
+    const starCount = 260;
+    const starGeo = new THREE.BufferGeometry();
+    const starPos = new Float32Array(starCount * 3);
+    const starPhase = new Float32Array(starCount);
+    for (let i = 0; i < starCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(0.18 + Math.random() * 0.82);
+      const r = 82;
+      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPos[i * 3 + 1] = r * Math.cos(phi);
+      starPos[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+      starPhase[i] = Math.random() * Math.PI * 2;
+    }
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhase, 1));
+    const starMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uTime: { value: 0 } },
+      vertexShader: `
+        attribute float aPhase;
+        varying float vTwinkle;
+        uniform float uTime;
+        void main() {
+          vTwinkle = 0.45 + 0.55 * sin(uTime * 1.8 + aPhase * 6.0);
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = (1.6 + vTwinkle * 1.4) * (100.0 / -mvPos.z);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        varying float vTwinkle;
+        void main() {
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          float a = smoothstep(1.0, 0.0, d) * vTwinkle * 0.78;
+          gl_FragColor = vec4(0.85, 0.91, 1.0, a);
+        }
+      `
+    });
+    const stars = new THREE.Points(starGeo, starMat);
+    scene.add(stars);
+
+    // =========================================================================
+    // 4. WET COBBLESTONE PLAZA & REAL-TIME PLANAR REFLECTIONS
+    // =========================================================================
+    const reflWidth = Math.min(768, Math.floor(window.innerWidth * 0.55));
+    const reflHeight = Math.min(768, Math.floor(window.innerHeight * 0.55));
+    const reflTarget = new THREE.WebGLRenderTarget(reflWidth, reflHeight, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.HalfFloatType
+    });
+    const reflCamera = camera.clone();
+
+    const groundMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uReflTex: { value: reflTarget.texture },
+        uTime: { value: 0 },
+        uCamPos: { value: new THREE.Vector3() },
+        uFogColor: { value: new THREE.Color(0x080d1d) },
+        uFogDensity: { value: 0.019 }
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        varying vec4 vClipPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vClipPos = projectionMatrix * viewMatrix * wp;
+          gl_Position = vClipPos;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uReflTex;
+        uniform float uTime;
+        uniform vec3 uCamPos;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+
+        varying vec3 vWorldPos;
+        varying vec4 vClipPos;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i + vec2(0.0, 0.0)), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = p * 2.03 + vec2(17.1, 31.7);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        // Expanding concentric raindrop ripples in puddles
+        vec2 rainRipples(vec2 p, float t) {
+          vec2 offset = vec2(0.0);
+          for (int i = 0; i < 3; i++) {
+            float scale = 0.42 + float(i) * 0.24;
+            vec2 gp = p * scale;
+            vec2 id = floor(gp);
+            vec2 lv = fract(gp) - 0.5;
+            float rnd = hash21(id + float(i) * 19.3);
+            vec2 center = (vec2(hash21(id + 3.1), hash21(id + 7.7)) - 0.5) * 0.55;
+            float phase = fract(t * (0.42 + rnd * 0.25) + rnd);
+            vec2 dvec = lv - center;
+            float dist = length(dvec);
+            float ring = sin((dist - phase * 0.48) * 46.0) * exp(-abs(dist - phase * 0.48) * 16.0);
+            float env = (1.0 - phase) * smoothstep(0.0, 0.08, phase);
+            offset += normalize(dvec + 1e-4) * ring * env * 0.0045;
+          }
+          return offset;
+        }
+
+        void main() {
+          vec2 wp = vWorldPos.xz;
+          float distFromCenter = length(wp);
+
+          // Cobblestone grid (radial Parisian fan / staggered stone blocks)
+          vec2 uvStone = wp * 2.35;
+          float row = floor(uvStone.y);
+          uvStone.x += mod(row, 2.0) * 0.5;
+          vec2 cellId = floor(uvStone);
+          vec2 cellUv = fract(uvStone) - 0.5;
+          float cellRnd = hash21(cellId);
+
+          // Beveled cobble edges & mortar grooves
+          vec2 edgeDist = abs(cellUv);
+          float mortar = smoothstep(0.41, 0.48, max(edgeDist.x, edgeDist.y));
+          vec2 cobbleNormal = cellUv * (1.0 - mortar) * 0.11;
+          cobbleNormal += (vec2(hash21(cellId + 11.1), hash21(cellId + 23.7)) - 0.5) * 0.06;
+
+          // Organic rain puddles pooled across the plaza
+          float puddleNoise = fbm(wp * 0.16 + vec2(4.2, -1.8));
+          // Favor nice reflective puddles around the carousel ring (r = 5.5 to 18)
+          float ringBoost = smoothstep(4.6, 8.0, distFromCenter) * (1.0 - smoothstep(18.0, 32.0, distFromCenter)) * 0.16;
+          float puddleMask = smoothstep(0.42, 0.58, puddleNoise + ringBoost);
+
+          // Micro-roughness on damp stone vs glassy mirror in puddles
+          vec2 ripples = rainRipples(wp, uTime) * puddleMask;
+          vec2 perturb = mix(cobbleNormal * 0.18, ripples * 1.4, puddleMask);
+
+          // Planar reflection screen UV
+          vec2 screenUv = (vClipPos.xy / vClipPos.w) * 0.5 + 0.5;
+          vec2 reflUv = vec2(screenUv.x, 1.0 - screenUv.y) + perturb;
+          reflUv = clamp(reflUv, vec2(0.002), vec2(0.998));
+
+          // Crisp reflection in puddles, softly stretched/blurred on damp cobbles
+          vec3 reflSharp = texture2D(uReflTex, reflUv).rgb;
+          vec3 reflSoft = (
+            texture2D(uReflTex, clamp(reflUv + vec2(0.0, 0.010), 0.002, 0.998)).rgb +
+            texture2D(uReflTex, clamp(reflUv - vec2(0.0, 0.010), 0.002, 0.998)).rgb +
+            texture2D(uReflTex, clamp(reflUv + vec2(0.005, 0.022), 0.002, 0.998)).rgb +
+            texture2D(uReflTex, clamp(reflUv - vec2(0.005, 0.022), 0.002, 0.998)).rgb +
+            reflSharp
+          ) * 0.2;
+
+          vec3 reflCol = mix(reflSoft * 0.85, reflSharp * 1.12, puddleMask);
+
+          // Dark wet granite cobblestone base albedo (linear space)
+          vec3 stoneCol = mix(vec3(0.010, 0.013, 0.022), vec3(0.022, 0.020, 0.028), cellRnd);
+          stoneCol = mix(stoneCol, vec3(0.003, 0.004, 0.007), mortar);
+          stoneCol *= mix(1.0, 0.45, puddleMask);
+
+          // Warm radial spill light from the brightly lit carousel onto the wet stones
+          float carouselGlow = exp(-max(distFromCenter - 4.8, 0.0) * 0.16);
+          float shimmer = 0.94 + 0.06 * sin(uTime * 3.1 + distFromCenter * 0.8);
+          vec3 warmSpill = vec3(0.95, 0.44, 0.11) * carouselGlow * shimmer * (0.34 * (1.0 - mortar * 0.6));
+
+          // Specular wet sheen & Fresnel reflection factor
+          vec3 V = normalize(uCamPos - vWorldPos);
+          vec3 N = normalize(vec3(-perturb.x * 2.5, 1.0, -perturb.y * 2.5));
+          float ndotv = max(dot(N, V), 0.0);
+          float fresnel = mix(0.24, 0.96, pow(1.0 - ndotv, 3.0));
+          float reflStrength = mix(0.38 * (1.0 - mortar * 0.55), 0.90, puddleMask) * fresnel;
+
+          // Subtle cobble rim highlight facing the carousel center
+          vec2 toCenter = normalize(-wp + 1e-4);
+          float cobbleSpec = max(dot(normalize(cobbleNormal + 1e-4), toCenter), 0.0);
+          vec3 specRim = vec3(1.0, 0.62, 0.22) * pow(cobbleSpec, 3.0) * carouselGlow * (1.0 - puddleMask) * 0.16;
+
+          vec3 color = stoneCol + warmSpill + specRim;
+          color = mix(color, reflCol, reflStrength);
+          // Additive boost for bright specular reflections of carousel bulbs
+          color += reflCol * puddleMask * 0.16;
+
+          // Exponential distance fog matching the scene
+          float camDist = length(uCamPos - vWorldPos);
+          float fogFactor = 1.0 - exp(-pow(camDist * uFogDensity, 2.0));
+          color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(color, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `
+    });
+
+    const groundMesh = new THREE.Mesh(new THREE.CircleGeometry(68, 64), groundMat);
+    groundMesh.rotation.x = -Math.PI / 2;
+    groundMesh.position.y = 0;
+    scene.add(groundMesh);
+
+    // =========================================================================
+    // 5. GRAND CAROUSEL ARCHITECTURE & TWINKLING LIGHTS
+    // =========================================================================
+    const carouselRoot = new THREE.Group();
+    scene.add(carouselRoot);
+
+    // Shared luxury materials
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xe6b84c,
+      metalness: 0.88,
+      roughness: 0.22
+    });
+    const darkBrassMat = new THREE.MeshStandardMaterial({
+      color: 0x8f6922,
+      metalness: 0.82,
+      roughness: 0.34
+    });
+    const crimsonMat = new THREE.MeshStandardMaterial({
+      color: 0x8e1324,
+      metalness: 0.12,
+      roughness: 0.42
+    });
+    const creamMat = new THREE.MeshStandardMaterial({
+      color: 0xf4e7cc,
+      metalness: 0.08,
+      roughness: 0.38
+    });
+    const mirrorMat = new THREE.MeshStandardMaterial({
+      color: 0xffeed0,
+      metalness: 0.94,
+      roughness: 0.1,
+      emissive: 0x4a3114,
+      emissiveIntensity: 0.38
+    });
+    const stoneStepMat = new THREE.MeshStandardMaterial({
+      color: 0x262934,
+      metalness: 0.1,
+      roughness: 0.48
+    });
+
+    // Static outer stone base steps (y = 0 to 0.36)
+    const step1 = new THREE.Mesh(new THREE.CylinderGeometry(5.55, 5.7, 0.18, 48), stoneStepMat);
+    step1.position.y = 0.09;
+    step1.receiveShadow = true;
+    carouselRoot.add(step1);
+
+    const step2 = new THREE.Mesh(new THREE.CylinderGeometry(5.18, 5.32, 0.18, 48), stoneStepMat);
+    step2.position.y = 0.27;
+    step2.receiveShadow = true;
+    carouselRoot.add(step2);
+
+    const stepTrim = new THREE.Mesh(new THREE.TorusGeometry(5.2, 0.035, 10, 64), brassMat);
+    stepTrim.rotation.x = Math.PI / 2;
+    stepTrim.position.y = 0.36;
+    carouselRoot.add(stepTrim);
+
+    // Rotating carousel group
+    const carouselSpinner = new THREE.Group();
+    carouselRoot.add(carouselSpinner);
+
+    // Wooden rotating deck (top at y = 0.62)
+    const woodTex = createWoodDeckTexture();
+    const deckMat = new THREE.MeshStandardMaterial({
+      map: woodTex,
+      roughness: 0.34,
+      metalness: 0.1
+    });
+    const deckMesh = new THREE.Mesh(new THREE.CylinderGeometry(4.92, 4.96, 0.26, 48), [
+      crimsonMat,
+      deckMat,
+      crimsonMat
+    ]);
+    deckMesh.position.y = 0.49;
+    deckMesh.receiveShadow = true;
+    carouselSpinner.add(deckMesh);
+
+    const deckBrassRim = new THREE.Mesh(new THREE.TorusGeometry(4.95, 0.055, 12, 64), brassMat);
+    deckBrassRim.rotation.x = Math.PI / 2;
+    deckBrassRim.position.y = 0.62;
+    carouselSpinner.add(deckBrassRim);
+
+    // Central octagonal/12-sided mirrored & gilded hub
+    const hubBase = new THREE.Mesh(new THREE.CylinderGeometry(1.38, 1.5, 0.45, 12), crimsonMat);
+    hubBase.position.y = 0.84;
+    carouselSpinner.add(hubBase);
+
+    const hubBaseRing = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.05, 10, 36), brassMat);
+    hubBaseRing.rotation.x = Math.PI / 2;
+    hubBaseRing.position.y = 1.06;
+    carouselSpinner.add(hubBaseRing);
+
+    const hubCore = new THREE.Mesh(new THREE.CylinderGeometry(1.16, 1.24, 3.65, 12), crimsonMat);
+    hubCore.position.y = 2.88;
+    carouselSpinner.add(hubCore);
+
+    // 12 beveled mirror panels & gilded pilasters around the central hub
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const panelGroup = new THREE.Group();
+      panelGroup.rotation.y = a;
+
+      const mirrorPanel = new THREE.Mesh(new THREE.BoxGeometry(0.46, 2.55, 0.05), mirrorMat);
+      mirrorPanel.position.set(0, 2.75, 1.21);
+      panelGroup.add(mirrorPanel);
+
+      const frameTop = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.08, 0.08), brassMat);
+      frameTop.position.set(0, 4.05, 1.22);
+      panelGroup.add(frameTop);
+
+      const frameBot = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.08, 0.08), brassMat);
+      frameBot.position.set(0, 1.45, 1.22);
+      panelGroup.add(frameBot);
+
+      // Pilaster column between mirrors
+      const pilA = a + Math.PI / 12;
+      const pilaster = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 3.65, 8), brassMat);
+      pilaster.position.set(Math.sin(pilA) * 1.24, 2.88, Math.cos(pilA) * 1.24);
+      carouselSpinner.add(pilaster);
+
+      carouselSpinner.add(panelGroup);
+    }
+
+    // Glowing stained-glass / alabaster lantern frieze at top of central hub
+    const hubGlowMat = new THREE.MeshStandardMaterial({
+      color: 0xffe4a8,
+      emissive: 0xffae42,
+      emissiveIntensity: 1.85,
+      roughness: 0.25
+    });
+    const hubLantern = new THREE.Mesh(new THREE.CylinderGeometry(1.36, 1.24, 0.56, 12), hubGlowMat);
+    hubLantern.position.y = 4.86;
+    carouselSpinner.add(hubLantern);
+
+    const hubCapital = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.07, 10, 36), brassMat);
+    hubCapital.rotation.x = Math.PI / 2;
+    hubCapital.position.y = 4.58;
+    carouselSpinner.add(hubCapital);
+
+    // Under-canopy warm ceiling disc
+    const ceilingMat = new THREE.MeshStandardMaterial({
+      color: 0xf5e0b8,
+      emissive: 0x704215,
+      emissiveIntensity: 0.55,
+      roughness: 0.5
+    });
+    const ceiling = new THREE.Mesh(new THREE.CylinderGeometry(5.04, 5.04, 0.08, 48), ceilingMat);
+    ceiling.position.y = 5.12;
+    carouselSpinner.add(ceiling);
+
+    // Ornate Fascia / Marquee Ring
+    const fasciaTex = createFasciaTexture();
+    const fasciaMat = new THREE.MeshStandardMaterial({
+      map: fasciaTex,
+      emissive: 0x3b1708,
+      emissiveIntensity: 0.52,
+      roughness: 0.36,
+      metalness: 0.25
+    });
+    const fascia = new THREE.Mesh(
+      new THREE.CylinderGeometry(5.08, 5.08, 0.86, 48, 1, true),
+      fasciaMat
+    );
+    fascia.position.y = 5.45;
+    carouselSpinner.add(fascia);
+
+    // Top & bottom brass cornice moldings around the fascia
+    const fasciaTopRing = new THREE.Mesh(new THREE.TorusGeometry(5.12, 0.075, 12, 64), brassMat);
+    fasciaTopRing.rotation.x = Math.PI / 2;
+    fasciaTopRing.position.y = 5.88;
+    carouselSpinner.add(fasciaTopRing);
+
+    const fasciaBotRing = new THREE.Mesh(new THREE.TorusGeometry(5.12, 0.07, 12, 64), brassMat);
+    fasciaBotRing.rotation.x = Math.PI / 2;
+    fasciaBotRing.position.y = 5.02;
+    carouselSpinner.add(fasciaBotRing);
+
+    // Scalloped golden fringe medallions under the fascia edge
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * Math.PI * 2;
+      const drop = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), brassMat);
+      drop.scale.set(1.0, 1.35, 0.5);
+      drop.position.set(Math.cos(a) * 5.09, 4.91, Math.sin(a) * 5.09);
+      drop.rotation.y = -a + Math.PI / 2;
+      carouselSpinner.add(drop);
+    }
+
+    // Concave pagoda-like striped canopy roof using LatheGeometry
+    const roofPoints = [];
+    for (let i = 0; i <= 14; i++) {
+      const t = i / 14;
+      const r = 5.26 * Math.pow(1 - t, 1.18) + 0.38 * t;
+      const y = 5.84 + Math.pow(t, 0.88) * 2.58;
+      roofPoints.push(new THREE.Vector2(r, y));
+    }
+    const canopyGeo = new THREE.LatheGeometry(roofPoints, 48);
+    const canopyTex = createCanopyTexture();
+    const canopyMat = new THREE.MeshStandardMaterial({
+      map: canopyTex,
+      roughness: 0.52,
+      metalness: 0.08,
+      emissive: 0x260c08,
+      emissiveIntensity: 0.35
+    });
+    const canopyMesh = new THREE.Mesh(canopyGeo, canopyMat);
+    carouselSpinner.add(canopyMesh);
+
+    // Ornate Brass Finial & Fluttering Pennant Flag at the peak
+    const finialBase = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.56, 0.32, 16), brassMat);
+    finialBase.position.y = 8.48;
+    carouselSpinner.add(finialBase);
+
+    const finialOrb1 = new THREE.Mesh(new THREE.SphereGeometry(0.28, 16, 12), brassMat);
+    finialOrb1.position.y = 8.78;
+    carouselSpinner.add(finialOrb1);
+
+    const finialSpire = new THREE.Mesh(new THREE.ConeGeometry(0.12, 1.25, 12), brassMat);
+    finialSpire.position.y = 9.52;
+    carouselSpinner.add(finialSpire);
+
+    const finialTip = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 10), brassMat);
+    finialTip.position.y = 10.15;
+    carouselSpinner.add(finialTip);
+
+    // Pennant flag geometry that will flutter in the animation loop
+    const flagGeo = new THREE.PlaneGeometry(1.15, 0.36, 10, 2);
+    flagGeo.translate(0.575, 0, 0);
+    const flagMat = new THREE.MeshStandardMaterial({
+      color: 0xb8192e,
+      emissive: 0x3a070d,
+      emissiveIntensity: 0.45,
+      side: THREE.DoubleSide,
+      roughness: 0.45
+    });
+    const pennantFlag = new THREE.Mesh(flagGeo, flagMat);
+    pennantFlag.position.set(0.05, 9.88, 0);
+    carouselSpinner.add(pennantFlag);
+
+    // =========================================================================
+    // 6. INSTANCED TWINKLING MARQUEE, ROOF RIB & SPOKE LIGHTS
+    // =========================================================================
+    const bulbData = [];
+    function addBulb(x, y, z, scale, groupType, phase) {
+      bulbData.push({ x, y, z, scale, groupType, phase });
+    }
+
+    // Upper & lower marquee chase rings (64 bulbs each)
+    for (let i = 0; i < 64; i++) {
+      const a = (i / 64) * Math.PI * 2;
+      addBulb(Math.cos(a) * 5.18, 5.88, Math.sin(a) * 5.18, 0.068, 0, i * 0.45);
+      addBulb(Math.cos(a) * 5.18, 5.02, Math.sin(a) * 5.18, 0.068, 1, i * 0.45 + 1.2);
+    }
+    // Mid-fascia medallion accent bulbs (32)
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * Math.PI * 2;
+      addBulb(Math.cos(a) * 5.15, 5.45, Math.sin(a) * 5.15, 0.06, 2, i * 0.9);
+    }
+    // 16 radial roof rib light strings climbing to the finial (5 per rib = 80)
+    for (let r = 0; r < 16; r++) {
+      const a = (r / 16) * Math.PI * 2;
+      for (let s = 1; s <= 5; s++) {
+        const t = s / 6;
+        const rad = 5.26 * Math.pow(1 - t, 1.18) + 0.38 * t + 0.07;
+        const y = 5.84 + Math.pow(t, 0.88) * 2.58 + 0.06;
+        addBulb(Math.cos(a) * rad, y, Math.sin(a) * rad, 0.058, 3, r * 0.5 + s * 0.7);
+      }
+    }
+    // 12 under-canopy radiating light spokes (5 per spoke = 60)
+    for (let r = 0; r < 12; r++) {
+      const a = (r / 12) * Math.PI * 2;
+      for (let s = 1; s <= 5; s++) {
+        const rad = 1.65 + s * 0.62;
+        addBulb(Math.cos(a) * rad, 5.03, Math.sin(a) * rad, 0.062, 4, r * 0.6 + s * 0.5);
+      }
+    }
+    // Central hub capital crown ring (24)
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      addBulb(Math.cos(a) * 1.46, 4.58, Math.sin(a) * 1.46, 0.064, 5, i * 0.55);
+    }
+    // Deck perimeter warm footlights (32)
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * Math.PI * 2;
+      addBulb(Math.cos(a) * 5.02, 0.58, Math.sin(a) * 5.02, 0.052, 6, i * 0.7);
+    }
+
+    const bulbGeo = new THREE.SphereGeometry(1, 8, 6);
+    const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const bulbInstanced = new THREE.InstancedMesh(bulbGeo, bulbMat, bulbData.length);
+    const dummy = new THREE.Object3D();
+    const tmpColor = new THREE.Color();
+
+    bulbData.forEach((b, idx) => {
+      dummy.position.set(b.x, b.y, b.z);
+      dummy.scale.setScalar(b.scale);
+      dummy.updateMatrix();
+      bulbInstanced.setMatrixAt(idx, dummy.matrix);
+      bulbInstanced.setColorAt(idx, tmpColor.setHex(0xffe6a8));
+    });
+    bulbInstanced.instanceMatrix.needsUpdate = true;
+    bulbInstanced.instanceColor.needsUpdate = true;
+    carouselSpinner.add(bulbInstanced);
+
+    // Soft additive halo sprites spaced around the fascia & apex for cinematic glow
+    const haloSprites = [];
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      const mat = new THREE.SpriteMaterial({
+        map: i % 2 === 0 ? warmGlowTex : goldGlowTex,
+        color: 0xffd180,
+        transparent: true,
+        opacity: 0.42,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.position.set(Math.cos(a) * 5.22, 5.45, Math.sin(a) * 5.22);
+      sp.scale.set(1.55, 1.55, 1);
+      carouselSpinner.add(sp);
+      haloSprites.push({ sprite: sp, phase: i * 0.75, baseOpacity: 0.40 });
+    }
+    // Glowing finial halo
+    const apexHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: warmGlowTex,
+      color: 0xffdc96,
+      transparent: true,
+      opacity: 0.52,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    }));
+    apexHalo.position.set(0, 8.8, 0);
+    apexHalo.scale.set(2.2, 2.2, 1);
+    carouselSpinner.add(apexHalo);
+
+    // =========================================================================
+    // 7. SCULPTED PAINTED CAROUSEL HORSES & BRASS POLES
+    // =========================================================================
+    const horsePalettes = [
+      { body: 0xf7f1e3, mane: 0xd9a844, saddle: 0xa1172a, blanket: 0x1a4f7a, hooves: 0x3b2818 }, // Ivory / Gold / Crimson
+      { body: 0x7c3b20, mane: 0x2b150c, saddle: 0x166847, blanket: 0xc99632, hooves: 0x1c120d }, // Chestnut / Emerald
+      { body: 0x242834, mane: 0xe6be5c, saddle: 0x1d7a8a, blanket: 0x9e1c30, hooves: 0x14151a }, // Midnight / Turquoise
+      { body: 0xe6d3b3, mane: 0xfbf4e4, saddle: 0x223e87, blanket: 0xb82236, hooves: 0x453528 }, // Palomino / Royal Blue
+      { body: 0xd5dce6, mane: 0x8b96a8, saddle: 0x7a1d5e, blanket: 0xd9a844, hooves: 0x2b2d36 }, // Dapple Grey / Plum
+      { body: 0x9e4c2a, mane: 0xe8c47a, saddle: 0xb01e2b, blanket: 0x1a6354, hooves: 0x29170f }, // Bay / Burgundy
+      { body: 0xfaf3e8, mane: 0xc49543, saddle: 0x195c6b, blanket: 0xa61c2e, hooves: 0x3d2e20 }, // Porcelain / Teal
+      { body: 0x4a291b, mane: 0x1f100a, saddle: 0xc48b28, blanket: 0x7d1426, hooves: 0x160d09 }  // Espresso / Gold
+    ];
+
+    function createCarouselHorse(pal) {
+      const horse = new THREE.Group();
+
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: pal.body,
+        roughness: 0.22,
+        metalness: 0.08
+      });
+      const maneMat = new THREE.MeshStandardMaterial({
+        color: pal.mane,
+        roughness: 0.3,
+        metalness: 0.22
+      });
+      const saddleMat = new THREE.MeshStandardMaterial({
+        color: pal.saddle,
+        roughness: 0.32,
+        metalness: 0.12
+      });
+      const blanketMat = new THREE.MeshStandardMaterial({
+        color: pal.blanket,
+        roughness: 0.42,
+        metalness: 0.1
+      });
+      const hoofMat = new THREE.MeshStandardMaterial({
+        color: pal.hooves,
+        roughness: 0.28,
+        metalness: 0.15
+      });
+      const eyeMat = new THREE.MeshStandardMaterial({
+        color: 0x0b0b10,
+        roughness: 0.08,
+        metalness: 0.2
+      });
+
+      // Torso (barrel + chest + haunches)
+      const barrel = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.56, 10, 16), bodyMat);
+      barrel.rotation.x = Math.PI / 2;
+      barrel.scale.set(0.88, 1.0, 1.04);
+      barrel.castShadow = true;
+      horse.add(barrel);
+
+      const chest = new THREE.Mesh(new THREE.SphereGeometry(0.255, 14, 12), bodyMat);
+      chest.position.set(0, 0.03, 0.30);
+      chest.scale.set(0.88, 1.02, 1.05);
+      horse.add(chest);
+
+      const haunch = new THREE.Mesh(new THREE.SphereGeometry(0.255, 14, 12), bodyMat);
+      haunch.position.set(0, 0.02, -0.32);
+      haunch.scale.set(0.90, 1.0, 1.08);
+      horse.add(haunch);
+
+      // Ornate saddle blanket + gilded trim + Victorian saddle
+      const blanket = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.258, 0.258, 0.46, 18, 1, true, Math.PI * 0.35, Math.PI * 1.30),
+        blanketMat
+      );
+      blanket.rotation.x = Math.PI / 2;
+      blanket.position.set(0, 0.02, -0.02);
+      blanket.scale.set(0.92, 1.0, 1.02);
+      horse.add(blanket);
+
+      const blanketTrim = new THREE.Mesh(new THREE.TorusGeometry(0.262, 0.017, 6, 18, Math.PI * 1.30), brassMat);
+      blanketTrim.rotation.z = -Math.PI * 0.15;
+      blanketTrim.position.set(0, 0.02, 0.21);
+      blanketTrim.scale.set(0.92, 1.02, 1.0);
+      horse.add(blanketTrim);
+
+      const blanketTrimBack = blanketTrim.clone();
+      blanketTrimBack.position.z = -0.25;
+      horse.add(blanketTrimBack);
+
+      const saddleSeat = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.09, 0.34), saddleMat);
+      saddleSeat.position.set(0, 0.24, -0.03);
+      horse.add(saddleSeat);
+
+      const cantle = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), saddleMat);
+      cantle.scale.set(1.15, 0.85, 0.55);
+      cantle.position.set(0, 0.31, -0.17);
+      horse.add(cantle);
+
+      const pommel = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), brassMat);
+      pommel.scale.set(1.1, 0.9, 0.6);
+      pommel.position.set(0, 0.31, 0.13);
+      horse.add(pommel);
+
+      // Brass stirrups on both sides
+      [-1, 1].forEach((side) => {
+        const strap = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.38, 6), darkBrassMat);
+        strap.position.set(side * 0.24, 0.04, -0.02);
+        horse.add(strap);
+        const stirrup = new THREE.Mesh(new THREE.TorusGeometry(0.042, 0.009, 6, 10), brassMat);
+        stirrup.rotation.y = Math.PI / 2;
+        stirrup.position.set(side * 0.24, -0.16, -0.02);
+        horse.add(stirrup);
+      });
+
+      // Proud arched neck
+      const neckLower = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.19, 0.44, 12), bodyMat);
+      neckLower.position.set(0, 0.28, 0.45);
+      neckLower.rotation.x = 0.48;
+      horse.add(neckLower);
+
+      const neckUpper = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.135, 0.32, 12), bodyMat);
+      neckUpper.position.set(0, 0.54, 0.56);
+      neckUpper.rotation.x = 0.24;
+      horse.add(neckUpper);
+
+      // Carved flowing mane crest along the neck
+      for (let m = 0; m < 5; m++) {
+        const tuft = new THREE.Mesh(new THREE.SphereGeometry(0.085 - m * 0.007, 8, 8), maneMat);
+        tuft.scale.set(0.55, 1.15, 1.35);
+        tuft.position.set(0.02, 0.25 + m * 0.11, 0.33 + m * 0.045);
+        horse.add(tuft);
+      }
+
+      // Sculpted horse head + muzzle + ears + bridle
+      const headGroup = new THREE.Group();
+      headGroup.position.set(0, 0.70, 0.63);
+      headGroup.rotation.x = 0.58;
+      horse.add(headGroup);
+
+      const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10), bodyMat);
+      cranium.scale.set(0.84, 1.0, 1.15);
+      headGroup.add(cranium);
+
+      const muzzle = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.095, 0.30, 10), bodyMat);
+      muzzle.rotation.x = Math.PI / 2;
+      muzzle.position.set(0, -0.03, 0.18);
+      headGroup.add(muzzle);
+
+      const noseTip = new THREE.Mesh(new THREE.SphereGeometry(0.058, 10, 8), bodyMat);
+      noseTip.position.set(0, -0.03, 0.33);
+      headGroup.add(noseTip);
+
+      // Alert ears
+      [-1, 1].forEach((side) => {
+        const ear = new THREE.Mesh(new THREE.ConeGeometry(0.032, 0.12, 8), bodyMat);
+        ear.position.set(side * 0.062, 0.12, -0.03);
+        ear.rotation.z = -side * 0.18;
+        ear.rotation.x = -0.15;
+        headGroup.add(ear);
+
+        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.02, 8, 8), eyeMat);
+        eye.position.set(side * 0.092, 0.02, 0.06);
+        headGroup.add(eye);
+      });
+
+      // Gold bridle band + reins
+      const bridleBand = new THREE.Mesh(new THREE.TorusGeometry(0.072, 0.011, 6, 14), brassMat);
+      bridleBand.position.set(0, -0.025, 0.24);
+      headGroup.add(bridleBand);
+
+      const browBand = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.012, 6, 14), brassMat);
+      browBand.position.set(0, 0.04, 0.03);
+      browBand.rotation.x = Math.PI / 2;
+      headGroup.add(browBand);
+
+      // Forelock plume
+      const forelock = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.14, 8), maneMat);
+      forelock.position.set(0, 0.10, 0.07);
+      forelock.rotation.x = 0.8;
+      headGroup.add(forelock);
+
+      // Helper for articulated galloping legs
+      function addLeg(x, y, z, upperRotX, lowerRotX, isFront) {
+        const hip = new THREE.Group();
+        hip.position.set(x, y, z);
+        hip.rotation.x = upperRotX;
+        horse.add(hip);
+
+        const upperLen = isFront ? 0.34 : 0.38;
+        const upper = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.052, 0.074, upperLen, 10),
+          bodyMat
+        );
+        upper.position.y = -upperLen * 0.5;
+        hip.add(upper);
+
+        const knee = new THREE.Group();
+        knee.position.y = -upperLen;
+        knee.rotation.x = lowerRotX;
+        hip.add(knee);
+
+        const kneeJoint = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 8), bodyMat);
+        knee.add(kneeJoint);
+
+        const lowerLen = 0.33;
+        const lower = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.036, 0.048, lowerLen, 10),
+          bodyMat
+        );
+        lower.position.y = -lowerLen * 0.5;
+        knee.add(lower);
+
+        const hoof = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.05, 0.08, 10), hoofMat);
+        hoof.position.y = -lowerLen - 0.03;
+        knee.add(hoof);
+      }
+
+      // Dynamic prancing / galloping pose
+      addLeg( 0.13, -0.06,  0.34, -0.78,  1.15, true);  // Front left raised high
+      addLeg(-0.13, -0.06,  0.34, -0.35,  0.48, true);  // Front right extended
+      addLeg( 0.14, -0.05, -0.36,  0.42, -0.52, false); // Hind left swept back
+      addLeg(-0.14, -0.05, -0.36,  0.65, -0.35, false); // Hind right pushing off
+
+      // Sweeping carved tail
+      const tailGroup = new THREE.Group();
+      tailGroup.position.set(0, 0.06, -0.54);
+      horse.add(tailGroup);
+      for (let t = 0; t < 4; t++) {
+        const seg = new THREE.Mesh(new THREE.SphereGeometry(0.085 - t * 0.012, 8, 8), maneMat);
+        seg.scale.set(0.75, 1.45, 0.85);
+        seg.position.set(0, -t * 0.12, -0.05 - t * 0.065);
+        seg.rotation.x = 0.45 + t * 0.15;
+        tailGroup.add(seg);
+      }
+
+      // Decorative brass breastplate collar
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.016, 6, 16), brassMat);
+      collar.position.set(0, 0.08, 0.41);
+      collar.rotation.x = 0.65;
+      horse.add(collar);
+
+      return horse;
+    }
+
+    // Place 12 painted horses in 2 concentric rings (8 outer + 4 inner)
+    const animatedHorses = [];
+    const poleGeo = new THREE.CylinderGeometry(0.036, 0.036, 4.54, 12);
+    const poleCollarGeo = new THREE.TorusGeometry(0.065, 0.022, 8, 14);
+
+    function addHorseSlot(radius, angle, paletteIdx, phase, scale) {
+      const slot = new THREE.Group();
+      slot.rotation.y = angle;
+      carouselSpinner.add(slot);
+
+      // Vertical brass pole from wooden deck (y=0.62) to canopy ceiling (y=5.12)
+      const pole = new THREE.Mesh(poleGeo, brassMat);
+      pole.position.set(radius, 2.88, 0);
+      slot.add(pole);
+
+      const botCollar = new THREE.Mesh(poleCollarGeo, brassMat);
+      botCollar.rotation.x = Math.PI / 2;
+      botCollar.position.set(radius, 0.65, 0);
+      slot.add(botCollar);
+
+      const topCollar = botCollar.clone();
+      topCollar.position.y = 5.08;
+      slot.add(topCollar);
+
+      const horse = createCarouselHorse(horsePalettes[paletteIdx % horsePalettes.length]);
+      horse.position.set(radius, 2.05, 0);
+      horse.scale.setScalar(scale);
+      slot.add(horse);
+
+      animatedHorses.push({
+        mesh: horse,
+        baseY: 2.02,
+        amp: 0.44,
+        phase
+      });
+    }
+
+    // 8 outer horses
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      addHorseSlot(3.85, a, i, i * (Math.PI * 0.5), 1.06);
+    }
+    // 4 inner horses staggered between outer horses
+    for (let i = 0; i < 4; i++) {
+      const a = ((i + 0.5) / 4) * Math.PI * 2;
+      addHorseSlot(2.42, a, i + 3, i * Math.PI + Math.PI * 0.25, 0.96);
+    }
+
+    // =========================================================================
+    // 8. NIGHT PLAZA: VINTAGE STREETLAMPS, BENCHES, TREES & FLOATING SPARKLES
+    // =========================================================================
+    const ironMat = new THREE.MeshStandardMaterial({
+      color: 0x161a24,
+      metalness: 0.72,
+      roughness: 0.42
+    });
+    const benchWoodMat = new THREE.MeshStandardMaterial({
+      color: 0x3b2416,
+      roughness: 0.58,
+      metalness: 0.08
+    });
+    const lanternGlassMat = new THREE.MeshBasicMaterial({ color: 0xffe4a6 });
+
+    function createStreetLamp() {
+      const g = new THREE.Group();
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.24, 0.65, 10), ironMat);
+      base.position.y = 0.325;
+      g.add(base);
+
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.095, 4.0, 10), ironMat);
+      post.position.y = 2.6;
+      g.add(post);
+
+      const collar = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.03, 8, 12), ironMat);
+      collar.rotation.x = Math.PI / 2;
+      collar.position.y = 4.45;
+      g.add(collar);
+
+      const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.14, 0.58, 6), lanternGlassMat);
+      glass.position.y = 4.82;
+      g.add(glass);
+
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.32, 6), ironMat);
+      cap.position.y = 5.26;
+      g.add(cap);
+
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: warmGlowTex,
+        color: 0xffc870,
+        transparent: true,
+        opacity: 0.68,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      }));
+      halo.position.y = 4.84;
+      halo.scale.set(2.5, 2.5, 1);
+      g.add(halo);
+
+      return g;
+    }
+
+    const lampAngles = [0.35, 1.38, 2.45, 3.55, 4.62, 5.65];
+    lampAngles.forEach((a) => {
+      const lamp = createStreetLamp();
+      const r = 12.6;
+      lamp.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+      scene.add(lamp);
+    });
+
+    // Ornate park benches facing the carousel
+    function createBench() {
+      const b = new THREE.Group();
+      const seat = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.08, 0.52), benchWoodMat);
+      seat.position.set(0, 0.52, 0);
+      b.add(seat);
+
+      const back = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.42, 0.07), benchWoodMat);
+      back.position.set(0, 0.82, -0.24);
+      back.rotation.x = -0.18;
+      b.add(back);
+
+      [-0.78, 0.78].forEach((x) => {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.52, 0.50), ironMat);
+        leg.position.set(x, 0.26, 0);
+        b.add(leg);
+      });
+      return b;
+    }
+
+    [0.86, 2.95, 4.10, 5.15].forEach((a) => {
+      const bench = createBench();
+      const r = 11.4;
+      bench.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+      bench.lookAt(0, 0, 0);
+      scene.add(bench);
+    });
+
+    // Silhouetted twilight park trees around outer perimeter
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x16141a, roughness: 0.9 });
+    const foliageMat = new THREE.MeshStandardMaterial({ color: 0x0f1a22, roughness: 0.88 });
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + (i % 2) * 0.14;
+      const r = 20.5 + (i % 3) * 3.8;
+      const tree = new THREE.Group();
+      const h = 5.5 + (i % 4) * 1.4;
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.34, h * 0.45, 7), trunkMat);
+      trunk.position.y = h * 0.225;
+      tree.add(trunk);
+
+      for (let c = 0; c < 3; c++) {
+        const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(1.75 - c * 0.25, 1), foliageMat);
+        crown.position.set(
+          (c - 1) * 0.65,
+          h * 0.52 + c * 0.75,
+          ((i + c) % 2 - 0.5) * 0.6
+        );
+        crown.scale.set(1.1, 0.9, 1.05);
+        tree.add(crown);
+      }
+      tree.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+      scene.add(tree);
+    }
+
+    // Floating warm golden light motes & gentle post-rain mist sparkles
+    const moteCount = 190;
+    const moteGeo = new THREE.BufferGeometry();
+    const motePos = new Float32Array(moteCount * 3);
+    const moteSeeds = new Float32Array(moteCount * 3);
+    for (let i = 0; i < moteCount; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 2.0 + Math.random() * 14.5;
+      motePos[i * 3] = Math.cos(ang) * rad;
+      motePos[i * 3 + 1] = 0.6 + Math.random() * 7.8;
+      motePos[i * 3 + 2] = Math.sin(ang) * rad;
+      moteSeeds[i * 3] = Math.random() * Math.PI * 2;
+      moteSeeds[i * 3 + 1] = 0.25 + Math.random() * 0.55;
+      moteSeeds[i * 3 + 2] = 0.7 + Math.random() * 1.2;
+    }
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeeds, 3));
+
+    const moteMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uTime: { value: 0 } },
+      vertexShader: `
+        attribute vec3 aSeed;
+        uniform float uTime;
+        varying float vAlpha;
+        void main() {
+          vec3 p = position;
+          p.y = mod(p.y - uTime * aSeed.y * 0.35 + 8.5, 8.2) + 0.3;
+          p.x += sin(uTime * 0.55 + aSeed.x) * 0.35;
+          p.z += cos(uTime * 0.48 + aSeed.x * 1.3) * 0.35;
+          vAlpha = (0.35 + 0.65 * sin(uTime * 2.4 + aSeed.x * 5.0)) * smoothstep(0.3, 1.3, p.y);
+          vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+          gl_PointSize = aSeed.z * (46.0 / -mvPos.z);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          float a = smoothstep(1.0, 0.0, d);
+          a = a * a * vAlpha * 0.62;
+          gl_FragColor = vec4(1.0, 0.84, 0.52, a);
+        }
+      `
+    });
+    const motes = new THREE.Points(moteGeo, moteMat);
+    scene.add(motes);
+
+    // =========================================================================
+    // 9. AUTONOMOUS CINEMATIC CAMERA & SUBTLE OPTIONAL POINTER PARALLAX
+    // =========================================================================
+    let pointerX = 0;
+    let pointerY = 0;
+    window.addEventListener('pointermove', (e) => {
+      pointerX = (e.clientX / window.innerWidth) * 2 - 1;
+      pointerY = (e.clientY / window.innerHeight) * 2 - 1;
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+
+      const rw = Math.min(768, Math.floor(w * 0.55));
+      const rh = Math.min(768, Math.floor(h * 0.55));
+      reflTarget.setSize(rw, rh);
+    });
+
+    // =========================================================================
+    // 10. ANIMATION LOOP (IMMEDIATE START, CONTINUOUS MOTION)
+    // =========================================================================
+    const clock = new THREE.Clock();
+    const flagAttr = flagGeo.attributes.position;
+    const flagOrigZ = new Float32Array(flagAttr.count);
+    for (let i = 0; i < flagAttr.count; i++) flagOrigZ[i] = flagAttr.getZ(i);
+
+    let elapsed = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      elapsed += dt;
+
+      // 1. Spin carousel smoothly (nose-first galloping)
+      carouselSpinner.rotation.y -= dt * 0.34;
+
+      // 2. Painted horses rising & falling in a rhythmic wave with subtle rocking pitch
+      for (let i = 0; i < animatedHorses.length; i++) {
+        const h = animatedHorses[i];
+        const wave = Math.sin(elapsed * 2.15 + h.phase);
+        h.mesh.position.y = h.baseY + wave * h.amp;
+        h.mesh.rotation.x = Math.cos(elapsed * 2.15 + h.phase) * 0.055;
+      }
+
+      // 3. Twinkle all ~356 marquee, roof & spoke bulbs
+      for (let i = 0; i < bulbData.length; i++) {
+        const b = bulbData[i];
+        let lum;
+        if (b.groupType === 0 || b.groupType === 1) {
+          // Classic fairground marquee chase + gentle sparkle
+          const chase = 0.5 + 0.5 * Math.sin(elapsed * 5.2 - b.phase);
+          const sparkle = 0.85 + 0.15 * Math.sin(elapsed * 13.0 + i * 2.1);
+          lum = (0.48 + 0.52 * Math.pow(chase, 1.5)) * sparkle;
+        } else if (b.groupType === 3) {
+          // Cascading roof rib lights
+          lum = 0.58 + 0.42 * Math.sin(elapsed * 3.8 - b.phase);
+        } else {
+          // Warm organic incandescent twinkle
+          lum = 0.65 + 0.35 * Math.sin(elapsed * 4.5 + b.phase * 1.7);
+        }
+        tmpColor.setRGB(
+          1.0 * (0.72 + 0.28 * lum),
+          0.74 * (0.58 + 0.42 * lum),
+          0.32 * (0.45 + 0.55 * lum)
+        );
+        bulbInstanced.setColorAt(i, tmpColor);
+      }
+      bulbInstanced.instanceColor.needsUpdate = true;
+
+      // Pulse soft fascia halos & warm core light subtly
+      for (let i = 0; i < haloSprites.length; i++) {
+        const hs = haloSprites[i];
+        hs.sprite.material.opacity = hs.baseOpacity * (0.78 + 0.22 * Math.sin(elapsed * 4.2 + hs.phase));
+      }
+      coreLight.intensity = 46 + Math.sin(elapsed * 5.5) * 3.2;
+
+      // 4. Flutter the crimson apex pennant flag
+      for (let i = 0; i < flagAttr.count; i++) {
+        const x = flagAttr.getX(i);
+        const wave = Math.sin(x * 5.2 - elapsed * 6.5) * 0.12 * (x / 1.15);
+        flagAttr.setZ(i, flagOrigZ[i] + wave);
+      }
+      flagAttr.needsUpdate = true;
+
+      // 5. Autonomous cinematic camera orbit with breathing elevation
+      const orbitAngle = 0.72 + elapsed * 0.115 + pointerX * 0.12;
+      const orbitRadius = 15.6 + Math.sin(elapsed * 0.21) * 1.8;
+      const camY = 3.45 + Math.sin(elapsed * 0.28 + 0.4) * 1.15 - pointerY * 0.35;
+      camera.position.set(
+        Math.cos(orbitAngle) * orbitRadius,
+        Math.max(1.85, camY),
+        Math.sin(orbitAngle) * orbitRadius
+      );
+      camTarget.set(0, 3.05 + Math.sin(elapsed * 0.22) * 0.22, 0);
+      camera.lookAt(camTarget);
+
+      // Update shaders time & camera uniform
+      skyMat.uniforms.uTime.value = elapsed;
+      starMat.uniforms.uTime.value = elapsed;
+      moteMat.uniforms.uTime.value = elapsed;
+      groundMat.uniforms.uTime.value = elapsed;
+      groundMat.uniforms.uCamPos.value.copy(camera.position);
+
+      // 6. Real-time planar reflection pass (camera mirrored across y = 0)
+      reflCamera.fov = camera.fov;
+      reflCamera.aspect = camera.aspect;
+      reflCamera.near = camera.near;
+      reflCamera.far = camera.far;
+      reflCamera.updateProjectionMatrix();
+      reflCamera.position.set(camera.position.x, -camera.position.y, camera.position.z);
+      reflCamera.up.set(0, 1, 0);
+      reflCamera.lookAt(camTarget.x, -camTarget.y, camTarget.z);
+
+      groundMesh.visible = false;
+      renderer.setRenderTarget(reflTarget);
+      renderer.render(scene, reflCamera);
+      renderer.setRenderTarget(null);
+      groundMesh.visible = true;
+
+      // 7. Render main scene
+      renderer.render(scene, camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>

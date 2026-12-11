@@ -1,0 +1,1147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black Sand Swash</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; position: fixed; inset: 0; width: 100vw; height: 100vh; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(130% 105% at 50% 42%, rgba(0,0,0,0) 55%, rgba(3,5,7,.26) 82%, rgba(2,3,4,.55) 100%);
+  }
+  #veil { position: fixed; inset: 0; background: #000; pointer-events: none; opacity: 1; transition: opacity 0.9s ease-out; }
+  #msg {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 80vw;
+    color: #8d979f; font: 14px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; letter-spacing: .03em; text-align: center;
+  }
+</style>
+</head>
+<body>
+<div id="vignette"></div>
+<div id="veil"></div>
+<div id="msg"></div>
+<script type="module">
+// =====================================================================
+//  Black sand beach — swash, drying sand, overcast sky, sea spray.
+//  Everything is procedural; only three.js comes from a CDN.
+// =====================================================================
+const msgEl = document.getElementById('msg');
+const veil = document.getElementById('veil');
+function fail(text) {
+  msgEl.textContent = text;
+  veil.style.opacity = '0';
+  throw new Error(text);
+}
+
+let THREE = null;
+for (const url of [
+  'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js',
+  'https://unpkg.com/three@0.160.0/build/three.module.min.js',
+]) {
+  try { THREE = await import(url); break; } catch (e) { console.warn('three.js failed from', url, e); }
+}
+if (!THREE) fail('Could not load three.js from the CDN.');
+
+// ---------------------------------------------------------------- renderer
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false });
+} catch (e) { fail('WebGL is not available in this browser.'); }
+if (!renderer.capabilities.isWebGL2) fail('This scene needs WebGL2.');
+document.body.prepend(renderer.domElement);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const DPR_MAX = Math.min(window.devicePixelRatio || 1, 1.6);
+let dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+renderer.setPixelRatio(dpr);
+renderer.setSize(innerWidth, innerHeight);
+const MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 9000);
+camera.rotation.order = 'YXZ';
+
+// ------------------------------------------------------------ wave events
+// Each swell is an "event": it travels shoreward, steepens, breaks into a
+// bore, then runs up the beach as swash and drains back. The same numbers
+// drive the shaders (uniform arrays) and the CPU spray emitter.
+// World: metres, x along the shore, z across it (sea at -z), y up.
+const NEV = 18, PAST = 8;
+const PERIOD = 8.6;      // mean seconds between waves
+const CW = 4.2;          // shoreward speed of crests / bores (m/s)
+const E0 = -0.1;         // swash start elevation (slight set-down)
+const EMIN = -0.2;       // lowest backwash elevation
+const SLOPE = 0.09;      // foreshore slope
+const OFF_D = 6.0, OFF_L = 45.0;   // offshore profile: depth scale and length
+const CAM_Z = 5.4;       // camera position across the beach
+const CAM_H = 0.45;      // camera height above the sand
+const sstepJS = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const sandProfileJS = (z) => {
+  const off = -OFF_D * (1 - Math.exp(z / OFF_L));
+  return off + (SLOPE * z - off) * sstepJS(-3, 3, z);
+};
+// shoreline where bores hand over to swash: sand elevation == E0
+const ZS = (() => { let a = -10, b = 0; for (let i = 0; i < 40; i++) { const m = (a + b) / 2; if (sandProfileJS(m) < E0) a = m; else b = m; } return +((a + b) / 2).toFixed(4); })();
+
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const evCache = new Map();
+function getEvent(i) {
+  let e = evCache.get(i);
+  if (e) return e;
+  const r = rng(i * 9781 + 7177);
+  const set = Math.max(0, Math.sin(i * 0.8976 + 0.6));       // groups of bigger waves
+  const H = 0.85 + 0.55 * set + 0.35 * r();
+  const Rv = 0.15 + 0.45 * (H - 0.85) / 0.9 + 0.15 * r();    // vertical run-up (m)
+  const tu = 2.0 + 3.0 * Rv;                                  // uprush duration
+  e = {
+    tS: i * PERIOD + (r() - 0.5) * 2.0,                        // arrival at the shoreline (x = 0)
+    H, Rv, tu,
+    td: tu * (1.35 + 0.25 * r()),                              // backwash duration
+    p0: r() * 6.2832, p1: r() * 6.2832, p2: r() * 6.2832, p3: r() * 6.2832,
+    obl: (r() - 0.5) * 0.006,
+    foam: 0.8 + 0.2 * r(),
+    seed: r() * 61.0,
+  };
+  evCache.set(i, e);
+  if (evCache.size > 200) {
+    for (const k of evCache.keys()) { if (k < i - 60) evCache.delete(k); }
+  }
+  return e;
+}
+const evDelayJS = (e, x) => e.obl * x + 0.9 * Math.sin(0.021 * x + e.p0) + 0.45 * Math.sin(0.057 * x + e.p1) + 0.3 * Math.sin(0.13 * x + e.p0 * 2);
+const evDelayDJS = (e, x) => e.obl + 0.0189 * Math.cos(0.021 * x + e.p0) + 0.02565 * Math.cos(0.057 * x + e.p1) + 0.039 * Math.cos(0.13 * x + e.p0 * 2);
+const evHeightJS = (e, x) => e.H * (1 + 0.2 * Math.sin(0.017 * x + e.p2) + 0.12 * Math.sin(0.049 * x + e.p3) + 0.13 * Math.sin(0.11 * x + e.p3 * 1.3));
+const evRunupJS = (e, x) => e.Rv * (1 + 0.16 * Math.sin(0.031 * x + e.p2 + 1.3) + 0.09 * Math.sin(0.093 * x + e.p3 * 1.7));
+const breakZJS = (H) => OFF_L * Math.log(Math.max(1 - H / (0.8 * OFF_D), 0.05));
+
+// ------------------------------------------------------- shared uniforms
+const U = {
+  uTime: { value: 0 },
+  uSunDir: { value: new THREE.Vector3(0.32, 0.14, -1.0).normalize() },
+  uSunCol: { value: new THREE.Vector3(1.0, 0.92, 0.80) },
+  uCloudOff: { value: new THREE.Vector2(0.37, 0.61) },
+  uCloudOff2: { value: new THREE.Vector2(0.13, 0.29) },
+  uNoise: { value: null },
+  uNoise2: { value: null },
+  uEnv: { value: null },
+  uEv0: { value: new Float32Array(NEV * 4) },
+  uEv1: { value: new Float32Array(NEV * 4) },
+  uEv2: { value: new Float32Array(NEV * 4) },
+  uEvBase: { value: PAST },
+};
+const sharedUniforms = () => ({ ...U });
+
+// Per-event along-shore functions sampled around the camera each frame
+// (delay, run-up incl. edge wobble, height, d delay/dx) so the shaders
+// need one texture tap per event instead of a pile of sin() and noise.
+function vnoise1(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const h = (a, b) => { let q = Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263); q = Math.imul(q ^ (q >>> 13), 1274126177); return ((q ^ (q >>> 16)) >>> 0) / 4294967296; };
+  const a = h(xi, yi), b = h(xi + 1, yi), c = h(xi, yi + 1), d = h(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const wob = (x, y) => vnoise1(x, y) * 0.5 + vnoise1(x * 2.1 + 5.3, y * 2.1) * 0.3 + vnoise1(x * 4.3 + 1.7, y * 4.3) * 0.2;
+const EVX = 256, EV_W = 96, EV_DX = EV_W / (EVX - 1);
+const evTexData = new Uint16Array(EVX * NEV * 4);
+const evTex = new THREE.DataTexture(evTexData, EVX, NEV, THREE.RGBAFormat, THREE.HalfFloatType);
+evTex.minFilter = evTex.magFilter = THREE.LinearFilter;
+evTex.needsUpdate = true;
+U.uEvTex = { value: evTex };
+U.uEvTexX = { value: new THREE.Vector4(0, 1 / EV_DX, 1 / EVX, 0) };   // x0, 1/dx, 1/count, centre
+const toHalf = THREE.DataUtils.toHalfFloat;
+function updateEventTex(t, iStart, camX) {
+  const x0 = Math.round(camX / EV_DX) * EV_DX - EV_W / 2;
+  for (let k = 0; k < NEV; k++) {
+    const e = getEvent(iStart + k), tRel = e.tS - t;
+    for (let i = 0; i < EVX; i++) {
+      const x = x0 + i * EV_DX, d = evDelayJS(e, x), tau = -tRel - d;
+      let rv = evRunupJS(e, x);
+      if (tau > -2 && tau < 90) {
+        rv += (wob(x * 0.031 + e.seed, e.seed * 0.43 + tau * 0.006) - 0.5) * 0.1
+            + (wob(x * 0.17 + e.seed * 1.7, e.seed * 0.29 + tau * 0.011) - 0.5) * 0.05;
+      }
+      const o = (k * EVX + i) * 4;
+      evTexData[o] = toHalf(d); evTexData[o + 1] = toHalf(rv);
+      evTexData[o + 2] = toHalf(evHeightJS(e, x)); evTexData[o + 3] = toHalf(evDelayDJS(e, x));
+    }
+  }
+  evTex.needsUpdate = true;
+  U.uEvTexX.value.set(x0, 1 / EV_DX, 1 / EVX, x0 + EV_W / 2);
+}
+
+function updateEvents(t) {
+  const iStart = Math.floor(t / PERIOD) - PAST;
+  const a0 = U.uEv0.value, a1 = U.uEv1.value, a2 = U.uEv2.value;
+  for (let k = 0; k < NEV; k++) {
+    const e = getEvent(iStart + k), o = k * 4;
+    a0[o] = e.tS - t; a0[o + 1] = e.H; a0[o + 2] = e.Rv; a0[o + 3] = e.tu;
+    a1[o] = e.p0; a1[o + 1] = e.p1; a1[o + 2] = e.p2; a1[o + 3] = e.p3;
+    a2[o] = e.td; a2[o + 1] = e.obl; a2[o + 2] = e.foam; a2[o + 3] = e.seed;
+  }
+  let base = PAST;
+  for (let k = 0; k < NEV - 1; k++) {
+    const ta = a0[k * 4], tb = a0[(k + 1) * 4];
+    if (ta <= 0 && tb > 0) { base = k + (-ta) / (tb - ta); break; }
+  }
+  U.uEvBase.value = base;
+  return iStart;
+}
+
+// ================================================================= GLSL
+const fl = (v) => (Number.isInteger(v) ? v.toFixed(1) : String(v));
+const GLSL_COMMON = /* glsl */`
+#ifndef PI
+#define PI 3.14159265
+#endif
+#define NEV ${NEV}
+const float PERIOD = ${fl(PERIOD)};
+const float CW = ${fl(CW)};
+const float ZS = ${fl(ZS)};
+const float E0 = ${fl(E0)};
+const float EMIN = ${fl(EMIN)};
+const float SLOPE = ${fl(SLOPE)};
+const float OFF_D = ${fl(OFF_D)};
+const float OFF_L = ${fl(OFF_L)};
+const float T_FILM = 9.0;    // shiny water film drains
+const float T_DAMP = 32.0;   // darker damp sand dries
+uniform sampler2D uNoise;    // r fbm, g foam lace, b fine lace, a grain
+uniform sampler2D uNoise2;   // rg grain normal, ba ripple normal
+uniform vec3 uSunDir;
+uniform vec3 uSunCol;
+uniform float uTime;
+uniform vec2 uCloudOff;
+uniform vec2 uCloudOff2;
+uniform vec4 uEv0[NEV];      // tRel, H, Rv, tUp
+uniform vec4 uEv1[NEV];      // along-shore phases
+uniform vec4 uEv2[NEV];      // tDown, obliquity, foaminess, seed
+uniform float uEvBase;
+uniform sampler2D uEvTex;    // per event row: delay, run-up, height, d delay/dx around the camera
+uniform vec4 uEvTexX;        // x0, 1/dx, 1/count, centre x
+
+float sstep(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+float nz(vec2 uv) { return textureLod(uNoise, uv, 0.0).r; }
+vec3 decodeN(vec2 e) { vec2 xy = e * 2.0 - 1.0; return vec3(xy.x, sqrt(max(1.0 - dot(xy, xy), 0.0)), xy.y); }
+
+// ---------------------------------------------------------------- beach
+float sandProfile(float z) {
+  float off = -OFF_D * (1.0 - exp(z / OFF_L));
+  return mix(off, SLOPE * z, sstep(-3.0, 3.0, z));
+}
+float sandHeight(vec2 p) {
+  float h = sandProfile(p.y);
+  float cz = sstep(-4.0, 1.5, p.y) * sstep(14.0, 5.0, p.y);          // beach cusps
+  h += cz * 0.06 * sin(p.x * 0.36 + 1.3 * sin(p.x * 0.051));
+  h += (nz(p * 0.019 + vec2(0.31, 0.17)) - 0.5) * 0.09;
+  h += (nz(p * 0.093 + vec2(0.71, 0.53)) - 0.5) * 0.03;
+  return h;
+}
+float baseLevel(float z) { return mix(E0, 0.0, sstep(-3.0, -30.0, z)); }
+
+// --------------------------------------------------------------- events
+float evDelay(int k, float x)  { vec4 a = uEv1[k]; return uEv2[k].y * x + 0.9 * sin(0.021 * x + a.x) + 0.45 * sin(0.057 * x + a.y) + 0.3 * sin(0.13 * x + a.x * 2.0); }
+float evDelayD(int k, float x) { vec4 a = uEv1[k]; return uEv2[k].y + 0.0189 * cos(0.021 * x + a.x) + 0.02565 * cos(0.057 * x + a.y) + 0.039 * cos(0.13 * x + a.x * 2.0); }
+float evHeight(int k, float x) { vec4 a = uEv1[k]; return uEv0[k].y * (1.0 + 0.2 * sin(0.017 * x + a.z) + 0.12 * sin(0.049 * x + a.w) + 0.13 * sin(0.11 * x + a.w * 1.3)); }
+float breakZ(float H) { return OFF_L * log(max(1.0 - H / (0.8 * OFF_D), 0.05)); }
+vec4 evTex(int k, float x) {
+  return textureLod(uEvTex, vec2(((x - uEvTexX.x) * uEvTexX.y + 0.5) * uEvTexX.z, (float(k) + 0.5) / float(NEV)), 0.0);
+}
+
+// Offshore swell -> breaking crest -> bore. Returns surface height + foam terms.
+struct Sea { float h; vec2 g; float roller; float trail; float sss; float rollU; float pb; };
+Sea seaEval(vec2 p, bool full) {
+  Sea s;
+  s.h = baseLevel(p.y); s.g = vec2(0.0); s.roller = 0.0; s.trail = 0.0; s.sss = 0.0; s.rollU = 0.0; s.pb = 0.0;
+  float x = p.x, z = p.y;
+  if (z > 1.0) return s;
+  float far = sstep(-170.0, -330.0, z);
+  if (far > 0.0) {
+    float a1 = 0.1745 * z - 0.733 * uTime + 0.5 * sin(0.011 * x);
+    float a2 = 0.27 * z + 0.06 * x - 1.13 * uTime + 1.3;
+    float a3 = 0.41 * z - 0.13 * x - 1.39 * uTime + 0.4;
+    s.h += far * (0.2 * sin(a1) + 0.09 * sin(a2) + 0.05 * sin(a3));
+    s.g += far * vec2(0.0011 * cos(a1) * cos(0.011 * x) + 0.0054 * cos(a2) - 0.0065 * cos(a3),
+                      0.0349 * cos(a1) + 0.0243 * cos(a2) + 0.0205 * cos(a3));
+    if (far >= 1.0) return s;
+  }
+  float kf = uEvBase + (ZS - z) / (CW * PERIOD);
+  int k0 = int(floor(kf)) - 1;
+  float amp = 1.0 - far;
+  float bestR = 0.0;
+  bool inTex = abs(x - uEvTexX.w) < 46.0;
+  for (int j = 0; j < 4; j++) {
+    int k = k0 + j;
+    if (k < 0 || k >= NEV) continue;
+    vec4 et = inTex ? evTex(k, x) : vec4(evDelay(k, x), 0.0, evHeight(k, x), evDelayD(k, x));
+    float zc = ZS + CW * (-uEv0[k].x - et.x);            // crest (virtual once ashore)
+    float u = z - zc;                                     // > 0: shoreward of the crest
+    if (u < -70.0 || u > 30.0) continue;
+    float H = et.z;
+    float pb = zc - breakZ(H);                            // metres since breaking began
+    float st = sstep(-55.0, 0.0, pb);                     // shoaling steepness
+    float bt = sstep(-1.0, 7.0, pb);                      // swell -> bore
+    if (zc < ZS + 0.4) {
+      float dc = max(baseLevel(zc) - sandProfile(zc), 0.03);
+      float Au = 0.5 * H * (1.0 + 0.45 * st * st);
+      float Lf = mix(7.0, 1.3, st * st);
+      float Lb = mix(9.0, 5.0, st);
+      float L2 = u > 0.0 ? Lf * Lf : Lb * Lb;
+      float bump = exp(-u * u / L2), wide = exp(-u * u / 300.0);
+      float etaU = Au * (bump - 0.28 * wide);
+      float dU = Au * (-2.0 * u / L2 * bump + 0.00187 * u * wide);
+      float Ab = mix(Au, min(0.48 * dc, Au), sstep(0.0, 10.0, pb));
+      float etaB, dB;
+      if (u > 0.0) { float f = exp(-u * u / 0.2); etaB = Ab * f; dB = -10.0 * u * etaB; }
+      else {
+        float e1 = exp(u / 1.3), e2 = exp(u / 11.0);
+        etaB = Ab * (0.62 + 0.38 * e1) * e2;
+        dB = Ab * e2 * (0.2923 * e1 + (0.62 + 0.38 * e1) / 11.0);
+      }
+      s.h += amp * mix(etaU, etaB, bt);
+      s.g += amp * mix(dU, dB, bt) * vec2(CW * et.w, 1.0);   // du/dx = CW * delay'(x)
+      if (full) s.sss = max(s.sss, st * (1.0 - 0.8 * bt) * bump * bump * sstep(-2.5, 0.3, u) * H * amp);
+    }
+    if (full) {
+      float shore = sstep(ZS + 1.0, ZS - 2.5, zc);
+      float rw = 0.9 + 0.2 * clamp(pb, 0.0, 15.0);
+      float roller = sstep(-1.5, 1.0, pb) * sstep(-rw - 0.7, -rw + 0.3, u) * sstep(0.55 + 0.04 * clamp(pb, 0.0, 10.0), 0.05, u);
+      float cap = sstep(-4.0, -0.5, pb) * (1.0 - bt) * exp(-(u + 0.15) * (u + 0.15) / 0.5) * 0.85;
+      roller = max(roller, cap) * shore * amp;
+      if (roller > bestR) { bestR = roller; s.rollU = u; s.pb = pb; }
+      s.roller = max(s.roller, roller);
+      s.trail = max(s.trail, bt * (u < 0.0 ? exp(u / 19.0) : 0.0) * sstep(-1.0, 4.0, pb) * amp);
+    }
+  }
+  return s;
+}
+
+// Swash: ballistic run-up / backwash sheets + history of wetting and drying.
+struct Swash { float h; float dd; float vel; float foam; float edge; float lz; float seed; float mark; float film; float damp; float pr; };
+Swash swashEval(vec2 p, float S, bool full) {
+  Swash w;
+  w.h = -9.0; w.dd = 0.0; w.vel = 0.0; w.foam = 0.0; w.edge = 0.0; w.lz = p.y; w.seed = 0.0;
+  w.mark = 0.0; w.film = 0.0; w.damp = 0.0; w.pr = 2.0;
+  if (p.y < -10.0 || p.y > 20.0) return w;
+  float x = p.x;
+  int kN = int(floor(uEvBase)) + 1;
+  float best = 0.0;
+  float rag = full ? (nz(vec2(x * 0.45, uTime * 0.013 + p.y * 0.02)) - 0.5) * 0.022 : 0.0;   // small fingers along the edge
+  float Sr = S - rag;
+  for (int j = 0; j < 10; j++) {
+    int k = kN - j;
+    if (k < 0 || k >= NEV) continue;
+    vec4 et = evTex(k, x);
+    float tau = -uEv0[k].x - et.x;
+    if (tau < 0.0 || tau > (full ? 85.0 : 13.0)) continue;
+    float tu = uEv0[k].w, td = uEv2[k].x, sd = uEv2[k].w;
+    float Rv = et.y;
+    bool up = tau < tu;
+    float E, vel, pr;
+    if (up) {
+      float a = 1.0 - tau / tu;
+      E = E0 + (Rv - E0) * (1.0 - a * a);
+      vel = 2.0 * (Rv - E0) * a / (tu * SLOPE);
+      pr = tau / tu;
+    } else {
+      float b = min((tau - tu) / td, 1.0);
+      E = Rv - (Rv - EMIN) * b * b;
+      vel = -2.0 * (Rv - EMIN) * b / (td * SLOPE);
+      pr = 1.0 + (tau - tu) / td;
+    }
+    float delta = E - Sr;
+    if (delta > 0.0 && pr < 2.0) {
+      float dmax = up ? 0.085 * (1.0 - 0.6 * pr) + 0.012 : 0.03 * (2.0 - pr) + 0.006;
+      float d0 = up ? 0.016 : 0.03;
+      float ex = exp(-delta / d0);
+      float hw = S + dmax * (1.0 - ex) + 0.1 * delta;
+      if (hw > w.h) { w.h = hw; w.dd = dmax / d0 * ex + 0.1; w.vel = vel; }
+      if (full) {
+        float hd = delta / SLOPE;                                   // metres behind the edge
+        float fe = up ? exp(-hd / (0.3 + 0.6 * pr)) * (1.0 - 0.45 * pr)
+                      : exp(-hd / 0.5) * 0.3 * (2.0 - pr);
+        float fo = up ? exp(-hd / (2.0 + 3.5 * pr)) * (0.85 - 0.4 * pr)
+                      : exp(-hd / 4.0) * 0.45 * (2.0 - pr) * (2.0 - pr);
+        fo = max(fe, fo) * uEv2[k].z;
+        if (fo > best) { best = fo; w.foam = fo; w.edge = fe; w.lz = p.y - (E - E0) / SLOPE * 0.85; w.seed = sd; w.pr = pr; }
+      }
+    }
+    if (full) {
+      float fade = sstep(85.0, 65.0, tau);
+      if (!up) {                                                    // foam line left at the top
+        float dm = (Sr - Rv + 0.006) / 0.02;
+        w.mark = max(w.mark, exp(-dm * dm) * exp(-(tau - tu) / 3.5) * uEv2[k].z);
+      }
+      if (Sr < Rv) {
+        float tl = tu + td * sqrt(sat((Rv - Sr) / (Rv - EMIN)));    // uncovered by backwash
+        float tr = Sr > E0 ? tu * (1.0 - sqrt(sat((Rv - Sr) / (Rv - E0)))) : 0.0;
+        if (tau > tl) {
+          float age = tau - tl;
+          w.film = max(w.film, exp(-age / T_FILM) * fade);
+          w.damp = max(w.damp, exp(-age / T_DAMP) * fade);
+        } else if (tau > tr) { w.film = 1.0; w.damp = 1.0; }
+      } else if (!up) {
+        w.damp = max(w.damp, 0.5 * exp(-(Sr - Rv) / 0.015) * exp(-(tau - tu) / T_DAMP) * fade);
+      }
+    }
+  }
+  return w;
+}
+`;
+
+// Helpers that read the sky reflection map (never used by the pass that writes it).
+const GLSL_ENV = /* glsl */`
+uniform sampler2D uEnv;      // lat-long sky radiance (HDR, mipmapped)
+vec2 dirToLL(vec3 d) { return vec2(atan(d.x, -d.z) * (0.5 / PI) + 0.5, asin(clamp(d.y, -1.0, 1.0)) * (1.0 / PI) + 0.5); }
+vec3 envLod(vec3 d, float lod) { return textureLod(uEnv, dirToLL(d), lod).rgb; }
+vec3 skyIrr(vec3 n) { return envLod(normalize(n + vec3(0.0, 0.3, 0.0)), 6.0); }
+vec3 fogColor(vec3 dir) { return envLod(normalize(vec3(dir.x, 0.012, dir.z)), 3.0); }
+vec3 applyFog(vec3 col, vec3 wp) {
+  vec3 d = wp - cameraPosition;
+  float dist = length(d);
+  float hm = max(0.5 * (cameraPosition.y + wp.y), 0.0);
+  float a = 1.0 - exp(-dist * (0.0003 + 0.0011 * exp(-hm / 3.5)));
+  return mix(col, fogColor(d / max(dist, 1e-3)), a);
+}
+`;
+
+// Overcast sky with a veiled low sun; used for the dome and the reflection map.
+const GLSL_SKY = /* glsl */`
+vec3 skyRadiance(vec3 d) {
+  vec3 L = uSunDir;
+  float y = d.y, yy = max(y, 0.0);
+  float sd = max(dot(d, L), 0.0);
+  float az = max(dot(normalize(d.xz + vec2(1e-5)), normalize(L.xz)), 0.0);
+  vec3 col = mix(vec3(0.30, 0.32, 0.34), vec3(0.06, 0.07, 0.085), pow(yy, 0.45));
+  col += vec3(0.42, 0.38, 0.30) * pow(az, 6.0) * exp(-yy * 6.0) * 0.5;
+  col += uSunCol * (pow(sd, 12.0) * 0.25 + pow(sd, 80.0) * 0.6 + pow(sd, 900.0) * 2.0);
+  vec2 cp = d.xz / (yy + 0.05);
+  vec2 uv = cp * 0.07 + uCloudOff;
+  vec2 wv = vec2(texture(uNoise, uv * 0.31 + vec2(0.11, 0.73)).r, texture(uNoise, uv * 0.31 + vec2(0.61, 0.23)).r) - 0.5;
+  vec2 q = uv + wv * 0.3;
+  vec2 q2 = q + normalize(L.xz) * 0.025;
+  float n  = texture(uNoise, q).r * 0.5 + texture(uNoise, q * 2.13 + 0.31).r * 0.28 + texture(uNoise, q * 4.37 + 0.77).r * 0.14 + texture(uNoise, q * 9.1 + 0.4).r * 0.08;
+  float n2 = texture(uNoise, q2).r * 0.5 + texture(uNoise, q2 * 2.13 + 0.31).r * 0.28 + texture(uNoise, q2 * 4.37 + 0.77).r * 0.14;
+  float near = pow(sd, 4.0);
+  float cov = 0.36 + near * 0.2;
+  float dens = sstep(cov - 0.08, cov + 0.16, n);
+  float lit = sat(0.45 + (n - n2) * 7.0);
+  vec3 cc = mix(vec3(0.045, 0.051, 0.06), vec3(0.20, 0.21, 0.225), lit * (1.0 - 0.6 * dens));
+  cc += uSunCol * near * (0.12 + 0.75 * lit) * (1.0 - 0.7 * dens);
+  float hf = sstep(0.0, 0.2, y);
+  col = mix(col, cc, dens * mix(0.45, 0.98, hf));
+  float n3 = texture(uNoise, cp * 0.19 + uCloudOff2 + wv * 0.2).r;      // fast low scud
+  float scud = sstep(0.5, 0.68, n3) * hf;
+  col = mix(col, vec3(0.04, 0.045, 0.052) + uSunCol * near * 0.1, scud * 0.75);
+  vec3 haze = vec3(0.24, 0.255, 0.27) + vec3(0.46, 0.41, 0.32) * pow(az, 7.0) * 0.4;
+  col = mix(col, haze, exp(-yy * 14.0) * 0.85);
+  if (y < 0.0) col = mix(haze, vec3(0.025, 0.032, 0.036), sstep(0.0, -0.2, y));
+  return col;
+}
+`;
+
+// ================================================= beach + sea surface
+const SURF_VS = /* glsl */`
+varying vec3 vW;
+void main() {
+  vec2 p = position.xz;
+  float S = sandHeight(p);
+  float h = max(S, seaEval(p, false).h);
+  h = max(h, swashEval(p, S, false).h);
+  vW = vec3(p.x, h, p.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}
+`;
+
+const SURF_FS = /* glsl */`
+varying vec3 vW;
+
+// density 0..1 -> coverage. Lace distance fields (0 on bubble walls) of two
+// sizes are blended by noise and thresholded by a patchy density.
+float foamCov(float rho, vec4 t1, vec4 t2) {
+  float m = rho + (t1.r - 0.5) * 0.7 + (t2.r - 0.5) * 0.35;
+  float th = m * 1.25 - 0.15 + (t2.a - 0.5) * 0.35;              // ragged bubble walls
+  float walls = sstep(th + 0.09, th - 0.07, t1.g);                // main bubble network, soft edges
+  float fine = sstep(th * 0.8 + 0.06, th * 0.8 - 0.05, t2.b);     // smaller bubbles inside the holes
+  float c = max(max(walls * (0.75 + 0.25 * t2.a), fine * 0.6), sstep(0.72, 0.95, m));
+  c = max(c, sat(rho * 1.5) * (0.22 + 0.3 * t2.g) * t1.r);        // haze of micro-bubbles
+  return c * sat(rho * 5.0);
+}
+
+void main() {
+  vec2 p = vW.xz;
+  vec2 dpx = dFdx(p), dpy = dFdy(p);      // explicit gradients keep filtering valid inside branches
+  #define TG(s, uv, k) textureGrad(s, uv, dpx * (k), dpy * (k))
+  vec3 toCam = cameraPosition - vW;
+  float dist = length(toCam);
+  vec3 V = toCam / dist;
+
+  // ---------------------------------------------------------- shapes
+  float S = sandHeight(p);
+  float dSx = dFdx(S), dSy = dFdy(S);                                    // solve screen-space Jacobian for dS/dx, dS/dz
+  float det = dpx.x * dpy.y - dpx.y * dpy.x;
+  vec2 gS = abs(det) > 1e-10 ? vec2(dpy.y * dSx - dpx.y * dSy, dpx.x * dSy - dpy.x * dSx) / det : vec2(0.0, SLOPE);
+  gS = clamp(gS, vec2(-0.6), vec2(0.6));
+  vec3 Nm = normalize(vec3(-gS.x, 1.0, -gS.y));
+  Sea sea = seaEval(p, true);
+  Swash sw = swashEval(p, S, true);
+  float W = sea.h;
+  vec2 gW = sea.g;
+  if (sw.h > W) { W = sw.h; gW = gS * (1.0 - sw.dd); }
+  float D = W - S;
+  float cov = sstep(0.0, max(fwidth(D) * 1.5, 0.0012), D);
+  float back = pow(max(dot(-V, uSunDir), 0.0), 4.0);
+
+  // ------------------------------------- sand: dry -> damp -> glossy film
+  vec3 sandCol = vec3(0.0), wetAlb = vec3(0.0);
+  if (D < 1.2) {
+    float pA = TG(uNoise, p * 0.31 + 0.5, 0.31).r, gv = TG(uNoise, p * 1.7 + 0.21, 1.7).r;
+    float patchy = pA * 0.65 + gv * 0.35;
+    float damp = max(sw.damp, sstep(0.5, 0.05, S) * 0.65);
+    float dampP = sat((damp - 0.5 * patchy + 0.22) * 2.2);
+    float filmP = sat((sw.film - 0.6 * patchy + 0.2) * 2.4) * sat(sw.film * 6.0);
+    float gr = TG(uNoise, p * 2.3, 2.3).a;
+    float speck = TG(uNoise, p * 0.55 + 0.3, 0.55).a;                    // pebbles and lighter grains
+    vec3 dry = vec3(0.095, 0.091, 0.093) * (0.72 + 0.56 * gv) * (0.6 + 0.8 * gr) * (0.8 + 0.7 * sstep(0.6, 0.9, speck));
+    wetAlb = dry * vec3(0.36, 0.38, 0.41);
+    vec3 alb = mix(dry, wetAlb, dampP);
+    float grainFade = 1.0 / (1.0 + dist * 0.08);
+    vec3 gn = decodeN(TG(uNoise2, p * 2.3, 2.3).rg);
+    vec3 gn2 = decodeN(TG(uNoise2, p * 0.55 + 0.3, 0.55).rg);
+    vec3 gsum = vec3(gn.x * 0.8 + gn2.x * 0.7, 0.0, gn.z * 0.8 + gn2.z * 0.7);
+    vec3 Ns = normalize(Nm + gsum * grainFade);
+    vec3 Nf = normalize(Nm + gsum * 0.14 * grainFade);
+    vec3 Nsp = normalize(mix(Ns, Nf, filmP));
+    float NoVs = max(dot(Nsp, V), 1e-3);
+    float Fs = 0.02 + 0.98 * pow(1.0 - NoVs, 5.0);
+    vec3 Rs = reflect(-V, Nsp); Rs.y = abs(Rs.y) + 0.04 * (1.0 - filmP);
+    vec3 spec = envLod(normalize(Rs), mix(4.5, 1.4, filmP)) * Fs * mix(0.1 + 0.2 * dampP, 0.85, filmP);
+    sandCol = alb * skyIrr(Ns) * 1.1 + spec;
+    float sp = TG(uNoise, p * 6.3 + 0.19, 6.3).a;                        // wet grains catching the light
+    float glint = sstep(0.8, 0.92, sp) * pow(sat(dot(reflect(-V, Ns), uSunDir)), 18.0) * (0.3 + 0.7 * dampP) * grainFade;
+    sandCol += uSunCol * glint * 0.35;
+  }
+
+  // ------------------------------------------------------------ water
+  vec3 waterCol = vec3(0.0), Nw = vec3(0.0, 1.0, 0.0);
+  if (cov > 0.0) {
+    float fadeD = 1.0 / (1.0 + dist * 0.015);
+    vec3 r1 = decodeN(TG(uNoise2, p * 0.085 + vec2(0.011, 0.019) * uTime, 0.085).ba);
+    vec3 r2 = decodeN(TG(uNoise2, p * 0.23 + vec2(-0.021, 0.033) * uTime, 0.23).ba);
+    vec2 rip = (r1.xz * 0.55 + r2.xz * 0.45) * (0.45 + 0.55 * fadeD);
+    float shallow = sstep(0.5, 0.05, D) * sstep(-6.0, -2.0, p.y);
+    if (shallow > 0.0) {                                                 // ripples carried by the swash
+      vec3 r3 = decodeN(TG(uNoise2, vec2(p.x * 0.6, sw.lz * 0.25) + sw.seed, vec2(0.6, 0.25)).ba);
+      rip = mix(rip, r3.xz * 0.6 + rip * 0.3, shallow);
+    }
+    Nw = normalize(vec3(-gW.x, 1.0, -gW.y) + vec3(rip.x, 0.0, rip.y) * 0.5);
+    float NoV = max(dot(Nw, V), 1e-3);
+    float rough = 0.03 + 0.25 * sat(dist / 250.0);                       // unresolved chop with distance
+    float Fw = min(0.02 + 0.98 * pow(1.0 - NoV, 5.0), mix(1.0, 0.5, sat(rough * 4.0)));
+    vec3 Rw = reflect(-V, Nw);
+    Rw.y = abs(Rw.y) + rough * 0.6;                                       // facets tilted to the eye see higher sky
+    vec3 refl = envLod(normalize(Rw), 0.5 + rough * 14.0);
+    vec3 irrN = skyIrr(Nm);
+    vec3 T = exp(-vec3(4.5, 2.4, 2.1) * D * (1.0 + 1.0 / (NoV + 0.2)));
+    vec3 under = wetAlb * irrN * 1.1;
+    vec3 body = vec3(0.026, 0.044, 0.046) * irrN;
+    vec3 sss = vec3(0.06, 0.16, 0.135) * sea.sss * (0.4 + 1.6 * back) * irrN * 2.5;
+    waterCol = mix(under * T + body * (1.0 - T) + sss, refl, Fw);
+  }
+  vec3 col = mix(sandCol, waterCol, cov);
+
+  // ------------------------------------------------------------- foam
+  float resid = 0.3 * sstep(-30.0, -12.0, p.y) * sstep(0.0, -2.0, p.y);
+  if (sw.foam + sw.mark + sea.roller + sea.trail + resid > 0.02) {
+    float sz = mix(0.75, 0.3, sat((sw.pr - 1.0) * 2.0));                // backwash drags foam into streaks
+    vec2 fs = vec2(0.75, sz);
+    vec2 fuv = vec2(p.x, sw.lz) * fs + vec2(sw.seed * 0.37, sw.seed * 0.11);
+    vec4 fA = TG(uNoise, fuv, fs);
+    vec4 fB = TG(uNoise, fuv * 2.3 + 0.5, fs * 2.3);
+    float patchS = TG(uNoise, fuv * 0.21 + 0.13, fs * 0.21).r;          // streaks and clear patches
+    float fc = foamCov(sw.foam * cov * mix(0.3, 1.3, patchS), fA, fB);
+    fc = max(fc, sstep(0.3, 0.85, sw.edge + (fA.r - 0.5) * 0.5) * cov);  // dense leading edge
+    if (sw.mark > 0.003) {                                               // run-up foam line
+      fc = max(fc, foamCov(sw.mark * 0.85, TG(uNoise, p * 0.9 + 0.3, 0.9), TG(uNoise, p * 2.1 + 0.7, 2.1)));
+    }
+    if (sea.roller > 0.003) {                                            // breaker roller, streaks down the face
+      vec2 ruv = vec2(p.x * 0.55, sea.rollU * 0.2 + sea.pb * 0.03) + vec2(0.0, uTime * 0.05);
+      fc = max(fc, foamCov(sea.roller * 1.15, TG(uNoise, ruv, vec2(0.55, 0.2)), TG(uNoise, ruv * 2.2 + 0.3, vec2(1.21, 0.44))) * cov);
+    }
+    float rt = max(sea.trail * 0.75, resid);
+    if (rt > 0.003) {                                                    // trailing / residual
+      vec2 tuv = p * 0.12 + vec2(0.0, -uTime * 0.008);
+      fc = max(fc, foamCov(rt, TG(uNoise, tuv, 0.12), TG(uNoise, tuv * 2.7 + 0.37, 0.324)) * cov);
+    }
+    vec3 Nfo = normalize(Nw + vec3(fA.r - 0.5, 0.0, fA.g - 0.5) * 0.4);
+    vec3 foamCol = vec3(0.88, 0.90, 0.92) * (skyIrr(Nfo) * 2.0 + uSunCol * back * 0.12) * (0.82 + 0.18 * fB.r);
+    col = mix(col, foamCol, fc);
+  }
+
+  col = applyFog(col, vW);
+  gl_FragColor = vec4(col, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+function buildSurfaceGeometry(cols, rowsNear, rowsFar) {
+  // Rows are spaced geometrically with distance from the camera (dense out to
+  // ~80 m, sparse beyond), columns fan out with the view frustum.
+  const rows = rowsNear + rowsFar;
+  const pos = new Float32Array((cols + 1) * (rows + 1) * 3);
+  let o = 0;
+  for (let r = 0; r <= rows; r++) {
+    const dp = r <= rowsNear ? 0.5 * Math.pow(164, r / rowsNear) : 82 * Math.pow(6000 / 82, (r - rowsNear) / rowsFar);
+    const d = dp - 2.0;                                       // -1.5 m .. ~6 km ahead
+    const half = 4.0 + Math.max(d, 0) * 1.3;
+    for (let c = 0; c <= cols; c++) {
+      pos[o++] = (c / cols * 2 - 1) * half;
+      pos[o++] = 0;
+      pos[o++] = CAM_Z - d;
+    }
+  }
+  const idx = new Uint32Array(cols * rows * 6);
+  o = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const a = r * (cols + 1) + c, b = a + cols + 1;
+      idx[o++] = a; idx[o++] = a + 1; idx[o++] = b;
+      idx[o++] = a + 1; idx[o++] = b + 1; idx[o++] = b;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+const surfaceMat = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms(),
+  vertexShader: GLSL_COMMON + SURF_VS,
+  fragmentShader: GLSL_COMMON + GLSL_ENV + SURF_FS,
+});
+const surface = new THREE.Mesh(buildSurfaceGeometry(260, 340, 90), surfaceMat);
+surface.frustumCulled = false;
+scene.add(surface);
+
+// ============================================ procedural texture passes
+const passScene = new THREE.Scene();
+const passCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const passMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+passMesh.frustumCulled = false;
+passScene.add(passMesh);
+const PASS_VS = /* glsl */`varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+function runPass(material, target) {
+  passMesh.material = material;
+  renderer.setRenderTarget(target);
+  renderer.render(passScene, passCam);
+  renderer.setRenderTarget(null);
+}
+
+// Tileable noise: fbm, two Voronoi lace fields (foam), grains, and normal maps.
+const NOISE_FS = /* glsl */`
+varying vec2 vUv;
+uniform float uMode;
+float h21(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2 h22(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+float vn(vec2 uv, float per) {
+  vec2 p = uv * per; vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float a = h21(mod(i, per)), b = h21(mod(i + vec2(1.0, 0.0), per));
+  float c = h21(mod(i + vec2(0.0, 1.0), per)), d = h21(mod(i + vec2(1.0, 1.0), per));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 uv, float per) {
+  float s = 0.0, a = 0.5, n = 0.0;
+  for (int i = 0; i < 6; i++) { s += a * vn(uv + float(i) * 0.137, per); n += a; per *= 2.0; a *= 0.5; }
+  return s / n;
+}
+vec2 voro(vec2 uv, float per) {
+  vec2 p = uv * per; vec2 i = floor(p), f = fract(p);
+  float d1 = 9.0, d2 = 9.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 g = vec2(float(x), float(y));
+    vec2 r = g + h22(mod(i + g, per)) * 0.85 + 0.075 - f;
+    float d = dot(r, r);
+    if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) { d2 = d; }
+  }
+  return vec2(sqrt(d1), sqrt(d2) - sqrt(d1));
+}
+float grainH(vec2 uv) { return vn(uv, 192.0) * 0.6 + vn(uv + 0.5, 384.0) * 0.4; }
+float rippleH(vec2 uv) {
+  float s = 0.0, a = 0.5, per = 6.0;
+  for (int i = 0; i < 5; i++) { float n = vn(uv + float(i) * 0.21, per); s += a * (1.0 - abs(n * 2.0 - 1.0)); a *= 0.5; per *= 2.0; }
+  return s;
+}
+void main() {
+  vec2 uv = vUv;
+  if (uMode < 0.5) {
+    vec2 warp = vec2(fbm(uv + 0.23, 4.0), fbm(uv + 0.61, 4.0)) - 0.5;
+    vec2 warp2 = vec2(fbm(uv + 0.37, 8.0), fbm(uv + 0.83, 8.0)) - 0.5;
+    float r = clamp((fbm(uv, 4.0) - 0.5) * 1.7 + 0.5, 0.0, 1.0);
+    float sel = fbm(uv + 0.11, 3.0);                                   // mixes bubble-cell sizes
+    float l1 = voro(uv + warp * 0.14 + warp2 * 0.06, 18.0).y;
+    float l2 = voro(uv + warp * 0.12 + warp2 * 0.06 + 0.5, 34.0).y;
+    float g = clamp(mix(l1, l2, smoothstep(0.42, 0.58, sel)) * 1.8, 0.0, 1.0);
+    float b = clamp(voro(uv + warp2 * 0.05 + 0.31, 61.0).y * 1.8, 0.0, 1.0);
+    float a = vn(uv, 256.0) * 0.55 + vn(uv + 0.3, 128.0) * 0.25 + vn(uv + 0.7, 512.0) * 0.2;
+    gl_FragColor = vec4(r, g, b, a);
+  } else {
+    float t = 1.0 / 1024.0;
+    vec2 dg = vec2(grainH(uv + vec2(t, 0.0)) - grainH(uv - vec2(t, 0.0)), grainH(uv + vec2(0.0, t)) - grainH(uv - vec2(0.0, t))) / (2.0 * t);
+    vec2 dr = vec2(rippleH(uv + vec2(t, 0.0)) - rippleH(uv - vec2(t, 0.0)), rippleH(uv + vec2(0.0, t)) - rippleH(uv - vec2(0.0, t))) / (2.0 * t);
+    vec3 ng = normalize(vec3(-dg.x * 0.0025, 1.0, -dg.y * 0.0025));
+    vec3 nr = normalize(vec3(-dr.x * 0.02, 1.0, -dr.y * 0.02));
+    gl_FragColor = vec4(ng.xz * 0.5 + 0.5, nr.xz * 0.5 + 0.5);
+  }
+}
+`;
+function makeNoiseTarget() {
+  return new THREE.WebGLRenderTarget(1024, 1024, {
+    type: THREE.UnsignedByteType, format: THREE.RGBAFormat, generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+    wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, anisotropy: MAX_ANISO, depthBuffer: false,
+  });
+}
+const noiseRT = makeNoiseTarget(), noiseRT2 = makeNoiseTarget();
+const noiseMat = new THREE.ShaderMaterial({
+  uniforms: { uMode: { value: 0 } }, vertexShader: PASS_VS, fragmentShader: NOISE_FS,
+  depthTest: false, depthWrite: false, toneMapped: false,
+});
+function generateNoise() {
+  noiseMat.uniforms.uMode.value = 0; runPass(noiseMat, noiseRT);
+  noiseMat.uniforms.uMode.value = 1; runPass(noiseMat, noiseRT2);
+  U.uNoise.value = noiseRT.texture;
+  U.uNoise2.value = noiseRT2.texture;
+}
+
+// HDR lat-long sky map: reflections, irradiance and fog colour all read it.
+const envRT = new THREE.WebGLRenderTarget(512, 256, {
+  type: (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'))
+    ? THREE.HalfFloatType : THREE.UnsignedByteType,
+  format: THREE.RGBAFormat, generateMipmaps: true,
+  minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+  wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, depthBuffer: false,
+});
+U.uEnv.value = envRT.texture;
+const envMat = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms(), vertexShader: PASS_VS,
+  fragmentShader: GLSL_COMMON + GLSL_SKY + /* glsl */`
+varying vec2 vUv;
+void main() {
+  float phi = (vUv.x - 0.5) * 2.0 * PI, th = (vUv.y - 0.5) * PI;
+  gl_FragColor = vec4(skyRadiance(vec3(sin(phi) * cos(th), sin(th), -cos(phi) * cos(th))), 1.0);
+}`,
+  depthTest: false, depthWrite: false, toneMapped: false,
+});
+
+// ================================================================ sky dome
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms(), side: THREE.BackSide, depthWrite: false,
+  vertexShader: /* glsl */`varying vec3 vDir;
+void main() { vDir = position; gl_Position = projectionMatrix * viewMatrix * (modelMatrix * vec4(position, 1.0)); }`,
+  fragmentShader: GLSL_COMMON + GLSL_SKY + /* glsl */`
+varying vec3 vDir;
+void main() {
+  gl_FragColor = vec4(skyRadiance(normalize(vDir)), 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(8000, 64, 32), skyMat);
+sky.renderOrder = 10;            // after opaque ground: early-z skips hidden sky pixels
+sky.frustumCulled = false;
+scene.add(sky);
+
+// ===================================================== headland + stacks
+function hash2(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function vnoise2(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm2(x, y, oct = 5) {
+  let s = 0, a = 0.5, n = 0;
+  for (let i = 0; i < oct; i++) { s += a * vnoise2(x, y); n += a; x = x * 2.03 + 17.1; y = y * 2.03 + 3.7; a *= 0.5; }
+  return s / n;
+}
+function headlandHeight(x, z) {
+  const xc = z > 0 ? -600 - z * 0.4 : -600 + Math.min(-z, 640) / 560 * 270;   // cliff line
+  const dist = xc - x;                                                        // metres inland
+  if (dist < -12) return -6;
+  const ridge = 150 + 40 * fbm2(z * 0.004, 3.1) - 0.1 * Math.max(-z, 0);
+  const cliff = sstepJS(-2, 40, dist + (fbm2(x * 0.02, z * 0.02) - 0.5) * 34);
+  const tip = sstepJS(-650, -575, z + (fbm2(x * 0.02 + 5, z * 0.02) - 0.5) * 44);
+  let h = ridge * cliff * tip * (0.8 + 0.4 * fbm2(x * 0.008 + 7, z * 0.008));
+  h += (fbm2(x * 0.05, z * 0.05) - 0.5) * 9 * cliff * tip;
+  return h < 1 ? -6 : h;
+}
+function buildHeadland() {
+  const g = new THREE.PlaneGeometry(760, 900, 150, 180);
+  g.rotateX(-Math.PI / 2);
+  g.translate(-640, 0, -330);
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setY(i, headlandHeight(pos.getX(i), pos.getZ(i)));
+  g.computeVertexNormals();
+  return g;
+}
+function buildStack(h, r, seed) {
+  const g = new THREE.CylinderGeometry(r * 0.4, r, h, 32, 28, false);
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const rad = Math.hypot(x, z);
+    if (rad < 1e-3) { pos.setY(i, y + (fbm2(seed, 1.7) - 0.5) * h * 0.1); continue; }
+    const t = (y + h / 2) / h;
+    const ang = Math.atan2(z, x);
+    const n = fbm2(x * 0.09 + seed, y * 0.05 + z * 0.09);
+    const k = (0.62 + 0.8 * n) * (1 - 0.3 * t * t) + 0.05 * Math.abs(Math.sin(ang * 9 + seed));
+    pos.setXYZ(i, x * k, y + (t > 0.98 ? (n - 0.5) * h * 0.25 : 0), z * k);
+  }
+  g.computeVertexNormals();
+  g.translate(0, h / 2 - 4, 0);
+  return g;
+}
+const rockMat = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms(),
+  vertexShader: /* glsl */`varying vec3 vW; varying vec3 vN;
+void main() {
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vW = wp.xyz; vN = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`,
+  fragmentShader: GLSL_COMMON + GLSL_ENV + /* glsl */`
+varying vec3 vW; varying vec3 vN;
+void main() {
+  vec3 N = normalize(vN);
+  float n = texture(uNoise, vec2(vW.x * 0.011 + vW.z * 0.009, vW.y * 0.004)).r;   // basalt streaks
+  float n2 = texture(uNoise, vW.xz * 0.003 + 0.4).r;
+  vec3 alb = vec3(0.042, 0.040, 0.041) * (0.55 + 0.9 * n);
+  float grass = sstep(0.55, 0.85, N.y) * sstep(20.0, 45.0, vW.y);
+  alb = mix(alb, vec3(0.036, 0.048, 0.030) * (0.7 + 0.6 * n2), grass);
+  alb *= mix(0.5, 1.0, sstep(0.0, 5.0, vW.y));
+  vec3 col = applyFog(alb * skyIrr(N) * 1.15, vW);
+  gl_FragColor = vec4(col, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`,
+});
+scene.add(new THREE.Mesh(buildHeadland(), rockMat));
+for (const [x, z, h, r, s] of [[-262, -560, 66, 15, 1.3], [-215, -615, 48, 11, 4.1], [-300, -650, 38, 13, 7.7], [-338, -592, 20, 17, 9.2]]) {
+  const m = new THREE.Mesh(buildStack(h, r, s), rockMat);
+  m.position.set(x, 0, z);
+  m.rotation.y = s;
+  scene.add(m);
+}
+
+// ============================================================ sea spray
+const MAXP = 1600;
+const pGeo = new THREE.InstancedBufferGeometry();
+pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]), 3));
+pGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
+pGeo.setIndex([0, 1, 2, 0, 2, 3]);
+const iPos = new THREE.InstancedBufferAttribute(new Float32Array(MAXP * 4), 4);
+const iDat = new THREE.InstancedBufferAttribute(new Float32Array(MAXP * 4), 4);
+iPos.setUsage(THREE.DynamicDrawUsage); iDat.setUsage(THREE.DynamicDrawUsage);
+pGeo.setAttribute('iPos', iPos);
+pGeo.setAttribute('iDat', iDat);
+pGeo.instanceCount = 0;
+const sprayMat = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms(), transparent: true, depthWrite: false,
+  vertexShader: GLSL_COMMON + GLSL_ENV + /* glsl */`
+attribute vec4 iPos;   // xyz, size
+attribute vec4 iDat;   // alpha, rotation, seed, kind
+varying vec2 vUv; varying float vA; varying float vSeed; varying vec3 vCol;
+void main() {
+  vec4 mv = viewMatrix * vec4(iPos.xyz, 1.0);
+  float c = cos(iDat.y), s = sin(iDat.y);
+  mv.xy += mat2(c, s, -s, c) * position.xy * iPos.w;
+  vUv = uv; vSeed = iDat.z;
+  vA = iDat.x * sstep(0.25, 2.0, -mv.z);
+  vec3 V = normalize(iPos.xyz - cameraPosition);
+  float fw = pow(max(dot(V, uSunDir), 0.0), 5.0);                // backlit spray glows toward the veiled sun
+  vec3 base = fogColor(V) * (iDat.w > 1.5 && iDat.w < 2.5 ? 1.5 : iDat.w > 2.5 ? 1.25 : 1.55) + uSunCol * fw * 0.8;
+  vCol = applyFog(base, iPos.xyz);
+  gl_Position = projectionMatrix * mv;
+}`,
+  fragmentShader: GLSL_COMMON + /* glsl */`
+varying vec2 vUv; varying float vA; varying float vSeed; varying vec3 vCol;
+void main() {
+  vec2 q = vUv - 0.5;
+  float r2 = dot(q, q) * 4.0;
+  float n = texture(uNoise, vUv * 0.55 + vSeed).r * 0.65 + texture(uNoise, vUv * 1.3 + vSeed * 1.7).r * 0.35;
+  float a = exp(-r2 * 3.0) * sstep(0.3, 0.75, n + (1.0 - r2) * 0.25) * vA;      // wispy, no hard disc
+  if (a < 0.002) discard;
+  gl_FragColor = vec4(vCol, a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`,
+});
+const spray = new THREE.Mesh(pGeo, sprayMat);
+spray.frustumCulled = false;
+spray.renderOrder = 20;
+scene.add(spray);
+
+const P = {
+  n: 0,
+  pos: new Float32Array(MAXP * 3), vel: new Float32Array(MAXP * 3),
+  age: new Float32Array(MAXP), life: new Float32Array(MAXP),
+  s0: new Float32Array(MAXP), s1: new Float32Array(MAXP), a: new Float32Array(MAXP),
+  rot: new Float32Array(MAXP), rotV: new Float32Array(MAXP), seed: new Float32Array(MAXP), kind: new Float32Array(MAXP),
+};
+const WIND = [-1.3, 0.0, 2.4];
+function spawn(x, y, z, vx, vy, vz, life, s0, s1, a, kind) {
+  if (P.n >= MAXP) return;
+  const i = P.n++, j = i * 3;
+  P.pos[j] = x; P.pos[j + 1] = y; P.pos[j + 2] = z;
+  P.vel[j] = vx; P.vel[j + 1] = vy; P.vel[j + 2] = vz;
+  P.age[i] = 0; P.life[i] = life; P.s0[i] = s0; P.s1[i] = s1; P.a[i] = a; P.kind[i] = kind;
+  P.rot[i] = Math.random() * 6.283; P.rotV[i] = (Math.random() - 0.5) * 0.4; P.seed[i] = Math.random();
+}
+function seedHaze(n) {
+  for (let i = 0; i < n; i++) {
+    spawn((Math.random() * 2 - 1) * 170, 1.5 + Math.random() * 9, -15 - Math.random() * 170,
+      WIND[0] * 0.25, 0.02, WIND[2] * 0.25, 1e9, 22 + Math.random() * 30, 0, 0.045 + Math.random() * 0.05, 1);
+  }
+}
+function updateSpray(dt, t, iStart, camX) {
+  const rate = Math.min(dt * 60, 3);
+  for (let k = 0; k < NEV; k++) {
+    const e = getEvent(iStart + k);
+    for (let m = 0; m < 10; m++) {
+      const x = camX + (Math.random() * 2 - 1) * 55;
+      const zc = ZS + CW * (t - e.tS - evDelayJS(e, x));
+      if (zc < -45 || zc > ZS) continue;
+      const H = evHeightJS(e, x);
+      const pb = zc - breakZJS(H);
+      if (pb > -1.5 && pb < 10) {                     // plunging lip throws spray up, wind carries it in
+        const inten = sstepJS(-1.5, 1, pb) * sstepJS(10, 3, pb) * Math.min(Math.max(H - 0.6, 0) * 1.6, 1.2);
+        if (Math.random() < inten * 0.32 * rate) {
+          const crest = 0.5 * H * 1.45, veil = Math.random() < 0.35;
+          spawn(x + (Math.random() - 0.5) * 2.5, crest * (0.75 + Math.random() * 0.4), zc - 0.6 + Math.random() * 1.2,
+            WIND[0] * 0.3 + (Math.random() - 0.5) * 0.8, veil ? 0.2 + Math.random() * 0.6 : 0.8 + Math.random() * 1.6, CW * 0.5 + Math.random() * 1.4,
+            veil ? 4 + Math.random() * 3 : 1.6 + Math.random() * 1.6,
+            veil ? 1.0 + Math.random() * 0.8 : 0.35 + Math.random() * 0.5,
+            veil ? 3.5 + Math.random() * 2.5 : 1.6 + Math.random() * 1.8,
+            veil ? 0.06 + Math.random() * 0.05 : 0.22 + Math.random() * 0.18, veil ? 3 : 0);
+        }
+      } else if (zc > -8 && zc < -2 && Math.random() < 0.06 * rate) {     // bores slapping the shore
+        spawn(x, 0.12, zc, WIND[0] * 0.3, 0.6 + Math.random() * 0.8, 1.0 + Math.random(),
+          1.6 + Math.random() * 1.4, 0.3, 1.4 + Math.random(), 0.08 + Math.random() * 0.06, 0);
+      }
+    }
+  }
+  if (Math.random() < 0.6 * rate) {                     // fine droplets drifting past the lens
+    const cz = CAM_Z - 1 - Math.random() * 7;
+    spawn(camX + (Math.random() * 2 - 1) * 6, sandProfileJS(cz) + 0.1 + Math.random() * 0.9, cz,
+      WIND[0], (Math.random() - 0.3) * 0.3, WIND[2], 2 + Math.random() * 2.5, 0.006 + Math.random() * 0.012, 0.012, 0.35 + Math.random() * 0.3, 2);
+  }
+  const dragK = 1 - Math.exp(-0.9 * dt);
+  for (let i = 0; i < P.n;) {
+    P.age[i] += dt;
+    if (P.age[i] > P.life[i]) {                         // swap-remove
+      const l = --P.n, j = i * 3, lj = l * 3;
+      for (let c = 0; c < 3; c++) { P.pos[j + c] = P.pos[lj + c]; P.vel[j + c] = P.vel[lj + c]; }
+      P.age[i] = P.age[l]; P.life[i] = P.life[l]; P.s0[i] = P.s0[l]; P.s1[i] = P.s1[l]; P.a[i] = P.a[l];
+      P.rot[i] = P.rot[l]; P.rotV[i] = P.rotV[l]; P.seed[i] = P.seed[l]; P.kind[i] = P.kind[l];
+      continue;
+    }
+    const j = i * 3;
+    if (P.kind[i] === 1) {                              // haze banks drift and wrap
+      P.pos[j] += P.vel[j] * dt; P.pos[j + 2] += P.vel[j + 2] * dt;
+      if (P.pos[j + 2] > -8) { P.pos[j + 2] = -185; P.pos[j] = camX + (Math.random() * 2 - 1) * 170; }
+      if (P.pos[j] < camX - 200) P.pos[j] += 400;
+    } else {
+      const k = P.kind[i], grav = k === 0 ? 2.4 : k === 3 ? 0.12 : 0.3;   // droplets fall back, mist floats
+      P.vel[j] += (WIND[0] - P.vel[j]) * dragK;
+      P.vel[j + 1] += (WIND[1] - P.vel[j + 1]) * dragK * 0.5 - grav * dt;
+      P.vel[j + 2] += (WIND[2] - P.vel[j + 2]) * dragK;
+      P.pos[j] += P.vel[j] * dt; P.pos[j + 1] += P.vel[j + 1] * dt; P.pos[j + 2] += P.vel[j + 2] * dt;
+      if (P.pos[j + 1] < 0.0 && k === 0) P.age[i] = Math.max(P.age[i], P.life[i] * 0.85);   // landed: fade out
+    }
+    P.rot[i] += P.rotV[i] * dt;
+    i++;
+  }
+  const ip = iPos.array, id = iDat.array;
+  for (let i = 0; i < P.n; i++) {
+    const f = P.age[i] / P.life[i], o = i * 4, j = i * 3;
+    let size, alpha;
+    if (P.kind[i] === 1) { size = P.s0[i]; alpha = P.a[i] * sstepJS(-185, -165, P.pos[j + 2]) * sstepJS(-8, -20, P.pos[j + 2]); }
+    else {
+      size = P.s0[i] + (P.s1[i] - P.s0[i]) * Math.sqrt(f);
+      alpha = P.a[i] * sstepJS(0, 0.1, f) * Math.pow(1 - f, 1.5) * sstepJS(4.5, 1.8, P.pos[j + 1]);
+    }
+    ip[o] = P.pos[j]; ip[o + 1] = P.pos[j + 1]; ip[o + 2] = P.pos[j + 2]; ip[o + 3] = size;
+    id[o] = alpha; id[o + 1] = P.rot[i]; id[o + 2] = P.seed[i]; id[o + 3] = P.kind[i];
+  }
+  pGeo.instanceCount = P.n;
+  iPos.needsUpdate = true; iDat.needsUpdate = true;
+}
+
+// ======================================== post: ACES tone map, sRGB, FXAA
+// The scene renders into an HDR target; this pass tone maps and anti-aliases
+// (much cheaper than MSAA on the dense swash mesh).
+const POST_FS = /* glsl */`
+varying vec2 vUv;
+uniform sampler2D tScene;
+uniform vec2 uTexel;
+uniform float uSeed;
+vec3 aces(vec3 c) {
+  const mat3 IM = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
+  const mat3 OM = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
+  c = IM * (c / 0.6);
+  vec3 a = c * (c + 0.0245786) - 0.000090537;
+  vec3 b = c * (0.983729 * c + 0.4329510) + 0.238081;
+  return clamp(OM * (a / b), 0.0, 1.0);
+}
+vec3 srgb(vec3 c) { return mix(pow(c, vec3(0.41666)) * 1.055 - 0.055, c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308)))); }
+vec3 tm(vec2 uv) { return srgb(aces(texture(tScene, uv).rgb)); }
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+void main() {
+  vec3 nw = tm(vUv - uTexel), ne = tm(vUv + vec2(uTexel.x, -uTexel.y));
+  vec3 sw = tm(vUv + vec2(-uTexel.x, uTexel.y)), se = tm(vUv + uTexel);
+  vec3 m = tm(vUv);
+  float lNW = luma(nw), lNE = luma(ne), lSW = luma(sw), lSE = luma(se), lM = luma(m);
+  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+  vec2 dir = vec2((lSW + lSE) - (lNW + lNE), (lNW + lSW) - (lNE + lSE));
+  float rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + max((lNW + lNE + lSW + lSE) * 0.03125, 0.0078125));
+  dir = clamp(dir * rcp, -8.0, 8.0) * uTexel;
+  vec3 a = 0.5 * (tm(vUv - dir * 0.1667) + tm(vUv + dir * 0.1667));
+  vec3 b = a * 0.5 + 0.25 * (tm(vUv - dir * 0.5) + tm(vUv + dir * 0.5));
+  float lb = luma(b);
+  vec3 col = (lb < lMin || lb > lMax) ? a : b;
+  col += (fract(sin(dot(gl_FragCoord.xy + uSeed, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * (2.0 / 255.0);
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+const canHalfRT = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+const sceneRT = canHalfRT ? new THREE.WebGLRenderTarget(4, 4, {
+  type: THREE.HalfFloatType, format: THREE.RGBAFormat, depthBuffer: true, stencilBuffer: false,
+  generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+}) : null;
+const postMat = new THREE.ShaderMaterial({
+  uniforms: { tScene: { value: sceneRT && sceneRT.texture }, uTexel: { value: new THREE.Vector2(1, 1) }, uSeed: { value: 0 } },
+  vertexShader: PASS_VS, fragmentShader: POST_FS, depthTest: false, depthWrite: false, toneMapped: false,
+});
+const drawSize = new THREE.Vector2();
+function sizeTargets() {
+  renderer.getDrawingBufferSize(drawSize);
+  if (sceneRT) { sceneRT.setSize(drawSize.x, drawSize.y); postMat.uniforms.uTexel.value.set(1 / drawSize.x, 1 / drawSize.y); }
+}
+function renderFrame() {
+  if (!sceneRT) { renderer.render(scene, camera); return; }
+  renderer.setRenderTarget(sceneRT);
+  renderer.render(scene, camera);
+  postMat.uniforms.uSeed.value = (frameNo % 64) * 7.31;
+  runPass(postMat, null);
+}
+
+// ============================================================ main loop
+let simTime = 400.0;                 // start mid-story: wet history and spray already exist
+let lastNow = performance.now();
+let frameNo = 0;
+
+function placeCamera(t) {
+  const x = 1.1 * Math.sin(t * 0.029) + 0.35 * Math.sin(t * 0.067 + 1.0);
+  const z = CAM_Z + 0.25 * Math.sin(t * 0.041 + 0.5);
+  const y = sandProfileJS(z) + CAM_H + 0.012 * Math.sin(t * 0.83) + 0.006 * Math.sin(t * 1.91 + 0.4);
+  camera.position.set(x, y, z);
+  const yaw = 0.04 * Math.sin(t * 0.023 + 0.3) + (camera.aspect < 1 ? 0.22 * (1 - camera.aspect) : 0);
+  const pitch = -0.13 + 0.006 * Math.sin(t * 0.31) + 0.004 * Math.sin(t * 0.73 + 1.1);
+  const roll = 0.006 * Math.sin(t * 0.19 + 2.0);
+  camera.rotation.set(pitch, yaw, roll);
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  sizeTargets();
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect >= 1 ? 50
+    : Math.min(78, 2 * Math.atan(Math.tan(25 * Math.PI / 180) / camera.aspect * 0.8) * 180 / Math.PI);
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+renderer.domElement.addEventListener('webglcontextlost', (e) => e.preventDefault());
+renderer.domElement.addEventListener('webglcontextrestored', () => location.reload());
+
+// Adaptive resolution: hold frame rate on modest laptop GPUs.
+let frameAvg = 16.7, lastAdjust = 0, lastDrop = -1e9, settle = 0;
+function adapt(dtMs, now) {
+  frameAvg += (Math.min(dtMs, 100) - frameAvg) * 0.06;
+  if (++settle < 40 || now - lastAdjust < 1200) return;
+  let next = dpr;
+  if (frameAvg > 23) { next = Math.max(0.5, dpr * 0.84); lastDrop = now; }
+  else if (frameAvg < 17.6 && dpr < DPR_MAX && now - lastDrop > 12000) next = Math.min(DPR_MAX, dpr * 1.08);
+  if (Math.abs(next - dpr) > 0.01) {
+    dpr = next;
+    renderer.setPixelRatio(dpr);
+    sizeTargets();
+    lastAdjust = now; settle = 0;
+  }
+}
+
+function updateClouds(dt) {
+  U.uCloudOff.value.x += 0.0022 * dt; U.uCloudOff.value.y -= 0.0042 * dt;
+  U.uCloudOff2.value.x += 0.0065 * dt; U.uCloudOff2.value.y -= 0.0125 * dt;
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dtMs = now - lastNow;
+  lastNow = now;
+  const dt = Math.min(Math.max(dtMs / 1000, 0), 0.05);
+  simTime += dt;
+  U.uTime.value = simTime;
+  updateClouds(dt);
+  const iStart = updateEvents(simTime);
+  placeCamera(simTime);
+  updateEventTex(simTime, iStart, camera.position.x);
+  sky.position.copy(camera.position);
+  updateSpray(dt, simTime, iStart, camera.position.x);
+  if (frameNo % 3 === 0) runPass(envMat, envRT);
+  renderFrame();
+  frameNo++;
+  adapt(dtMs, now);
+}
+
+// ------------------------------------------------------------- start-up
+resize();
+generateNoise();
+seedHaze(34);
+for (let i = 150; i > 0; i--) {                     // pre-roll the spray for ~5 s
+  const t = simTime - i / 30;
+  updateSpray(1 / 30, t, updateEvents(t), 0);
+}
+U.uTime.value = simTime;
+placeCamera(simTime);
+updateEventTex(simTime, updateEvents(simTime), camera.position.x);
+sky.position.copy(camera.position);
+runPass(envMat, envRT);
+renderer.setRenderTarget(sceneRT);
+renderer.compile(scene, camera);
+renderer.setRenderTarget(null);
+renderFrame();
+lastNow = performance.now();
+requestAnimationFrame(() => { veil.style.opacity = '0'; });
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

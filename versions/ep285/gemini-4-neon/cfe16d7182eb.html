@@ -1,0 +1,1215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Black Sand Shore</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #14191e;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(
+        ellipse at 50% 48%,
+        rgba(0, 0, 0, 0) 52%,
+        rgba(8, 12, 16, 0.42) 100%
+      );
+    }
+  </style>
+</head>
+<body>
+  <div id="vignette"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    // =========================================================================
+    // 1. RENDERER, SCENE & LOW SHORELINE CAMERA
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x525e68);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      window.innerWidth / window.innerHeight,
+      0.08,
+      450
+    );
+
+    // Low camera perched just above the wet black sand, angled diagonally
+    // along the shoreline toward the breaking surf and misty sea stacks.
+    const camBasePos = new THREE.Vector3(-9.5, 0.98, 7.3);
+    const camBaseLook = new THREE.Vector3(10.5, 0.28, -6.5);
+    camera.position.copy(camBasePos);
+    camera.lookAt(camBaseLook);
+
+    // Shared atmospheric & lighting uniforms
+    const sunDir = new THREE.Vector3(0.42, 0.24, -0.87).normalize();
+    const sharedUniforms = {
+      uTime: { value: 0.0 },
+      uSunDir: { value: sunDir },
+      uFogColor: { value: new THREE.Color(0x6c7a85) },
+      uSkyHorizon: { value: new THREE.Color(0x8896a0) },
+      uSkyZenith: { value: new THREE.Color(0x28323c) },
+      uCloudHighlight: { value: new THREE.Color(0xd2dce2) }
+    };
+
+    // =========================================================================
+    // 2. PROCEDURAL MOODY OVERCAST SKY DOME
+    // =========================================================================
+    const skyGeo = new THREE.SphereGeometry(260, 48, 32);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uSunDir: sharedUniforms.uSunDir,
+        uFogColor: sharedUniforms.uFogColor,
+        uSkyHorizon: sharedUniforms.uSkyHorizon,
+        uSkyZenith: sharedUniforms.uSkyZenith,
+        uCloudHighlight: sharedUniforms.uCloudHighlight
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uCloudHighlight;
+        varying vec3 vWorldDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.53);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 m = mat2(0.80, 0.60, -0.60, 0.80);
+          for (int i = 0; i < 5; i++) {
+            v += a * noise(p);
+            p = m * p * 2.03 + vec2(17.1, 9.2);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float h = max(dir.y, 0.0);
+
+          // Base overcast gradient
+          vec3 col = mix(uSkyHorizon, uSkyZenith, pow(h, 0.52));
+
+          // Cloud deck projection on upper hemisphere
+          if (dir.y > -0.02) {
+            vec2 uv = dir.xz / (max(dir.y, 0.04) + 0.18);
+            float t = uTime * 0.014;
+            float c1 = fbm(uv * 1.15 + vec2(t * 1.4, -t * 0.6));
+            float c2 = fbm(uv * 2.6 - vec2(t * 0.9, t * 0.4) + c1 * 0.65);
+            float cloud = smoothstep(0.28, 0.82, c1 * 0.65 + c2 * 0.45);
+
+            // Brooding cloud undersides vs diffused silver cloud breaks
+            vec3 darkCloud = vec3(0.16, 0.20, 0.24);
+            vec3 midCloud = vec3(0.42, 0.48, 0.54);
+            vec3 cloudCol = mix(midCloud, darkCloud, smoothstep(0.35, 0.88, c2));
+
+            // Diffused silver-white light seeping through near the sun direction
+            float sunDot = max(dot(dir, uSunDir), 0.0);
+            float silverBreak = pow(sunDot, 5.0) * (1.15 - cloud * 0.55);
+            float wideGlow = pow(sunDot, 1.8) * 0.32;
+            cloudCol += uCloudHighlight * (silverBreak * 0.72 + wideGlow * 0.35);
+
+            float cloudMask = smoothstep(0.0, 0.22, dir.y);
+            col = mix(col, cloudCol, cloud * cloudMask * 0.88);
+            col += uCloudHighlight * pow(sunDot, 9.0) * 0.28 * (1.0 - cloud * 0.6);
+          }
+
+          // Horizon sea-mist band
+          float horizonMist = exp(-abs(dir.y) * 9.5);
+          col = mix(col, uFogColor * 1.04, horizonMist * 0.85);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    scene.add(skyMesh);
+
+    // =========================================================================
+    // 3. DISTANT VOLCANIC SEA STACKS & MISTY HEADLAND
+    // =========================================================================
+    function createSeaStack(radius, height, seed, posX, posZ) {
+      const geo = new THREE.CylinderGeometry(radius * 0.28, radius, height, 11, 8, false);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        let vx = pos.getX(i);
+        let vy = pos.getY(i);
+        let vz = pos.getZ(i);
+        const ny = (vy + height * 0.5) / height;
+        const ang = Math.atan2(vz, vx);
+        // Jagged basalt column ridges
+        const ridge = Math.sin(ang * 5.0 + seed) * 0.22
+                    + Math.cos(ang * 9.0 - seed * 1.7) * 0.14
+                    + Math.sin(ny * 7.0 + ang * 3.0 + seed) * 0.12;
+        const taper = 1.0 - ny * 0.18 + ridge * (0.6 + 0.4 * (1.0 - ny));
+        vx *= taper;
+        vz *= taper * (0.85 + 0.25 * Math.sin(seed));
+        if (ny > 0.95) {
+          vy += Math.sin(ang * 3.0 + seed) * height * 0.08;
+        }
+        pos.setXYZ(i, vx, vy, vz);
+      }
+      geo.computeVertexNormals();
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uSunDir: sharedUniforms.uSunDir,
+          uFogColor: sharedUniforms.uFogColor
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            vNormal = normalize(mat3(modelMatrix) * normal);
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uSunDir;
+          uniform vec3 uFogColor;
+          varying vec3 vNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vec3 n = normalize(vNormal);
+            float ndl = max(dot(n, uSunDir), 0.0);
+            float hemi = n.y * 0.5 + 0.5;
+            vec3 base = vec3(0.055, 0.062, 0.072);
+            vec3 col = base * (0.55 + 0.55 * hemi) + vec3(0.12, 0.14, 0.16) * ndl * 0.5;
+
+            float dist = length(vWorldPos - cameraPosition);
+            float fog = 1.0 - exp(-pow(dist * 0.0115, 1.55));
+            float lowMist = exp(-max(vWorldPos.y, 0.0) * 0.16) * 0.45;
+            col = mix(col, uFogColor, clamp(fog + lowMist * 0.5, 0.0, 0.94));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(posX, height * 0.42 - 1.2, posZ);
+      scene.add(mesh);
+      return mesh;
+    }
+
+    // Reynisfjara-inspired sea stack cluster in the misty distance
+    createSeaStack(4.8, 17.5, 1.3, 36, -68);
+    createSeaStack(3.1, 13.0, 2.9, 43, -64);
+    createSeaStack(2.2, 8.5, 4.4, 29, -62);
+    createSeaStack(14.0, 22.0, 0.7, 74, -85);
+
+    // =========================================================================
+    // 4. SHARED SHORELINE TOPOGRAPHY & SWASH KINEMATICS (CPU + GPU MATCHED)
+    // =========================================================================
+    function shoreCurve(x) {
+      return 1.6 * Math.sin(x * 0.055 + 0.4) + 0.55 * Math.sin(x * 0.14 - 0.8);
+    }
+
+    function beachHeight(x, z) {
+      const s = z - shoreCurve(x);
+      let h = s * 0.062 + 0.0018 * s * Math.abs(s) * (s > 0 ? 0.65 : 1.15);
+      h += 0.032 * Math.sin(x * 0.28 + s * 0.15) * Math.exp(-0.015 * s * s);
+      return h;
+    }
+
+    // 3 overlapping wave trains driving both offshore swells and swash run-up
+    const WAVES = [
+      { kx: 0.065, kz: 0.28, w: 0.85, ph: 0.2, swashAmp: 4.1 },
+      { kx: -0.042, kz: 0.19, w: 0.56, ph: 2.1, swashAmp: 2.5 },
+      { kx: 0.095, kz: 0.37, w: 1.12, ph: 4.5, swashAmp: 1.4 }
+    ];
+
+    function swashReachAt(x, t) {
+      let reach = -0.9;
+      for (let i = 0; i < WAVES.length; i++) {
+        const wv = WAVES[i];
+        const phi = x * wv.kx - wv.w * t + wv.ph - 0.85;
+        // Asymmetric surge: faster rush up the sand, slower gravitational pullback
+        const skewed = phi + 0.36 * Math.sin(phi);
+        const u = 0.5 + 0.5 * Math.sin(skewed);
+        reach += wv.swashAmp * Math.pow(u, 1.35);
+      }
+      reach += 0.48 * Math.sin(x * 0.24 - t * 0.42) + 0.25 * Math.cos(x * 0.51 + t * 0.31);
+      return reach;
+    }
+
+    // =========================================================================
+    // 5. STATEFUL WET-TO-DRY SAND & RESIDUAL FOAM SIMULATION (DataTexture)
+    // =========================================================================
+    const SIM_W = 192;
+    const SIM_H = 96;
+    const SIM_X_MIN = -36.0;
+    const SIM_X_MAX = 56.0;
+    const SIM_S_MIN = -6.0;
+    const SIM_S_MAX = 12.0;
+
+    const wetArr = new Float32Array(SIM_W * SIM_H);
+    const foamArr = new Float32Array(SIM_W * SIM_H);
+    const dryVarArr = new Float32Array(SIM_W * SIM_H);
+    const edgeNoiseArr = new Float32Array(SIM_W * SIM_H);
+    const simTexData = new Uint8Array(SIM_W * SIM_H * 4);
+
+    // Precompute deterministic multi-frequency organic noise for drying & swash scallops
+    function hash2(x, y) {
+      const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return h - Math.floor(h);
+    }
+    function smoothNoise2(x, y) {
+      const ix = Math.floor(x), iy = Math.floor(y);
+      const fx = x - ix, fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uy = fy * fy * (3 - 2 * fy);
+      const a = hash2(ix, iy), b = hash2(ix + 1, iy);
+      const c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+      return (a * (1 - ux) + b * ux) * (1 - uy) + (c * (1 - ux) + d * ux) * uy;
+    }
+
+    for (let j = 0; j < SIM_H; j++) {
+      const v = j / (SIM_H - 1);
+      const s = SIM_S_MIN + v * (SIM_S_MAX - SIM_S_MIN);
+      for (let i = 0; i < SIM_W; i++) {
+        const u = i / (SIM_W - 1);
+        const x = SIM_X_MIN + u * (SIM_X_MAX - SIM_X_MIN);
+        const idx = j * SIM_W + i;
+        const n1 = smoothNoise2(x * 0.45, s * 0.55);
+        const n2 = smoothNoise2(x * 1.35 + 11.3, s * 1.65 - 4.7);
+        dryVarArr[idx] = 0.65 + 0.72 * (n1 * 0.65 + n2 * 0.35);
+        edgeNoiseArr[idx] = (n1 - 0.5) * 0.85 + (n2 - 0.5) * 0.35;
+      }
+    }
+
+    const wetDataTexture = new THREE.DataTexture(
+      simTexData,
+      SIM_W,
+      SIM_H,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    wetDataTexture.minFilter = THREE.LinearFilter;
+    wetDataTexture.magFilter = THREE.LinearFilter;
+    wetDataTexture.wrapS = THREE.ClampToEdgeWrapping;
+    wetDataTexture.wrapT = THREE.ClampToEdgeWrapping;
+
+    const prevReachCol = new Float32Array(SIM_W);
+
+    function stepWetnessSim(t, dt, uploadToGPU = true) {
+      for (let i = 0; i < SIM_W; i++) {
+        const u = i / (SIM_W - 1);
+        const x = SIM_X_MIN + u * (SIM_X_MAX - SIM_X_MIN);
+        const reach = swashReachAt(x, t);
+        const vel = dt > 0.0001 ? (reach - prevReachCol[i]) / dt : 0.0;
+        prevReachCol[i] = reach;
+
+        for (let j = 0; j < SIM_H; j++) {
+          const v = j / (SIM_H - 1);
+          const s = SIM_S_MIN + v * (SIM_S_MAX - SIM_S_MIN);
+          const idx = j * SIM_W + i;
+          const localReach = reach + edgeNoiseArr[idx] * 0.75;
+          const depth = localReach - s;
+
+          if (depth > 0.0) {
+            // Covered by swash water: instant saturation
+            wetArr[idx] = 1.0;
+            // Leading frothy tongue deposits bright foam on advance
+            if (depth < 1.15 && vel > -0.15) {
+              const edgeFactor = 1.0 - depth / 1.15;
+              const deposit = Math.min(1.0, edgeFactor * (0.65 + Math.max(vel, 0.0) * 0.32));
+              if (deposit > foamArr[idx]) foamArr[idx] = deposit;
+            } else if (depth < 0.55 && vel <= -0.15) {
+              // Subtle receding foam lace
+              foamArr[idx] = Math.max(foamArr[idx], 0.35 * (1.0 - depth / 0.55));
+            } else {
+              foamArr[idx] = Math.max(0.0, foamArr[idx] - dt * 0.35);
+            }
+          } else {
+            // Exposed black sand: non-linear drying (fast mirror drain -> slow damp fade)
+            const w = wetArr[idx];
+            if (w > 0.0) {
+              const decay = dt * (0.042 + 0.088 * w * w) * dryVarArr[idx];
+              wetArr[idx] = Math.max(0.0, w - decay);
+            }
+            if (foamArr[idx] > 0.0) {
+              foamArr[idx] = Math.max(0.0, foamArr[idx] - dt * (0.19 + 0.14 * dryVarArr[idx]));
+            }
+          }
+
+          if (uploadToGPU) {
+            const p = idx * 4;
+            simTexData[p] = (wetArr[idx] * 255) | 0;
+            simTexData[p + 1] = (foamArr[idx] * 255) | 0;
+            simTexData[p + 2] = depth > 0.0 ? Math.min(255, (depth * 42) | 0) : 0;
+            simTexData[p + 3] = 255;
+          }
+        }
+      }
+      if (uploadToGPU) {
+        wetDataTexture.needsUpdate = true;
+      }
+    }
+
+    // Pre-warm 14 seconds of wave history synchronously (<15ms) so frame 1
+    // already has layered wet-to-dry mirror sheen and receding foam trails!
+    const START_TIME = 14.0;
+    for (let i = 0; i < SIM_W; i++) {
+      const x = SIM_X_MIN + (i / (SIM_W - 1)) * (SIM_X_MAX - SIM_X_MIN);
+      prevReachCol[i] = swashReachAt(x, 0.0);
+    }
+    for (let step = 1; step <= 140; step++) {
+      stepWetnessSim(step * 0.1, 0.1, step === 140);
+    }
+    sharedUniforms.uTime.value = START_TIME;
+
+    // =========================================================================
+    // 6. VOLCANIC BLACK SAND BEACH MESH & WET-TO-DRY SHADER
+    // =========================================================================
+    const beachGeo = new THREE.PlaneGeometry(140, 96, 180, 120);
+    beachGeo.rotateX(-Math.PI / 2);
+    {
+      const pos = beachGeo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i) + 12.0; // shift coverage along camera view (+x)
+        const z = pos.getZ(i) - 24.0; // cover z in [-72, +24]
+        pos.setXYZ(i, x, beachHeight(x, z), z);
+      }
+      beachGeo.computeVertexNormals();
+    }
+
+    const beachMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uSunDir: sharedUniforms.uSunDir,
+        uFogColor: sharedUniforms.uFogColor,
+        uSkyHorizon: sharedUniforms.uSkyHorizon,
+        uSkyZenith: sharedUniforms.uSkyZenith,
+        uCloudHighlight: sharedUniforms.uCloudHighlight,
+        uWetMap: { value: wetDataTexture },
+        uSimBounds: { value: new THREE.Vector4(SIM_X_MIN, SIM_X_MAX, SIM_S_MIN, SIM_S_MAX) }
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vNormal = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uCloudHighlight;
+        uniform sampler2D uWetMap;
+        uniform vec4 uSimBounds;
+
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.53);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = p * 2.07 + vec2(7.3, 13.1);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        float shoreCurve(float x) {
+          return 1.6 * sin(x * 0.055 + 0.4) + 0.55 * sin(x * 0.14 - 0.8);
+        }
+
+        // Procedural sky reflection lookup matching the overcast dome
+        vec3 sampleOvercastSky(vec3 reflDir) {
+          float h = max(reflDir.y, 0.0);
+          vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(h, 0.55));
+          vec2 uv = reflDir.xz / (h + 0.22);
+          float c = fbm(uv * 1.2 + vec2(uTime * 0.015, -uTime * 0.006));
+          sky = mix(sky, vec3(0.20, 0.24, 0.29), smoothstep(0.35, 0.82, c) * 0.55);
+          float sunDot = max(dot(reflDir, uSunDir), 0.0);
+          sky += uCloudHighlight * (pow(sunDot, 5.0) * 0.65 + pow(sunDot, 18.0) * 0.85);
+          return sky;
+        }
+
+        void main() {
+          vec2 xz = vWorldPos.xz;
+          float s = xz.y - shoreCurve(xz.x);
+
+          // Sample stateful wetness & residual foam map
+          vec2 simUV = vec2(
+            (xz.x - uSimBounds.x) / (uSimBounds.y - uSimBounds.x),
+            (s - uSimBounds.z) / (uSimBounds.w - uSimBounds.z)
+          );
+          vec4 sim = texture2D(uWetMap, clamp(simUV, 0.002, 0.998));
+          float rawWet = sim.r;
+          float resFoam = sim.g;
+
+          // Subtle organic micro-relief & basalt grain
+          float macroRipple = fbm(xz * vec2(0.35, 0.95));
+          float grain = noise(xz * 26.0);
+          float fineGrain = noise(xz * 85.0);
+          float sparkle = pow(hash21(floor(xz * 95.0)), 18.0);
+
+          // Patchy drying edge: sand micro-valleys hold moisture slightly longer
+          float wet = clamp(rawWet + (macroRipple - 0.5) * 0.14 * smoothstep(0.0, 0.2, rawWet) * smoothstep(1.0, 0.75, rawWet), 0.0, 1.0);
+          // Separate mirror film sheen (drains faster) from dark dampness (lingers longer)
+          float mirrorFilm = smoothstep(0.32, 0.96, wet);
+          float dampDarken = smoothstep(0.02, 0.52, wet);
+
+          // Perturb normal: rough basalt grains when dry, glass-smooth film when saturated
+          vec3 N = normalize(vNormal);
+          float bumpScale = mix(0.16, 0.018, mirrorFilm);
+          float nx = (noise(xz * 18.0 + vec2(0.05, 0.0)) - noise(xz * 18.0 - vec2(0.05, 0.0)))
+                   + 0.45 * (noise(xz * 55.0 + vec2(0.02, 0.0)) - noise(xz * 55.0 - vec2(0.02, 0.0)));
+          float nz = (noise(xz * 18.0 + vec2(0.0, 0.05)) - noise(xz * 18.0 - vec2(0.0, 0.05)))
+                   + 0.45 * (noise(xz * 55.0 + vec2(0.0, 0.02)) - noise(xz * 55.0 - vec2(0.0, 0.02)));
+          N = normalize(N + vec3(nx, 0.0, nz) * bumpScale);
+
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 R = reflect(-V, N);
+          float ndv = max(dot(N, V), 0.001);
+          float ndl = max(dot(N, uSunDir), 0.0);
+
+          // Volcanic basalt albedo: matte charcoal when dry -> deep obsidian jet when wet
+          vec3 drySand = mix(vec3(0.068, 0.072, 0.078), vec3(0.105, 0.110, 0.118), grain * 0.65 + fineGrain * 0.35);
+          drySand *= (0.86 + 0.28 * macroRipple);
+          vec3 wetSand = vec3(0.012, 0.015, 0.019) * (0.85 + 0.3 * grain);
+          vec3 albedo = mix(drySand, wetSand, dampDarken);
+
+          // Diffuse overcast illumination
+          float hemi = N.y * 0.5 + 0.5;
+          vec3 diffuse = albedo * (mix(vec3(0.28, 0.33, 0.38), vec3(0.72, 0.78, 0.84), hemi) + vec3(0.25) * ndl);
+
+          // Wet mirror-like sky reflection & specular glint
+          float f0 = mix(0.025, 0.055, mirrorFilm);
+          float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 4.6);
+          vec3 envRefl = sampleOvercastSky(R);
+          // Smooth wet sand reflects crisply; damp/dry sand has muted broad sheen
+          float reflStrength = mix(0.04, 0.96, mirrorFilm) * (0.28 + 0.72 * fresnel);
+
+          // Crisp silver specular from cloud break
+          vec3 H = normalize(uSunDir + V);
+          float ndh = max(dot(N, H), 0.0);
+          float specPow = mix(14.0, 220.0, mirrorFilm);
+          float spec = pow(ndh, specPow) * mix(0.03, 0.85, mirrorFilm);
+
+          // Subtle wet volcanic mineral micro-glint
+          float mineralGlint = sparkle * (0.12 + 0.45 * wet) * pow(ndh, 6.0);
+
+          vec3 col = diffuse * (1.0 - reflStrength * 0.55)
+                   + envRefl * reflStrength
+                   + uCloudHighlight * (spec + mineralGlint);
+
+          // Clinging lacy residual foam dissolving on the wet black sand
+          if (resFoam > 0.01) {
+            float lace1 = fbm(xz * 2.8 + vec2(uTime * 0.03, 0.0));
+            float lace2 = noise(xz * 9.5 - vec2(0.0, uTime * 0.04));
+            float web = smoothstep(0.38, 0.72, lace1 * 0.65 + lace2 * 0.45);
+            float foamMask = smoothstep(0.08, 0.85, resFoam * (0.45 + 0.95 * web));
+            vec3 foamCol = mix(vec3(0.68, 0.74, 0.78), vec3(0.92, 0.95, 0.97), 0.4 + 0.6 * ndl);
+            col = mix(col, foamCol, foamMask * 0.82);
+          }
+
+          // Coastal mist / atmospheric perspective
+          float dist = length(vWorldPos - cameraPosition);
+          float fog = 1.0 - exp(-pow(dist * 0.0135, 1.45));
+          col = mix(col, uFogColor, clamp(fog, 0.0, 0.95));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const beachMesh = new THREE.Mesh(beachGeo, beachMat);
+    scene.add(beachMesh);
+
+    // =========================================================================
+    // 7. INSTANCED WET VOLCANIC BASALT PEBBLES ALONG THE SHORE
+    // =========================================================================
+    const PEBBLE_COUNT = 260;
+    const pebbleGeo = new THREE.IcosahedronGeometry(1.0, 1);
+    {
+      const p = pebbleGeo.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
+        const n = 0.86 + 0.24 * Math.sin(vx * 4.1 + vz * 3.3) * Math.cos(vy * 3.7);
+        p.setXYZ(i, vx * n, vy * 0.56 * n, vz * 0.88 * n);
+      }
+      pebbleGeo.computeVertexNormals();
+    }
+
+    const pebbleMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uSunDir: sharedUniforms.uSunDir,
+        uFogColor: sharedUniforms.uFogColor,
+        uCloudHighlight: sharedUniforms.uCloudHighlight,
+        uWetMap: { value: wetDataTexture },
+        uSimBounds: { value: new THREE.Vector4(SIM_X_MIN, SIM_X_MAX, SIM_S_MIN, SIM_S_MAX) }
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        void main() {
+          vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform vec3 uCloudHighlight;
+        uniform sampler2D uWetMap;
+        uniform vec4 uSimBounds;
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+
+        float shoreCurve(float x) {
+          return 1.6 * sin(x * 0.055 + 0.4) + 0.55 * sin(x * 0.14 - 0.8);
+        }
+
+        void main() {
+          vec3 N = normalize(vNormal);
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          float s = vWorldPos.z - shoreCurve(vWorldPos.x);
+          vec2 simUV = vec2(
+            (vWorldPos.x - uSimBounds.x) / (uSimBounds.y - uSimBounds.x),
+            (s - uSimBounds.z) / (uSimBounds.w - uSimBounds.z)
+          );
+          float wet = texture2D(uWetMap, clamp(simUV, 0.002, 0.998)).r;
+
+          float ndl = max(dot(N, uSunDir), 0.0);
+          float hemi = N.y * 0.5 + 0.5;
+          vec3 base = mix(vec3(0.065, 0.070, 0.078), vec3(0.015, 0.018, 0.022), smoothstep(0.05, 0.65, wet));
+          vec3 col = base * (0.45 + 0.65 * hemi) + base * ndl * 0.5;
+
+          vec3 H = normalize(uSunDir + V);
+          float spec = pow(max(dot(N, H), 0.0), mix(18.0, 140.0, wet)) * mix(0.06, 0.72, wet);
+          float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0) * mix(0.04, 0.42, wet);
+          col += uCloudHighlight * spec + vec3(0.45, 0.52, 0.58) * fres;
+
+          float dist = length(vWorldPos - cameraPosition);
+          float fog = 1.0 - exp(-pow(dist * 0.0135, 1.45));
+          col = mix(col, uFogColor, clamp(fog, 0.0, 0.95));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const pebbles = new THREE.InstancedMesh(pebbleGeo, pebbleMat, PEBBLE_COUNT);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < PEBBLE_COUNT; i++) {
+      // Deterministic distribution clustered naturally along the upper swash & foreground
+      const rx = hash2(i * 1.7, 3.1);
+      const rs = hash2(i * 2.9, 9.7);
+      const rSize = hash2(i * 5.3, 1.4);
+      const x = -14.0 + rx * 42.0;
+      const s = 3.2 + Math.pow(rs, 0.78) * 7.8;
+      const z = shoreCurve(x) + s;
+      const y = beachHeight(x, z);
+      const scale = 0.032 + Math.pow(rSize, 2.4) * 0.16;
+
+      dummy.position.set(x, y + scale * 0.22, z);
+      dummy.rotation.set(
+        (hash2(i, 12.1) - 0.5) * 0.5,
+        hash2(i, 19.4) * Math.PI * 2.0,
+        (hash2(i, 27.8) - 0.5) * 0.5
+      );
+      dummy.scale.set(
+        scale * (0.8 + 0.5 * hash2(i, 31.2)),
+        scale * (0.65 + 0.4 * hash2(i, 41.7)),
+        scale * (0.8 + 0.5 * hash2(i, 53.9))
+      );
+      dummy.updateMatrix();
+      pebbles.setMatrixAt(i, dummy.matrix);
+    }
+    pebbles.instanceMatrix.needsUpdate = true;
+    scene.add(pebbles);
+
+    // =========================================================================
+    // 8. OCEAN & FOAMY SWASH WATER MESH (NON-LINEAR SHORELINE DENSITY)
+    // =========================================================================
+    const WATER_SEG_X = 200;
+    const WATER_SEG_Z = 140;
+    const waterGeo = new THREE.BufferGeometry();
+    {
+      const positions = new Float32Array((WATER_SEG_X + 1) * (WATER_SEG_Z + 1) * 3);
+      const uvs = new Float32Array((WATER_SEG_X + 1) * (WATER_SEG_Z + 1) * 2);
+      const indices = [];
+
+      let ptr = 0, uvPtr = 0;
+      for (let iz = 0; iz <= WATER_SEG_Z; iz++) {
+        // Non-linear distribution: ultra-dense near shoreline (s in [-16, +9]),
+        // stretching smoothly out to the horizon (s = -210)
+        const v = iz / WATER_SEG_Z; // 0 = far ocean, 1 = upper beach
+        const s = v < 0.35
+          ? -210.0 + Math.pow(v / 0.35, 0.52) * 194.0   // -210 .. -16
+          : -16.0 + ((v - 0.35) / 0.65) * 25.0;          // -16 .. +9
+
+        for (let ix = 0; ix <= WATER_SEG_X; ix++) {
+          const u = ix / WATER_SEG_X;
+          const x = -65.0 + u * 185.0; // -65 .. +120
+          const z = shoreCurve(x) + s;
+          positions[ptr++] = x;
+          positions[ptr++] = 0.0;
+          positions[ptr++] = z;
+          uvs[uvPtr++] = u;
+          uvs[uvPtr++] = v;
+        }
+      }
+
+      const row = WATER_SEG_X + 1;
+      for (let iz = 0; iz < WATER_SEG_Z; iz++) {
+        for (let ix = 0; ix < WATER_SEG_X; ix++) {
+          const a = iz * row + ix;
+          const b = a + 1;
+          const c = a + row;
+          const d = c + 1;
+          indices.push(a, c, b, b, c, d);
+        }
+      }
+
+      waterGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      waterGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      waterGeo.setIndex(indices);
+    }
+
+    const waterMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: true,
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uSunDir: sharedUniforms.uSunDir,
+        uFogColor: sharedUniforms.uFogColor,
+        uSkyHorizon: sharedUniforms.uSkyHorizon,
+        uSkyZenith: sharedUniforms.uSkyZenith,
+        uCloudHighlight: sharedUniforms.uCloudHighlight,
+        uWetMap: { value: wetDataTexture },
+        uSimBounds: { value: new THREE.Vector4(SIM_X_MIN, SIM_X_MAX, SIM_S_MIN, SIM_S_MAX) }
+      },
+      vertexShader: /* glsl */ `
+        uniform float uTime;
+
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying float vDepth;
+        varying float vBreakFoam;
+        varying float vSwashEdge;
+        varying float vS;
+        varying float vCrest;
+
+        float shoreCurve(float x) {
+          return 1.6 * sin(x * 0.055 + 0.4) + 0.55 * sin(x * 0.14 - 0.8);
+        }
+
+        float beachHeight(float x, float z) {
+          float s = z - shoreCurve(x);
+          float h = s * 0.062 + 0.0018 * s * abs(s) * (s > 0.0 ? 0.65 : 1.15);
+          h += 0.032 * sin(x * 0.28 + s * 0.15) * exp(-0.015 * s * s);
+          return h;
+        }
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.53);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float swashReachAt(float x, float t) {
+          float reach = -0.9;
+          // Wave 0
+          float p0 = x * 0.065 - 0.85 * t + 0.2 - 0.85;
+          float u0 = max(0.5 + 0.5 * sin(p0 + 0.36 * sin(p0)), 0.0001);
+          reach += 4.1 * pow(u0, 1.35);
+          // Wave 1
+          float p1 = x * -0.042 - 0.56 * t + 2.1 - 0.85;
+          float u1 = max(0.5 + 0.5 * sin(p1 + 0.36 * sin(p1)), 0.0001);
+          reach += 2.5 * pow(u1, 1.35);
+          // Wave 2
+          float p2 = x * 0.095 - 1.12 * t + 4.5 - 0.85;
+          float u2 = max(0.5 + 0.5 * sin(p2 + 0.36 * sin(p2)), 0.0001);
+          reach += 1.4 * pow(u2, 1.35);
+
+          reach += 0.48 * sin(x * 0.24 - t * 0.42) + 0.25 * cos(x * 0.51 + t * 0.31);
+          return reach;
+        }
+
+        // Returns vec4(height, breakFoam, crestFactor, swashDepth)
+        vec4 evalWater(float x, float z, float t) {
+          float s = z - shoreCurve(x);
+          float bH = beachHeight(x, z);
+
+          // Organic scalloped swash front matching CPU sim
+          float n1 = noise(vec2(x * 0.45, s * 0.55));
+          float n2 = noise(vec2(x * 1.35 + 11.3, s * 1.65 - 4.7));
+          float edgeN = (n1 - 0.5) * 0.85 + (n2 - 0.5) * 0.35;
+          float localReach = swashReachAt(x, t) + edgeN * 0.75;
+          float swashDepth = localReach - s;
+
+          // Deep-to-surf traveling wave trains (phase-locked with swash!)
+          float shoal = smoothstep(-26.0, -3.5, s) * smoothstep(2.5, -1.8, s);
+          float dampInShore = smoothstep(2.8, -3.2, s);
+
+          float ph0 = s * 0.28 + x * 0.065 - 0.85 * t + 0.2;
+          float ph1 = s * 0.19 + x * -0.042 - 0.56 * t + 2.1;
+          float ph2 = s * 0.37 + x * 0.095 - 1.12 * t + 4.5;
+          float ph3 = s * 0.62 + x * -0.14 - 1.45 * t + 1.3;
+
+          // Asymmetric pitched swells that sharpen as they shoal
+          float w0 = pow(max(0.5 + 0.5 * sin(ph0 + 0.32 * shoal * sin(ph0)), 0.0001), 1.65) - 0.38;
+          float w1 = pow(max(0.5 + 0.5 * sin(ph1 + 0.28 * shoal * sin(ph1)), 0.0001), 1.55) - 0.38;
+          float w2 = pow(max(0.5 + 0.5 * sin(ph2), 0.0001), 1.4) - 0.42;
+          float w3 = sin(ph3) * 0.5;
+
+          float waveH = (w0 * (0.46 + 0.42 * shoal)
+                       + w1 * (0.32 + 0.28 * shoal)
+                       + w2 * (0.16 + 0.14 * shoal)
+                       + w3 * 0.07) * dampInShore;
+
+          // Breaking crest foam intensity where waves steepen in the surf zone
+          float crest0 = smoothstep(0.28, 0.62, w0) * shoal;
+          float crest1 = smoothstep(0.30, 0.60, w1) * shoal * 0.85;
+          float surfZone = smoothstep(-16.0, -5.0, s) * smoothstep(2.2, -1.0, s);
+          float breakFoam = clamp(crest0 * 1.15 + crest1 * 0.9 + surfZone * 0.28 * max(w0 + w1, 0.0), 0.0, 1.0);
+
+          // Sea level offshore + smooth transition into thin swash sheet riding over the beach
+          float seaBase = 0.04 + waveH;
+          float swashSheet = bH + max(swashDepth, 0.0) * 0.036 + 0.012 * smoothstep(0.0, 0.6, swashDepth);
+          float blendToSwash = smoothstep(-4.2, 0.8, s);
+          float wetY = max(mix(seaBase, swashSheet, blendToSwash), bH + 0.008 + min(max(swashDepth, 0.0), 1.0) * 0.025);
+          float dryY = bH - 0.035;
+          float finalY = mix(dryY, wetY, smoothstep(-0.08, 0.06, swashDepth));
+
+          return vec4(finalY, breakFoam, clamp(w0 + w1 * 0.7, 0.0, 1.0) * dampInShore, swashDepth);
+        }
+
+        void main() {
+          vec3 pos = position;
+          vec4 w = evalWater(pos.x, pos.z, uTime);
+          pos.y = w.x;
+
+          // Finite-difference geometric normal for accurate wave-face lighting & reflections
+          float eps = 0.28;
+          float hx = evalWater(pos.x + eps, pos.z, uTime).x;
+          float hz = evalWater(pos.x, pos.z + eps, uTime).x;
+          vec3 N = normalize(vec3(w.x - hx, eps, w.x - hz));
+
+          vec4 wp = modelMatrix * vec4(pos, 1.0);
+          vWorldPos = wp.xyz;
+          vNormal = normalize(mat3(modelMatrix) * N);
+          vBreakFoam = w.y;
+          vCrest = w.z;
+          vDepth = w.w;
+          vS = pos.z - shoreCurve(pos.x);
+          vSwashEdge = smoothstep(1.35, 0.0, max(w.w, 0.0)) * smoothstep(-0.08, 0.08, w.w);
+
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uCloudHighlight;
+        uniform sampler2D uWetMap;
+        uniform vec4 uSimBounds;
+
+        varying vec3 vWorldPos;
+        varying vec3 vNormal;
+        varying float vDepth;
+        varying float vBreakFoam;
+        varying float vSwashEdge;
+        varying float vS;
+        varying float vCrest;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.53);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 m = mat2(0.80, 0.60, -0.60, 0.80);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = m * p * 2.04 + vec2(9.1, 5.7);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        vec3 sampleOvercastSky(vec3 reflDir) {
+          float h = max(reflDir.y, 0.0);
+          vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(h, 0.55));
+          vec2 uv = reflDir.xz / (h + 0.22);
+          float c = fbm(uv * 1.2 + vec2(uTime * 0.015, -uTime * 0.006));
+          sky = mix(sky, vec3(0.20, 0.24, 0.29), smoothstep(0.35, 0.82, c) * 0.55);
+          float sunDot = max(dot(reflDir, uSunDir), 0.0);
+          sky += uCloudHighlight * (pow(sunDot, 5.0) * 0.68 + pow(sunDot, 22.0) * 0.95);
+          return sky;
+        }
+
+        void main() {
+          // Cleanly discard dry beach region beyond the swash front
+          if (vDepth < -0.02) discard;
+
+          vec2 xz = vWorldPos.xz;
+          float t = uTime;
+
+          // Multi-scale animated water ripples
+          vec2 flow1 = xz * vec2(0.55, 0.85) + vec2(t * 0.12, -t * 0.42);
+          vec2 flow2 = xz * vec2(1.45, 1.85) + vec2(-t * 0.18, -t * 0.65);
+
+          float e = 0.06;
+          float rx = (fbm(flow1 + vec2(e, 0.0)) - fbm(flow1 - vec2(e, 0.0)))
+                   + 0.45 * (noise(flow2 * 1.6 + vec2(e, 0.0)) - noise(flow2 * 1.6 - vec2(e, 0.0)));
+          float rz = (fbm(flow1 + vec2(0.0, e)) - fbm(flow1 - vec2(0.0, e)))
+                   + 0.45 * (noise(flow2 * 1.6 + vec2(0.0, e)) - noise(flow2 * 1.6 - vec2(0.0, e)));
+
+          // Calmer micro-ripples in very thin swash sheet
+          float rippleAmp = mix(0.055, 0.19, smoothstep(0.0, 2.2, vDepth));
+          vec3 N = normalize(vNormal + vec3(rx, 0.0, rz) * rippleAmp);
+
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 R = reflect(-V, N);
+          float ndv = max(dot(N, V), 0.001);
+          float ndl = max(dot(N, uSunDir), 0.0);
+
+          // Cold volcanic-coast Atlantic water absorption & shallow tint
+          vec3 deepWater = vec3(0.032, 0.072, 0.092);
+          vec3 shallowWater = vec3(0.085, 0.145, 0.165);
+          float shallowMask = smoothstep(8.0, 0.0, vDepth);
+          vec3 waterBody = mix(deepWater, shallowWater, shallowMask * 0.7);
+
+          // Subtle cold teal subsurface scatter through raised breaking wave crests
+          float sss = pow(max(dot(V, -uSunDir + N * 0.45), 0.0), 3.0) * vCrest * 0.55
+                    + vCrest * 0.18 * (1.0 - ndv * 0.5);
+          waterBody += vec3(0.11, 0.24, 0.26) * sss;
+
+          // Schlick Fresnel reflection of moody overcast sky
+          float fresnel = 0.025 + 0.975 * pow(1.0 - ndv, 4.8);
+          vec3 skyRefl = sampleOvercastSky(R);
+
+          // Specular silver highlights from the cloud break
+          vec3 H = normalize(uSunDir + V);
+          float spec = pow(max(dot(N, H), 0.0), 190.0) * 0.95
+                     + pow(max(dot(N, H), 0.0), 28.0) * 0.14;
+
+          vec3 col = mix(waterBody, skyRefl, clamp(fresnel * 0.94, 0.08, 0.96))
+                   + uCloudHighlight * spec;
+
+          // --- MULTI-LAYERED LACY & BILLOWING SEAFOAM ---
+          float foamTex1 = fbm(xz * vec2(0.75, 1.15) + vec2(t * 0.06, -t * 0.38));
+          float foamTex2 = fbm(xz * vec2(2.3, 2.8) + vec2(-t * 0.09, -t * 0.52) + foamTex1 * 0.8);
+          float bubbleDetail = noise(xz * 8.5 + vec2(0.0, -t * 0.65));
+
+          // 1) Thick white tumbling foam on breaking wave crests
+          float crestFoam = smoothstep(0.24, 0.78, vBreakFoam * (0.62 + 0.82 * foamTex1) + (foamTex2 - 0.45) * 0.35);
+
+          // 2) Frothy leading lip of the swash tongue rushing up the black sand
+          float lipShape = smoothstep(0.12, 0.82, vSwashEdge * (0.72 + 0.68 * foamTex2) + bubbleDetail * 0.18 * vSwashEdge);
+
+          // 3) Webbed lacy seafoam filaments stretching across the surf & backwash
+          float lacePattern = smoothstep(0.46, 0.74, foamTex2 * 0.75 + bubbleDetail * 0.35);
+          float surfLaceZone = smoothstep(-14.0, -3.5, vS) * smoothstep(6.5, -0.5, vS);
+          float simFoam = texture2D(
+            uWetMap,
+            clamp(vec2((xz.x - uSimBounds.x) / (uSimBounds.y - uSimBounds.x),
+                       (vS - uSimBounds.z) / (uSimBounds.w - uSimBounds.z)), 0.002, 0.998)
+          ).g;
+          float lacyFoam = lacePattern * clamp(surfLaceZone * 0.52 + simFoam * 0.85, 0.0, 0.92);
+
+          float totalFoam = clamp(max(max(crestFoam, lipShape * 0.95), lacyFoam * 0.82), 0.0, 1.0);
+
+          // Foam lighting: cool shadowed undersides, bright cold-white lit crests
+          vec3 foamShadow = vec3(0.54, 0.61, 0.67);
+          vec3 foamLit = vec3(0.93, 0.96, 0.98);
+          float foamLight = clamp(0.45 + 0.55 * ndl + 0.25 * (foamTex2 - 0.5), 0.0, 1.0);
+          vec3 foamCol = mix(foamShadow, foamLit, foamLight);
+
+          col = mix(col, foamCol, totalFoam);
+
+          // Smooth translucent feathering right at the thin swash edge over black sand
+          float edgeAlpha = smoothstep(-0.01, 0.22, vDepth);
+          float alpha = clamp(max(edgeAlpha * (0.58 + 0.42 * fresnel + 0.42 * smoothstep(0.2, 2.2, vDepth)), totalFoam * edgeAlpha), 0.0, 1.0);
+
+          // Coastal mist / atmospheric perspective
+          float dist = length(vWorldPos - cameraPosition);
+          float fog = 1.0 - exp(-pow(dist * 0.0135, 1.45));
+          col = mix(col, uFogColor, clamp(fog, 0.0, 0.96));
+
+          gl_FragColor = vec4(col, alpha);
+        }
+      `
+    });
+
+    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+    waterMesh.renderOrder = 2;
+    waterMesh.frustumCulled = false;
+    scene.add(waterMesh);
+
+    // =========================================================================
+    // 9. SEA SPRAY & DRIFTING COASTAL MIST PARTICLES (GPU-ANIMATED)
+    // =========================================================================
+    const SPRAY_COUNT = 620;
+    const sprayGeo = new THREE.BufferGeometry();
+    {
+      const origins = new Float32Array(SPRAY_COUNT * 3);
+      const seeds = new Float32Array(SPRAY_COUNT * 4); // phase, speed, size, type(0=spray,1=mist)
+
+      for (let i = 0; i < SPRAY_COUNT; i++) {
+        const isMist = i >= 460 ? 1.0 : 0.0;
+        const rx = hash2(i * 3.7, 1.9);
+        const rs = hash2(i * 7.1, 4.3);
+        const x = -22.0 + rx * 86.0;
+        const s = isMist > 0.5
+          ? -28.0 + rs * 30.0
+          : -11.5 + rs * 12.0;
+        const z = shoreCurve(x) + s;
+        const y = isMist > 0.5
+          ? 0.65 + hash2(i, 8.2) * 2.4
+          : 0.12 + hash2(i, 5.1) * 0.45;
+
+        origins[i * 3] = x;
+        origins[i * 3 + 1] = y;
+        origins[i * 3 + 2] = z;
+
+        seeds[i * 4] = hash2(i, 13.7);                                        // phase offset
+        seeds[i * 4 + 1] = isMist > 0.5 ? 0.05 + hash2(i, 19.3) * 0.05 : 0.18 + hash2(i, 19.3) * 0.22; // life speed
+        seeds[i * 4 + 2] = isMist > 0.5 ? 110.0 + hash2(i, 23.1) * 140.0 : 12.0 + hash2(i, 23.1) * 26.0; // size
+        seeds[i * 4 + 3] = isMist;
+      }
+
+      sprayGeo.setAttribute('position', new THREE.BufferAttribute(origins, 3));
+      sprayGeo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
+    }
+
+    const sprayMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uTime: sharedUniforms.uTime,
+        uFogColor: sharedUniforms.uFogColor,
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+      },
+      vertexShader: /* glsl */ `
+        attribute vec4 aSeed;
+        uniform float uTime;
+        uniform float uPixelRatio;
+
+        varying float vAlpha;
+        varying float vIsMist;
+
+        void main() {
+          float phase = fract(aSeed.x + uTime * aSeed.y);
+          float isMist = aSeed.w;
+          vIsMist = isMist;
+
+          vec3 pos = position;
+          if (isMist < 0.5) {
+            // Fine sea spray bursting up off breaking crests and drifting shoreward in wind
+            float lift = sin(phase * 3.14159) * (0.85 + aSeed.x * 1.35);
+            pos.y += lift;
+            pos.z += phase * 3.2; // wind blows spray toward the black sand beach
+            pos.x += phase * 2.4 + sin(uTime * 0.8 + aSeed.x * 12.0) * 0.35;
+            vAlpha = sin(phase * 3.14159) * 0.34;
+          } else {
+            // Broad, low drifting coastal mist banks over the surf
+            pos.x += (phase - 0.5) * 16.0;
+            pos.z += phase * 4.5;
+            pos.y += sin(phase * 3.14159) * 0.6;
+            vAlpha = sin(phase * 3.14159) * 0.16;
+          }
+
+          vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+          float dist = max(-mvPos.z, 1.0);
+          gl_PointSize = clamp(aSeed.z * uPixelRatio * (18.0 / dist), 2.0, isMist > 0.5 ? 260.0 : 48.0);
+          // Fade out particles too close to the lens
+          vAlpha *= smoothstep(1.8, 6.0, dist) * smoothstep(115.0, 25.0, dist);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uFogColor;
+        varying float vAlpha;
+        varying float vIsMist;
+
+        void main() {
+          vec2 p = gl_PointCoord - 0.5;
+          float r2 = dot(p, p);
+          if (r2 > 0.25) discard;
+
+          float soft = exp(-r2 * (vIsMist > 0.5 ? 10.0 : 14.0));
+          vec3 col = mix(vec3(0.84, 0.89, 0.93), uFogColor * 1.12, vIsMist * 0.75);
+          gl_FragColor = vec4(col, soft * vAlpha);
+        }
+      `
+    });
+
+    const sprayPoints = new THREE.Points(sprayGeo, sprayMat);
+    sprayPoints.renderOrder = 3;
+    sprayPoints.frustumCulled = false;
+    scene.add(sprayPoints);
+
+    // =========================================================================
+    // 10. RESPONSIVE RESIZE & CONTINUOUS ANIMATION LOOP
+    // =========================================================================
+    function onResize() {
+      const pr = Math.min(window.devicePixelRatio || 1, 2);
+      renderer.setPixelRatio(pr);
+      sprayMat.uniforms.uPixelRatio.value = pr;
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+    window.addEventListener('resize', onResize);
+
+    const clock = new THREE.Clock();
+    const lookTarget = new THREE.Vector3();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      sharedUniforms.uTime.value += dt;
+      const t = sharedUniforms.uTime.value;
+
+      // Advance stateful wet-to-dry black sand & foam simulation
+      stepWetnessSim(t, dt, true);
+
+      // Gentle meditative low-camera breathing drift (no user input needed)
+      const drift = t - START_TIME;
+      camera.position.set(
+        camBasePos.x + Math.sin(drift * 0.14) * 0.42,
+        camBasePos.y + Math.sin(drift * 0.27) * 0.045,
+        camBasePos.z + Math.cos(drift * 0.11) * 0.22
+      );
+      lookTarget.set(
+        camBaseLook.x + Math.cos(drift * 0.12) * 0.85,
+        camBaseLook.y + Math.sin(drift * 0.19) * 0.12,
+        camBaseLook.z + Math.sin(drift * 0.15) * 0.55
+      );
+      camera.lookAt(lookTarget);
+      skyMesh.position.copy(camera.position);
+
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
